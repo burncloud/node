@@ -8,6 +8,10 @@ on:
       - 'Cargo.lock'
       - '.github/workflows/native-windows-cpu.yml'
       - 'scripts/test-native-cpu-pilot.py'
+      - 'scripts/test-ui.py'
+      - 'scripts/test-native-windows-ui.py'
+      - 'scripts/test-native-windows-ui-controls.py'
+      - 'scripts/requirements-ui-windows-x86_64-py312.txt'
       - 'scripts/test-runtime-resilience.py'
       - 'scripts/windows-notices.py'
       - 'scripts/test-windows-notices.py'
@@ -21,6 +25,10 @@ on:
       - 'Cargo.lock'
       - '.github/workflows/native-windows-cpu.yml'
       - 'scripts/test-native-cpu-pilot.py'
+      - 'scripts/test-ui.py'
+      - 'scripts/test-native-windows-ui.py'
+      - 'scripts/test-native-windows-ui-controls.py'
+      - 'scripts/requirements-ui-windows-x86_64-py312.txt'
       - 'scripts/test-runtime-resilience.py'
       - 'scripts/windows-notices.py'
       - 'scripts/test-windows-notices.py'
@@ -123,5 +131,52 @@ jobs:
         with:
           name: burncloud-node-native-windows-cpu-pilot
           path: ${{ runner.temp }}/native-windows-pilot/*
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Select pinned browser-test Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          architecture: x64
+      - name: Exact native Windows browser and real UI inference (no GPU)
+        timeout-minutes: 10
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python -c "import struct,sys; assert sys.platform=='win32' and sys.version_info[:2]==(3,12) and struct.calcsize('P')==8"
+          if ($LASTEXITCODE -ne 0) { throw 'Expected native Python 3.12 x64' }
+          python scripts/test-native-windows-ui-controls.py
+          if ($LASTEXITCODE -ne 0) { throw 'Windows UI identity controls failed' }
+          $venv = Join-Path $env:RUNNER_TEMP 'burncloud-win-ui-venv'
+          if (Test-Path -LiteralPath $venv) { throw 'Expected new test-only venv' }
+          python -m venv $venv
+          if ($LASTEXITCODE -ne 0) { throw 'Browser test venv failed' }
+          $py = Join-Path $venv 'Scripts/python.exe'
+          & $py -m pip install --disable-pip-version-check --only-binary=:all: --require-hashes -r scripts/requirements-ui-windows-x86_64-py312.txt
+          if ($LASTEXITCODE -ne 0) { throw 'Pinned browser test wheels failed' }
+          $browser = @(
+              "$env:ProgramFiles/Google/Chrome/Application/chrome.exe",
+              "${env:ProgramFiles(x86)}/Google/Chrome/Application/chrome.exe",
+              "$env:ProgramFiles/Microsoft/Edge/Application/msedge.exe",
+              "${env:ProgramFiles(x86)}/Microsoft/Edge/Application/msedge.exe"
+          ) | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+          if (-not $browser) { throw 'Installed native Chromium browser unavailable' }
+          $ev = Join-Path $env:RUNNER_TEMP 'native-windows-pilot'
+          $binary = Join-Path $ev 'burncloud.exe'
+          $sha = (Get-FileHash -LiteralPath $binary -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ((Get-FileHash target/release/burncloud.exe -Algorithm SHA256).Hash.ToLowerInvariant() -ne $sha) { throw 'Copied native CPU binary differs' }
+          $source = (git rev-parse HEAD).Trim()
+          if ($LASTEXITCODE -ne 0) { throw 'Source identity unavailable' }
+          & $py scripts/test-native-windows-ui.py --binary $binary --browser $browser --chat "$env:RUNNER_TEMP/burncloud-chat.gguf" --embed "$env:RUNNER_TEMP/burncloud-embed.gguf" --pilot-report (Join-Path $ev 'report.json') --source-sha $source --sha256 $sha --run-id $env:GITHUB_RUN_ID --evidence-dir "$env:RUNNER_TEMP/native-windows-ui"
+          if ($LASTEXITCODE -ne 0) { throw 'Actual native Windows UI failed' }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: burncloud-node-native-windows-ui-evidence
+          path: |
+            ${{ runner.temp }}/native-windows-ui/chat.png
+            ${{ runner.temp }}/native-windows-ui/embedding.png
+            ${{ runner.temp }}/native-windows-ui/mobile-emulated.png
+            ${{ runner.temp }}/native-windows-ui/ui-evidence.json
           if-no-files-found: error
           retention-days: 7
