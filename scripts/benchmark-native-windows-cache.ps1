@@ -32,6 +32,9 @@ message(STATUS "BurnCloud cache benchmark try_compile configuration: ${CMAKE_TRY
 '@ | Set-Content -LiteralPath $releaseProbe -Encoding ascii
 $env:CMAKE_TOOLCHAIN_FILE = $releaseProbe.Replace('\','/')
 $env:SCCACHE_ERROR_LOG = Join-Path $root 'sccache-local-error.log'
+# Pinned upstream v0.23.0 server.rs emits each actual compile-failure marker
+# at debug level. Keep raw logs private to the disposable hosted runner.
+$env:SCCACHE_LOG = 'sccache::server=debug'
 $env:SCCACHE_DIR = $cache
 $env:SCCACHE_CACHE_SIZE = '5G'
 $env:SCCACHE_GHA_ENABLED = 'false'
@@ -97,10 +100,37 @@ try {
             cache_write_errors = $stats.stats.cache_write_errors
             compile_fails = $stats.stats.compile_fails
         }
+        $failureLog = [ordered]@{
+            scope = 'cumulative private runner log, bounded sanitized diagnostic'
+            available = $false; compile_failed_markers = 0; process_error_markers = 0
+            output_basenames = @(); note = 'No raw log or command line uploaded'
+        }
+        if (Test-Path -LiteralPath $env:SCCACHE_ERROR_LOG -PathType Leaf) {
+            $logFile = Get-Item -LiteralPath $env:SCCACHE_ERROR_LOG
+            if ($logFile.Length -le 33554432) {
+                $sizes = [Collections.Generic.HashSet[string]]::new()
+                try {
+                    foreach ($logLine in [IO.File]::ReadLines($logFile.FullName)) {
+                        if ($logLine -match '\[([^\]]{1,512})\]: compile result: compile failed') {
+                            $failureLog.compile_failed_markers++
+                            $base = [IO.Path]::GetFileName($Matches[1])
+                            if ($base -match '^[A-Za-z0-9_.-]{1,120}$' -and $sizes.Count -lt 32) {
+                                [void]$sizes.Add($base)
+                            }
+                        }
+                        if ($logLine -match 'Compilation failed:') { $failureLog.process_error_markers++ }
+                    }
+                    $failureLog.output_basenames = @($sizes | Sort-Object)
+                    $failureLog.available = $true
+                } catch {
+                    $failureLog.note = 'Log could not be read completely; counts are not authoritative'
+                }
+            } else { $failureLog.note = 'Private log exceeded 32 MiB; not read or uploaded' }
+        }
         [ordered]@{
             source_sha = $source; source_tree = $tree; ci_run_id = $env:GITHUB_RUN_ID
             arm = $arm; elapsed_seconds = [Math]::Round($watch.Elapsed.TotalSeconds,3)
-            build_exit_zero = $true; stats = $counts
+            build_exit_zero = $true; stats = $counts; failure_log = $failureLog
             result = 'diagnostic-only; not accepted A/B evidence'
         } | ConvertTo-Json -Depth 15 | Set-Content -LiteralPath (Join-Path $out "$arm-diagnostic.json") -Encoding utf8
         Write-Output "Observed $arm cache compiler failures=$($counts.compile_fails), requests=$($counts.compile_requests), read errors=$($counts.cache_read_errors), write errors=$($counts.cache_write_errors)"

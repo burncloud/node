@@ -125,7 +125,7 @@ jobs:
           retention-days: 7
 
       - name: Same-runner full native Windows SM86 cold and warm experiment
-        if: github.event_name == 'workflow_dispatch' && inputs.full_ab
+        if: (github.event_name == 'workflow_dispatch' && inputs.full_ab) || (github.event_name == 'push' && contains(github.event.head_commit.message, '[full-cache-ab]'))
         timeout-minutes: 85
         shell: pwsh
         run: |
@@ -133,7 +133,7 @@ jobs:
           & ./scripts/benchmark-native-windows-cache.ps1 -Toolkit "$env:RUNNER_TEMP/burncloud-cuda13-native" -Sccache $exe -ExperimentRoot "$env:RUNNER_TEMP/burncloud-native-cache-ab"
           if ($LASTEXITCODE -ne 0) { throw 'Full cold/warm experiment failed' }
       - uses: actions/upload-artifact@v4
-        if: always() && github.event_name == 'workflow_dispatch' && inputs.full_ab
+        if: always() && ((github.event_name == 'workflow_dispatch' && inputs.full_ab) || (github.event_name == 'push' && contains(github.event.head_commit.message, '[full-cache-ab]')))
         with:
           name: native-windows-cuda-cache-full-diagnostics
           path: |
@@ -142,7 +142,7 @@ jobs:
           if-no-files-found: warn
           retention-days: 7
       - uses: actions/upload-artifact@v4
-        if: github.event_name == 'workflow_dispatch' && inputs.full_ab
+        if: (github.event_name == 'workflow_dispatch' && inputs.full_ab) || (github.event_name == 'push' && contains(github.event.head_commit.message, '[full-cache-ab]'))
         with:
           name: native-windows-cuda-cache-ab
           path: |
