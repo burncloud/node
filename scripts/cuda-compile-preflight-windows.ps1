@@ -1,7 +1,8 @@
 # Native Windows build/link only. No WSL, VM, Docker, driver install or EXE run.
 param(
     [Parameter(Mandatory=$true)][string]$Toolkit,
-    [Parameter(Mandatory=$true)][string]$Target
+    [Parameter(Mandatory=$true)][string]$Target,
+    [string]$EvidencePath
 )
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'windows-native-build-tools.ps1')
@@ -126,8 +127,15 @@ Write-Output "Native sm_86 cubins: $count"
 # archives; direct nvcuda/cudart DLL imports alone are not the correct gate.
 # Require linked object and symbol evidence in the final MSVC MAP plus explicit
 # markers in the exact PE, not just presence of the toolkit files.
-python scripts/verify-windows-cuda-link.py --binary "$binary" --linker-map "$linkMap" --toolkit "$Toolkit"
+$staticLines = @(python scripts/verify-windows-cuda-link.py --binary "$binary" --linker-map "$linkMap" --toolkit "$Toolkit")
 if ($LASTEXITCODE -ne 0) { throw 'Actual native CUDA loader linkage evidence failed' }
+$staticLines | Write-Output
+$static = ($staticLines -join "`n") | ConvertFrom-Json
+if ($static.result -cne 'static-evidence-pass' -or
+    $static.binary_sha256 -cne (Get-FileHash -LiteralPath $binary -Algorithm SHA256).Hash.ToLowerInvariant() -or
+    $static.linker_map_sha256 -cne (Get-FileHash -LiteralPath $linkMap -Algorithm SHA256).Hash.ToLowerInvariant()) {
+    throw 'Final linker evidence identity mismatch'
+}
 # cuBLASLt can be transitive: MSVC may omit an unused direct import.
 # Inspect the verified toolkit's exact cuBLAS runtime DLL, never load it.
 $cublasNames = @($imports | Where-Object { $_ -match '(?i)^\s*cublas64_\d+\.dll\s*$' })
@@ -142,3 +150,27 @@ if ($ltNames.Count -ne 1 -or -not (Test-Path (Join-Path (Join-Path $Toolkit 'bin
     throw 'Verified direct or transitive cuBLASLt runtime dependency missing'
 }
 Write-Output 'PASS native Windows CUDA compile/link, PE hybrid loader linkage, cuBLAS dependencies and real SM86 cubins; physical GPU runtime NOT TESTED; no executable or DLL uploaded.'
+
+# Optional local evidence for an explicitly requested encrypted test package.
+# This is not a runtime report or a public release.
+if ($EvidencePath) {
+    $tree = (git rev-parse 'HEAD^{tree}').Trim()
+    if ($LASTEXITCODE -ne 0 -or $tree -notmatch '^[0-9a-f]{40}$' -or
+        $env:GITHUB_SHA -cne $source -or $env:GITHUB_RUN_ID -notmatch '^[1-9][0-9]*$') {
+        throw 'Exact CI source/tree/run identity unavailable'
+    }
+    if (Test-Path -LiteralPath $EvidencePath) { throw 'Refuse to overwrite final build evidence' }
+    $evidence = [ordered]@{
+        result = 'native-windows-cuda-static-pass'
+        source_sha = $source
+        source_tree = $tree
+        ci_run_id = $env:GITHUB_RUN_ID
+        cuda_manifest_sha256 = (Get-FileHash -LiteralPath $manifest -Algorithm SHA256).Hash.ToLowerInvariant()
+        architecture = '86-real'
+        native_cubin_count = $count
+        static_linkage = $static
+        cublas_direct = $cublasNames[0].Trim()
+        cublaslt_direct_or_transitive = $ltNames[0]
+    }
+    $evidence | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $EvidencePath -Encoding utf8
+}

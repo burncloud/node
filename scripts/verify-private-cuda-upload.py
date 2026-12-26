@@ -43,7 +43,7 @@ def verify_original(path,zip_sha,source,run,dist,slot):
 
 
 def main():
-    p=argparse.ArgumentParser(description=__doc__);p.add_argument("--dist",type=Path,required=True);p.add_argument("--slot",type=int,required=True);a=p.parse_args()
+    p=argparse.ArgumentParser(description=__doc__);p.add_argument("--dist",type=Path,required=True);p.add_argument("--slot",type=int,required=True);p.add_argument("--artifact-prefix",choices=(NAME,"burncloud-node-windows-cuda-private-test"),default=NAME);a=p.parse_args()
     repo,run,source,artifact=[os.environ[k] for k in ("GITHUB_REPOSITORY","GITHUB_RUN_ID","GITHUB_SHA","ARTIFACT_ID")]
     digest=os.environ["ARTIFACT_DIGEST"].removeprefix("sha256:");token=os.environ["GITHUB_TOKEN"]
     require(re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+",repo) and run.isdecimal() and artifact.isdecimal() and int(artifact)>0 and re.fullmatch(r"[0-9a-f]{40}",source) and re.fullmatch(r"[0-9a-f]{64}",digest) and bool(token),"invalid exact artifact identity")
@@ -52,7 +52,7 @@ def main():
     endpoint=f"https://api.github.com/repos/{repo}/actions/artifacts/{artifact}"
     with tempfile.TemporaryDirectory() as d:
         path=Path(d)/"raw.zip"
-        READ["fetch_exact"](endpoint,token,artifact,run,digest,path,f"{NAME}-part-{a.slot:02d}")
+        READ["fetch_exact"](endpoint,token,artifact,run,digest,path,f"{a.artifact_prefix}-part-{a.slot:02d}")
         meta=verify_original(path,digest,source,run,a.dist,a.slot)
         print(json.dumps({"artifact_id":artifact,"artifact_zip_sha256":digest,"source_sha":source,
                           "slot":a.slot,"part":meta["parts"][a.slot-1],"whole_ciphertext_sha256":meta["encrypted_sha256"],"original_two_files_byte_identical":True},indent=2))

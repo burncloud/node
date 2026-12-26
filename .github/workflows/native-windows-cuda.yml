@@ -1,6 +1,15 @@
 name: Native Windows CUDA compile preflight (no GPU)
 on:
   workflow_dispatch:
+    inputs:
+      recipient_certificate_b64:
+        description: Explicit authorized recipient public X.509 certificate (base64 PEM), never private key
+        required: false
+        type: string
+      recipient_certificate_sha256:
+        description: Independently confirmed SHA256 of recipient certificate DER
+        required: false
+        type: string
   push:
     paths:
       - 'src/**'
@@ -16,6 +25,10 @@ on:
       - 'scripts/test-verify-windows-cuda-link.py'
       - 'scripts/windows-gpu-telemetry.ps1'
       - 'scripts/test-windows-gpu-telemetry.ps1'
+      - 'scripts/private-windows-cuda-test-artifact.py'
+      - 'scripts/test-private-windows-cuda-test-artifact.py'
+      - 'scripts/receive-private-windows-cuda-test.py'
+      - 'scripts/verify-private-cuda-upload.py'
   pull_request:
     paths:
       - 'src/**'
@@ -31,8 +44,13 @@ on:
       - 'scripts/test-verify-windows-cuda-link.py'
       - 'scripts/windows-gpu-telemetry.ps1'
       - 'scripts/test-windows-gpu-telemetry.ps1'
+      - 'scripts/private-windows-cuda-test-artifact.py'
+      - 'scripts/test-private-windows-cuda-test-artifact.py'
+      - 'scripts/receive-private-windows-cuda-test.py'
+      - 'scripts/verify-private-cuda-upload.py'
 permissions:
   contents: read
+  actions: read
 jobs:
   windows-sm86-build-only:
     # CUDA 13.0.2 rejects MSVC 19.50+; windows-2025 now selects VS 2026.
@@ -66,6 +84,25 @@ jobs:
           python scripts/test-verify-windows-cuda-link.py
           if ($LASTEXITCODE -ne 0) { throw 'static CUDA loader offline controls failed' }
           & ./scripts/test-windows-gpu-telemetry.ps1
+          $openssl = Join-Path $env:ProgramFiles 'Git/usr/bin/openssl.exe'
+          if (-not (Test-Path -LiteralPath $openssl -PathType Leaf)) { throw 'native Git OpenSSL unavailable' }
+          $env:PATH = "$(Split-Path -Parent $openssl);$env:PATH"
+          & $openssl version
+          if ($LASTEXITCODE -ne 0) { throw 'unable to run native OpenSSL' }
+          python scripts/test-private-windows-cuda-test-artifact.py
+          if ($LASTEXITCODE -ne 0) { throw 'encrypted Windows test transport controls failed' }
+      - name: Validate explicit recipient before compiling
+        if: github.event_name == 'workflow_dispatch' && (inputs.recipient_certificate_b64 != '' || inputs.recipient_certificate_sha256 != '')
+        shell: pwsh
+        env:
+          RECIPIENT_CERT_B64: ${{ inputs.recipient_certificate_b64 }}
+          RECIPIENT_CERT_SHA256: ${{ inputs.recipient_certificate_sha256 }}
+        run: |
+          $openssl = Join-Path $env:ProgramFiles 'Git/usr/bin/openssl.exe'
+          if (-not (Test-Path -LiteralPath $openssl -PathType Leaf)) { throw 'native Git OpenSSL unavailable' }
+          $env:PATH = "$(Split-Path -Parent $openssl);$env:PATH"
+          python scripts/private-windows-cuda-test-artifact.py --validate-recipient-only
+          if ($LASTEXITCODE -ne 0) { throw 'explicit main recipient identity failed' }
       - name: Fetch pinned NVIDIA Windows build-only toolkit
         shell: pwsh
         run: |
@@ -74,4 +111,39 @@ jobs:
       - name: Compile actual native Windows CUDA SM86, no candidate execution
         shell: pwsh
         run: |
-          & ./scripts/cuda-compile-preflight-windows.ps1 -Toolkit "$env:RUNNER_TEMP/burncloud-cuda13-native" -Target "$env:RUNNER_TEMP/burncloud-cuda-target"
+          & ./scripts/cuda-compile-preflight-windows.ps1 -Toolkit "$env:RUNNER_TEMP/burncloud-cuda13-native" -Target "$env:RUNNER_TEMP/burncloud-cuda-target" -EvidencePath "$env:RUNNER_TEMP/burncloud-windows-build-evidence.json"
+
+      - name: Stage explicit main recipient encrypted Windows candidate only
+        id: encrypted_stage
+        if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && (inputs.recipient_certificate_b64 != '' || inputs.recipient_certificate_sha256 != '')
+        shell: pwsh
+        env:
+          RECIPIENT_CERT_B64: ${{ inputs.recipient_certificate_b64 }}
+          RECIPIENT_CERT_SHA256: ${{ inputs.recipient_certificate_sha256 }}
+        run: |
+          $openssl = Join-Path $env:ProgramFiles 'Git/usr/bin/openssl.exe'
+          if (-not (Test-Path -LiteralPath $openssl -PathType Leaf)) { throw 'native Git OpenSSL unavailable' }
+          $env:PATH = "$(Split-Path -Parent $openssl);$env:PATH"
+          python scripts/private-windows-cuda-test-artifact.py --binary "$env:RUNNER_TEMP/burncloud-cuda-target/release/burncloud.exe" --linker-map "$env:RUNNER_TEMP/burncloud-cuda-target/burncloud-link.map" --toolkit "$env:RUNNER_TEMP/burncloud-cuda13-native" --build-evidence "$env:RUNNER_TEMP/burncloud-windows-build-evidence.json" --out "$env:RUNNER_TEMP/private-windows-cuda-transport"
+          if ($LASTEXITCODE -ne 0) { throw 'encrypted Windows candidate staging failed' }
+      - uses: actions/upload-artifact@v4
+        id: encrypted_upload
+        if: steps.encrypted_stage.conclusion == 'success'
+        with:
+          name: burncloud-node-windows-cuda-private-test-part-01
+          path: |
+            ${{ runner.temp }}/private-windows-cuda-transport/part-01/candidate.cms.part-01
+            ${{ runner.temp }}/private-windows-cuda-transport/part-01/transport.json
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 3
+      - name: Exact-ID ciphertext ZIP readback
+        if: steps.encrypted_upload.conclusion == 'success'
+        shell: pwsh
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          ARTIFACT_ID: ${{ steps.encrypted_upload.outputs.artifact-id }}
+          ARTIFACT_DIGEST: ${{ steps.encrypted_upload.outputs.artifact-digest }}
+        run: |
+          python scripts/verify-private-cuda-upload.py --dist "$env:RUNNER_TEMP/private-windows-cuda-transport" --slot 1 --artifact-prefix burncloud-node-windows-cuda-private-test
+          if ($LASTEXITCODE -ne 0) { throw 'ciphertext raw ZIP verification failed' }
