@@ -108,3 +108,20 @@ jobs:
           path: ${{ runner.temp }}/burncloud-cache-probe/probe.json
           if-no-files-found: error
           retention-days: 7
+
+      - name: Same-runner full native Windows SM86 cold and warm experiment
+        timeout-minutes: 85
+        shell: pwsh
+        run: |
+          $exe = Join-Path $env:RUNNER_TEMP 'sccache-experiment-tool/sccache.exe'
+          & ./scripts/benchmark-native-windows-cache.ps1 -Toolkit "$env:RUNNER_TEMP/burncloud-cuda13-native" -Sccache $exe -ExperimentRoot "$env:RUNNER_TEMP/burncloud-native-cache-ab"
+          if ($LASTEXITCODE -ne 0) { throw 'Full cold/warm experiment failed' }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: native-windows-cuda-cache-ab
+          path: |
+            ${{ runner.temp }}/burncloud-native-cache-ab/evidence/cold.json
+            ${{ runner.temp }}/burncloud-native-cache-ab/evidence/warm.json
+            ${{ runner.temp }}/burncloud-native-cache-ab/evidence/comparison.json
+          if-no-files-found: error
+          retention-days: 7

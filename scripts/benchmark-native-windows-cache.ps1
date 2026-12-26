@@ -22,6 +22,15 @@ $cache = Join-Path $root 'compiler-cache'
 $target = Join-Path $root 'target'
 $out = Join-Path $root 'evidence'
 New-Item -ItemType Directory -Path $cache,$out | Out-Null
+# Keep the exact Release try_compile proof from the successful minimal probe.
+# Only the isolated hosted experiment receives this init file.
+if ($env:CMAKE_TOOLCHAIN_FILE) { throw 'Unexpected existing CMake toolchain override' }
+$releaseProbe = Join-Path $root 'release-probe.cmake'
+@'
+set(CMAKE_TRY_COMPILE_CONFIGURATION Release CACHE STRING "Release cache experiment compiler probe")
+message(STATUS "BurnCloud cache benchmark try_compile configuration: ${CMAKE_TRY_COMPILE_CONFIGURATION}")
+'@ | Set-Content -LiteralPath $releaseProbe -Encoding ascii
+$env:CMAKE_TOOLCHAIN_FILE = $releaseProbe.Replace('\','/')
 $env:SCCACHE_ERROR_LOG = Join-Path $root 'sccache-local-error.log'
 $env:SCCACHE_DIR = $cache
 $env:SCCACHE_CACHE_SIZE = '5G'
@@ -52,7 +61,7 @@ try {
         # Use a new native shell for each arm: VS/CUDA environment mutation
         # inside the existing preflight must not alter the next arm's input.
         $pwsh = (Get-Process -Id $PID).Path
-        & $pwsh -NoProfile -NonInteractive -File (Join-Path $PSScriptRoot 'cuda-compile-preflight-windows.ps1') -Toolkit $Toolkit -Target $target
+        & $pwsh -NoProfile -NonInteractive -File (Join-Path $PSScriptRoot 'cuda-compile-preflight-windows.ps1') -Toolkit $Toolkit -Target $target -CacheExperimentShortCl
         $watch.Stop()
         if ($LASTEXITCODE -ne 0) { throw "Actual native $arm build failed" }
         $cacheFiles = @(Get-ChildItem "$target/release/build/llama-cpp-sys-*/out/build/CMakeCache.txt")
@@ -60,6 +69,9 @@ try {
         $actual = @{}
         foreach ($line in (Get-Content -LiteralPath $cacheFiles[0].FullName)) {
             if ($line -match '^([A-Za-z0-9_]+):[^=]+=(.*)$') { $actual[$Matches[1]] = $Matches[2] }
+        }
+        if ($actual['CMAKE_TRY_COMPILE_CONFIGURATION'] -cne 'Release') {
+            throw 'Actual compiler test configuration was not Release'
         }
         foreach ($language in @('C','CXX','CUDA')) {
             $key = "CMAKE_${language}_COMPILER_LAUNCHER"
@@ -73,6 +85,7 @@ try {
         $stats = ($statLines -join "`n") | ConvertFrom-Json -AsHashtable
         if ($stats.version -ne '0.23.0' -or $stats.stats.compile_requests -lt 1) { throw 'No real compiler requests observed' }
         # Write only metrics, not compiler caches, tokens, executable, map, DLLs, or toolkit.
+        if ($stats.stats.compile_fails -ne 0) { throw "Actual $arm compiler cache reports failed requests" }
         $counts = [ordered]@{
             compile_requests = $stats.stats.compile_requests
             requests_executed = $stats.stats.requests_executed
