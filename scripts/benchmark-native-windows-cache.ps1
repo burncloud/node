@@ -11,6 +11,8 @@ if (-not $root.StartsWith($runner + '\', [StringComparison]::OrdinalIgnoreCase) 
     (Test-Path -LiteralPath $root)) { throw 'Use a new experiment root within the hosted runner temp directory' }
 $Toolkit = (Resolve-Path -LiteralPath $Toolkit).ProviderPath
 $Sccache = (Resolve-Path -LiteralPath $Sccache).ProviderPath
+# Upstream sccache v0.23.0 cmdline.rs treats alternate argv[0] as compiler wrapper.
+if ([IO.Path]::GetFileName($Sccache) -ine 'sccache.exe') { throw 'sccache must retain its standard basename' }
 if ((Get-FileHash -LiteralPath $Sccache -Algorithm SHA256).Hash.ToLowerInvariant() -ne
     'efc8bad318b14a0febcc7f37ee7f3885bf12a38e3f79cf73ea1f8469c1da7199') {
     throw 'Pinned sccache executable SHA differs'
@@ -20,6 +22,7 @@ $cache = Join-Path $root 'compiler-cache'
 $target = Join-Path $root 'target'
 $out = Join-Path $root 'evidence'
 New-Item -ItemType Directory -Path $cache,$out | Out-Null
+$env:SCCACHE_ERROR_LOG = Join-Path $root 'sccache-local-error.log'
 $env:SCCACHE_DIR = $cache
 $env:SCCACHE_CACHE_SIZE = '5G'
 $env:SCCACHE_GHA_ENABLED = 'false'
