@@ -49,6 +49,16 @@ foreach ($relative in @('bin/nvcc.exe','bin/cuobjdump.exe','include/cuda.h',
     'lib/x64/cuda.lib','lib/x64/cudart.lib','lib/x64/cublas.lib','lib/x64/cublasLt.lib')) {
     if (-not (Test-Path (Join-Path $Toolkit $relative) -PathType Leaf)) { throw "Missing pinned toolkit file: $relative" }
 }
+# These exact official CUDA 13.0.2 Windows libraries contain static loader
+# implementations (rather than ordinary DLL import stubs).
+foreach ($pair in @(
+    @('lib/x64/cuda.lib','3011a59b772ae7716e1f03100765e8bc23ddaba704d53120a058ee7e7503583e'),
+    @('lib/x64/cudart.lib','56f5a2620f8995eef5f149f3c378b221f6717fd0840676f95bbed05b22b0f9bb')
+)) {
+    if ((Get-FileHash -LiteralPath (Join-Path $Toolkit $pair[0]) -Algorithm SHA256).Hash.ToLowerInvariant() -ne $pair[1]) {
+        throw "Pinned Windows CUDA loader library mismatch: $($pair[0])"
+    }
+}
 $env:CUDA_PATH = $Toolkit
 $env:CUDA_ROOT = $Toolkit
 $env:CUDA_TOOLKIT_ROOT_DIR = $Toolkit
@@ -72,7 +82,9 @@ Write-Output "COMPILE/LINK ONLY native Windows, source=$source, architecture=sm_
 if ($LASTEXITCODE -ne 0) { throw 'nvcc version query failed' }
 $codes = & $nvcc --list-gpu-code
 if ($LASTEXITCODE -ne 0 -or $codes -notcontains 'sm_86') { throw 'SM86 unavailable in native nvcc' }
-cargo build --locked --release --features cuda
+# Only the final burncloud binary receives the MAP option (not dependency build scripts).
+$linkMap = Join-Path $Target 'burncloud-link.map'
+cargo rustc --locked --release --features cuda --bin burncloud -- -C ("link-arg=/MAP:$linkMap")
 if ($LASTEXITCODE -ne 0) { throw 'Native CUDA build failed' }
 $cache = @(Get-ChildItem "$Target/release/build/llama-cpp-sys-*/out/build/CMakeCache.txt")
 if ($cache.Count -ne 1) { throw 'Expected one CMake cache' }
@@ -102,10 +114,20 @@ if (-not (Test-Path $binary -PathType Leaf)) { throw 'Missing Windows PE executa
 $imports = & $dumpbin /DEPENDENTS $binary
 if ($LASTEXITCODE -ne 0) { throw 'PE dependency inspection failed' }
 $imports | Write-Output
-foreach ($pattern in @('(?i)^\s*nvcuda\.dll\s*$','(?i)^\s*cudart64_\d+\.dll\s*$',
-    '(?i)^\s*cublas64_\d+\.dll\s*$')) {
-    if (-not ($imports -match $pattern)) { throw "Expected dynamic CUDA dependency missing: $pattern" }
-}
+# Inspect native code before evaluating loader proof; a later failure is not
+# allowed to hide the actual compile/cubin evidence for diagnosis.
+(Get-FileHash $binary -Algorithm SHA256) | Format-List
+$cubins = & $cuobjdump --list-elf $binary
+if ($LASTEXITCODE -ne 0) { throw 'Actual PE native cubin inspection failed' }
+$count = @($cubins -match 'sm_86\.cubin').Count
+if ($count -lt 1) { throw 'No native SM86 cubins in actual executable' }
+Write-Output "Native sm_86 cubins: $count"
+# cuda.lib and cudart.lib in the pinned Windows toolkit are static loader
+# archives; direct nvcuda/cudart DLL imports alone are not the correct gate.
+# Require linked object and symbol evidence in the final MSVC MAP plus explicit
+# markers in the exact PE, not just presence of the toolkit files.
+python scripts/verify-windows-cuda-link.py --binary "$binary" --linker-map "$linkMap" --toolkit "$Toolkit"
+if ($LASTEXITCODE -ne 0) { throw 'Actual native CUDA loader linkage evidence failed' }
 # cuBLASLt can be transitive: MSVC may omit an unused direct import.
 # Inspect the verified toolkit's exact cuBLAS runtime DLL, never load it.
 $cublasNames = @($imports | Where-Object { $_ -match '(?i)^\s*cublas64_\d+\.dll\s*$' })
@@ -119,10 +141,4 @@ $ltNames = @(($imports + $cublasImports) | Where-Object { $_ -match '(?i)^\s*cub
 if ($ltNames.Count -ne 1 -or -not (Test-Path (Join-Path (Join-Path $Toolkit 'bin/x64') $ltNames[0]) -PathType Leaf)) {
     throw 'Verified direct or transitive cuBLASLt runtime dependency missing'
 }
-$cubins = & $cuobjdump --list-elf $binary
-if ($LASTEXITCODE -ne 0) { throw 'Actual PE native cubin inspection failed' }
-$count = @($cubins -match 'sm_86\.cubin').Count
-if ($count -lt 1) { throw 'No native SM86 cubins in actual executable' }
-Write-Output "Native sm_86 cubins: $count"
-(Get-FileHash $binary -Algorithm SHA256) | Format-List
-Write-Output 'PASS native Windows CUDA compile/link, PE dependencies and real SM86 cubins; physical GPU runtime NOT TESTED; no executable or DLL uploaded.'
+Write-Output 'PASS native Windows CUDA compile/link, PE hybrid loader linkage, cuBLAS dependencies and real SM86 cubins; physical GPU runtime NOT TESTED; no executable or DLL uploaded.'

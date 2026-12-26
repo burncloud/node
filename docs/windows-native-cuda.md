@@ -15,9 +15,15 @@ it is not part of the GGUF inference path.
 * Pinned NVIDIA 13.0.2 official Windows SDK ZIP manifest, exact digest and size,
   safe case-insensitive ZIP extraction, isolated build-only toolkit, licenses
   kept locally. No executable or NVIDIA DLL distribution.
-* Real `cargo build --locked --release --features cuda`, native SM86 cubins
-  (RTX 3060), actual CMake configuration, Windows PE dependency inspection,
-  and executable SHA-256.
+* Real `cargo rustc --locked --release --features cuda --bin burncloud` plus
+  final-executable MSVC linker MAP, native SM86 cubins (RTX 3060), actual
+  CMake configuration, PE dependencies and executable SHA-256. The official
+  CUDA 13.0.2 Windows `cuda.lib` and `cudart.lib` have statically linked
+  loader objects; therefore verify pinned library digests, the actual loader
+  object/symbol entries in the final MAP, hybrid driver/runtime markers in
+  the actual PE, and direct cuBLAS / transitive cuBLASLt imports. Absence of
+  a direct `nvcuda.dll` or `cudart64_13.dll` import is not itself a failure,
+  nor does static evidence prove that a driver actually loaded.
 * This job does **not** run GPU inference and does **not** assert that the
   software is installable, stable or ready to release on a customer's PC.
 

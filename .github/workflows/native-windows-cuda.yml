@@ -12,6 +12,8 @@ on:
       - 'scripts/cuda-compile-preflight-windows.ps1'
       - 'scripts/windows-native-build-tools.ps1'
       - 'scripts/test-windows-native-build-tools.ps1'
+      - 'scripts/verify-windows-cuda-link.py'
+      - 'scripts/test-verify-windows-cuda-link.py'
       - 'scripts/windows-gpu-telemetry.ps1'
       - 'scripts/test-windows-gpu-telemetry.ps1'
   pull_request:
@@ -25,6 +27,8 @@ on:
       - 'scripts/cuda-compile-preflight-windows.ps1'
       - 'scripts/windows-native-build-tools.ps1'
       - 'scripts/test-windows-native-build-tools.ps1'
+      - 'scripts/verify-windows-cuda-link.py'
+      - 'scripts/test-verify-windows-cuda-link.py'
       - 'scripts/windows-gpu-telemetry.ps1'
       - 'scripts/test-windows-gpu-telemetry.ps1'
 permissions:
@@ -59,6 +63,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'rustup override failed' }
           python scripts/test-fetch-cuda-redist-windows.py
           if ($LASTEXITCODE -ne 0) { throw 'offline guards failed' }
+          python scripts/test-verify-windows-cuda-link.py
+          if ($LASTEXITCODE -ne 0) { throw 'static CUDA loader offline controls failed' }
           & ./scripts/test-windows-gpu-telemetry.ps1
       - name: Fetch pinned NVIDIA Windows build-only toolkit
         shell: pwsh
