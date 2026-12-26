@@ -1,0 +1,115 @@
+# Isolated hosted-runner cold/warm experiment. No release, no remote cache, no CUDA execution.
+param(
+    [Parameter(Mandatory=$true)][string]$Toolkit,
+    [Parameter(Mandatory=$true)][string]$Sccache,
+    [Parameter(Mandatory=$true)][string]$ExperimentRoot
+)
+$ErrorActionPreference = 'Stop'
+$root = [IO.Path]::GetFullPath($ExperimentRoot)
+$runner = [IO.Path]::GetFullPath($env:RUNNER_TEMP).TrimEnd('\')
+if (-not $root.StartsWith($runner + '\', [StringComparison]::OrdinalIgnoreCase) -or
+    (Test-Path -LiteralPath $root)) { throw 'Use a new experiment root within the hosted runner temp directory' }
+$Toolkit = (Resolve-Path -LiteralPath $Toolkit).ProviderPath
+$Sccache = (Resolve-Path -LiteralPath $Sccache).ProviderPath
+if ((Get-FileHash -LiteralPath $Sccache -Algorithm SHA256).Hash.ToLowerInvariant() -ne
+    'efc8bad318b14a0febcc7f37ee7f3885bf12a38e3f79cf73ea1f8469c1da7199') {
+    throw 'Pinned sccache executable SHA differs'
+}
+New-Item -ItemType Directory -Path $root | Out-Null
+$cache = Join-Path $root 'compiler-cache'
+$target = Join-Path $root 'target'
+$out = Join-Path $root 'evidence'
+New-Item -ItemType Directory -Path $cache,$out | Out-Null
+$env:SCCACHE_DIR = $cache
+$env:SCCACHE_CACHE_SIZE = '5G'
+$env:SCCACHE_GHA_ENABLED = 'false'
+$env:SCCACHE_C_CUSTOM_CACHE_BUSTER = 'burncloud-sm86-v143-cuda13.0.2-local-ab-v1'
+$env:SCCACHE_SERVER_PORT = [string](Get-Random -Minimum 43000 -Maximum 55000)
+$env:RUSTC_WRAPPER = $Sccache
+foreach ($language in @('C','CXX','CUDA')) {
+    [Environment]::SetEnvironmentVariable("CMAKE_${language}_COMPILER_LAUNCHER", $Sccache.Replace('\','/'),'Process')
+}
+Remove-Item Env:SCCACHE_IGNORE_SERVER_IO_ERROR -ErrorAction SilentlyContinue
+$source = (git rev-parse HEAD).Trim()
+if ($LASTEXITCODE -ne 0 -or $source -cne $env:GITHUB_SHA) { throw 'Exact benchmark source unavailable' }
+$tree = (git rev-parse 'HEAD^{tree}').Trim()
+if ($LASTEXITCODE -ne 0) { throw 'Tree unavailable' }
+Write-Output "Sccache cold/warm exact source=$source tree=$tree"
+& $Sccache --version
+if ($LASTEXITCODE -ne 0) { throw 'sccache version query failed' }
+& $Sccache --start-server
+if ($LASTEXITCODE -ne 0) { throw 'sccache local server failed to start' }
+try {
+    foreach ($arm in @('cold','warm')) {
+        if (Test-Path -LiteralPath $target) { throw 'Build target must be fresh for each arm' }
+        & $Sccache --zero-stats
+        if ($LASTEXITCODE -ne 0) { throw 'sccache stats reset failed' }
+        $watch = [Diagnostics.Stopwatch]::StartNew()
+        # Existing full native static gate: never execute the candidate.
+        # Use a new native shell for each arm: VS/CUDA environment mutation
+        # inside the existing preflight must not alter the next arm's input.
+        $pwsh = (Get-Process -Id $PID).Path
+        & $pwsh -NoProfile -NonInteractive -File (Join-Path $PSScriptRoot 'cuda-compile-preflight-windows.ps1') -Toolkit $Toolkit -Target $target
+        $watch.Stop()
+        if ($LASTEXITCODE -ne 0) { throw "Actual native $arm build failed" }
+        $cacheFiles = @(Get-ChildItem "$target/release/build/llama-cpp-sys-*/out/build/CMakeCache.txt")
+        if ($cacheFiles.Count -ne 1) { throw 'Expected exact unique CMake cache' }
+        $actual = @{}
+        foreach ($line in (Get-Content -LiteralPath $cacheFiles[0].FullName)) {
+            if ($line -match '^([A-Za-z0-9_]+):[^=]+=(.*)$') { $actual[$Matches[1]] = $Matches[2] }
+        }
+        foreach ($language in @('C','CXX','CUDA')) {
+            $key = "CMAKE_${language}_COMPILER_LAUNCHER"
+            if (-not $actual.ContainsKey($key) -or
+                [IO.Path]::GetFullPath($actual[$key]) -ine [IO.Path]::GetFullPath($Sccache)) {
+                throw "Actual $key does not select the pinned sccache executable"
+            }
+        }
+        $statLines = @(& $Sccache --show-stats --stats-format=json)
+        if ($LASTEXITCODE -ne 0) { throw 'sccache statistics unavailable' }
+        $stats = ($statLines -join "`n") | ConvertFrom-Json -AsHashtable
+        if ($stats.version -ne '0.23.0' -or $stats.stats.compile_requests -lt 1) { throw 'No real compiler requests observed' }
+        # Write only metrics, not compiler caches, tokens, executable, map, DLLs, or toolkit.
+        $counts = [ordered]@{
+            compile_requests = $stats.stats.compile_requests
+            requests_executed = $stats.stats.requests_executed
+            cache_hits = $stats.stats.cache_hits.counts
+            cache_misses = $stats.stats.cache_misses.counts
+            advanced_hits = $stats.stats.cache_hits.adv_counts
+            advanced_misses = $stats.stats.cache_misses.adv_counts
+            cache_read_errors = $stats.stats.cache_read_errors
+            cache_write_errors = $stats.stats.cache_write_errors
+            compile_fails = $stats.stats.compile_fails
+        }
+        $exe = Join-Path $target 'release/burncloud.exe'
+        $map = Join-Path $target 'burncloud-link.map'
+        $link = @(python (Join-Path $PSScriptRoot 'verify-windows-cuda-link.py') --binary $exe --linker-map $map --toolkit $Toolkit)
+        if ($LASTEXITCODE -ne 0) { throw 'Independent PE/MAP static gate failed' }
+        $linkage = ($link -join "`n") | ConvertFrom-Json -AsHashtable
+        $cubins = @(& (Join-Path $Toolkit 'bin/cuobjdump.exe') --list-elf $exe)
+        if ($LASTEXITCODE -ne 0) { throw 'Independent cuobjdump failed' }
+        $count = @($cubins -match 'sm_86\.cubin').Count
+        if ($count -lt 1 -or $linkage.result -ne 'static-evidence-pass') { throw 'Native CUDA evidence unavailable' }
+        # No reuse of the final EXE: each arm rebuilt and linked from absent target.
+        [ordered]@{
+            source_sha = $source
+            source_tree = $tree
+            ci_run_id = $env:GITHUB_RUN_ID
+            arm = $arm
+            elapsed_seconds = [Math]::Round($watch.Elapsed.TotalSeconds,3)
+            native_sm86_cubins = $count
+            linkage = $linkage
+            stats = $counts
+            scope = 'native Windows build-only benchmark, no GPU execution or release'
+        } | ConvertTo-Json -Depth 15 | Set-Content -LiteralPath (Join-Path $out "$arm.json") -Encoding utf8
+        if ($arm -eq 'cold') {
+            if ((Get-Item -LiteralPath $target).Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Target is a reparse point' }
+            Remove-Item -LiteralPath $target -Recurse -Force
+            if (Test-Path -LiteralPath $target) { throw 'Cold build outputs not cleared' }
+        }
+    }
+    python (Join-Path $PSScriptRoot 'summarize-native-cache-benchmark.py') --cold (Join-Path $out 'cold.json') --warm (Join-Path $out 'warm.json') --out (Join-Path $out 'comparison.json')
+    if ($LASTEXITCODE -ne 0) { throw 'Invalid cold/warm benchmark evidence' }
+} finally {
+    & $Sccache --stop-server | Out-Null
+}

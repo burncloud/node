@@ -1,0 +1,64 @@
+name: Experimental native Windows CUDA compiler-cache A/B
+on:
+  push:
+    branches:
+      - test/ci-cache-benchmark-20261227
+    paths:
+      - '.github/workflows/ci-cache-benchmark.yml'
+      - 'scripts/benchmark-native-windows-cache.ps1'
+      - 'scripts/summarize-native-cache-benchmark.py'
+      - 'scripts/test-summarize-native-cache-benchmark.py'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: ci-cache-benchmark-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  native-cache-experiment:
+    if: github.ref == 'refs/heads/test/ci-cache-benchmark-20261227'
+    runs-on: windows-2022
+    timeout-minutes: 100
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Offline benchmark receipt controls
+        shell: pwsh
+        run: |
+          python scripts/test-summarize-native-cache-benchmark.py
+          if ($LASTEXITCODE -ne 0) { throw 'Benchmark controls failed' }
+      - name: Native pinned Rust and CUDA build-only tools
+        shell: pwsh
+        run: |
+          rustup toolchain install 1.92.0 --profile minimal --component rustfmt
+          if ($LASTEXITCODE -ne 0) { throw 'Pinned Rust unavailable' }
+          rustup override set 1.92.0
+          if ($LASTEXITCODE -ne 0) { throw 'Rust override failed' }
+          python scripts/fetch-cuda-redist-windows.py --dest "$env:RUNNER_TEMP/burncloud-cuda13-native"
+          if ($LASTEXITCODE -ne 0) { throw 'Pinned CUDA SDK unavailable' }
+      - name: Fetch exact verified sccache security release 0.23.0
+        shell: pwsh
+        run: |
+          $zip = Join-Path $env:RUNNER_TEMP 'sccache-v0.23.0-windows.zip'
+          $exe = Join-Path $env:RUNNER_TEMP 'sccache-experiment.exe'
+          if ((Test-Path -LiteralPath $zip) -or (Test-Path -LiteralPath $exe)) { throw 'Expected new tool paths' }
+          curl.exe -fLsS --max-time 120 --max-filesize 11049383 'https://github.com/mozilla/sccache/releases/download/v0.23.0/sccache-v0.23.0-x86_64-pc-windows-msvc.zip' -o $zip
+          if ($LASTEXITCODE -ne 0 -or (Get-Item -LiteralPath $zip).Length -ne 11049383 -or
+              (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant() -ne '7c206a459043cedd80071427ab405001db4dc839fef9eb39989f24246d3d201e') { throw 'Pinned sccache ZIP differs' }
+          python -c "import zipfile,sys,hashlib; z=zipfile.ZipFile(sys.argv[1]); i=z.getinfo('sccache-v0.23.0-x86_64-pc-windows-msvc/sccache.exe'); assert i.file_size==27032576; b=z.read(i); assert hashlib.sha256(b).hexdigest()=='efc8bad318b14a0febcc7f37ee7f3885bf12a38e3f79cf73ea1f8469c1da7199'; open(sys.argv[2],'xb').write(b)" $zip $exe
+          if ($LASTEXITCODE -ne 0) { throw 'Pinned sccache EXE extraction failed' }
+      - name: Measure full fresh-target cold and warm native CUDA build/link
+        shell: pwsh
+        run: |
+          & ./scripts/benchmark-native-windows-cache.ps1 -Toolkit "$env:RUNNER_TEMP/burncloud-cuda13-native" -Sccache "$env:RUNNER_TEMP/sccache-experiment.exe" -ExperimentRoot "$env:RUNNER_TEMP/burncloud-cache-experiment"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: native-windows-cuda-cache-ab-metrics
+          path: |
+            ${{ runner.temp }}/burncloud-cache-experiment/evidence/cold.json
+            ${{ runner.temp }}/burncloud-cache-experiment/evidence/warm.json
+            ${{ runner.temp }}/burncloud-cache-experiment/evidence/comparison.json
+          if-no-files-found: ignore
+          retention-days: 7
