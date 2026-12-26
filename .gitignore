@@ -11,3 +11,6 @@
 *.transfer.lock
 identity.key
 /dist
+
+# Independent runtime-only Linux candidate output
+/dist-runtime/

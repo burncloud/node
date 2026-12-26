@@ -79,6 +79,19 @@ jobs:
           version=$(target/release/burncloud --version | cut -d' ' -f2)
           python3 scripts/verify-release-candidate.py --archive "$archive" --checksum "$archive.sha256" --source-sha "$(git rev-parse HEAD)" --version "$version" --archive-sha256 "$(cut -d' ' -f1 "$archive.sha256")" --run-id "$GITHUB_RUN_ID" > dist/release-candidate.json
           cat dist/release-candidate.json
+      - name: Build independent runtime-only candidate (no test tools)
+        run: |
+          set -euo pipefail
+          set -- dist/burncloud-node-*-linux-x86_64.tar.gz
+          test "$#" = 1
+          archive="$1"
+          version=$(target/release/burncloud --version | cut -d' ' -f2)
+          binary_sha=$(sha256sum target/release/burncloud | cut -d' ' -f1)
+          bash scripts/package-runtime-linux.sh "$archive" "$archive.sha256" dist/release-candidate.json "$(git rev-parse HEAD)" "$version" "$(cut -d' ' -f1 "$archive.sha256")" "$binary_sha" "$GITHUB_RUN_ID" dist-runtime
+          runtime="dist-runtime/burncloud-node-$version-linux-x86_64-runtime.tar.gz"
+          python3 scripts/verify-runtime-package.py --dist dist-runtime --manifest dist/release-candidate.json
+          bash scripts/test-runtime-package.sh "$runtime" "$version" "$binary_sha"
+          python3 scripts/test-verify-runtime-package.py --dist dist-runtime --manifest dist/release-candidate.json
       - name: Download frozen previous candidate for 0.3.2 transition
         if: github.head_ref == 'chore/0.3.2-candidate' || github.ref_name == 'chore/0.3.2-candidate'
         uses: actions/download-artifact@v4
@@ -156,11 +169,21 @@ jobs:
           else:
               raise AssertionError('CPU executable passed CUDA preflight')
           PY
+          # The independent user package must contain the exact already checked
+          # ELF, but none of the CI/acceptance tools. Execute that package here.
+          version=$(target/release/burncloud --version | cut -d' ' -f2)
+          runtime="dist-runtime/burncloud-node-$version-linux-x86_64-runtime.tar.gz"
+          python3 scripts/verify-runtime-package.py --dist dist-runtime --manifest dist/release-candidate.json
+          tar -xzf "$runtime" -C "$temporary"
+          runtime_root="$temporary/$(basename "$runtime" .tar.gz)"
+          cmp "$runtime_root/burncloud" "$candidate"
+          (cd "$runtime_root" && sha256sum -c SHA256SUMS)
           # Run the exact extracted binary in a clean Ubuntu 22.04 userspace
           # with the network disabled, not just in the build image.
           image=burncloud-node-runtime:jammy
-          binary="/candidate/$(basename "$1" .tar.gz)/burncloud"
+          binary="/candidate/$(basename "$runtime" .tar.gz)/burncloud"
           docker_run=(docker run --rm --pull never --network none --platform linux/amd64 --user "$(id -u):$(id -g)" --mount "type=bind,source=$temporary,target=/candidate,readonly" --env HOME=/tmp "$image")
+          "${docker_run[@]}" /bin/sh -ec '! command -v python && ! command -v python3'
           "${docker_run[@]}" "$binary" --version
           "${docker_run[@]}" "$binary" infer /candidate/chat.gguf "What is the capital of France?" --num-predict 12 --sha256 "$chat_pin" --json > "$temporary/jammy-text.json"
           "${docker_run[@]}" "$binary" infer /candidate/embed.gguf "hello world" --embed --sha256 "$embed_pin" --json > "$temporary/jammy-embed.json"
@@ -171,7 +194,7 @@ jobs:
           assert "Paris" in text["response"] and text["eval_count"] > 0
           assert len(embed["embeddings"]) == 1 and len(embed["embeddings"][0]) == 384
           assert all(math.isfinite(x) for x in embed["embeddings"][0])
-          print("PASS actual extracted candidate, clean Jammy userspace, network disabled, Paris and 384 finite dims")
+          print("PASS actual runtime-only candidate, Python-free clean Jammy userspace, network disabled, Paris and 384 finite dims")
           PY
           python3 "$temporary/$(basename "$1" .tar.gz)/scripts/test-cpu-isa.py" --qemu "$(command -v qemu-x86_64-static)" --binary "$candidate" --embed "$temporary/embed.gguf"
           # Test actual external client protocols with hash-locked wheels,
@@ -269,3 +292,19 @@ jobs:
           ARTIFACT_ID: ${{ steps.cpu_candidate_upload.outputs.artifact-id }}
           ARTIFACT_DIGEST: ${{ steps.cpu_candidate_upload.outputs.artifact-digest }}
         run: python3 scripts/verify-uploaded-candidate.py --dist dist
+      - uses: actions/upload-artifact@v4
+        id: runtime_candidate_upload
+        with:
+          name: burncloud-node-linux-x86_64-runtime
+          path: |
+            dist-runtime/burncloud-node-*-linux-x86_64-runtime.tar.gz
+            dist-runtime/burncloud-node-*-linux-x86_64-runtime.tar.gz.sha256
+          if-no-files-found: error
+          retention-days: 7
+      - name: Verify exact just-uploaded runtime-only ZIP
+        timeout-minutes: 5
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          ARTIFACT_ID: ${{ steps.runtime_candidate_upload.outputs.artifact-id }}
+          ARTIFACT_DIGEST: ${{ steps.runtime_candidate_upload.outputs.artifact-digest }}
+        run: python3 scripts/verify-runtime-package.py --dist dist-runtime --manifest dist/release-candidate.json --readback
