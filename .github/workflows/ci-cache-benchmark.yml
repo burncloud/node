@@ -70,12 +70,27 @@ jobs:
           $env:SCCACHE_SERVER_PORT = [string](Get-Random -Minimum 43000 -Maximum 55000)
           $env:SCCACHE_ERROR_LOG = Join-Path $root 'sccache-error.log'
           $env:CMAKE_CUDA_COMPILER_LAUNCHER = $exe.Replace('\','/')
+          # CMake's compiler ABI try_compile defaults to Debug and emits a
+          # shared MSVC PDB (-Zi/-Fd), which sccache explicitly rejects.
+          # Select the same Release configuration as the actual benchmark;
+          # retain every compiler identification and compile/link gate.
+          if ($env:CMAKE_TOOLCHAIN_FILE) { throw 'Unexpected existing CMake toolchain override' }
+          $releaseProbe = Join-Path $root 'release-probe.cmake'
+          @'
+          set(CMAKE_TRY_COMPILE_CONFIGURATION Release CACHE STRING "Release cache experiment compiler probe")
+          message(STATUS "BurnCloud cache probe try_compile configuration: ${CMAKE_TRY_COMPILE_CONFIGURATION}")
+          '@ | Set-Content -LiteralPath $releaseProbe -Encoding ascii
+          $env:CMAKE_TOOLCHAIN_FILE = $releaseProbe.Replace('\','/')
           & $exe --start-server
           if ($LASTEXITCODE -ne 0) { throw 'Pinned local cache server did not start' }
           try {
             & $exe --zero-stats
             if ($LASTEXITCODE -ne 0) { throw 'Cache counters unavailable' }
             & ./scripts/cuda-compile-preflight-windows.ps1 -Toolkit "$env:RUNNER_TEMP/burncloud-cuda13-native" -Target "$root/target" -CacheExperimentShortCl -CacheProbeOnly
+            $cache = Join-Path $root 'target/build/CMakeCache.txt'
+            if (-not (Select-String -LiteralPath $cache -SimpleMatch 'CMAKE_TRY_COMPILE_CONFIGURATION:STRING=Release' -Quiet)) {
+              throw 'Actual compiler test configuration was not Release'
+            }
             $raw = @(& $exe --show-stats --stats-format=json)
             if ($LASTEXITCODE -ne 0) { throw 'Probe cache stats unavailable' }
             $stats = ($raw -join "`n") | ConvertFrom-Json -AsHashtable
