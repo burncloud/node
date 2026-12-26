@@ -54,8 +54,22 @@ printf 'PID1=%s; UID=%s; user manager=linger smoke (not login/logout)\n' "$(ps -
 (cd "$(dirname "$archive")" && sha256sum -c "$(basename "$archive").sha256")
 mkdir "$work/current"
 tar -xzf "$archive" -C "$work/current"
-pkg=$(find "$work/current" -mindepth 1 -maxdepth 1 -type d -name 'burncloud-node-*-linux-x86_64' -print -quit)
-[[ -n $pkg && -x $pkg/burncloud ]] || { echo 'Missing extracted CLI' >&2; exit 1; }
+# The candidate filename determines the exact extracted package root. Both
+# the legacy acceptance bundle and new runtime-only user bundle are supported.
+package_root() {
+    local input=$1 parent=$2 name
+    name=$(basename -- "$input" .tar.gz)
+    [[ $name =~ ^burncloud-node-[0-9]+\.[0-9]+\.[0-9]+-linux-x86_64(-runtime)?$ ]] || {
+        echo 'Unexpected exact package filename' >&2; return 1;
+    }
+    [[ -d $parent/$name && ! -L $parent/$name && -x $parent/$name/burncloud &&
+        -f $parent/$name/deploy/burncloud-node-user.sh ]] || {
+        echo 'Missing exact extracted CLI/installer' >&2; return 1;
+    }
+    printf '%s\n' "$parent/$name"
+}
+pkg=$(package_root "$archive" "$work/current")
+printf 'Testing installer from exact archive: %s\n' "$(basename -- "$archive")"
 (cd "$pkg" && sha256sum -c SHA256SUMS)
 primary_hash=$(sha256sum < "$pkg/burncloud"); primary_hash=${primary_hash%% *}
 installer="$pkg/deploy/burncloud-node-user.sh"
@@ -67,8 +81,7 @@ if [[ -n $previous_archive ]]; then
     (cd "$(dirname "$previous_archive")" && sha256sum -c "$(basename "$previous_archive").sha256")
     mkdir "$work/previous"
     tar -xzf "$previous_archive" -C "$work/previous"
-    previous_pkg=$(find "$work/previous" -mindepth 1 -maxdepth 1 -type d -name 'burncloud-node-*-linux-x86_64' -print -quit)
-    [[ -n $previous_pkg && -x $previous_pkg/burncloud ]]
+    previous_pkg=$(package_root "$previous_archive" "$work/previous")
     (cd "$previous_pkg" && sha256sum -c SHA256SUMS)
     previous_hash=$(sha256sum < "$previous_pkg/burncloud"); previous_hash=${previous_hash%% *}
     [[ $previous_hash != "$primary_hash" && $("$previous_pkg/burncloud" --version) != $("$pkg/burncloud" --version) ]] || { echo 'Cross-version mode requires two genuinely different versions' >&2; exit 1; }
