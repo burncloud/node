@@ -88,7 +88,13 @@ if ($CacheExperimentShortCl) {
     . (Join-Path $PSScriptRoot 'windows-native-cache-path.ps1')
     $shortCl = Get-VerifiedShortCompilerPath $cl
     $env:PATH = "$(Split-Path -Parent $shortCl);$env:PATH"
-    $actualCl = Get-Command cl.exe -CommandType Application -ErrorAction Stop
+    # Get-Command can return several PATH matches. Only validate the actual
+    # first application Windows would select; never stringify a path array.
+    $actualCl = Get-Command cl.exe -CommandType Application -ErrorAction Stop | Select-Object -First 1
+    if (-not $actualCl -or $actualCl.Source -isnot [string]) {
+        throw 'PATH did not resolve a single MSVC host compiler'
+    }
+    Write-Output "Selected MSVC PATH application: $($actualCl.Source)"
     if ((Get-CanonicalWindowsPath $actualCl.Source) -ine (Get-CanonicalWindowsPath $cl)) {
         throw 'PATH selected another MSVC host compiler'
     }
