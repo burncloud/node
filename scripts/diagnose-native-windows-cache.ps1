@@ -97,10 +97,30 @@ endif()
       "-DCMAKE_C_COMPILER=$cl" "-DCMAKE_C_COMPILER_LAUNCHER=$launcher" '-DCMAKE_BUILD_TYPE=Release'
     $code = $LASTEXITCODE
     Save-CacheCounters 'expected_feature_rejection' $code
-    if ($code -ne 0 -or $record.stages['expected_feature_rejection'].compile_requests -lt 1) { throw 'Feature-check harness or cache observation failed' }
+    # CMake's try_compile may omit the launcher for this feature probe (actual
+    # previous diagnostic observed zero requests). Preserve that observation.
+    if ($code -ne 0) { throw 'Feature-check harness failed' }
     $cache = Join-Path $root 'negative-build/CMakeCache.txt'
     if (-not (Select-String -LiteralPath $cache -Pattern '^EXPECTED_REJECT:INTERNAL=$' -Quiet)) {
         throw 'Expected negative CMake feature outcome absent'
+    }
+    # Distinguish a normal CMake rejection from an actual rejected compiler
+    # request submitted through the pinned cache wrapper. This deliberately bad
+    # C fixture is isolated; an accepted compile or missing observation fails.
+    $badSource = Join-Path $root 'expected-fail.c'
+    $badObject = Join-Path $root 'expected-fail.obj'
+    '#error intentional synthetic compiler failure' | Set-Content -LiteralPath $badSource -Encoding ascii
+    Reset-CacheCounters
+    $oldNativePreference = $PSNativeCommandUseErrorActionPreference
+    try {
+        $PSNativeCommandUseErrorActionPreference = $false
+        & $Sccache $cl /nologo /c /O2 /MD "/Fo$badObject" $badSource
+        $code = $LASTEXITCODE
+    } finally { $PSNativeCommandUseErrorActionPreference = $oldNativePreference }
+    Save-CacheCounters 'explicit_negative_compiler' $code
+    if ($code -eq 0 -or (Test-Path -LiteralPath $badObject) -or
+        $record.stages['explicit_negative_compiler'].compile_requests -lt 1) {
+        throw 'Direct compiler negative control was not actually rejected/observed'
     }
     # Exercise isolated actual Rust compiler wrapper (no dependency/no network).
     $rust = Join-Path $root 'rust'
