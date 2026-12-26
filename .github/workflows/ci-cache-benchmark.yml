@@ -6,6 +6,8 @@ on:
     paths:
       - '.github/workflows/ci-cache-benchmark.yml'
       - 'scripts/benchmark-native-windows-cache.ps1'
+      - 'scripts/cuda-compile-preflight-windows.ps1'
+      - 'scripts/windows-native-cache-path.ps1'
       - 'scripts/summarize-native-cache-benchmark.py'
       - 'scripts/test-summarize-native-cache-benchmark.py'
   workflow_dispatch:
@@ -55,17 +57,39 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Rust override failed' }
           python scripts/fetch-cuda-redist-windows.py --dest "$env:RUNNER_TEMP/burncloud-cuda13-native"
           if ($LASTEXITCODE -ne 0) { throw 'Pinned CUDA SDK unavailable' }
-      - name: Measure full fresh-target cold and warm native CUDA build/link
+      - name: Focused CUDA launcher MSVC alias validation (no full build)
         shell: pwsh
         run: |
-          & ./scripts/benchmark-native-windows-cache.ps1 -Toolkit "$env:RUNNER_TEMP/burncloud-cuda13-native" -Sccache "$env:RUNNER_TEMP/sccache-experiment-tool/sccache.exe" -ExperimentRoot "$env:RUNNER_TEMP/burncloud-cache-experiment"
+          $exe = Join-Path $env:RUNNER_TEMP 'sccache-experiment-tool/sccache.exe'
+          $root = Join-Path $env:RUNNER_TEMP 'burncloud-cache-probe'
+          if (Test-Path -LiteralPath $root) { throw 'Expected fresh probe root' }
+          New-Item -ItemType Directory -Path $root | Out-Null
+          $env:SCCACHE_DIR = Join-Path $root 'local-cache'
+          $env:SCCACHE_CACHE_SIZE = '512M'
+          $env:SCCACHE_GHA_ENABLED = 'false'
+          $env:SCCACHE_SERVER_PORT = [string](Get-Random -Minimum 43000 -Maximum 55000)
+          $env:SCCACHE_ERROR_LOG = Join-Path $root 'sccache-error.log'
+          $env:CMAKE_CUDA_COMPILER_LAUNCHER = $exe.Replace('\','/')
+          & $exe --start-server
+          if ($LASTEXITCODE -ne 0) { throw 'Pinned local cache server did not start' }
+          try {
+            & $exe --zero-stats
+            if ($LASTEXITCODE -ne 0) { throw 'Cache counters unavailable' }
+            & ./scripts/cuda-compile-preflight-windows.ps1 -Toolkit "$env:RUNNER_TEMP/burncloud-cuda13-native" -Target "$root/target" -CacheExperimentShortCl -CacheProbeOnly
+            $raw = @(& $exe --show-stats --stats-format=json)
+            if ($LASTEXITCODE -ne 0) { throw 'Probe cache stats unavailable' }
+            $stats = ($raw -join "`n") | ConvertFrom-Json -AsHashtable
+            if ($stats.version -ne '0.23.0' -or $stats.stats.compile_requests -lt 1) {
+              throw 'No actual compiler launcher request observed'
+            }
+            [ordered]@{source_sha=$env:GITHUB_SHA;result='minimal-compile-pass';scope='not full native build or GPU runtime';compile_requests=$stats.stats.compile_requests;cache_hits=$stats.stats.cache_hits.counts;cache_misses=$stats.stats.cache_misses.counts;compile_fails=$stats.stats.compile_fails} |
+                ConvertTo-Json -Depth 12 | Set-Content -LiteralPath "$root/probe.json" -Encoding utf8
+          } finally {
+            & $exe --stop-server | Out-Null
+          }
       - uses: actions/upload-artifact@v4
-        if: always()
         with:
-          name: native-windows-cuda-cache-ab-metrics
-          path: |
-            ${{ runner.temp }}/burncloud-cache-experiment/evidence/cold.json
-            ${{ runner.temp }}/burncloud-cache-experiment/evidence/warm.json
-            ${{ runner.temp }}/burncloud-cache-experiment/evidence/comparison.json
-          if-no-files-found: ignore
+          name: native-windows-cuda-cache-msvc-probe
+          path: ${{ runner.temp }}/burncloud-cache-probe/probe.json
+          if-no-files-found: error
           retention-days: 7

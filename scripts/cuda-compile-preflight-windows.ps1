@@ -1,7 +1,9 @@
 # Native Windows build/link only. No WSL, VM, Docker, driver install or EXE run.
 param(
     [Parameter(Mandatory=$true)][string]$Toolkit,
-    [Parameter(Mandatory=$true)][string]$Target
+    [Parameter(Mandatory=$true)][string]$Target,
+    [switch]$CacheExperimentShortCl,
+    [switch]$CacheProbeOnly
 )
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'windows-native-build-tools.ps1')
@@ -75,6 +77,23 @@ $env:CARGO_BUILD_JOBS = '3'
 $env:CARGO_TARGET_DIR = $Target
 $env:GGML_NATIVE = 'OFF'
 $env:PATH = "$(Join-Path $Toolkit 'bin');$(Join-Path $Toolkit 'bin/x64');$env:PATH"
+# Experimental only: CMake emits short -ccbin paths when launching nvcc via
+# sccache. Match the PATH spelling using the Win32 filesystem's real alias,
+# not an invented 8.3 name. Verify the short and long names identify the
+# exact selected VS compiler. Leave ordinary production preflight unchanged.
+if ($CacheProbeOnly -and -not $CacheExperimentShortCl) {
+    throw 'Cache probe requires explicit experimental path mode'
+}
+if ($CacheExperimentShortCl) {
+    . (Join-Path $PSScriptRoot 'windows-native-cache-path.ps1')
+    $shortCl = Get-VerifiedShortCompilerPath $cl
+    $env:PATH = "$(Split-Path -Parent $shortCl);$env:PATH"
+    $actualCl = Get-Command cl.exe -CommandType Application -ErrorAction Stop
+    if ((Get-CanonicalWindowsPath $actualCl.Source) -ine (Get-CanonicalWindowsPath $cl)) {
+        throw 'PATH selected another MSVC host compiler'
+    }
+    Write-Output "Verified cache experiment MSVC short alias: $shortCl"
+}
 $source = (git rev-parse HEAD).Trim()
 if ($LASTEXITCODE -ne 0 -or $source -notmatch '^[0-9a-f]{40}$') { throw 'Source identity unavailable' }
 Write-Output "COMPILE/LINK ONLY native Windows, source=$source, architecture=sm_86"
@@ -82,6 +101,38 @@ Write-Output "COMPILE/LINK ONLY native Windows, source=$source, architecture=sm_
 if ($LASTEXITCODE -ne 0) { throw 'nvcc version query failed' }
 $codes = & $nvcc --list-gpu-code
 if ($LASTEXITCODE -ne 0 -or $codes -notcontains 'sm_86') { throw 'SM86 unavailable in native nvcc' }
+if ($CacheProbeOnly) {
+    # Compile-only, no candidate execution, no inference or GPU access.
+    # Match target generator, compiler, architecture, explicit host compiler
+    # and launcher of the failed real configure before investing in full build.
+    $project = Join-Path $Target 'project'
+    $build = Join-Path $Target 'build'
+    New-Item -ItemType Directory -Path $project | Out-Null
+    @'
+cmake_minimum_required(VERSION 3.25)
+project(cache_probe LANGUAGES CUDA)
+add_library(cache_probe STATIC probe.cu)
+'@ | Set-Content -LiteralPath (Join-Path $project 'CMakeLists.txt') -Encoding ascii
+    '__global__ void probe(int* out) { out[threadIdx.x] = threadIdx.x; }' |
+        Set-Content -LiteralPath (Join-Path $project 'probe.cu') -Encoding ascii
+    $launcher = $env:CMAKE_CUDA_COMPILER_LAUNCHER
+    if (-not $launcher -or -not (Test-Path -LiteralPath $launcher -PathType Leaf)) {
+        throw 'Explicit pinned cache launcher required'
+    }
+    cmake -S $project -B $build -G Ninja `
+        "-DCMAKE_MAKE_PROGRAM=$($ninja.Replace('\','/'))" `
+        "-DCMAKE_CUDA_COMPILER=$($nvcc.Replace('\','/'))" `
+        "-DCMAKE_CUDA_HOST_COMPILER=$($cl.Replace('\','/'))" `
+        "-DCMAKE_CUDA_COMPILER_LAUNCHER=$launcher" `
+        '-DCMAKE_CUDA_ARCHITECTURES=86-real' '-DCMAKE_BUILD_TYPE=Release'
+    if ($LASTEXITCODE -ne 0) { throw 'Minimal CUDA cache configure failed' }
+    cmake --build $build --verbose
+    if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath (Join-Path $build 'cache_probe.lib'))) {
+        throw 'Minimal CUDA cache compile failed'
+    }
+    Write-Output 'PASS real native CMake CUDA compiler identification and minimal cached compile'
+    return
+}
 # Only the final burncloud binary receives the MAP option (not dependency build scripts).
 $linkMap = Join-Path $Target 'burncloud-link.map'
 cargo rustc --locked --release --features cuda --bin burncloud -- -C ("link-arg=/MAP:$linkMap")
