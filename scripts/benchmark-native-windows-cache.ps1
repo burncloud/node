@@ -84,8 +84,8 @@ try {
         if ($LASTEXITCODE -ne 0) { throw 'sccache statistics unavailable' }
         $stats = ($statLines -join "`n") | ConvertFrom-Json -AsHashtable
         if ($stats.version -ne '0.23.0' -or $stats.stats.compile_requests -lt 1) { throw 'No real compiler requests observed' }
-        # Write only metrics, not compiler caches, tokens, executable, map, DLLs, or toolkit.
-        if ($stats.stats.compile_fails -ne 0) { throw "Actual $arm compiler cache reports failed requests" }
+        # Retain bounded public-run metrics even when the strict failure gate rejects
+        # an arm. Do not publish raw compiler logs, caches, environment, EXEs or DLLs.
         $counts = [ordered]@{
             compile_requests = $stats.stats.compile_requests
             requests_executed = $stats.stats.requests_executed
@@ -97,6 +97,14 @@ try {
             cache_write_errors = $stats.stats.cache_write_errors
             compile_fails = $stats.stats.compile_fails
         }
+        [ordered]@{
+            source_sha = $source; source_tree = $tree; ci_run_id = $env:GITHUB_RUN_ID
+            arm = $arm; elapsed_seconds = [Math]::Round($watch.Elapsed.TotalSeconds,3)
+            build_exit_zero = $true; stats = $counts
+            result = 'diagnostic-only; not accepted A/B evidence'
+        } | ConvertTo-Json -Depth 15 | Set-Content -LiteralPath (Join-Path $out "$arm-diagnostic.json") -Encoding utf8
+        Write-Output "Observed $arm cache compiler failures=$($counts.compile_fails), requests=$($counts.compile_requests), read errors=$($counts.cache_read_errors), write errors=$($counts.cache_write_errors)"
+        if ($stats.stats.compile_fails -ne 0) { throw "Actual $arm compiler cache reports failed requests" }
         $exe = Join-Path $target 'release/burncloud.exe'
         $map = Join-Path $target 'burncloud-link.map'
         $link = @(python (Join-Path $PSScriptRoot 'verify-windows-cuda-link.py') --binary $exe --linker-map $map --toolkit $Toolkit)

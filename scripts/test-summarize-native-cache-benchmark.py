@@ -26,6 +26,10 @@ class Controls(unittest.TestCase):
     def test_cache_errors_not_benefit(self):
         w=fixture('warm',10,{'CUDA':10});w['stats']['cache_read_errors']=1
         self.assertFalse(F['compare'](fixture('cold',30,{}),w)['native_cuda_cache_beneficial'])
+    def test_failed_compile_counter_never_beneficial(self):
+        c=fixture('cold',30,{});w=fixture('warm',10,{'CUDA':10})
+        c['stats']['compile_fails']=1;w['stats']['compile_fails']=1
+        self.assertFalse(F['compare'](c,w)['native_cuda_cache_beneficial'])
     def test_forged_counters_rejected(self):
         w=fixture('warm',10,{'CUDA':1000});w['stats']['advanced_hits']={}
         with self.assertRaises(ValueError):F['compare'](fixture('cold',30,{}),w)

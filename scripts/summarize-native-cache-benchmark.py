@@ -55,7 +55,7 @@ def compare(cold,warm):
             'pinned toolkit linkage differs between arms')
     speed=cold['elapsed_seconds']/warm['elapsed_seconds']
     # Do not advertise a benefit if only Rust/C++ cache hits are observed.
-    useful=counts['warm']['native_cuda_hits']>counts['cold']['native_cuda_hits'] and speed>=1.2 and counts['warm']['compile_fails']<=counts['cold']['compile_fails'] and all(
+    useful=counts['warm']['native_cuda_hits']>counts['cold']['native_cuda_hits'] and speed>=1.2 and all(counts[arm]['compile_fails']==0 for arm in ('cold','warm')) and all(
         counts[arm][key]==0 for arm in ('cold','warm') for key in ('cache_read_errors','cache_write_errors'))
     return {'result':'measured','source_sha':cold['source_sha'],'source_tree':cold['source_tree'],
             'ci_run_id':cold['ci_run_id'],'cold_seconds':cold['elapsed_seconds'],
