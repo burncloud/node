@@ -79,6 +79,14 @@ fn main() -> std::io::Result<()> {
         )
     }
 
+    struct FixtureJunction(std::path::PathBuf);
+    impl Drop for FixtureJunction {
+        fn drop(&mut self) {
+            // Windows remove_dir on a directory junction removes the entry, never its target.
+            let _ = fs::remove_dir(&self.0);
+        }
+    }
+
     fn create_fake_junction(path: &Path, target: &Path) -> io::Result<()> {
         // Fixed test command; input passed as data in environment, not as script text.
         let output = Command::new("powershell.exe")
@@ -231,6 +239,30 @@ fn main() -> std::io::Result<()> {
     let parent = stage("canonicalize synthetic temp root", || {
         temporary.path().canonicalize()
     })?;
+    // Prepare the negative fixtures BEFORE any long-lived pin. No real path
+    // is involved. The actual validation below still opens them while pinned.
+    let negative_setup = stage("create separate synthetic negative root", || {
+        PrivateStorageDirectory::open(&parent.join("negative-root"), true)
+    })?;
+    let negative_root = negative_setup.path().to_path_buf();
+    let negative_folder = negative_root.join("credentials");
+    create_or_validate_owner_only_directory(&negative_folder)?;
+    let negative_file = negative_folder.join("fake.dat");
+    let negative_link = negative_folder.join("fake-hardlink.dat");
+    immutable_write(&negative_file, b"preexisting-synthetic-hardlink")?;
+    drop(negative_setup);
+    stage("prepare preexisting hardlink before pin", || {
+        fs::hard_link(&negative_file, &negative_link)
+    })?;
+    let fake_target = negative_root.join("fake-target");
+    fs::create_dir(&fake_target)?;
+    fs::create_dir(fake_target.join("nested"))?;
+    let alias = negative_root.join("fake-junction");
+    stage("prepare preexisting junction before pin", || {
+        create_fake_junction(&alias, &fake_target)
+    })?;
+    let junction_cleanup = FixtureJunction(alias.clone());
+
     let storage = stage("open and pin storage root", || {
         PrivateStorageDirectory::open(&parent.join("probe-root"), true)
     })?;
@@ -306,17 +338,33 @@ fn main() -> std::io::Result<()> {
     drop(open_owner_only_credential_file(&original)?);
     println!("pass: broad synthetic ACL rejected and restored");
 
-    let hardlink = folder.join("synthetic-hardlink.dat");
-    stage("create synthetic hardlink", || {
-        fs::hard_link(&original, &hardlink)
+    let negative_storage = stage("pin preexisting negative root", || {
+        PrivateStorageDirectory::open(&negative_root, false)
     })?;
-    let hardlink_rejected = open_owner_only_credential_file(&original).is_err()
-        && open_owner_only_credential_file(&hardlink).is_err();
-    stage("remove synthetic hardlink", || fs::remove_file(&hardlink))?;
-    ensure(hardlink_rejected, "hardlinked credential accepted")?;
-    drop(open_owner_only_credential_file(&original)?);
+    let negative_dir = stage("pin preexisting negative credential child", || {
+        OpenOptions::new()
+            .access_mode(READ_CONTROL | FILE_READ_ATTRIBUTES | FILE_LIST_DIRECTORY)
+            .share_mode(FILE_SHARE_READ)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(&negative_folder)
+    })?;
+    let negative_meta = negative_dir.metadata()?;
+    ensure(
+        negative_meta.is_dir()
+            && negative_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0,
+        "invalid preexisting credential fixture directory",
+    )?;
+    validate_owner_only_directory(&negative_folder)?;
+    ensure(
+        file_owner_sid(negative_storage.path())? == file_owner_sid(&negative_folder)?,
+        "preexisting fixture owner differs from verified parent",
+    )?;
+    ensure(
+        matches!(open_owner_only_credential_file(&negative_file), Err(e) if e.kind() == io::ErrorKind::PermissionDenied)
+            && matches!(open_owner_only_credential_file(&negative_link), Err(e) if e.kind() == io::ErrorKind::PermissionDenied),
+        "preexisting hardlinked credential was not rejected by security validation",
+    )?;
     println!("pass: hardlink rejected");
-
     ensure(
         fs::rename(&folder, storage.path().join("unexpected-folder")).is_err(),
         "pinned directory permits rename",
@@ -326,20 +374,17 @@ fn main() -> std::io::Result<()> {
         "pinned storage root permits rename",
     )?;
     println!("pass: pinned root and directory reject rename");
-    let fake_target = storage.path().join("fake-target");
-    fs::create_dir(&fake_target)?;
-    fs::create_dir(fake_target.join("nested"))?;
-    let alias = storage.path().join("fake-junction");
-    stage("create synthetic junction", || {
-        create_fake_junction(&alias, &fake_target)
-    })?;
-    let final_rejected = PrivateStorageDirectory::open(&alias, false).is_err();
-    let ancestor_rejected = PrivateStorageDirectory::open(&alias.join("nested"), false).is_err();
-    stage("remove synthetic junction", || fs::remove_dir(&alias))?;
-    ensure(final_rejected && ancestor_rejected, "junction accepted")?;
+    let final_rejected = matches!(PrivateStorageDirectory::open(&alias, false), Err(e) if e.kind() == io::ErrorKind::PermissionDenied);
+    let ancestor_rejected = matches!(PrivateStorageDirectory::open(&alias.join("nested"), false), Err(e) if e.kind() == io::ErrorKind::PermissionDenied);
+    ensure(
+        final_rejected && ancestor_rejected,
+        "preexisting junction was not rejected by security validation",
+    )?;
+    drop(negative_dir);
+    drop(negative_storage);
     ensure(
         fake_target.join("nested").is_dir(),
-        "junction cleanup touched target",
+        "negative fixture target changed",
     )?;
     println!("pass: final and ancestor junction rejected");
 
@@ -372,6 +417,7 @@ fn main() -> std::io::Result<()> {
     stage("recheck pinned storage root", || storage.verify())?;
     drop(dir);
     drop(storage);
+    drop(junction_cleanup);
     temporary.close()?;
     println!(
         "synthetic credential contract passed; product integration and physical host still unverified"
