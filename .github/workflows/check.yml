@@ -1,8 +1,24 @@
 name: Rust
 on:
   push:
+    # Feature branches run once through the pull_request event. Keep trusted
+    # branch/tag builds and workflow_dispatch for standalone experiments.
+    branches:
+      - main
+      - release
+      - releases
+      - 'release/**'
+      - 'releases/**'
+      - 'release-*'
+    tags:
+      - '**'
   pull_request:
   workflow_dispatch:
+# Superseded PR revisions have no acceptance value; never cancel main/tag
+# or explicitly dispatched candidate proofs.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 permissions:
   contents: read
 jobs:
@@ -48,7 +64,29 @@ jobs:
           docker build --platform linux/amd64 --target runtime --tag burncloud-node-runtime:jammy deploy/portable-build
           bash scripts/run-portable-build.sh rustc --version
           docker run --rm --pull never --network none burncloud-node-runtime:jammy ldd --version
-      - run: bash scripts/run-portable-build.sh cargo build --locked --release
+      - run: bash scripts/run-portable-build.sh cargo build --locked --release --timings
+      - name: Record bounded native CPU build timing
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          from pathlib import Path
+
+          report = Path("target/cargo-timings/cargo-timing.html").read_text(encoding="utf-8")
+          units = json.loads(re.search(r"const UNIT_DATA = (\[.*?\]);", report, re.S).group(1))
+          concurrency = json.loads(re.search(r"const CONCURRENCY_DATA = (\[.*?\]);", report, re.S).group(1))
+          assert units and concurrency
+          fields = ("name", "version", "mode", "target", "start", "duration")
+          top = sorted(units, key=lambda item: item["duration"], reverse=True)[:12]
+          print(json.dumps({
+              "host_logical_cpus": os.cpu_count(),
+              "compiled_units": len(units),
+              "maximum_active_units": max(item["active"] for item in concurrency),
+              "maximum_waiting_units": max(item["waiting"] for item in concurrency),
+              "longest_units": [{key: item[key] for key in fields} for item in top],
+          }, indent=2))
+          PY
       - name: Verify actual native CPU baseline in release CMake cache
         run: |
           python3 - <<'PY'
@@ -153,23 +191,10 @@ jobs:
           tar -xzf "$1" -C "$temporary"
           candidate="$temporary/$(basename "$1" .tar.gz)/burncloud"
           cmp "$candidate" target/release/burncloud
-          # Hardware acceptance is a separate authorized GPU-host task. On
-          # this CPU runner only verify parser counterexamples and that the
-          # actual CPU artifact cannot enter the GPU harness's execution path.
-          python3 scripts/test-gpu-acceptance-parser.py
-          python3 - "$candidate" dist/release-candidate.json <<'PY'
-          import json, runpy, sys
-          from pathlib import Path
-          harness = runpy.run_path('scripts/test-gpu-acceptance.py')
-          manifest = json.load(open(sys.argv[2]))
-          try:
-              harness['cpu_or_gpu_preflight'](Path(sys.argv[1]), manifest['binary_sha256'], manifest['source_sha'])
-          except harness['AcceptanceFailure'] as error:
-              assert 'not a CUDA-linked candidate' in str(error)
-              print('PASS actual CPU candidate refused before GPU/driver execution')
-          else:
-              raise AssertionError('CPU executable passed CUDA preflight')
-          PY
+          # GPU build and acceptance are owned by the independent backend.
+          # Retain a fail-closed dependency check on the actual extracted CPU
+          # artifact before subsequent tests, with no GPU toolkit or execution.
+          python3 scripts/verify-cpu-abi.py --binary "$candidate" --dependencies-only
           # The independent user package must contain the exact already checked
           # ELF, but none of the CI/acceptance tools. Execute that package here.
           version=$(target/release/burncloud --version | cut -d' ' -f2)
@@ -224,7 +249,6 @@ jobs:
           set -- dist/burncloud-node-*-linux-x86_64.tar.gz
           test "$#" = 1
           python3 scripts/test-release-artifact.py "$1" "$1.sha256" dist/release-candidate.json
-          python3 scripts/test-private-cuda-test-artifact.py
           python3 scripts/test-select-endurance-artifact.py
       - uses: actions/upload-artifact@v4
         with:
