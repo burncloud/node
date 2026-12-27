@@ -79,6 +79,16 @@ class TicketTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             w.open_ticket({**self.c,"mode":"receive-direct"},self.pub,self.priv,self.out,1,now=self.now)
 
+    def test_restricted_context_cannot_be_downgraded_or_replayed(self):
+        ctx=dict(self.c,mode="receive-relay",network_profile=w.RELAY_PROFILE)
+        public=self.root/"restricted-public";private=self.root/"restricted-private"
+        w.create_recipient(ctx,public,private,ttl=900,now=self.now)
+        w.seal(ctx,public,self.ticket,1,self.out,now=self.now)
+        self.assertEqual(w.open_ticket(ctx,public,private,self.out,1,now=self.now),"burncloud1_testONLY-abc123")
+        stripped=dict(ctx);stripped.pop("network_profile")
+        with self.assertRaises(ValueError):w.open_ticket(stripped,public,private,self.out,1,now=self.now)
+        for bad in (dict(ctx,attempt=2),dict(ctx,run=0),dict(ctx,mode="relay"),dict(ctx,network_profile="unrestricted")):
+            with self.assertRaises(ValueError):w.context(bad)
     def test_ciphertext_symlink_refused(self):
         self.sealed()
         path=self.out/"ticket.cms";separate=self.root/"separate";path.rename(separate);path.symlink_to(separate)

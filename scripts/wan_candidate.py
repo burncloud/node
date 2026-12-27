@@ -30,7 +30,8 @@ def authorize_request(source,cwd=None):
         j=w.parse(raw)
         w.need(isinstance(j,dict) and set(j)==MARKER_KEYS and type(j["schema"]) is int and j["schema"]==1 and
                isinstance(j["request_id"],str) and re.fullmatch(r"[a-z0-9][a-z0-9.-]{7,63}",j["request_id"]) and
-               j["scope"]=="synthetic-three-host-ci" and j["mode"] in ("direct","relay","receive-direct","receive-relay"),"invalid WAN smoke request")
+               j["scope"] in ("synthetic-three-host-ci","synthetic-three-host-ci-relay-only") and j["mode"] in ("direct","relay","receive-direct","receive-relay") and
+               (j["scope"]=="synthetic-three-host-ci" or j["mode"]=="receive-relay"),"invalid WAN smoke request")
         return j
     current=read(source,True)
     previous=read(parent,False)
@@ -45,7 +46,7 @@ def sha(path):
     with path.open("rb") as f:return hashlib.file_digest(f,"sha256").hexdigest()
 
 
-def verify_candidate_zip(raw,zip_sha,source,run,artifact,out,script_root,repository_id,workflow_run,attempt,mode):
+def verify_candidate_zip(raw,zip_sha,source,run,artifact,out,script_root,repository_id,workflow_run,attempt,mode,network_profile="unrestricted"):
     w.need(sha(raw)==zip_sha,"original candidate ZIP mismatch")
     verifier=runpy.run_path(str(script_root/"verify-release-candidate.py"))
     archive_name="burncloud-node-0.3.2-linux-x86_64.tar.gz"
@@ -70,6 +71,8 @@ def verify_candidate_zip(raw,zip_sha,source,run,artifact,out,script_root,reposit
     ctx=w.context({"repo":"burncloud/node","repository_id":repository_id,"run":workflow_run,"attempt":attempt,
         "candidate_source":source,"candidate_run":run,"candidate_artifact":artifact,"candidate_zip_sha256":zip_sha,"candidate_archive_sha256":archive_sha,
         "binary_sha256":verified["binary_sha256"],"weight_sha256":FIXTURE_SHA,"weight_size":FIXTURE_SIZE,"mode":mode})
+    if network_profile!="unrestricted":
+        ctx=w.context(dict(ctx,network_profile=network_profile))
     return ctx
 
 
@@ -85,7 +88,7 @@ def retrieve(a):
     with tempfile.TemporaryDirectory(prefix="burncloud-wan-candidate-") as t:
         raw=Path(t)/"raw.zip"
         rb["fetch_exact"](endpoint,token,str(a.artifact_id),str(a.source_run),a.zip_sha,raw)
-        ctx=verify_candidate_zip(raw,a.zip_sha,a.source,a.source_run,a.artifact_id,a.out,root,repo_id,workflow_run,attempt,a.mode)
+        ctx=verify_candidate_zip(raw,a.zip_sha,a.source,a.source_run,a.artifact_id,a.out,root,repo_id,workflow_run,attempt,a.mode,a.network_profile)
     w.write_new(a.context,w.encode(ctx))
     print("Exact original CPU candidate and matching source scripts verified.")
 
@@ -96,11 +99,14 @@ def main():
     s=sub.add_parser("retrieve");s.add_argument("--source",required=True);s.add_argument("--source-run",type=int,required=True)
     s.add_argument("--artifact-id",type=int,required=True);s.add_argument("--zip-sha",required=True);s.add_argument("--out",type=Path,required=True)
     s.add_argument("--context",type=Path,required=True);s.add_argument("--script-root",type=Path,required=True);s.add_argument("--mode",choices=("direct","relay","receive-direct","receive-relay"),required=True)
+    s.add_argument("--network-profile", choices=("unrestricted",w.RELAY_PROFILE),default="unrestricted")
     a=p.parse_args()
     if a.action=="authorize":
         j=authorize_request(a.source,a.cwd)
         print("enabled="+str(j is not None).lower())
-        if j:print("mode="+j["mode"])
+        if j:
+            print("mode="+j["mode"])
+            print("network_profile="+(w.RELAY_PROFILE if j["scope"]=="synthetic-three-host-ci-relay-only" else "unrestricted"))
     else:retrieve(a)
 
 if __name__=="__main__":

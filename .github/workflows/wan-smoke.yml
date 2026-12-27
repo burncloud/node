@@ -25,6 +25,7 @@ jobs:
     outputs:
       enabled: ${{ steps.request.outputs.enabled }}
       mode: ${{ steps.request.outputs.mode }}
+      network_profile: ${{ steps.request.outputs.network_profile }}
       artifact_id: ${{ steps.original.outputs.artifact_id }}
       artifact_digest: ${{ steps.original.outputs.artifact_digest }}
     steps:
@@ -53,6 +54,8 @@ jobs:
           python3 scripts/test_wan_report.py
           python3 scripts/test_wan_receiver.py
           python3 scripts/test_wan_host_diagnostic.py
+          python3 scripts/test_wan_relay_proof.py
+          python3 scripts/test_wan_relay_scope.py
       - name: Select original successful main CPU artifact
         if: steps.request.outputs.enabled == 'true'
         id: original
@@ -73,6 +76,7 @@ jobs:
       ARTIFACT_ID: ${{ needs.select.outputs.artifact_id }}
       ARTIFACT_SHA: ${{ needs.select.outputs.artifact_digest }}
       MODE: ${{ needs.select.outputs.mode }}
+      NETWORK_PROFILE: ${{ needs.select.outputs.network_profile }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -85,7 +89,10 @@ jobs:
           set -euo pipefail
           mkdir -m 700 "$RUNNER_TEMP/wan"
           root="$RUNNER_TEMP/wan"
-          python3 scripts/wan_candidate.py retrieve --source "$SOURCE_SHA" --source-run "$SOURCE_RUN" --artifact-id "$ARTIFACT_ID" --zip-sha "${ARTIFACT_SHA#sha256:}" --out "$root/candidate" --context "$root/context.json" --script-root scripts --mode "$MODE"
+          python3 scripts/wan_candidate.py retrieve --source "$SOURCE_SHA" --source-run "$SOURCE_RUN" --artifact-id "$ARTIFACT_ID" --zip-sha "${ARTIFACT_SHA#sha256:}" --out "$root/candidate" --context "$root/context.json" --script-root scripts --mode "$MODE" --network-profile "$NETWORK_PROFILE"
+          if test "$NETWORK_PROFILE" = receiver-nonloopback-udp-blocked-v1; then
+            python3 scripts/wan_relay_scope.py --context "$root/context.json" --ownership "$root/relay-scope-owner.json" preflight
+          fi
           python3 scripts/wan_ticket.py recipient --context "$root/context.json" --public "$root/public" --private "$root/receiver-private" --ttl 1200
       - uses: actions/upload-artifact@v4
         with:
@@ -117,7 +124,11 @@ jobs:
           root="$RUNNER_TEMP/wan"
           pkg="$root/candidate/burncloud-node-0.3.2-linux-x86_64"
           mkdir -m 700 "$root/result"
-          python3 scripts/wan_host.py receive --context "$root/context.json" --binary "$pkg/burncloud" --receiver "$pkg/scripts/benchmark-peer-receiver.py" --public "$root/public" --private "$root/receiver-private" --bundle1 "$root/cipher1" --bundle2 "$root/cipher2" --report "$root/result/receiver-report.json"
+          scope=()
+          if test "$NETWORK_PROFILE" = receiver-nonloopback-udp-blocked-v1; then
+            scope=(--relay-ownership "$root/relay-scope-owner.json")
+          fi
+          python3 scripts/wan_host.py receive --context "$root/context.json" --binary "$pkg/burncloud" --receiver "$pkg/scripts/benchmark-peer-receiver.py" --public "$root/public" --private "$root/receiver-private" --bundle1 "$root/cipher1" --bundle2 "$root/cipher2" --report "$root/result/receiver-report.json" "${scope[@]}"
       - uses: actions/upload-artifact@v4
         if: always() && steps.receiver_benchmark.outcome != 'skipped'
         with:
@@ -125,6 +136,14 @@ jobs:
           path: ${{ runner.temp }}/wan/result/receiver-report.json
           if-no-files-found: error
           retention-days: 7
+      - name: Always remove only the owned disposable receiver UDP rule
+        if: always() && env.NETWORK_PROFILE == 'receiver-nonloopback-udp-blocked-v1'
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/wan"
+          if test -f "$root/relay-scope-owner.json"; then
+            python3 scripts/wan_relay_scope.py --context "$root/context.json" --ownership "$root/relay-scope-owner.json" cleanup
+          fi
       - name: Remove only the ephemeral receiver key
         if: always()
         run: rm -f -- "$RUNNER_TEMP/wan/receiver-private/key.pem"
@@ -141,6 +160,7 @@ jobs:
       ARTIFACT_ID: ${{ needs.select.outputs.artifact_id }}
       ARTIFACT_SHA: ${{ needs.select.outputs.artifact_digest }}
       MODE: ${{ needs.select.outputs.mode }}
+      NETWORK_PROFILE: ${{ needs.select.outputs.network_profile }}
       SLOT: ${{ matrix.slot }}
     steps:
       - uses: actions/checkout@v4
@@ -154,7 +174,7 @@ jobs:
           set -euo pipefail
           mkdir -m 700 "$RUNNER_TEMP/wan"
           root="$RUNNER_TEMP/wan"
-          python3 scripts/wan_candidate.py retrieve --source "$SOURCE_SHA" --source-run "$SOURCE_RUN" --artifact-id "$ARTIFACT_ID" --zip-sha "${ARTIFACT_SHA#sha256:}" --out "$root/candidate" --context "$root/context.json" --script-root scripts --mode "$MODE"
+          python3 scripts/wan_candidate.py retrieve --source "$SOURCE_SHA" --source-run "$SOURCE_RUN" --artifact-id "$ARTIFACT_ID" --zip-sha "${ARTIFACT_SHA#sha256:}" --out "$root/candidate" --context "$root/context.json" --script-root scripts --mode "$MODE" --network-profile "$NETWORK_PROFILE"
       - name: Fetch only the pinned public model fixture and exact recipient artifact
         env:
           GITHUB_TOKEN: ${{ github.token }}
@@ -212,6 +232,7 @@ jobs:
       ARTIFACT_ID: ${{ needs.select.outputs.artifact_id }}
       ARTIFACT_SHA: ${{ needs.select.outputs.artifact_digest }}
       MODE: ${{ needs.select.outputs.mode }}
+      NETWORK_PROFILE: ${{ needs.select.outputs.network_profile }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -224,7 +245,7 @@ jobs:
           set -euo pipefail
           mkdir -m 700 "$RUNNER_TEMP/wan"
           root="$RUNNER_TEMP/wan"
-          python3 scripts/wan_candidate.py retrieve --source "$SOURCE_SHA" --source-run "$SOURCE_RUN" --artifact-id "$ARTIFACT_ID" --zip-sha "${ARTIFACT_SHA#sha256:}" --out "$root/candidate" --context "$root/context.json" --script-root scripts --mode "$MODE"
+          python3 scripts/wan_candidate.py retrieve --source "$SOURCE_SHA" --source-run "$SOURCE_RUN" --artifact-id "$ARTIFACT_ID" --zip-sha "${ARTIFACT_SHA#sha256:}" --out "$root/candidate" --context "$root/context.json" --script-root scripts --mode "$MODE" --network-profile "$NETWORK_PROFILE"
           python3 scripts/wan_artifact.py --context "$root/context.json" --kind source-report --slot 1 --out "$root/source1" --receipt "$root/source1-receipt.json" --timeout 90 --readback scripts/verify-uploaded-candidate.py
           python3 scripts/wan_artifact.py --context "$root/context.json" --kind source-report --slot 2 --out "$root/source2" --receipt "$root/source2-receipt.json" --timeout 90 --readback scripts/verify-uploaded-candidate.py
           python3 scripts/wan_artifact.py --context "$root/context.json" --kind result --out "$root/receiver" --receipt "$root/receiver-receipt.json" --timeout 90 --readback scripts/verify-uploaded-candidate.py

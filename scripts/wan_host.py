@@ -6,9 +6,11 @@ minutes. Recorded process ID/start time are verified with a Linux pidfd
 before cleanup. Reports contain only redacted actual benchmark data and a
 run-salted kernel boot hash, not private tickets, addresses or credentials.
 """
-import argparse,base64,hashlib,ipaddress,json,os,re,select,signal,subprocess,tempfile,time
+import argparse,base64,contextlib,hashlib,ipaddress,json,os,re,select,signal,subprocess,tempfile,time
 from pathlib import Path
 import wan_ticket as w
+import wan_relay_scope as relay_scope
+import wan_relay_proof as relay_proof
 
 
 def sha(path):
@@ -196,10 +198,12 @@ def fallback_diagnostic(phase,reason):
             "http_status":None,"peer_bytes_observed":0}
 
 
-def receive(ctx,binary,receiver,public,private,bundle1,bundle2,report):
+def receive(ctx,binary,receiver,public,private,bundle1,bundle2,report,relay_ownership=None):
     phase="candidate";routes=[]
     try:
         w.need(sha(binary)==ctx["binary_sha256"],"receiver candidate mismatch")
+        restricted=ctx.get("network_profile")==w.RELAY_PROFILE
+        w.need((relay_ownership is not None)==restricted,"restricted scope ownership path mismatch")
         phase="authorization"
         t1=w.open_ticket(ctx,public,private,bundle1,1);t2=w.open_ticket(ctx,public,private,bundle2,2)
         w.need(t1!=t2,"duplicate capability")
@@ -217,11 +221,17 @@ def receive(ctx,binary,receiver,public,private,bundle1,bundle2,report):
                  "--mode",ctx["mode"],"--min-sources","2","--parallelism",str(parallelism),"--deadline","120","--report",str(result),
                  "--diagnostic",str(diagnostic)]
             try:
-                p=subprocess.run(cmd,input=(t1+"\n"+t2+"\n").encode(),stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=145)
+                guard=relay_scope.scoped_udp_block(ctx,ownership_path=relay_ownership) if restricted else contextlib.nullcontext(None)
+                with guard as isolation:
+                    payload=(t1+"\n"+t2+"\n").encode()
+                    if restricted:
+                        rc=relay_scope.run_receiver_group(cmd,payload,145)
+                    else:
+                        rc=subprocess.run(cmd,input=payload,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=145).returncode
             except subprocess.TimeoutExpired:
                 failure_receipt(ctx,report,fallback_diagnostic(phase,"child_timeout"),routes)
                 raise ReceiverFailure("receiver child timed out") from None
-            if p.returncode!=0:
+            if rc!=0:
                 try:
                     diag=validate_child_diagnostic(w.parse(w.read_file(diagnostic,2048)),ctx["weight_size"])
                     w.need(diag["observation"]["receiver_parallelism"] in (None,parallelism),"wrong receiver lane count")
@@ -247,7 +257,12 @@ def receive(ctx,binary,receiver,public,private,bundle1,bundle2,report):
         if ctx["mode"] in ("receive-direct","receive-relay"):
             w.need(raw.get("receive_only_verified") is True and type(raw.get("embedding_dimensions")) is int and
                    raw["embedding_dimensions"]==384 and raw.get("receive_only_relay_allowed") is (ctx["mode"]=="receive-relay"),"receiver-only isolation/inference proof incomplete")
-        w.write_new(report,w.encode({"schema":1,"context":ctx,"kernel":kernel_hash(ctx),"receiver":raw}))
+        envelope={"schema":1,"context":ctx,"kernel":kernel_hash(ctx),"receiver":raw}
+        if restricted:
+            relay_proof.verify_isolation(ctx,isolation)
+            relay_proof.verify_routes(raw["sources"])
+            envelope["isolation"]=isolation
+        w.write_new(report,w.encode(envelope))
         print("Actual cold two-source receipt verified; no decrypted capability logged.")
     except ReceiverFailure:
         raise
@@ -266,10 +281,11 @@ def main():
         if action=="stop":q.add_argument("--slot",type=int,required=True);q.add_argument("--report",type=Path,required=True)
         if action=="receive":
             for name in ("receiver","public","private","bundle1","bundle2","report"):q.add_argument("--"+name,type=Path,required=True)
+            q.add_argument("--relay-ownership",type=Path)
     a=p.parse_args();ctx=w.context(w.parse(w.read_file(a.context,w.MAX_JSON)))
     if a.action=="start":safe_source_start(ctx,a.binary,a.fixture,a.sender,a.source_dir)
     elif a.action=="stop":stop_source(ctx,a.source_dir,a.slot,a.report)
-    else:receive(ctx,a.binary,a.receiver,a.public,a.private,a.bundle1,a.bundle2,a.report)
+    else:receive(ctx,a.binary,a.receiver,a.public,a.private,a.bundle1,a.bundle2,a.report,a.relay_ownership)
 
 if __name__=="__main__":
     try:main()

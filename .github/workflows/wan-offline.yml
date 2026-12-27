@@ -1,0 +1,24 @@
+name: WAN scoped relay offline controls
+on:
+  pull_request:
+    paths:
+      - 'scripts/wan_*.py'
+      - 'scripts/test_wan_*.py'
+      - '.github/workflows/wan-smoke.yml'
+      - '.github/workflows/wan-offline.yml'
+      - 'ci/wan-smoke-request.json'
+permissions:
+  contents: read
+jobs:
+  scoped-relay-controls:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Scoped evidence and owned receiver cleanup controls (no network changes)
+        run: |
+          set -euo pipefail
+          python3 scripts/test_wan_relay_proof.py
+          python3 scripts/test_wan_relay_scope.py
