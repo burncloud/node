@@ -4,6 +4,9 @@ on:
     paths:
       - 'scripts/wan_*.py'
       - 'scripts/test_wan_*.py'
+      - 'scripts/benchmark-peer-*.py'
+      - 'scripts/benchmark_owned_relay.py'
+      - 'scripts/test_benchmark_owned_relay.py'
       - '.github/workflows/wan-smoke.yml'
       - '.github/workflows/wan-offline.yml'
       - 'ci/wan-smoke-request.json'
@@ -20,5 +23,6 @@ jobs:
       - name: Scoped evidence and owned receiver cleanup controls (no network changes)
         run: |
           set -euo pipefail
+          python3 scripts/test_benchmark_owned_relay.py
           python3 scripts/test_wan_relay_proof.py
           python3 scripts/test_wan_relay_scope.py

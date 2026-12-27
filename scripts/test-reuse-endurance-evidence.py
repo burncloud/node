@@ -92,7 +92,7 @@ class Reuse(unittest.TestCase):
                     raise AssertionError("unexpected prior artifact request")
                 def fetch(endpoint,token,aid,rid,digest,target,name):
                     self.assertEqual((aid,rid,digest),("51","42",sha));target.write_bytes(z.read_bytes())
-                with mock.patch.dict(g,{"api":api,"same_contract":lambda *_:"a"*64,
+                with mock.patch.dict(g,{"api":api,"same_contract":lambda *_:("a"*64,None),
                                         "verify_packaged_harness":lambda *_:None}),mock.patch.object(
                         runpy,"run_path",return_value={"fetch_exact":fetch}):
                     return actual(new,d,"burncloud/node","mock-token","100")
@@ -104,6 +104,39 @@ class Reuse(unittest.TestCase):
             self.assertIsNone(execute([run(42,age=8)]))
             bad=copy.deepcopy(artifact);bad["workflow_run"]["head_repository_id"]=100
             with self.assertRaises(ValueError):execute([run(42)],bad)
+
+    def test_audited_ci_transition_is_exact_and_not_generic_exemption(self):
+        validate=m["audited_transition"];g=validate.__globals__
+        base=m["AUDITED_TRANSITION_BASE"];new="9"*40
+        expected=m["AUDITED_OBJECTS"];policy=m["POLICY_PATHS"]
+        all_paths=sorted(set(expected)|policy)
+        def execute(paths=all_paths, mutated=None, previous=base):
+            def git(*args):
+                self.assertEqual(args[:4],("diff","--name-only","--no-renames","-z"))
+                return ("\x00".join(paths)+"\x00").encode()
+            def tracked(commit,path):
+                if path in policy:return ("100644","1"*64)
+                value=expected[path][int(commit==new)]
+                if mutated is not None and (commit,path)==mutated[:2]:return mutated[2]
+                return value
+            with mock.patch.dict(g,{"git":git,"tracked_object":tracked}):
+                return validate(previous,new)
+        self.assertEqual(execute(),m["AUDITED_TRANSITION_ID"])
+        for paths in (all_paths[:-1],all_paths+["src/main.rs"],all_paths+[all_paths[0]]):
+            with self.assertRaises(ValueError):execute(paths=paths)
+        with self.assertRaises(ValueError):execute(previous="0"*40)
+        for path in (".github/workflows/check.yml","scripts/package-linux.sh","scripts/ci-runtime-acceptance.sh",
+                     "scripts/benchmark_owned_relay.py"):
+            expected_new=expected[path][1]
+            for wrong in (None,(expected_new[0],"0"*64),("100755" if expected_new[0]=="100644" else "100644",expected_new[1])):
+                with self.subTest(path=path,wrong=wrong),self.assertRaises(ValueError):
+                    execute(mutated=(new,path,wrong))
+        with self.assertRaises(ValueError):execute(mutated=(base,".github/workflows/check.yml",("100644","0"*64)))
+
+    def test_new_dockerfile_build_input_cannot_bypass_strict_gate(self):
+        self.assertIn("deploy/portable-build/Dockerfile",m["BUILD_INPUTS"])
+        self.assertIn("scripts/ci-runtime-acceptance.sh",m["WORKFLOW_INPUTS"])
+        self.assertIn("scripts/ci-acceptance-gate.py",m["WORKFLOW_INPUTS"])
 
     def test_actual_execution_contract_not_reuse_policy(self):
         workflow=(Path(__file__).resolve().parent.parent/m["WORKFLOW"]).read_bytes()

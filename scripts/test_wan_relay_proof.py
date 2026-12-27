@@ -34,6 +34,35 @@ class RelayOnlyTests(unittest.TestCase):
         self.assertEqual(self.verify()["network_profile"], relay.PROFILE)
         self.assertEqual(self.verify()["verified_peer_bytes"], self.ctx["weight_size"])
 
+    def test_owned_relay_pin_binds_all_three_report_bodies(self):
+        pin="f"*64
+        self.ctx["owned_relay_config_sha256"]=pin
+        for raw in [*(x["source"] for x in self.sources),self.recv["receiver"]]:
+            raw.update(owned_relay_config_sha256=pin,relay_policy="custom")
+        report=self.verify()
+        self.assertEqual(report["owned_relay_config_sha256"],pin)
+        self.assertEqual(report["relay_policy"],"custom")
+        for raw in [*(x["source"] for x in self.sources),self.recv["receiver"]]:
+            raw["relay_policy"]="public"
+            with self.assertRaises(ValueError):self.verify()
+            raw["relay_policy"]="custom"
+            raw["owned_relay_config_sha256"]="0"*64
+            with self.assertRaises(ValueError):self.verify()
+            raw["owned_relay_config_sha256"]=pin
+            del raw["owned_relay_config_sha256"]
+            with self.assertRaises(ValueError):self.verify()
+            raw["owned_relay_config_sha256"]=pin
+        # No pin in context is not evidence of an authorized custom relay.
+        del self.ctx["owned_relay_config_sha256"]
+        with self.assertRaises(ValueError):self.verify()
+
+    def test_owned_relay_pin_rejected_without_exact_restricted_hosted_context(self):
+        self.ctx["owned_relay_config_sha256"]="f"*64
+        for key,value in (("mode","receive-direct"),("run",0),("attempt",2),
+                          ("network_profile","unrestricted"),("owned_relay_config_sha256","bad")):
+            bad=dict(self.ctx,**{key:value})
+            with self.subTest(key=key),self.assertRaises(ValueError):wan_report.w.context(bad)
+
     def test_direct_and_unknown_route_rejected(self):
         for route in ("direct", "unknown"):
             bad = copy.deepcopy(self.recv)

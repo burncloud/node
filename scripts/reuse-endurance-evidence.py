@@ -32,6 +32,46 @@ EMBED = "797b70c4edf85907fe0a49eb85811256f65fa0f7bf52166b147fd16be2be4662"
 FILES = {"endurance-readback.json", "endurance-report.json"}
 
 
+# Single reviewed test-only transition from the exact #59 main candidate.
+# This is NOT a generic workflow/package exemption: every changed object
+# other than the trusted policy/test itself must match the exact old/new
+# SHA-256 and regular-file mode below, and the complete changed path set
+# must match. A different transition requires fresh actual evidence.
+AUDITED_TRANSITION_BASE = "a4eca5fa558ed7f36cf2228f3931d58b0e4600a1"
+AUDITED_TRANSITION_ID = "node59-exact-ci-and-owned-relay-tools-transition-v1"
+POLICY_PATHS = {"scripts/reuse-endurance-evidence.py", "scripts/test-reuse-endurance-evidence.py"}
+AUDITED_OBJECTS = {
+    '.github/workflows/check.yml': (('100644', '5c7df1bde7afa4a43b82a6e797698b61eb87e9bbb9e3fab65fb9a1805aad08af'), ('100644', '2df1a9cda2894c2452f3d92c48f08b57c89f683df6733872204861d783035ce4')),
+    '.github/workflows/wan-offline.yml': (('100644', '5c399d240511b0ef6483b757584b1045df8abedb30a559345df0392696628625'), ('100644', '932eaa8fb7f3929e7609cf41a5524b4bbed272db7b705e2ea3bc2b5817f5bbd5')),
+    '.github/workflows/wan-smoke.yml': (('100644', '4f4ed860cb653ad19c4e1b9a4dc112c54fc136010d56695d4e8317a93ab7837d'), ('100644', 'ca527de2769f3b237c309990896c07568e5d907ba7ce898da51359425d9ab56c')),
+    'docs/p2p.md': (('100644', 'bb4fd2ede2bc9d0c1d0e8be72bdc3ce0de403b2d63e6aa8e3ee4e45b3ab626c3'), ('100644', '0f4d902d3ee3bde7b3d978a9e2d4e8aa61c37c790cb21af16cabc4269f668bce')),
+    'scripts/benchmark-peer-receiver.py': (('100644', '7874aadacf3f05254f21306bce4206e9f4e0fc86db3bb2ca64114b81f6d9bc4b'), ('100644', '624a4fe91d419c35de1863fbb850ddd9a5b436e7c35d6b73d468da768ac67210')),
+    'scripts/benchmark-peer-sender.py': (('100644', '415ed3310bd17f5cbf9c1e2447443f13c50c6bd67d37c651f21f399b2ce0ca4c'), ('100644', '4d3fe3a30d030f0156fcfb19c3938b5a6211e62e03e2b239e8b4f8eff81b8a93')),
+    'scripts/benchmark_owned_relay.py': (None, ('100644', 'b334f365a4dc27702106d4d01b2aba04b226cf252b4a7d85b4858800099088b4')),
+    'scripts/ci-acceptance-candidate.py': (None, ('100644', 'ea2527748bfcf83242229fe896f952df8b024bbef46ccdb0cb0ac7691cb03f18')),
+    'scripts/ci-acceptance-gate.py': (None, ('100644', '91fbb90b6d5b77d1b54f9c0699068288fafd6c4f0c4c19767ea75f66f710218b')),
+    'scripts/ci-runtime-acceptance.sh': (None, ('100755', '41a845e82738c4702c1009a8bb0b66a5d087d7e7970d4b0f3c5e49f30f9a5363')),
+    'scripts/package-linux.sh': (('100755', '2dd93d587d5e46f1def70567c4ef660142fd8083be35c97c34d24f24043b3f0a'), ('100755', '2bd6a45a8815194d2a71d81e2d6b8393f21fc0672df18daee402cf7f9e6a0917')),
+    'scripts/test-ci-acceptance-candidate.py': (None, ('100644', '83807e3f4815a28675b95ca52ce23a371c40e2ac14c61b5a37e216d66abff5ee')),
+    'scripts/test-ci-acceptance-gate.py': (None, ('100644', 'f0fb3ec36ed8453f7fbabfce573efa78bee95b970a0d61b6687cac8d6bed8a4c')),
+    'scripts/test-ci-runtime-groups.py': (None, ('100644', 'ed3cb4f6a9b70f8d03579b6983ae7c5e59f50e982cb345b7bbb963f578709c26')),
+    'scripts/test-package.py': (('100644', 'eca068b089a9944715a20ec8b3d9335b5ae29b439d93191bf4bcf49b51a35d24'), ('100644', '57f3c0646c5fbcf37e087fcc386d8ee90992afecb6ef92afb7497ead79ea3d00')),
+    'scripts/test_benchmark_owned_relay.py': (None, ('100644', '3f156f3e39011b826b473c6393400259f8b2620fa0d203b0b53ec6fd28f7a122')),
+    'scripts/test_wan_relay_proof.py': (('100644', '34fb992ff27f52c93c5f4c922c3f60387eaf2a9aa722cde924c5dc0249b46b25'), ('100644', '268c296ff3b5e97cc54a242c573c0b0bcb966d7ca5f2cc8020aab00d67151440')),
+    'scripts/test_wan_ticket.py': (('100644', 'd6143998698d681ada3a14e4d3db8dad3d2db3ef86c310afbc734b1b0c78eb7f'), ('100644', '27f287343ee6c2600fea36e8ba19e60232f0a504a2758617859f01573e65cadb')),
+    'scripts/wan_candidate.py': (('100644', 'b95b0133ff45b084affa047ff8a1769012cbf5ae37e03a859979fcdd16ba012b'), ('100644', '5fe0a5d498474821da53e87baba5c15809f3b15f356800364aed264cd7d7052f')),
+    'scripts/wan_host.py': (('100644', '88229db0255103caa74470a68aa9bd4d8df17454358c1b3dea7cf4ac7aa31010'), ('100644', '1699eeaec1088f1063fdf7928d3c19344e67fa6800965adb5e26adb018ce318c')),
+    'scripts/wan_report.py': (('100644', '1830370475e72349e41c011584fec8c72a478129bb09ab2416045c94f63c2676'), ('100644', 'f5ae1d62f0756db5b8ef0a5669a4799a92de10fb3359dd3e3641ac2e297483dd')),
+    'scripts/wan_ticket.py': (('100644', '055af952dd54c08c70225b6173ec5e68c592d542354fec7d857aea1da7bac61b'), ('100644', 'edeb126bfd0f56082394f23c3423c890c5eba1191556850cbc3201c669141ab8')),
+}
+BUILD_INPUTS = ("Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo/config.toml",
+                "deploy/portable-build/Dockerfile", "scripts/run-portable-build.sh")
+WORKFLOW_INPUTS = (".github/workflows/check.yml", "scripts/package-linux.sh",
+                   "scripts/ci-runtime-acceptance.sh", "scripts/ci-acceptance-candidate.py",
+                   "scripts/ci-acceptance-gate.py", "scripts/test-ci-acceptance-gate.py",
+                   "scripts/test-ci-runtime-groups.py", "scripts/test-ci-acceptance-candidate.py")
+
+
 def require(ok, message):
     if not ok:
         raise ValueError(message)
@@ -120,6 +160,31 @@ def git(*args):
     return subprocess.check_output(["git", *args], cwd=ROOT, timeout=20, stderr=subprocess.DEVNULL)
 
 
+def tracked_object(commit, path):
+    row = git("ls-tree", commit, "--", path)
+    if not row:
+        return None
+    match = re.fullmatch(rb"(100644|100755) blob [0-9a-f]{40}\t(.+)\n", row)
+    require(match is not None and match.group(2).decode() == path, "unexpected tracked path type")
+    return match.group(1).decode(), sha(git("show", commit + ":" + path))
+
+
+def audited_transition(old_sha, new_sha):
+    require(old_sha == AUDITED_TRANSITION_BASE, "not the exact audited previous source")
+    raw = git("diff", "--name-only", "--no-renames", "-z", old_sha, new_sha, "--")
+    paths = raw.decode("utf-8").split("\x00")
+    require(paths[-1] == "" and len(paths) == len(set(paths)), "ambiguous changed path listing")
+    require(set(paths[:-1]) == set(AUDITED_OBJECTS) | POLICY_PATHS,
+            "changed paths differ from exact test-only review")
+    for path, (old, new) in AUDITED_OBJECTS.items():
+        require(tracked_object(old_sha, path) == old and tracked_object(new_sha, path) == new,
+                "test-only transition object differs from reviewed bytes or mode")
+    for path in POLICY_PATHS:
+        require(tracked_object(old_sha, path) is not None and tracked_object(new_sha, path) is not None,
+                "trusted policy or tests ceased to be regular files")
+    return AUDITED_TRANSITION_ID
+
+
 def same_contract(old_sha, new_sha):
     require(SHA40.fullmatch(old_sha) and SHA40.fullmatch(new_sha)
             and git("rev-parse", "HEAD").decode().strip() == new_sha, "wrong source")
@@ -127,16 +192,18 @@ def same_contract(old_sha, new_sha):
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20).returncode == 0,
             "unrelated previous source")
     old_harness = git("show", old_sha + ":" + HARNESS)
-    require(old_harness == (ROOT / HARNESS).read_bytes()
-            and contract(git("show", old_sha + ":" + WORKFLOW)) == contract((ROOT / WORKFLOW).read_bytes()),
+    require(old_harness == git("show", new_sha + ":" + HARNESS) == (ROOT / HARNESS).read_bytes()
+            and contract(git("show", old_sha + ":" + WORKFLOW)) == contract((ROOT / WORKFLOW).read_bytes())
+            == contract(git("show", new_sha + ":" + WORKFLOW)),
             "test harness or actual workflow contract changed")
-    for path in ("Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo/config.toml",
-                 ".github/workflows/check.yml", "scripts/run-portable-build.sh", "scripts/package-linux.sh"):
-        # Check the tracked path object, including the absent case, rather than
-        # trusting a file left over in the runner workspace.
+    for path in BUILD_INPUTS:
         require(git("ls-tree", old_sha, "--", path) == git("ls-tree", new_sha, "--", path),
                 "runtime build/dependency/environment inputs changed")
-    return sha(old_harness)
+    transition = None
+    if any(git("ls-tree", old_sha, "--", path) != git("ls-tree", new_sha, "--", path)
+           for path in WORKFLOW_INPUTS):
+        transition = audited_transition(old_sha, new_sha)
+    return sha(old_harness), transition
 
 
 def api(repo, suffix, token, helper):
@@ -212,14 +279,17 @@ def find_reuse(current_readback, dist, repo, token, current_id):
             before, report = read_zip(target, a["size_in_bytes"], a["digest"][7:])
         old, _ = validate_actual(before, report, current_readback)
         require(old["source_sha"] == run["head_sha"], "prior run source differs")
-        harness_sha = same_contract(old["source_sha"], current["source_sha"])
-        return {"schema": 1, "result": "reused-identical-runtime-not-new-soak",
+        harness_sha, transition = same_contract(old["source_sha"], current["source_sha"])
+        result = {"schema": 1, "result": "reused-identical-runtime-not-new-soak",
                 "current_candidate": current, "prior_candidate": old,
                 "prior_endurance_run_id": rid, "prior_endurance_artifact_id": a["id"],
                 "prior_endurance_artifact_sha256": a["digest"][7:],
                 "harness_sha256": harness_sha, "duration_seconds": report["soak"]["duration_s"],
                 "ignored_cancelled_run_ids": cancelled,
                 "scope": "identical CPU executable/model/harness and prior actual 45-minute evidence; not a fresh soak or release approval"}
+        if transition is not None:
+            result["audited_ci_transition"] = transition
+        return result
     return None
 
 

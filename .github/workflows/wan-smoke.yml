@@ -54,6 +54,7 @@ jobs:
           python3 scripts/test_wan_report.py
           python3 scripts/test_wan_receiver.py
           python3 scripts/test_wan_host_diagnostic.py
+          python3 scripts/test_benchmark_owned_relay.py
           python3 scripts/test_wan_relay_proof.py
           python3 scripts/test_wan_relay_scope.py
       - name: Select original successful main CPU artifact

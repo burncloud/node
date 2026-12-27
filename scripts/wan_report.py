@@ -4,6 +4,7 @@ import argparse,json,math
 from pathlib import Path
 import wan_ticket as w
 import wan_relay_proof as relay
+from benchmark_owned_relay import verify_receipt as verify_owned_relay_receipt
 
 
 def verify(ctx,first,second,receiver,hosted=True):
@@ -15,6 +16,7 @@ def verify(ctx,first,second,receiver,hosted=True):
     if hosted:w.need(ctx["run"]>0 and len(set(kernels))==3,"distinct hosted kernels not proved")
     else:w.need(ctx["run"]==0 and ctx["mode"] in ("direct","receive-direct"),"local scope cannot report WAN")
     senders=[first["source"],second["source"]];r=receiver["receiver"]
+    for raw in (*senders,r):verify_owned_relay_receipt(ctx,raw)
     w.need(all(s.get("share_revoked") is True and s["binary_sha256"]==ctx["binary_sha256"] and
                s["version"]=="0.3.2" and s["weight_sha256"]==ctx["weight_sha256"] and s["mode"]==({"receive-direct":"direct","receive-relay":"relay"}.get(ctx["mode"],ctx["mode"])) and type(s["size"]) is int and s["size"]==ctx["weight_size"] and isinstance(s["local_node_id"],str) and w.HEX64.fullmatch(s["local_node_id"]) and s["upload_limit_bps"]==8*1024**2 and type(s["hold_seconds"]) in (int,float) and math.isfinite(s["hold_seconds"]) and 0<=s["hold_seconds"]<=721 and type(s.get("uploaded_application_bytes")) is int and s["uploaded_application_bytes"]>=0 for s in senders),"source proof inconsistent")
     w.need(r["binary_pin_verified"] is True and r["binary_sha256"]==ctx["binary_sha256"] and r["weight_sha256"]==ctx["weight_sha256"]
@@ -50,6 +52,9 @@ def verify(ctx,first,second,receiver,hosted=True):
         result.update(receive_only_verified=True, receive_only_relay_allowed=r["receive_only_relay_allowed"], embedding_dimensions=384)
     if ctx.get("network_profile")==w.RELAY_PROFILE:
         result=relay.bind_verified_result(ctx,result,receiver["isolation"])
+        if "owned_relay_config_sha256" in ctx:
+            result["owned_relay_config_sha256"]=ctx["owned_relay_config_sha256"]
+            result["relay_policy"]="custom"
     return result
 
 

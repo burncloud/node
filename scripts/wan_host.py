@@ -9,6 +9,7 @@ run-salted kernel boot hash, not private tickets, addresses or credentials.
 import argparse,base64,contextlib,hashlib,ipaddress,json,os,re,select,signal,subprocess,tempfile,time
 from pathlib import Path
 import wan_ticket as w
+import benchmark_owned_relay as owned_relay
 import wan_relay_scope as relay_scope
 import wan_relay_proof as relay_proof
 
@@ -31,13 +32,22 @@ def process_start(pid):
     return fields[19]
 
 
-def safe_source_start(ctx,binary,fixture,sender,source_dir):
+def owned_relay_args(ctx, config_path):
+    pin=ctx.get("owned_relay_config_sha256")
+    config=owned_relay.load(config_path,pin,ctx["mode"])
+    if config is None:
+        return []
+    return ["--owned-relay-config",str(config_path),"--owned-relay-sha256",pin]
+
+
+def safe_source_start(ctx,binary,fixture,sender,source_dir,owned_relay_config=None):
     w.need(sha(binary)==ctx["binary_sha256"] and sha(fixture)==ctx["weight_sha256"] and fixture.stat().st_size==ctx["weight_size"],"source binary/fixture mismatch")
+    relay_args=owned_relay_args(ctx,owned_relay_config)
     w.mkdir(source_dir)
     command=["python3",str(sender.resolve(strict=True)),"--binary",str(binary.resolve(strict=True)),
              "--binary-sha256",ctx["binary_sha256"],"--fixture",str(fixture.resolve(strict=True)),
              "--sha256",ctx["weight_sha256"],"--mode",{"receive-direct":"direct","receive-relay":"relay"}.get(ctx["mode"],ctx["mode"]),"--ticket-file",str(source_dir/"ticket"),
-             "--report",str(source_dir/"raw-report.json"),"--hold-seconds","720","--upload-bps",str(8*1024**2)]
+             "--report",str(source_dir/"raw-report.json"),"--hold-seconds","720","--upload-bps",str(8*1024**2),*relay_args]
     with (source_dir/"private.log").open("xb") as log:
         os.chmod(source_dir/"private.log",0o600)
         proc=subprocess.Popen(command,stdin=subprocess.DEVNULL,stdout=log,stderr=log,start_new_session=True)
@@ -83,6 +93,7 @@ def stop_source(ctx,source_dir,slot,report):
                 w.need((source_dir/"raw-report.json").exists(),"source PID was reused without previous report")
         finally:os.close(fd)
     raw=w.parse(w.read_file(source_dir/"raw-report.json",96*1024))
+    owned_relay.verify_receipt(ctx,raw)
     w.need(raw.get("share_revoked") is True and not (source_dir/"ticket").exists() and raw.get("binary_sha256")==ctx["binary_sha256"] and raw.get("weight_sha256")==ctx["weight_sha256"],"source grant not confirmed revoked or wrong candidate")
     w.need(isinstance(raw.get("local_node_id"),str) and w.HEX64.fullmatch(raw["local_node_id"]),"source identity absent")
     w.write_new(report,w.encode({"schema":1,"context":ctx,"slot":slot,"kernel":identity["kernel"],"source":raw}))
@@ -198,12 +209,13 @@ def fallback_diagnostic(phase,reason):
             "http_status":None,"peer_bytes_observed":0}
 
 
-def receive(ctx,binary,receiver,public,private,bundle1,bundle2,report,relay_ownership=None):
+def receive(ctx,binary,receiver,public,private,bundle1,bundle2,report,relay_ownership=None,owned_relay_config=None):
     phase="candidate";routes=[]
     try:
         w.need(sha(binary)==ctx["binary_sha256"],"receiver candidate mismatch")
         restricted=ctx.get("network_profile")==w.RELAY_PROFILE
         w.need((relay_ownership is not None)==restricted,"restricted scope ownership path mismatch")
+        relay_args=owned_relay_args(ctx,owned_relay_config)
         phase="authorization"
         t1=w.open_ticket(ctx,public,private,bundle1,1);t2=w.open_ticket(ctx,public,private,bundle2,2)
         w.need(t1!=t2,"duplicate capability")
@@ -219,7 +231,7 @@ def receive(ctx,binary,receiver,public,private,bundle1,bundle2,report,relay_owne
             cmd=["python3",str(receiver.resolve(strict=True)),"--binary",str(binary.resolve(strict=True)),
                  "--binary-sha256",ctx["binary_sha256"],"--sha256",ctx["weight_sha256"],"--size",str(ctx["weight_size"]),
                  "--mode",ctx["mode"],"--min-sources","2","--parallelism",str(parallelism),"--deadline","120","--report",str(result),
-                 "--diagnostic",str(diagnostic)]
+                 "--diagnostic",str(diagnostic),*relay_args]
             try:
                 guard=relay_scope.scoped_udp_block(ctx,ownership_path=relay_ownership) if restricted else contextlib.nullcontext(None)
                 with guard as isolation:
@@ -248,6 +260,7 @@ def receive(ctx,binary,receiver,public,private,bundle1,bundle2,report,relay_owne
                 failure_receipt(ctx,report,diag,routes)
                 raise ReceiverFailure("receiver benchmark failed")
             raw=w.parse(w.read_file(result,96*1024))
+            owned_relay.verify_receipt(ctx,raw)
         phase="proof"
         w.need(raw.get("binary_pin_verified") is True and raw.get("binary_sha256")==ctx["binary_sha256"] and
                type(raw.get("receiver_parallelism")) is int and raw["receiver_parallelism"]==parallelism and
@@ -276,16 +289,18 @@ def main():
     for action in ("start","stop","receive"):
         q=s.add_parser(action);q.add_argument("--context",type=Path,required=True)
         if action!="receive":q.add_argument("--source-dir",type=Path,required=True)
-        if action!="stop":q.add_argument("--binary",type=Path,required=True)
+        if action!="stop":
+            q.add_argument("--binary",type=Path,required=True)
+            q.add_argument("--owned-relay-config",type=Path)
         if action=="start":q.add_argument("--fixture",type=Path,required=True);q.add_argument("--sender",type=Path,required=True)
         if action=="stop":q.add_argument("--slot",type=int,required=True);q.add_argument("--report",type=Path,required=True)
         if action=="receive":
             for name in ("receiver","public","private","bundle1","bundle2","report"):q.add_argument("--"+name,type=Path,required=True)
             q.add_argument("--relay-ownership",type=Path)
     a=p.parse_args();ctx=w.context(w.parse(w.read_file(a.context,w.MAX_JSON)))
-    if a.action=="start":safe_source_start(ctx,a.binary,a.fixture,a.sender,a.source_dir)
+    if a.action=="start":safe_source_start(ctx,a.binary,a.fixture,a.sender,a.source_dir,a.owned_relay_config)
     elif a.action=="stop":stop_source(ctx,a.source_dir,a.slot,a.report)
-    else:receive(ctx,a.binary,a.receiver,a.public,a.private,a.bundle1,a.bundle2,a.report,a.relay_ownership)
+    else:receive(ctx,a.binary,a.receiver,a.public,a.private,a.bundle1,a.bundle2,a.report,a.relay_ownership,a.owned_relay_config)
 
 if __name__=="__main__":
     try:main()

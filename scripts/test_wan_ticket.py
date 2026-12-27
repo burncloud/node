@@ -89,6 +89,18 @@ class TicketTests(unittest.TestCase):
         with self.assertRaises(ValueError):w.open_ticket(stripped,public,private,self.out,1,now=self.now)
         for bad in (dict(ctx,attempt=2),dict(ctx,run=0),dict(ctx,mode="relay"),dict(ctx,network_profile="unrestricted")):
             with self.assertRaises(ValueError):w.context(bad)
+    def test_owned_relay_pin_cryptographically_binds_exact_ticket_context(self):
+        ctx=dict(self.c,mode="receive-relay",network_profile=w.RELAY_PROFILE,owned_relay_config_sha256="f"*64)
+        public=self.root/"owned-public";private=self.root/"owned-private"
+        w.create_recipient(ctx,public,private,ttl=900,now=self.now)
+        w.seal(ctx,public,self.ticket,1,self.out,now=self.now)
+        self.assertEqual(w.open_ticket(ctx,public,private,self.out,1,now=self.now),"burncloud1_testONLY-abc123")
+        stripped=dict(ctx);stripped.pop("owned_relay_config_sha256")
+        for bad in (stripped,dict(ctx,owned_relay_config_sha256="a"*64)):
+            with self.assertRaises(ValueError):w.open_ticket(bad,public,private,self.out,1,now=self.now)
+            with self.assertRaises(ValueError):w.seal(bad,public,self.ticket,2,self.root/"forged",now=self.now)
+        self.assertFalse((self.root/"forged").exists())
+
     def test_ciphertext_symlink_refused(self):
         self.sealed()
         path=self.out/"ticket.cms";separate=self.root/"separate";path.rename(separate);path.symlink_to(separate)

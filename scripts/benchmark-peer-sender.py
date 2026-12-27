@@ -20,6 +20,7 @@ import tempfile
 import threading
 import time
 import urllib.request
+import benchmark_owned_relay as owned_relay
 
 
 def require(condition, message):
@@ -96,7 +97,9 @@ def main():
     p.add_argument('--hold-seconds', type=int, default=1200)
     p.add_argument('--upload-bps', type=int, default=0)
     p.add_argument('--port', type=int, default=0)
+    owned_relay.add_arguments(p)
     args = p.parse_args()
+    config = owned_relay.load(args.owned_relay_config, args.owned_relay_sha256, args.mode)
     require(sys.platform.startswith('linux'), 'source benchmark requires Linux')
     require(re.fullmatch(r'[0-9a-f]{64}', args.sha256) and
             re.fullmatch(r'[0-9a-f]{64}', args.binary_sha256), 'invalid SHA-256')
@@ -128,6 +131,7 @@ def main():
                    'BURNCLOUD_REGISTRY': 'off', 'BURNCLOUD_HOST': '127.0.0.1:0',
                    'BURNCLOUD_P2P': args.mode, 'BURNCLOUD_P2P_PORT': str(args.port),
                    'BURNCLOUD_P2P_UPLOAD_BPS': str(args.upload_bps)}
+            owned_relay.configured_env(env, config)
             log = root / 'server.log'
             with log.open('wb') as out:
                 proc = subprocess.Popen([sys.executable, '-c', _SOURCE_CHILD, str(os.getpid()), str(binary)],
@@ -160,6 +164,7 @@ def main():
                 env['BURNCLOUD_HOST'] = host
                 runtime = request(host, '/api/runtime')
                 require(runtime.get('runtime') == 'burncloud-node', 'unexpected source runtime')
+                owned_relay.verify_policy(request(host, '/api/p2p'), config)
 
                 verified = json.loads(cli('deploy', 'benchmark-seed', '--file', str(fixture),
                                           '--offline', '--verify-only', '--sha256', args.sha256, '--json'))
@@ -180,6 +185,7 @@ def main():
                     stopping.wait(min(.5, max(0, args.hold_seconds - (time.monotonic() - start))))
                 hold = round(time.monotonic() - start, 3)
                 state = request(host, '/api/p2p')
+                owned_relay.verify_policy(state, config)
                 cli('p2p', 'unshare', 'benchmark-seed')
                 require(not request(host, '/api/p2p').get('shares'), 'source share was not revoked')
                 shared = False
@@ -192,6 +198,8 @@ def main():
                           'uploaded_application_bytes': state.get('uploaded', 0),
                           'local_node_id': state.get('node_id'), 'share_revoked': True,
                           'note': 'Sender upload counts are not confirmed receiver bytes or wire-path accounting.'}
+                if config is not None:
+                    report.update(owned_relay_config_sha256=args.owned_relay_sha256, relay_policy='custom')
                 with args.report.open('x', encoding='utf-8') as out:
                     json.dump(report, out, indent=2)
                     out.write('\n')
