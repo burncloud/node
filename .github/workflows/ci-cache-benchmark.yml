@@ -13,6 +13,8 @@ on:
       - 'scripts/diagnose-native-windows-cache.ps1'
       - 'scripts/measure-sccache-diagnostic-log.ps1'
       - 'scripts/test-sccache-diagnostic-log.ps1'
+      - 'scripts/read-sccache-arm-log.ps1'
+      - 'scripts/test-sccache-arm-log.ps1'
   workflow_dispatch:
     inputs:
       full_ab:
@@ -40,6 +42,7 @@ jobs:
           python scripts/test-summarize-native-cache-benchmark.py
           if ($LASTEXITCODE -ne 0) { throw 'Benchmark controls failed' }
           & ./scripts/test-sccache-diagnostic-log.ps1
+          & ./scripts/test-sccache-arm-log.ps1
       - name: Fetch exact verified sccache security release 0.23.0
         shell: pwsh
         run: |
