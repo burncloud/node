@@ -1,0 +1,92 @@
+name: Isolated Linux cross-run dependency cache
+on:
+  push:
+    branches: [test/ci-cpu-target-cache-20261227]
+    paths:
+      - '.github/workflows/ci-linux-cache-cross-run.yml'
+      - 'scripts/benchmark-portable-linux-cache-cross-run.sh'
+      - 'scripts/verify-ci-dependency-cache-archive.py'
+permissions:
+  contents: read
+  actions: read
+env:
+  CACHE_KEY: burncloud-node-cpu-crossrun-v1-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+concurrency:
+  group: isolated-linux-cache-cross-run-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  publish-cold:
+    if: github.ref == 'refs/heads/test/ci-cpu-target-cache-20261227'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Cold exact native build, GGUF and bounded dependency snapshot
+        run: bash scripts/benchmark-portable-linux-cache-cross-run.sh cold
+      - name: Confirm included cache allocation headroom (read-only)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          used=$(gh api "repos/$GITHUB_REPOSITORY/actions/cache/usage" --jq .active_caches_size_in_bytes)
+          [[ "$used" =~ ^[0-9]+$ ]]
+          test "$used" -le 9000000000
+          test "$(stat -c %s "$RUNNER_TEMP/burncloud-cross-cache/dependency.tar.zst")" -le 536870912
+          echo "Cache usage=$used bytes, experiment below included limit"
+      - name: Save only dependency archive, exact unique experimental key
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ runner.temp }}/burncloud-cross-cache/dependency.tar.zst
+          key: ${{ env.CACHE_KEY }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: portable-linux-cache-cold-receipt
+          path: |
+            ${{ runner.temp }}/burncloud-cross-cache/evidence/cache-manifest.json
+            ${{ runner.temp }}/burncloud-cross-cache/evidence/cold.json
+            ${{ runner.temp }}/burncloud-cross-cache/evidence/cold-pilot.json
+          retention-days: 7
+          if-no-files-found: error
+  consume-warm:
+    if: github.ref == 'refs/heads/test/ci-cpu-target-cache-20261227'
+    needs: publish-cold
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Begin measuring hosted cache transfer
+        run: |
+          root="$RUNNER_TEMP/burncloud-cross-cache"
+          test ! -e "$root"
+          mkdir -p "$root/evidence"
+          python3 -c 'import time; print(time.monotonic_ns())' > "$root/restore-start"
+      - uses: actions/download-artifact@v4
+        with:
+          name: portable-linux-cache-cold-receipt
+          path: ${{ runner.temp }}/burncloud-cross-cache/evidence
+      - name: Restore exact hosted dependency cache
+        id: cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          key: ${{ env.CACHE_KEY }}
+          path: ${{ runner.temp }}/burncloud-cross-cache/dependency.tar.zst
+          fail-on-cache-miss: true
+      - name: Record transfer and rebuild from independently verified cache
+        env:
+          EXACT_CACHE_HIT: ${{ steps.cache.outputs.cache-hit }}
+        run: |
+          python3 -c 'import time; print(time.monotonic_ns())' > "$RUNNER_TEMP/burncloud-cross-cache/restore-finish"
+          bash scripts/benchmark-portable-linux-cache-cross-run.sh warm
+      - uses: actions/upload-artifact@v4
+        with:
+          name: portable-linux-cache-warm-receipt
+          path: |
+            ${{ runner.temp }}/burncloud-cross-cache/evidence/warm.json
+            ${{ runner.temp }}/burncloud-cross-cache/evidence/warm-pilot.json
+            ${{ runner.temp }}/burncloud-cross-cache/evidence/comparison.json
+          retention-days: 7
+          if-no-files-found: error
