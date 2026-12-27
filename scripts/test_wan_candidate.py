@@ -9,8 +9,8 @@ class RequestTests(unittest.TestCase):
         (self.root/"README").write_text("base");self.commit("base")
     def git(self,*a):return subprocess.check_output(["git","-C",str(self.root),*a],text=True,stderr=subprocess.DEVNULL).strip()
     def commit(self,msg):self.git("add","-A");self.git("commit","-m",msg);return self.git("rev-parse","HEAD")
-    def marker(self,request_id="wan-smoke-once",mode="relay"):
-        p=self.root/c.MARKER;p.parent.mkdir(exist_ok=True);p.write_text(json.dumps({"schema":1,"request_id":request_id,"scope":"synthetic-three-host-ci","mode":mode}));return self.commit("request")
+    def marker(self,request_id="wan-smoke-once",mode="relay",scope="synthetic-three-host-ci"):
+        p=self.root/c.MARKER;p.parent.mkdir(exist_ok=True);p.write_text(json.dumps({"schema":1,"request_id":request_id,"scope":scope,"mode":mode}));return self.commit("request")
     def test_one_time_and_reused_id(self):
         sha=self.marker();self.assertEqual(c.authorize_request(sha,self.root)["mode"],"relay")
         (self.root/"README").write_text("unrelated");sha=self.commit("unrelated");self.assertIsNone(c.authorize_request(sha,self.root))
@@ -30,6 +30,16 @@ class RequestTests(unittest.TestCase):
         self.assertIsNone(c.authorize_request(sha,self.root))
         sha=self.marker("wan-receive-relay-new","receive-relay")
         self.assertEqual(c.authorize_request(sha,self.root)["mode"],"receive-relay")
+    def test_relay_only_requires_explicit_new_id_and_correct_mode(self):
+        scope="synthetic-three-host-ci-relay-only"
+        sha=self.marker("wan-direct-old","receive-relay")
+        self.assertEqual(c.authorize_request(sha,self.root)["scope"],"synthetic-three-host-ci")
+        sha=self.marker("wan-direct-old","receive-relay",scope)
+        self.assertIsNone(c.authorize_request(sha,self.root))
+        sha=self.marker("wan-relay-scoped","receive-relay",scope)
+        self.assertEqual(c.authorize_request(sha,self.root)["scope"],scope)
+        sha=self.marker("wan-relay-invalid","receive-direct",scope)
+        with self.assertRaises(ValueError):c.authorize_request(sha,self.root)
     def test_invalid_mode_and_wrong_checkout(self):
         sha=self.marker(mode="unrestricted")
         with self.assertRaises(ValueError):c.authorize_request(sha,self.root)

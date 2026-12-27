@@ -17,6 +17,7 @@ import urllib.parse
 import urllib.request
 import zipfile
 import wan_ticket as w
+import wan_relay_proof as relay
 
 MAX_SMALL=160*1024
 LIMITS={
@@ -79,11 +80,15 @@ def validate_terminal_report(ctx,data):
     # A source can safely stop on either outcome, but only this exact run's
     # context and typed envelope qualify. Failure can never be audited as pass.
     w.need(isinstance(data,dict) and type(data.get("schema")) is int and data["schema"]==1
-           and data.get("context")==ctx and isinstance(data.get("kernel"),str)
+           and w.context(data.get("context"))==ctx and isinstance(data.get("kernel"),str)
            and w.HEX64.fullmatch(data["kernel"]),"wrong terminal receiver envelope")
-    if set(data)=={"schema","context","kernel","receiver"}:
+    restricted=ctx.get("network_profile")==w.RELAY_PROFILE
+    if set(data)==({"schema","context","kernel","receiver"}|({"isolation"} if restricted else set())):
         w.need(isinstance(data["receiver"],dict) and data["receiver"].get("verified") is True,
                "invalid successful receiver envelope")
+        if restricted:
+            relay.verify_isolation(ctx,data["isolation"])
+            relay.verify_routes(data["receiver"]["sources"])
     else:
         w.need(set(data)=={"schema","context","kernel","failure","ticket_route_counts"}
                and isinstance(data["failure"],dict) and data["failure"].get("result")=="inconclusive"

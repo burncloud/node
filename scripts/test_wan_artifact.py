@@ -2,6 +2,7 @@ import hashlib,json,stat,tempfile,unittest,zipfile
 from pathlib import Path
 import wan_artifact as a
 import wan_ticket as w
+import test_wan_relay_proof
 
 class RendezvousTests(unittest.TestCase):
     def setUp(self):
@@ -24,6 +25,16 @@ class RendezvousTests(unittest.TestCase):
     def test_pending_not_completion(self):
         self.assertIsNone(a.select_small(self.meta({**self.record,"digest":None,"size_in_bytes":0}),self.ctx,"ticket",1))
         with self.assertRaises(ValueError):a.select_small({"total_count":2,"artifacts":[self.record]},self.ctx,"ticket",1)
+    def test_restricted_result_requires_exact_isolation_and_two_relay_sources(self):
+        f=test_wan_relay_proof.RelayOnlyTests();f.setUp()
+        ctx=f.ctx
+        report=dict(f.recv,isolation=f.receipt)
+        self.assertTrue(a.validate_terminal_report(ctx,report))
+        for invalid in (f.recv,dict(report,isolation={}),dict(report,receiver={"verified":True,"sources":[]})):
+            with self.subTest(invalid=list(invalid)),self.assertRaises((ValueError,KeyError)):
+                a.validate_terminal_report(ctx,invalid)
+        failure={"schema":1,"context":ctx,"kernel":"3"*64,"failure":{"result":"inconclusive"},"ticket_route_counts":[]}
+        self.assertTrue(a.validate_terminal_report(ctx,failure))
     def test_raw_zip_exact_names_and_tamper(self):
         with tempfile.TemporaryDirectory() as t:
             root=Path(t);path=root/"raw.zip";out=root/"out"
