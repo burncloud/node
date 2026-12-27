@@ -1,11 +1,16 @@
 #!/usr/bin/env python3
 """Measure authorized GGUF P2P delivery on a fresh local receiver (no registry).
 
-The source tickets are read from stdin. Only SHA-256, timing, verified-byte
+The source tickets are read from stdin. Receive-direct adds a real 384-dimensional
+embedding and absence-of-persisted-grants check (use the pinned embedding GGUF).
+Only SHA-256, timing, verified-byte
 counts and sampled route categories appear in the report. The caller owns the
 source authorization and network access. Direct is default; relay is opt-in.
 """
 import argparse
+import base64
+import math
+import stat
 import hashlib
 import json
 from pathlib import Path
@@ -16,6 +21,7 @@ import tempfile
 import threading
 import time
 import urllib.request
+import urllib.error
 
 
 def request(host, path, data=None, timeout=5):
@@ -51,7 +57,7 @@ def validate_sources(stats, size, minimum, maximum, mode):
                 or not isinstance(sampled, dict) or set(sampled) != {"direct", "relay", "unknown"}
                 or any(type(n) is not int or n < 0 for n in sampled.values())
                 or sum(sampled.values()) != amount
-                or (mode == "direct" and sampled["relay"] != 0)):
+                or (mode in ("direct", "receive-direct") and sampled["relay"] != 0)):
             raise RuntimeError("invalid contributor or sampled byte accounting")
         if sampled["direct"] and sampled["relay"]:
             observed = "mixed"
@@ -72,6 +78,61 @@ def validate_sources(stats, size, minimum, maximum, mode):
     return sources
 
 
+def receive_only_secrets(tickets):
+    # Decode the existing bounded ticket format without ever logging its grant.
+    secrets = []
+    for ticket in tickets:
+        try:
+            encoded = ticket.split("_", 1)[1]
+            raw = base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4))
+            cap = json.loads(raw)["cap"]
+            if not isinstance(cap, str) or not re.fullmatch(r"[0-9a-f]{64}", cap):
+                raise ValueError()
+        except (ValueError, KeyError, IndexError, TypeError):
+            raise RuntimeError("invalid receiver-only capability format") from None
+        secrets.extend((ticket.encode("ascii"), cap.encode("ascii"), bytes.fromhex(cap)))
+    return secrets
+
+
+def inspect_receive_only_output(root, secrets):
+    # The fresh owned temp directory contains only this isolated candidate.
+    # Bound all scans, reject links and persisted capability/identity files.
+    total = 0
+    for count, path in enumerate(root.rglob("*"), 1):
+        meta = path.lstat()
+        if count > 4096 or path.name in {"state.json", "identity.key", "identity.port"}:
+            raise RuntimeError("unexpected persistent receive-only output")
+        if stat.S_ISDIR(meta.st_mode):
+            continue
+        total += meta.st_size
+        if (not stat.S_ISREG(meta.st_mode) or meta.st_nlink != 1 or
+                meta.st_size > 128 * 1024**2 or total > 256 * 1024**2):
+            raise RuntimeError("unexpected persistent receive-only output")
+        content = path.read_bytes()
+        if any(secret in content for secret in secrets):
+            raise RuntimeError("receiver-only grant persisted")
+    return True
+
+
+def verify_receive_only_status(status):
+    if (status.get("receive_only") is not True or status.get("shares") != [] or
+            status.get("peers") != [] or type(status.get("uploaded")) is not int or
+            status["uploaded"] != 0):
+        raise RuntimeError("receiver-only capability isolation failed")
+
+
+def verify_embedding(response):
+    data = response.get("embeddings")
+    if not isinstance(data, list) or len(data) != 1:
+        raise RuntimeError("actual receiver-only embedding missing")
+    vector = data[0]
+    if (not isinstance(vector, list) or len(vector) != 384 or
+            not all(type(v) in (int, float) and math.isfinite(v) for v in vector) or
+            not any(v != 0 for v in vector)):
+        raise RuntimeError("actual receiver-only embedding invalid")
+    return len(vector)
+
+
 def main():
     import sys
     p = argparse.ArgumentParser(description=__doc__)
@@ -79,7 +140,8 @@ def main():
     p.add_argument("--binary-sha256", help="independently verified receiver binary SHA-256")
     p.add_argument("--sha256", required=True)
     p.add_argument("--size", required=True, type=int)
-    p.add_argument("--mode", choices=("direct", "relay"), default="direct")
+    p.add_argument("--mode", choices=("direct", "relay", "receive-direct"), default="direct",
+                   help="receive-direct additionally requires a real 384-dimensional embedding")
     p.add_argument("--min-sources", type=int, default=1, help="minimum distinct peers contributing verified bytes")
     p.add_argument("--deadline", type=int, default=1800)
     p.add_argument("--poll-ms", type=int, default=100)
@@ -104,6 +166,8 @@ def main():
     del raw
     if not args.min_sources <= len(tickets) <= 32 or any(not t.startswith(("burncloud1_", "olama1_")) for t in tickets):
         p.error("expected enough authorized peer tickets on stdin")
+    receive_only = args.mode == "receive-direct"
+    secrets = receive_only_secrets(tickets) if receive_only else []
     with tempfile.TemporaryDirectory(prefix="burncloud-wan-receiver-") as temp:
         root = Path(temp)
         env = {"HOME": str(root), "PATH": str(root), "BURNCLOUD_MODELS": str(root / "models"),
@@ -132,6 +196,11 @@ def main():
                 runtime = request(host, "/api/runtime")
                 if runtime.get("product") != "BurnCloud Node":
                     raise RuntimeError("unexpected runtime")
+                if receive_only:
+                    before = request(host, "/api/p2p")
+                    verify_receive_only_status(before)
+                    if before.get("node_id") != "":
+                        raise RuntimeError("unexpected preexisting receive-only identity")
                 result = {}
                 done = threading.Event()
                 start = time.monotonic()
@@ -158,7 +227,8 @@ def main():
                 elapsed = time.monotonic() - start
                 if result.get("error") or result.get("response", {}).get("status") != "success":
                     raise RuntimeError("transfer did not report success")
-                stats = request(host, "/api/p2p")["last"]
+                status = request(host, "/api/p2p")
+                stats = status["last"]
                 env["BURNCLOUD_HOST"] = host
                 verify = json.loads(subprocess.check_output([str(binary), "deploy", "wan-benchmark", "--offline", "--verify-only", "--json"], env=env, text=True, timeout=120, stderr=subprocess.DEVNULL))
                 if verify.get("digest") != "sha256:" + args.sha256 or verify.get("size") != args.size or not verify.get("verified"):
@@ -175,14 +245,37 @@ def main():
                         "peer_bytes":stats["peer_bytes"],"origin_bytes":stats["origin_bytes"],"reused_bytes":stats["reused_bytes"],"min_sources":args.min_sources,
                         "sources":stats.get("sources"),"retries":stats.get("retries"),"hedges":stats.get("hedges"),
                         "route_note":"completion-time route samples are not path-level wire byte accounting; first verified observation is not TTFB", "verified":True}
-                with args.report.open("x", encoding="utf-8") as f:
-                    json.dump(data,f,indent=2);f.write("\n")
-                print(f"Verified cold peer-only transfer: {args.size} bytes, {elapsed:.2f}s; report {args.report}")
+                if receive_only:
+                    verify_receive_only_status(status)
+                    if any(secret in json.dumps(status).encode() for secret in secrets):
+                        raise RuntimeError("receive-only status exposed a capability")
+                    data["embedding_dimensions"] = verify_embedding(request(
+                        host, "/api/embed", {"model":"wan-benchmark", "input":"receiver-only actual GGUF"},
+                        timeout=120))
+                    try:
+                        request(host, "/api/p2p/share", {"model":"wan-benchmark"})
+                    except urllib.error.HTTPError as error:
+                        if not 400 <= error.code < 500:
+                            raise RuntimeError("unexpected sharing rejection") from None
+                    else:
+                        raise RuntimeError("receive-only sharing unexpectedly allowed")
+                    final_status = request(host, "/api/p2p")
+                    verify_receive_only_status(final_status)
+                    if any(secret in json.dumps(final_status).encode() for secret in secrets):
+                        raise RuntimeError("receive-only final status exposed a capability")
             finally:
                 if proc.poll() is None:
                     proc.terminate()
                     try: proc.wait(timeout=10)
-                    except subprocess.TimeoutExpired: proc.kill();proc.wait()
+                    except subprocess.TimeoutExpired:
+                        proc.kill();proc.wait()
+                        if receive_only:
+                            raise RuntimeError("receiver-only shutdown exceeded bound") from None
+        if receive_only:
+            data["receive_only_verified"] = inspect_receive_only_output(root, secrets)
+        with args.report.open("x", encoding="utf-8") as f:
+            json.dump(data,f,indent=2);f.write("\n")
+        print(f"Verified cold peer-only transfer: {args.size} bytes, {elapsed:.2f}s; report {args.report}")
 
 
 if __name__ == "__main__":

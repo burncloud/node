@@ -51,6 +51,7 @@ jobs:
           python3 scripts/test_wan_artifact.py
           python3 scripts/test_wan_candidate.py
           python3 scripts/test_wan_report.py
+          python3 scripts/test_wan_receiver.py
       - name: Select original successful main CPU artifact
         if: steps.request.outputs.enabled == 'true'
         id: original

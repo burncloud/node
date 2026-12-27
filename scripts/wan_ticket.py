@@ -105,7 +105,7 @@ def context(data):
         need(type(data[key]) is int,"invalid numeric context")
     need(data["repository_id"]>0 and data["run"]>=0 and data["attempt"]>=1 and data["candidate_run"]>0 and
          data["candidate_artifact"]>0 and 0<data["weight_size"]<=1024**3,"invalid context bounds")
-    need(data["mode"] in ("direct","relay") and (data["run"]>0 or data["mode"]=="direct"),"local test cannot authorize relay")
+    need(data["mode"] in ("direct","relay","receive-direct") and (data["run"]>0 or data["mode"] in ("direct","receive-direct")),"local test cannot authorize relay")
     need(isinstance(data["candidate_source"],str) and HEX40.fullmatch(data["candidate_source"]),"invalid source")
     for k in ("candidate_zip_sha256","candidate_archive_sha256","binary_sha256","weight_sha256"):
         need(isinstance(data[k],str) and HEX64.fullmatch(data[k]),"invalid digest")
