@@ -133,13 +133,15 @@ fn checked_destination(mut address: EndpointAddr, relay: bool) -> Result<Endpoin
 struct State {
     endpoint: Endpoint,
     relay: bool,
-    listener: JoinHandle<()>,
+    listener: Option<JoinHandle<()>>,
 }
 
 impl Drop for State {
     fn drop(&mut self) {
         // Dropping the accept loop drops both levels of JoinSet as well.
-        self.listener.abort();
+        if let Some(listener) = &self.listener {
+            listener.abort();
+        }
     }
 }
 
@@ -215,7 +217,40 @@ impl Node {
         Ok(Self(Arc::new(State {
             endpoint,
             relay,
-            listener,
+            listener: Some(listener),
+        })))
+    }
+
+    /// Explicit receiver-only endpoint: no filesystem identity, no saved ports,
+    /// no advertised incoming ALPN and no upload accept loop. Iroh provides
+    /// a fresh cryptographic identity when no secret key is supplied.
+    pub async fn bind_receive_only() -> Result<Self> {
+        let config = QuicTransportConfig::builder()
+            .max_concurrent_bidi_streams((PER_CONNECTION as u32).into())
+            .max_concurrent_uni_streams(0u32.into())
+            .datagram_receive_buffer_size(None)
+            .receive_window((16u32 << 20).into())
+            .send_window(16 << 20)
+            .build();
+        let endpoint = Endpoint::builder(presets::Minimal)
+            .alpns(Vec::new())
+            .transport_config(config)
+            .portmapper_config(PortmapperConfig::Disabled)
+            .clear_ip_transports()
+            .bind_addr((Ipv4Addr::UNSPECIFIED, 0))?
+            .bind_addr_with_opts(
+                (Ipv6Addr::UNSPECIFIED, 0),
+                BindOpts::default().set_is_required(false),
+            )?
+            .relay_mode(RelayMode::Disabled)
+            .net_report_config(NetReportConfig::minimal())
+            .bind()
+            .await
+            .context("cannot bind ephemeral P2P receiver")?;
+        Ok(Self(Arc::new(State {
+            endpoint,
+            relay: false,
+            listener: None,
         })))
     }
 
@@ -473,6 +508,52 @@ mod tests {
         assert_eq!(identity(root.path())?.public(), first);
         fs::write(root.path().join("identity.key"), b"corrupt")?;
         assert!(identity(root.path()).is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn receiver_endpoint_dials_but_rejects_incoming_and_uses_fresh_identity() -> Result<()> {
+        let receiver = Node::bind_receive_only().await?;
+        let outsider = Node::bind_receive_only().await?;
+        assert_ne!(receiver.address().id, outsider.address().id);
+        assert!(receiver.0.listener.is_none());
+        let seed = Endpoint::builder(presets::Minimal)
+            .alpns(vec![ALPN.to_vec()])
+            .relay_mode(RelayMode::Disabled)
+            .net_report_config(NetReportConfig::minimal())
+            .portmapper_config(PortmapperConfig::Disabled)
+            .clear_ip_transports()
+            .bind_addr((Ipv4Addr::LOCALHOST, 0))?
+            .bind()
+            .await?;
+        let seed_addr = EndpointAddr::new(seed.id()).with_ip_addr(
+            seed.bound_sockets()
+                .into_iter()
+                .find(SocketAddr::is_ipv4)
+                .context("seed socket")?,
+        );
+        let (outbound, incoming) = tokio::join!(receiver.connect(seed_addr), async {
+            let attempt = timeout(HANDSHAKE, seed.accept())
+                .await?
+                .context("seed acceptance")?;
+            Ok::<_, anyhow::Error>(timeout(HANDSHAKE, attempt).await??)
+        });
+        let _outbound = outbound?;
+        let _incoming = incoming?;
+        // Independent endpoint with the same ALPN cannot initiate an upload
+        // session at the receiver. No accept task or advertised ALPN exists.
+        let receiver_addr = EndpointAddr::new(receiver.address().id).with_ip_addr(SocketAddr::new(
+            Ipv4Addr::LOCALHOST.into(),
+            receiver
+                .0
+                .endpoint
+                .bound_sockets()
+                .into_iter()
+                .find(SocketAddr::is_ipv4)
+                .context("receiver socket")?
+                .port(),
+        ));
+        assert!(outsider.connect(receiver_addr).await.is_err());
         Ok(())
     }
 

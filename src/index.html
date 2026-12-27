@@ -1072,6 +1072,7 @@ function peerLists(state) {
   const list=$('shareList'), sources=$('sourceList');
   list.replaceChildren();
   sources.replaceChildren();
+  if (state.receive_only) { peerActions(); return; }
   const active=new Map((state.shares||[]).map(s=>[s.model,s]));
   const available=new Map(models.map(m=>[m.name,m]));
   for (const [name,shared] of active) if(!available.has(name)) available.set(name,shared);
@@ -1099,6 +1100,11 @@ function peerLists(state) {
 }
 function renderPeerStatus(state) {
   $('peerContent').hidden=!state.enabled;
+  for (const button of peerDialog.querySelectorAll('[data-page]')) {
+    button.hidden=!!state.receive_only && button.dataset.page!=='receive';
+  }
+  $('saveSources').hidden=!!state.receive_only;
+  if (state.receive_only && $('receive').hidden) peerPage('receive');
   if (!state.enabled) {
     $('peerStatus').textContent=t('服务端已关闭 P2P。|P2P is disabled on this server.');
     $('peerTotals').replaceChildren();
@@ -1109,7 +1115,7 @@ function renderPeerStatus(state) {
   }
   const rate=k=>state[k]?size(state[k])+'/s':t('无限制|Unlimited');
   $('peerStatus').textContent = [
-    t(state.relay?'允许中继|Relay enabled':'仅直连|Direct only'),
+    t(state.receive_only?'仅接收 · 临时身份，不共享或保存凭证|Receive only · ephemeral identity, no sharing or saved tickets':state.relay?'允许中继|Relay enabled':'仅直连|Direct only'),
     t('并发数 |Parallelism ')+state.parallelism,
     state.node_id ? t('本机 |Local ')+compactId(state.node_id) : ''
   ].filter(Boolean).join(' · ');
@@ -1147,7 +1153,7 @@ function renderPeerStatus(state) {
     }
     $('peerTransfers').append(meter);
   }
-  const signature=JSON.stringify([state.shares,state.peers,models.map(m=>m.name)]);
+  const signature=JSON.stringify([state.receive_only,state.shares,state.peers,models.map(m=>m.name)]);
   if (signature!==peerState) {
     peerState=signature;
     peerLists(state);
