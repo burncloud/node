@@ -4,6 +4,12 @@ on:
     workflows: ["Rust"]
     types: [completed]
     branches: [main]
+  workflow_dispatch:
+    inputs:
+      rust_run_id:
+        description: Successful Rust run ID for this exact main SHA; always run fresh
+        required: true
+        type: string
 permissions:
   contents: read
   actions: read
@@ -11,22 +17,33 @@ jobs:
   exact-main-candidate:
     # Only a successful same-repository main push, never a PR/fork artifact.
     if: >-
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
+      (github.event_name == 'workflow_run' &&
       github.event.workflow_run.conclusion == 'success' &&
       github.event.workflow_run.event == 'push' &&
       github.event.workflow_run.head_branch == 'main' &&
-      github.event.workflow_run.head_repository.full_name == github.repository
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      github.event.workflow_run.run_attempt == 1)
+    concurrency:
+      group: cpu-main-endurance-${{ github.event.workflow_run.head_sha || github.sha }}
+      cancel-in-progress: false
     runs-on: ubuntu-24.04
     timeout-minutes: 65
     env:
-      SOURCE_RUN_ID: ${{ github.event.workflow_run.id }}
-      SOURCE_SHA: ${{ github.event.workflow_run.head_sha }}
+      SOURCE_RUN_ID: ${{ github.event.workflow_run.id || inputs.rust_run_id }}
+      SOURCE_SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.workflow_run.head_sha }}
+          ref: ${{ env.SOURCE_SHA }}
+          fetch-depth: 0
           persist-credentials: false
       - name: Test exact artifact selection without network or credentials
-        run: python3 scripts/test-select-endurance-artifact.py
+        run: |
+          python3 scripts/test-select-endurance-artifact.py
+          if [ -f scripts/test-reuse-endurance-evidence.py ]; then
+            python3 scripts/test-reuse-endurance-evidence.py
+          fi
       - name: Select exact original candidate from successful Rust run
         id: original
         env:
@@ -34,13 +51,15 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          [[ "$SOURCE_RUN_ID" =~ ^[1-9][0-9]*$ ]]
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$SOURCE_RUN_ID" > "$RUNNER_TEMP/source-run.json"
           gh api "repos/$GITHUB_REPOSITORY/actions/runs/$SOURCE_RUN_ID/artifacts?name=burncloud-node-linux-x86_64&per_page=100" > "$RUNNER_TEMP/candidate-artifacts.json"
-          python3 scripts/select-endurance-artifact.py --metadata "$RUNNER_TEMP/candidate-artifacts.json" --source-run "$SOURCE_RUN_ID" --source-sha "$SOURCE_SHA" >> "$GITHUB_OUTPUT"
+          python3 scripts/select-endurance-artifact.py --metadata "$RUNNER_TEMP/candidate-artifacts.json" --source-run "$SOURCE_RUN_ID" --source-sha "$SOURCE_SHA" --run-metadata "$RUNNER_TEMP/source-run.json" --repository "$GITHUB_REPOSITORY" >> "$GITHUB_OUTPUT"
       - uses: actions/download-artifact@v4
         with:
           name: burncloud-node-linux-x86_64
           github-token: ${{ github.token }}
-          run-id: ${{ github.event.workflow_run.id }}
+          run-id: ${{ env.SOURCE_RUN_ID }}
           path: ${{ runner.temp }}/original-candidate
       - name: Re-read original exact-ID raw ZIP and compare three files
         env:
@@ -52,7 +71,21 @@ jobs:
           GITHUB_RUN_ID="$SOURCE_RUN_ID" GITHUB_SHA="$SOURCE_SHA" \
             python3 scripts/verify-uploaded-candidate.py --dist "$RUNNER_TEMP/original-candidate" > "$RUNNER_TEMP/endurance-readback.json"
           cat "$RUNNER_TEMP/endurance-readback.json"
+      - name: Reuse recent actual CPU evidence only for identical executable and test contract
+        id: reuse
+        continue-on-error: true
+        timeout-minutes: 4
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ] || [ ! -f scripts/reuse-endurance-evidence.py ]; then
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          else
+            python3 scripts/reuse-endurance-evidence.py --readback "$RUNNER_TEMP/endurance-readback.json" --original "$RUNNER_TEMP/original-candidate" --receipt "$RUNNER_TEMP/endurance-reuse.json" >> "$GITHUB_OUTPUT"
+          fi
       - name: Actual uninterrupted 45-minute inference and recovery
+        if: steps.reuse.outputs.enabled != 'true'
         timeout-minutes: 58
         run: |
           set -euo pipefail
@@ -70,10 +103,20 @@ jobs:
           printf '%s  %s\n%s  %s\n' "$chat" "$RUNNER_TEMP/chat.gguf" "$embed" "$RUNNER_TEMP/embed.gguf" | sha256sum -c
           python3 "$package/scripts/test-runtime-resilience.py" --binary "$package/burncloud" --manifest "$orig/release-candidate.json" --chat "$RUNNER_TEMP/chat.gguf" --embed "$RUNNER_TEMP/embed.gguf" --seconds 2700 --concurrency 4 --report "$RUNNER_TEMP/endurance-report.json"
       - uses: actions/upload-artifact@v4
+        if: steps.reuse.outputs.enabled != 'true'
         with:
           name: main-candidate-endurance-evidence
           path: |
             ${{ runner.temp }}/endurance-readback.json
             ${{ runner.temp }}/endurance-report.json
+          if-no-files-found: error
+          retention-days: 7
+      - uses: actions/upload-artifact@v4
+        if: steps.reuse.outputs.enabled == 'true'
+        with:
+          name: main-candidate-endurance-reuse
+          path: |
+            ${{ runner.temp }}/endurance-readback.json
+            ${{ runner.temp }}/endurance-reuse.json
           if-no-files-found: error
           retention-days: 7

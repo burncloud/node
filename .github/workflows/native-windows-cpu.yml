@@ -42,6 +42,8 @@ on:
       - 'scripts/test-router-worker.py'
       - 'scripts/windows-notices.py'
       - 'scripts/test-windows-notices.py'
+      - 'scripts/windows-runtime-package.py'
+      - 'scripts/test-windows-runtime-package.py'
       - 'THIRD-PARTY-NOTICES.txt'
       - 'WINDOWS-THIRD-PARTY-NOTICES.txt'
   workflow_dispatch:
@@ -119,6 +121,8 @@ jobs:
         run: |
           python scripts/test-windows-notices.py
           if ($LASTEXITCODE -ne 0) { throw 'notice reader controls failed' }
+          python scripts/test-windows-runtime-package.py
+          if ($LASTEXITCODE -ne 0) { throw 'runtime package offline controls failed' }
           python scripts/windows-notices.py --check
           if ($LASTEXITCODE -ne 0) { throw 'native Windows notice coverage unverified' }
       - name: Build actual Windows CPU executable
@@ -170,8 +174,28 @@ jobs:
           if ((Get-FileHash target/release/burncloud.exe -Algorithm SHA256).Hash.ToLowerInvariant() -ne $sha) { throw 'copied executable mismatch' }
           $source = (git rev-parse HEAD).Trim()
           if ($LASTEXITCODE -ne 0) { throw 'source identity unavailable' }
-          python scripts/test-native-cpu-pilot.py --binary $binary --chat $chat --embed $embed --report (Join-Path $ev 'report.json') --source-sha $source --sha256 $sha --expected-os windows
-          if ($LASTEXITCODE -ne 0) { throw 'actual native CPU pilot failed' }
+          # Build the portable runtime-only ZIP before real acceptance, then
+          # test only the executable from a fresh extraction with spaces and
+          # Unicode in the path. No duplicate inference or compiler run.
+          $version = (python -c "import tomllib; print(tomllib.load(open('Cargo.toml','rb'))['package']['version'])").Trim()
+          if ($LASTEXITCODE -ne 0 -or $version -notmatch '^\d+\.\d+\.\d+$') { throw 'invalid candidate version' }
+          $runtime = Join-Path $env:RUNNER_TEMP 'native-windows-runtime'
+          New-Item -ItemType Directory -Path $runtime | Out-Null
+          $archive = Join-Path $runtime "burncloud-node-$version-windows-x86_64-runtime.zip"
+          $checksum = "$archive.sha256"
+          $extract = Join-Path $env:RUNNER_TEMP 'BurnCloud Native 模型 Runtime'
+          $verification = Join-Path $runtime 'runtime-verification.json'
+          python scripts/windows-runtime-package.py build --archive $archive --sha-file $checksum --binary $binary --readme deploy/windows/README.txt --notice THIRD-PARTY-NOTICES.txt --windows-notice WINDOWS-THIRD-PARTY-NOTICES.txt --source-sha $source --ci-run-id $env:GITHUB_RUN_ID --version $version --binary-sha $sha
+          if ($LASTEXITCODE -ne 0) { throw 'portable runtime build failed' }
+          $archiveSha = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+          python scripts/windows-runtime-package.py verify --archive $archive --archive-sha $archiveSha --source-sha $source --ci-run-id $env:GITHUB_RUN_ID --version $version --binary-sha $sha --extract $extract --receipt $verification
+          if ($LASTEXITCODE -ne 0) { throw 'exact portable runtime extraction/verification failed' }
+          $runtimeBinary = Join-Path $extract 'burncloud.exe'
+          if ((Get-FileHash -LiteralPath $runtimeBinary -Algorithm SHA256).Hash.ToLowerInvariant() -ne $sha) { throw 'extracted runtime mismatch' }
+          python scripts/test-native-cpu-pilot.py --binary $runtimeBinary --chat $chat --embed $embed --report (Join-Path $ev 'report.json') --source-sha $source --sha256 $sha --expected-os windows
+          if ($LASTEXITCODE -ne 0) { throw 'actual extracted native CPU pilot failed' }
+          python scripts/windows-runtime-package.py bind-pilot --verification $verification --pilot-report (Join-Path $ev 'report.json') --archive-sha $archiveSha --source-sha $source --ci-run-id $env:GITHUB_RUN_ID --version $version --binary-sha $sha --receipt (Join-Path $runtime 'runtime-receipt.json')
+          if ($LASTEXITCODE -ne 0) { throw 'runtime candidate and actual CPU pilot binding failed' }
           "$sha  burncloud.exe" | Set-Content -Encoding ascii (Join-Path $ev 'SHA256SUMS')
       - name: Exact native Windows authenticated loopback Worker (CPU)
         timeout-minutes: 10
@@ -179,7 +203,7 @@ jobs:
         run: |
           $ErrorActionPreference='Stop'
           $ev=Join-Path $env:RUNNER_TEMP 'native-windows-pilot'
-          $binary=Join-Path $ev 'burncloud.exe'
+          $binary=Join-Path $env:RUNNER_TEMP 'BurnCloud Native 模型 Runtime/burncloud.exe'
           $sha=(Get-FileHash $binary -Algorithm SHA256).Hash.ToLowerInvariant()
           $source=(git rev-parse HEAD).Trim()
           if ($LASTEXITCODE -ne 0 -or (Get-FileHash target/release/burncloud.exe -Algorithm SHA256).Hash.ToLowerInvariant() -ne $sha) { throw 'Exact native Worker binary unavailable' }
@@ -202,6 +226,16 @@ jobs:
         with:
           name: burncloud-node-native-windows-cpu-pilot
           path: ${{ runner.temp }}/native-windows-pilot/*
+          if-no-files-found: error
+          retention-days: 7
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: burncloud-node-native-windows-x86_64-runtime
+          path: |
+            ${{ runner.temp }}/native-windows-runtime/*.zip
+            ${{ runner.temp }}/native-windows-runtime/*.zip.sha256
+            ${{ runner.temp }}/native-windows-runtime/runtime-receipt.json
           if-no-files-found: error
           retention-days: 7
 
@@ -234,7 +268,7 @@ jobs:
           ) | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
           if (-not $browser) { throw 'Installed native Chromium browser unavailable' }
           $ev = Join-Path $env:RUNNER_TEMP 'native-windows-pilot'
-          $binary = Join-Path $ev 'burncloud.exe'
+          $binary = Join-Path $env:RUNNER_TEMP 'BurnCloud Native 模型 Runtime/burncloud.exe'
           $sha = (Get-FileHash -LiteralPath $binary -Algorithm SHA256).Hash.ToLowerInvariant()
           if ((Get-FileHash target/release/burncloud.exe -Algorithm SHA256).Hash.ToLowerInvariant() -ne $sha) { throw 'Copied native CPU binary differs' }
           $source = (git rev-parse HEAD).Trim()
