@@ -38,7 +38,9 @@ jobs:
           cargo clippy --locked --manifest-path $manifest -- -D warnings
           if ($LASTEXITCODE -ne 0) { throw 'Native Clippy failed' }
           $lines = @(cargo run --locked --manifest-path $manifest --quiet)
-          if ($LASTEXITCODE -ne 0) { throw 'Native synthetic contract failed' }
+          $nativeExit = $LASTEXITCODE
+          $lines | Write-Output
+          if ($nativeExit -ne 0) { throw 'Native synthetic contract failed' }
           $expected = @(
             'pass: protected directory anchored to process owner',
             'pass: create-new and same-handle read with write/rename exclusion',
@@ -66,7 +68,6 @@ jobs:
             scope = 'native Windows CI synthetic credential files only; no product integration, GPU, physical host, or release approval'
             checks = $lines
           } | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath "$env:RUNNER_TEMP/windows-acl-contract.json" -Encoding UTF8
-          $lines | Write-Output
       - uses: actions/upload-artifact@v4
         with:
           name: native-windows-acl-contract-experiment

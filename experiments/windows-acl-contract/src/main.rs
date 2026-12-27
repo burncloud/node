@@ -24,6 +24,13 @@ fn main() -> std::io::Result<()> {
         }
     }
 
+    fn stage<T>(name: &'static str, action: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
+        eprintln!("stage: {name}");
+        action().inspect_err(|error| {
+            eprintln!("stage failed: {name}, OS code: {:?}", error.raw_os_error());
+        })
+    }
+
     fn change_fake_acl(path: &Path, grant: bool) -> io::Result<()> {
         // Test-only system command on a freshly created synthetic fixture.
         let mut command = Command::new("icacls.exe");
@@ -51,25 +58,35 @@ fn main() -> std::io::Result<()> {
     }
 
     // Synthetic probe, not a shipped Node dependency. No actual key/secret is read.
-    let temporary = tempfile::tempdir()?;
-    let parent = temporary.path().canonicalize()?;
-    let storage = PrivateStorageDirectory::open(&parent.join("probe-root"), true)?;
-    storage.verify()?;
+    let temporary = stage("create synthetic temp root", tempfile::tempdir)?;
+    let parent = stage("canonicalize synthetic temp root", || {
+        temporary.path().canonicalize()
+    })?;
+    let storage = stage("open and pin storage root", || {
+        PrivateStorageDirectory::open(&parent.join("probe-root"), true)
+    })?;
+    stage("recheck pinned storage root", || storage.verify())?;
     let folder = storage.path().join("credentials");
-    create_or_validate_owner_only_directory(&folder)?;
+    stage("create protected credential child", || {
+        create_or_validate_owner_only_directory(&folder)
+    })?;
     // Keep ancestors and this final non-reparse directory pinned until the
     // credential handles are dropped. No plain path query is used in isolation.
-    let dir = OpenOptions::new()
-        .access_mode(READ_CONTROL | FILE_READ_ATTRIBUTES | FILE_LIST_DIRECTORY)
-        .share_mode(FILE_SHARE_READ)
-        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(&folder)?;
-    let metadata = dir.metadata()?;
+    let dir = stage("pin credential child", || {
+        OpenOptions::new()
+            .access_mode(READ_CONTROL | FILE_READ_ATTRIBUTES | FILE_LIST_DIRECTORY)
+            .share_mode(FILE_SHARE_READ)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(&folder)
+    })?;
+    let metadata = stage("read pinned child attributes", || dir.metadata())?;
     ensure(
         metadata.is_dir() && metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0,
         "invalid credential directory",
     )?;
-    validate_owner_only_directory(&folder)?;
+    stage("validate child protected ACL", || {
+        validate_owner_only_directory(&folder)
+    })?;
     ensure(
         file_owner_sid(storage.path())? == file_owner_sid(&folder)?,
         "owner differs from verified parent",
@@ -78,7 +95,9 @@ fn main() -> std::io::Result<()> {
     println!("pass: protected directory anchored to process owner");
     let original = folder.join("synthetic.dat");
     let next = folder.join("synthetic.next");
-    let mut file = create_owner_only_credential_file(&original)?;
+    let mut file = stage("new synthetic credential", || {
+        create_owner_only_credential_file(&original)
+    })?;
     file.write_all(b"synthetic-first")?;
     file.sync_all()?;
     drop(file);
@@ -86,7 +105,9 @@ fn main() -> std::io::Result<()> {
         create_owner_only_credential_file(&original).is_err(),
         "create_new replaced existing bytes",
     )?;
-    let mut reader = open_owner_only_credential_file(&original)?;
+    let mut reader = stage("open synthetic credential", || {
+        open_owner_only_credential_file(&original)
+    })?;
     let mut bytes = Vec::new();
     reader.read_to_end(&mut bytes)?;
     ensure(bytes == b"synthetic-first", "first bytes mismatch")?;
@@ -100,12 +121,18 @@ fn main() -> std::io::Result<()> {
     )?;
     drop(reader);
     println!("pass: create-new and same-handle read with write/rename exclusion");
-    let mut file = create_owner_only_credential_file(&next)?;
+    let mut file = stage("create synthetic replacement", || {
+        create_owner_only_credential_file(&next)
+    })?;
     file.write_all(b"synthetic-second")?;
     file.sync_all()?;
     drop(file);
-    replace_owner_only_file_write_through(&next, &original)?;
-    let mut reader = open_owner_only_credential_file(&original)?;
+    stage("atomic fake replacement", || {
+        replace_owner_only_file_write_through(&next, &original)
+    })?;
+    let mut reader = stage("open synthetic credential", || {
+        open_owner_only_credential_file(&original)
+    })?;
     bytes.clear();
     reader.read_to_end(&mut bytes)?;
     ensure(bytes == b"synthetic-second", "atomic replacement mismatch")?;
@@ -153,7 +180,7 @@ fn main() -> std::io::Result<()> {
     )?;
     println!("pass: final and ancestor junction rejected");
 
-    storage.verify()?;
+    stage("recheck pinned storage root", || storage.verify())?;
     drop(dir);
     drop(storage);
     temporary.close()?;
