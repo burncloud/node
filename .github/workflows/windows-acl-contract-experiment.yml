@@ -37,21 +37,30 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Format check failed' }
           cargo clippy --locked --manifest-path $manifest -- -D warnings
           if ($LASTEXITCODE -ne 0) { throw 'Native Clippy failed' }
+          cargo test --locked --manifest-path $manifest
+          if ($LASTEXITCODE -ne 0) { throw 'Journal marker test failed' }
           $lines = @(cargo run --locked --manifest-path $manifest --quiet)
           $nativeExit = $LASTEXITCODE
           $lines | Write-Output
-          if ($nativeExit -ne 0) { throw 'Native synthetic contract failed' }
           $expected = @(
             'pass: protected directory anchored to process owner',
             'pass: create-new and same-handle read with write/rename exclusion',
-            'pass: atomic replacement and readback',
+            'pass: immutable generations and latest-state readback under pinned directories',
+            'pass: incomplete and corrupt generation refuse stale-state fallback',
             'pass: broad synthetic ACL rejected and restored',
             'pass: hardlink rejected',
             'pass: pinned root and directory reject rename',
             'pass: final and ancestor junction rejected',
+            'pass: atomic replacement and readback',
             'synthetic credential contract passed; product integration and physical host still unverified'
           )
-          if (($lines -join "`n") -cne ($expected -join "`n")) { throw 'Unexpected synthetic evidence' }
+          $exact = ($nativeExit -eq 0) -and (($lines -join "`n") -ceq ($expected -join "`n"))
+          $known = @($lines | Where-Object { $_ -cin $expected })
+          $prefix = $known.Count -eq $lines.Count -and $known.Count -le $expected.Count
+          for ($i = 0; $prefix -and $i -lt $known.Count; $i++) {
+            if ($known[$i] -cne $expected[$i]) { $prefix = $false }
+          }
+          $result = if ($exact) { 'pass' } else { 'diagnostic-only-not-pass' }
           $source = (git rev-parse HEAD).Trim()
           if ($LASTEXITCODE -ne 0 -or $source -cne $env:GITHUB_SHA) { throw 'Incorrect source' }
           $tree = (git rev-parse 'HEAD^{tree}').Trim()
@@ -64,11 +73,15 @@ jobs:
             run_id = $env:GITHUB_RUN_ID
             probe_sha256 = (Get-FileHash -Algorithm SHA256 -LiteralPath $probe).Hash.ToLowerInvariant()
             lock_sha256 = (Get-FileHash -Algorithm SHA256 -LiteralPath $lock).Hash.ToLowerInvariant()
-            result = 'pass'
+            result = $result
+            native_exit_code = $nativeExit
+            known_prefix = $prefix
             scope = 'native Windows CI synthetic credential files only; no product integration, GPU, physical host, or release approval'
-            checks = $lines
+            checks = $known
           } | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath "$env:RUNNER_TEMP/windows-acl-contract.json" -Encoding UTF8
+          if (-not $exact) { throw 'Native synthetic contract failed; diagnostic only' }
       - uses: actions/upload-artifact@v4
+        if: always()
         with:
           name: native-windows-acl-contract-experiment
           path: ${{ runner.temp }}/windows-acl-contract.json

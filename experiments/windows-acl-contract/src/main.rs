@@ -1,11 +1,44 @@
 #![forbid(unsafe_code)]
+#[cfg(any(windows, test))]
+mod journal_format {
+    use sha2::{Digest, Sha256};
+
+    pub fn marker(seq: u64, previous: [u8; 32], bytes: &[u8]) -> Vec<u8> {
+        let mut m = b"BCJ1".to_vec();
+        m.extend_from_slice(&seq.to_le_bytes());
+        m.extend_from_slice(&previous);
+        m.extend_from_slice(&Sha256::digest(bytes));
+        m
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn full_marker_binds_generation_predecessor_and_payload() {
+            let a = marker(1, [0; 32], b"synthetic-enabled");
+            assert_eq!(a.len(), 76);
+            assert_eq!(a, marker(1, [0; 32], b"synthetic-enabled"));
+            assert_ne!(a, marker(2, [0; 32], b"synthetic-enabled"));
+            assert_ne!(a, marker(1, [1; 32], b"synthetic-enabled"));
+            assert_ne!(a, marker(1, [0; 32], b"synthetic-revoked"));
+            assert_ne!(a.as_slice(), &a[..75]);
+        }
+    }
+}
+
 #[cfg(windows)]
 fn main() -> std::io::Result<()> {
+    use crate::journal_format::marker;
     use cigar_windows_ipc::{
         PrivateStorageDirectory, create_or_validate_owner_only_directory,
-        create_owner_only_credential_file, file_owner_sid, open_owner_only_credential_file,
-        replace_owner_only_file_write_through, validate_owner_only_directory,
+        create_owner_only_credential_file, file_owner_sid, open_or_create_owner_only_lock_file,
+        open_owner_only_credential_file, replace_owner_only_file_write_through,
+        validate_owner_only_directory,
     };
+    use sha2::{Digest, Sha256};
+    use std::collections::BTreeMap;
     use std::fs::{self, OpenOptions};
     use std::io::{self, Read, Write};
     use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
@@ -55,6 +88,142 @@ fn main() -> std::io::Result<()> {
             .env("BC_TEST_TARGET", target)
             .output()?;
         ensure(output.status.success(), "synthetic junction setup failed")
+    }
+
+    const MAX_GENERATIONS: u64 = 16;
+    const MAX_RECORD_BYTES: usize = 4096;
+
+    fn bounded_read(path: &Path, cap: usize) -> io::Result<Vec<u8>> {
+        let reader = open_owner_only_credential_file(path)?;
+        let mut bytes = Vec::new();
+        reader.take((cap + 1) as u64).read_to_end(&mut bytes)?;
+        ensure(bytes.len() <= cap, "synthetic journal record exceeds bound")?;
+        Ok(bytes)
+    }
+
+    fn immutable_write(path: &Path, data: &[u8]) -> io::Result<()> {
+        let mut f = create_owner_only_credential_file(path)?;
+        f.write_all(data)?;
+        f.sync_all()
+    }
+
+    fn record_name(seq: u64, extension: &str) -> String {
+        format!("journal-{seq:016}.{extension}")
+    }
+
+    // Caller holds the synthetic journal lock; all reads use the validated
+    // file handle and same pinned owner-only directory as the credential probe.
+    // A partially committed generation, gap, unexpected name or corrupt
+    // marker fails closed instead of silently falling back to stale state.
+    fn recover(folder: &Path) -> io::Result<(u64, [u8; 32], Option<Vec<u8>>)> {
+        let mut generations = BTreeMap::<u64, (bool, bool)>::new();
+        for item in fs::read_dir(folder)? {
+            let item = item?;
+            let name = item.file_name();
+            let name = name
+                .to_str()
+                .ok_or_else(|| io::Error::other("invalid fixture filename"))?;
+            let Some(rest) = name.strip_prefix("journal-") else {
+                continue;
+            };
+            let (seq, extension) = rest
+                .split_once('.')
+                .ok_or_else(|| io::Error::other("invalid fixture generation name"))?;
+            let parsed: u64 = seq
+                .parse()
+                .map_err(|_| io::Error::other("invalid fixture generation number"))?;
+            ensure(
+                parsed > 0
+                    && parsed <= MAX_GENERATIONS
+                    && seq.len() == 16
+                    && format!("{parsed:016}") == seq,
+                "invalid fixture generation bounds",
+            )?;
+            let flags = generations.entry(parsed).or_default();
+            match extension {
+                "data" => {
+                    ensure(!flags.0, "duplicate data")?;
+                    flags.0 = true;
+                }
+                "commit" => {
+                    ensure(!flags.1, "duplicate commit")?;
+                    flags.1 = true;
+                }
+                _ => return Err(io::Error::other("unexpected fixture generation extension")),
+            }
+        }
+        let mut prior = [0_u8; 32];
+        let mut latest = None;
+        let mut last_seq = 0;
+        for (seq, (data_present, commit_present)) in generations {
+            ensure(
+                seq == last_seq + 1 && data_present && commit_present,
+                "incomplete or noncontiguous generation",
+            )?;
+            let bytes = bounded_read(&folder.join(record_name(seq, "data")), MAX_RECORD_BYTES)?;
+            let expected = marker(seq, prior, &bytes);
+            let actual = bounded_read(&folder.join(record_name(seq, "commit")), expected.len())?;
+            ensure(actual == expected, "fixture marker integrity mismatch")?;
+            prior = Sha256::digest(&actual).into();
+            last_seq = seq;
+            latest = Some(bytes);
+        }
+        Ok((last_seq, prior, latest))
+    }
+
+    fn append_generation(folder: &Path, bytes: &[u8]) -> io::Result<()> {
+        ensure(
+            !bytes.is_empty() && bytes.len() <= MAX_RECORD_BYTES,
+            "invalid fixture data",
+        )?;
+        let lock = open_or_create_owner_only_lock_file(&folder.join("journal.lock"))?;
+        lock.lock()?;
+        let (last, prior, _) = recover(folder)?;
+        let seq = last + 1;
+        ensure(seq <= MAX_GENERATIONS, "fixture generation limit")?;
+        immutable_write(&folder.join(record_name(seq, "data")), bytes)?;
+        immutable_write(
+            &folder.join(record_name(seq, "commit")),
+            &marker(seq, prior, bytes),
+        )?;
+        let (observed, _, value) = recover(folder)?;
+        ensure(
+            observed == seq && value.as_deref() == Some(bytes),
+            "fixture readback mismatch",
+        )?;
+        Ok(())
+    }
+
+    fn read_journal(folder: &Path) -> io::Result<Option<Vec<u8>>> {
+        let lock = open_or_create_owner_only_lock_file(&folder.join("journal.lock"))?;
+        lock.lock_shared()?;
+        recover(folder).map(|(_, _, payload)| payload)
+    }
+
+    fn immutable_journal_probe(folder: &Path) -> io::Result<()> {
+        append_generation(folder, b"synthetic-enabled")?;
+        append_generation(folder, b"synthetic-revoked")?;
+        ensure(
+            read_journal(folder)?.as_deref() == Some(b"synthetic-revoked"),
+            "fixture lost latest generation",
+        )?;
+        ensure(
+            immutable_write(&folder.join(record_name(2, "data")), b"unexpected").is_err(),
+            "immutable record overwritten",
+        )?;
+        println!("pass: immutable generations and latest-state readback under pinned directories");
+
+        let incomplete = folder.join(record_name(3, "data"));
+        immutable_write(&incomplete, b"synthetic-incomplete")?;
+        let rejected = read_journal(folder).is_err();
+        ensure(rejected, "incomplete journal silently accepted stale state")?;
+        // Complete the same fake interrupted generation with a deliberately
+        // corrupt marker. Do not delete/rename any generation while pinned.
+        let bad_marker = folder.join(record_name(3, "commit"));
+        immutable_write(&bad_marker, b"truncated-marker")?;
+        ensure(read_journal(folder).is_err(), "corrupt journal accepted")?;
+        println!("pass: incomplete and corrupt generation refuse stale-state fallback");
+        Ok(())
     }
 
     // Synthetic probe, not a shipped Node dependency. No actual key/secret is read.
@@ -121,37 +290,29 @@ fn main() -> std::io::Result<()> {
     )?;
     drop(reader);
     println!("pass: create-new and same-handle read with write/rename exclusion");
-    let mut file = stage("create synthetic replacement", || {
-        create_owner_only_credential_file(&next)
+    stage("immutable journal synthetic alternative", || {
+        immutable_journal_probe(&folder)
     })?;
-    file.write_all(b"synthetic-second")?;
-    file.sync_all()?;
-    drop(file);
-    stage("atomic fake replacement", || {
-        replace_owner_only_file_write_through(&next, &original)
-    })?;
-    let mut reader = stage("open synthetic credential", || {
-        open_owner_only_credential_file(&original)
-    })?;
-    bytes.clear();
-    reader.read_to_end(&mut bytes)?;
-    ensure(bytes == b"synthetic-second", "atomic replacement mismatch")?;
-    drop(reader);
-    println!("pass: atomic replacement and readback");
     // Explicit negative controls: broad ACL rejected before any fake bytes read;
     // restore the synthetic file before asserting the rejection.
-    change_fake_acl(&original, true)?;
+    stage("grant broad access on fake file", || {
+        change_fake_acl(&original, true)
+    })?;
     let broad_rejected = open_owner_only_credential_file(&original).is_err();
-    change_fake_acl(&original, false)?;
+    stage("restore ACL on fake file", || {
+        change_fake_acl(&original, false)
+    })?;
     ensure(broad_rejected, "Everyone-readable file accepted")?;
     drop(open_owner_only_credential_file(&original)?);
     println!("pass: broad synthetic ACL rejected and restored");
 
     let hardlink = folder.join("synthetic-hardlink.dat");
-    fs::hard_link(&original, &hardlink)?;
+    stage("create synthetic hardlink", || {
+        fs::hard_link(&original, &hardlink)
+    })?;
     let hardlink_rejected = open_owner_only_credential_file(&original).is_err()
         && open_owner_only_credential_file(&hardlink).is_err();
-    fs::remove_file(&hardlink)?;
+    stage("remove synthetic hardlink", || fs::remove_file(&hardlink))?;
     ensure(hardlink_rejected, "hardlinked credential accepted")?;
     drop(open_owner_only_credential_file(&original)?);
     println!("pass: hardlink rejected");
@@ -169,10 +330,12 @@ fn main() -> std::io::Result<()> {
     fs::create_dir(&fake_target)?;
     fs::create_dir(fake_target.join("nested"))?;
     let alias = storage.path().join("fake-junction");
-    create_fake_junction(&alias, &fake_target)?;
+    stage("create synthetic junction", || {
+        create_fake_junction(&alias, &fake_target)
+    })?;
     let final_rejected = PrivateStorageDirectory::open(&alias, false).is_err();
     let ancestor_rejected = PrivateStorageDirectory::open(&alias.join("nested"), false).is_err();
-    fs::remove_dir(&alias)?;
+    stage("remove synthetic junction", || fs::remove_dir(&alias))?;
     ensure(final_rejected && ancestor_rejected, "junction accepted")?;
     ensure(
         fake_target.join("nested").is_dir(),
@@ -180,6 +343,32 @@ fn main() -> std::io::Result<()> {
     )?;
     println!("pass: final and ancestor junction rejected");
 
+    let mut file = stage("create synthetic replacement", || {
+        create_owner_only_credential_file(&next)
+    })?;
+    file.write_all(b"synthetic-second")?;
+    file.sync_all()?;
+    drop(file);
+    stage("replacement parent prevalidation", || {
+        validate_owner_only_directory(&folder)
+    })?;
+    drop(stage("replacement source prevalidation", || {
+        open_owner_only_credential_file(&next)
+    })?);
+    drop(stage("replacement destination prevalidation", || {
+        open_owner_only_credential_file(&original)
+    })?);
+    stage("atomic fake replacement", || {
+        replace_owner_only_file_write_through(&next, &original)
+    })?;
+    let mut reader = stage("open synthetic credential", || {
+        open_owner_only_credential_file(&original)
+    })?;
+    bytes.clear();
+    reader.read_to_end(&mut bytes)?;
+    ensure(bytes == b"synthetic-second", "atomic replacement mismatch")?;
+    drop(reader);
+    println!("pass: atomic replacement and readback");
     stage("recheck pinned storage root", || storage.verify())?;
     drop(dir);
     drop(storage);

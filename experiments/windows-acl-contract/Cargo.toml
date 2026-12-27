@@ -5,6 +5,9 @@ edition = "2024"
 rust-version = "1.92"
 publish = false
 
+[dependencies]
+sha2 = "=0.10.9"
+
 [target.'cfg(windows)'.dependencies]
 hol-cigar-windows-ipc = { version = "=0.9.4", default-features = false }
 tempfile = "=3.27.0"
