@@ -114,8 +114,8 @@ def inspect_receive_only_output(root, secrets):
     return True
 
 
-def verify_receive_only_status(status):
-    if (status.get("receive_only") is not True or status.get("shares") != [] or
+def verify_receive_only_status(status, relay_allowed=False):
+    if (status.get("receive_only") is not True or status.get("relay") is not relay_allowed or status.get("shares") != [] or
             status.get("peers") != [] or type(status.get("uploaded")) is not int or
             status["uploaded"] != 0):
         raise RuntimeError("receiver-only capability isolation failed")
@@ -197,8 +197,8 @@ def main():
     p.add_argument("--binary-sha256", help="independently verified receiver binary SHA-256")
     p.add_argument("--sha256", required=True)
     p.add_argument("--size", required=True, type=int)
-    p.add_argument("--mode", choices=("direct", "relay", "receive-direct"), default="direct",
-                   help="receive-direct additionally requires a real 384-dimensional embedding")
+    p.add_argument("--mode", choices=("direct", "relay", "receive-direct", "receive-relay"), default="direct",
+                   help="receive-only modes also require a real 384-dimensional embedding; receive-relay explicitly permits public relay metadata")
     p.add_argument("--min-sources", type=int, default=1, help="minimum distinct peers contributing verified bytes")
     p.add_argument("--deadline", type=int, default=1800)
     p.add_argument("--poll-ms", type=int, default=100)
@@ -240,7 +240,8 @@ def run(args,p,diag):
     del raw
     if not args.min_sources <= len(tickets) <= 32 or any(not t.startswith(("burncloud1_", "olama1_")) for t in tickets):
         p.error("expected enough authorized peer tickets on stdin")
-    receive_only = args.mode == "receive-direct"
+    receive_only = args.mode in ("receive-direct", "receive-relay")
+    relay_allowed = args.mode == "receive-relay"
     secrets = receive_only_secrets(tickets) if receive_only else []
     diag.mark("startup")
     with tempfile.TemporaryDirectory(prefix="burncloud-wan-receiver-") as temp:
@@ -273,7 +274,7 @@ def run(args,p,diag):
                     raise RuntimeError("unexpected runtime")
                 if receive_only:
                     before = request(host, "/api/p2p")
-                    verify_receive_only_status(before)
+                    verify_receive_only_status(before, relay_allowed)
                     if before.get("node_id") != "":
                         raise RuntimeError("unexpected preexisting receive-only identity")
                 diag.mark("transfer")
@@ -341,7 +342,7 @@ def run(args,p,diag):
                         "route_note":"completion-time route samples are not path-level wire byte accounting; first verified observation is not TTFB", "verified":True}
                 if receive_only:
                     diag.mark("isolation")
-                    verify_receive_only_status(status)
+                    verify_receive_only_status(status, relay_allowed)
                     if any(secret in json.dumps(status).encode() for secret in secrets):
                         raise RuntimeError("receive-only status exposed a capability")
                     diag.mark("embedding")
@@ -357,7 +358,7 @@ def run(args,p,diag):
                     else:
                         raise RuntimeError("receive-only sharing unexpectedly allowed")
                     final_status = request(host, "/api/p2p")
-                    verify_receive_only_status(final_status)
+                    verify_receive_only_status(final_status, relay_allowed)
                     if any(secret in json.dumps(final_status).encode() for secret in secrets):
                         raise RuntimeError("receive-only final status exposed a capability")
                 diag.mark("shutdown")
@@ -372,6 +373,7 @@ def run(args,p,diag):
         if receive_only:
             diag.mark("output_scan")
             data["receive_only_verified"] = inspect_receive_only_output(root, secrets)
+            data["receive_only_relay_allowed"] = relay_allowed
         diag.mark("report")
         with args.report.open("x", encoding="utf-8") as f:
             json.dump(data,f,indent=2);f.write("\n")

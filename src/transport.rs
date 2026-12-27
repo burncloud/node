@@ -224,7 +224,7 @@ impl Node {
     /// Explicit receiver-only endpoint: no filesystem identity, no saved ports,
     /// no advertised incoming ALPN and no upload accept loop. Iroh provides
     /// a fresh cryptographic identity when no secret key is supplied.
-    pub async fn bind_receive_only() -> Result<Self> {
+    pub async fn bind_receive_only(relay: bool) -> Result<Self> {
         let config = QuicTransportConfig::builder()
             .max_concurrent_bidi_streams((PER_CONNECTION as u32).into())
             .max_concurrent_uni_streams(0u32.into())
@@ -232,7 +232,7 @@ impl Node {
             .receive_window((16u32 << 20).into())
             .send_window(16 << 20)
             .build();
-        let endpoint = Endpoint::builder(presets::Minimal)
+        let builder = Endpoint::builder(presets::Minimal)
             .alpns(Vec::new())
             .transport_config(config)
             .portmapper_config(PortmapperConfig::Disabled)
@@ -241,15 +241,27 @@ impl Node {
             .bind_addr_with_opts(
                 (Ipv6Addr::UNSPECIFIED, 0),
                 BindOpts::default().set_is_required(false),
-            )?
-            .relay_mode(RelayMode::Disabled)
-            .net_report_config(NetReportConfig::minimal())
+            )?;
+        // Relay is separately and explicitly opted into by the device owner.
+        // The direct-only mode must never contact the public relay service.
+        let builder = if relay {
+            builder.relay_mode(RelayMode::Default)
+        } else {
+            builder
+                .relay_mode(RelayMode::Disabled)
+                .net_report_config(NetReportConfig::minimal())
+        };
+        let endpoint = builder
             .bind()
             .await
             .context("cannot bind ephemeral P2P receiver")?;
+        if relay {
+            // Relay outage must not prevent an otherwise reachable direct peer.
+            let _ = timeout(Duration::from_secs(5), endpoint.online()).await;
+        }
         Ok(Self(Arc::new(State {
             endpoint,
-            relay: false,
+            relay,
             listener: None,
         })))
     }
@@ -513,8 +525,8 @@ mod tests {
 
     #[tokio::test]
     async fn receiver_endpoint_dials_but_rejects_incoming_and_uses_fresh_identity() -> Result<()> {
-        let receiver = Node::bind_receive_only().await?;
-        let outsider = Node::bind_receive_only().await?;
+        let receiver = Node::bind_receive_only(false).await?;
+        let outsider = Node::bind_receive_only(false).await?;
         assert_ne!(receiver.address().id, outsider.address().id);
         assert!(receiver.0.listener.is_none());
         let seed = Endpoint::builder(presets::Minimal)

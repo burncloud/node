@@ -23,6 +23,13 @@ class RequestTests(unittest.TestCase):
         self.assertEqual(c.authorize_request(sha,self.root)["mode"],"receive-direct")
         sha=self.marker("wan-receive-next","relay")
         self.assertIsNone(c.authorize_request(sha,self.root))
+    def test_receive_relay_requires_distinct_one_shot_id(self):
+        sha=self.marker("wan-direct-old","receive-direct")
+        self.assertEqual(c.authorize_request(sha,self.root)["mode"],"receive-direct")
+        sha=self.marker("wan-direct-old","receive-relay")
+        self.assertIsNone(c.authorize_request(sha,self.root))
+        sha=self.marker("wan-receive-relay-new","receive-relay")
+        self.assertEqual(c.authorize_request(sha,self.root)["mode"],"receive-relay")
     def test_invalid_mode_and_wrong_checkout(self):
         sha=self.marker(mode="unrestricted")
         with self.assertRaises(ValueError):c.authorize_request(sha,self.root)

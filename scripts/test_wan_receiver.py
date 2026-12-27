@@ -33,8 +33,11 @@ class ReceiveTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):r["inspect_receive_only_output"](p,secrets)
 
     def test_state_embedding_require_exact_valid_types(self):
-        verify=r["verify_receive_only_status"]; good={"receive_only":True,"shares":[],"peers":[],"uploaded":0}
+        verify=r["verify_receive_only_status"]; good={"receive_only":True,"relay":False,"shares":[],"peers":[],"uploaded":0}
         verify(good)
+        verify({**good,"relay":True},True)
+        with self.assertRaises(RuntimeError):verify({**good,"relay":True},False)
+        with self.assertRaises(RuntimeError):verify(good,True)
         for key,val in (("receive_only",1),("shares",[{}]),("peers",[{}]),("uploaded",False),("uploaded",1)):
             with self.subTest(key=key,val=val),self.assertRaises(RuntimeError):verify({**good,key:val})
         embed=r["verify_embedding"];self.assertEqual(embed({"embeddings":[[0.5]*384]}),384)

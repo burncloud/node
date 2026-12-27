@@ -340,14 +340,17 @@ impl Network {
         let mode = crate::config::var("BURNCLOUD_P2P")
             .unwrap_or_else(|_| if cfg!(windows) { "off" } else { "direct" }.into());
         ensure!(
-            matches!(mode.as_str(), "off" | "direct" | "relay" | "receive-direct"),
-            "BURNCLOUD_P2P must be off, direct, relay or receive-direct"
+            matches!(
+                mode.as_str(),
+                "off" | "direct" | "relay" | "receive-direct" | "receive-relay"
+            ),
+            "BURNCLOUD_P2P must be off, direct, relay, receive-direct or receive-relay"
         );
         ensure!(
-            !cfg!(windows) || matches!(mode.as_str(), "off" | "receive-direct"),
+            !cfg!(windows) || matches!(mode.as_str(), "off" | "receive-direct" | "receive-relay"),
             "Windows private P2P identity ACL and lifecycle are not yet verified; native Windows pilot is local-only"
         );
-        let receive_only = mode == "receive-direct";
+        let receive_only = matches!(mode.as_str(), "receive-direct" | "receive-relay");
         let sources = crate::config::var_os("BURNCLOUD_P2P_SOURCES").map(Into::into);
         ensure!(
             !receive_only
@@ -370,7 +373,7 @@ impl Network {
             config: RwLock::new(cfg),
             edit: Mutex::new(()),
             enabled: mode != "off",
-            relay: mode == "relay",
+            relay: matches!(mode.as_str(), "relay" | "receive-relay"),
             receive_only,
             sources,
             parallelism: number("BURNCLOUD_P2P_PARALLELISM", 6, 1, 16)? as usize,
@@ -391,7 +394,7 @@ impl Network {
         self.node
             .get_or_try_init(|| async {
                 if s.receive_only {
-                    return Node::bind_receive_only().await;
+                    return Node::bind_receive_only(s.relay).await;
                 }
                 let root = s.root.join("p2p");
                 tokio::fs::create_dir_all(&root).await?;

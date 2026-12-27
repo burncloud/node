@@ -40,14 +40,14 @@ class ReportTests(unittest.TestCase):
         self.ctx["mode"]="receive-direct"
         for source in self.s:source["source"]["mode"]="direct"
         proof=self.recv["receiver"]
-        proof.update(mode="receive-direct",receive_only_verified=True,embedding_dimensions=384)
+        proof.update(mode="receive-direct",receive_only_verified=True,receive_only_relay_allowed=False,embedding_dimensions=384)
         proof["sources"][1].update(route="direct",last_route="direct",
                                    sampled_route_bytes={"direct":512*1024,"relay":0,"unknown":0})
         result=r.verify(self.ctx,*self.s,self.recv)
         self.assertTrue(result["receive_only_verified"])
         self.assertEqual(result["embedding_dimensions"],384)
         for field,value in (("receive_only_verified",False),("receive_only_verified",1),
-                            ("embedding_dimensions",383),("embedding_dimensions",384.0),("mode","direct")):
+                            ("embedding_dimensions",383),("embedding_dimensions",384.0),("mode","direct"),("receive_only_relay_allowed",True)):
             bad=copy.deepcopy(self.recv);bad["receiver"][field]=value
             with self.subTest(field=field,value=value),self.assertRaises(ValueError):
                 r.verify(self.ctx,*self.s,bad)
@@ -57,5 +57,21 @@ class ReportTests(unittest.TestCase):
         with self.assertRaises(ValueError):r.verify(self.ctx,*self.s,bad)
         bad=copy.deepcopy(self.s);bad[0]["source"]["mode"]="receive-direct"
         with self.assertRaises(ValueError):r.verify(self.ctx,*bad,self.recv)
+
+    def test_receive_relay_is_distinct_and_requires_hosted_explicit_receipt(self):
+        self.ctx["mode"]="receive-relay"
+        for source in self.s:source["source"]["mode"]="relay"
+        proof=self.recv["receiver"]
+        proof.update(mode="receive-relay",receive_only_verified=True,receive_only_relay_allowed=True,embedding_dimensions=384)
+        result=r.verify(self.ctx,*self.s,self.recv)
+        self.assertTrue(result["receive_only_relay_allowed"])
+        self.assertEqual(result["embedding_dimensions"],384)
+        for field,value in (("receive_only_relay_allowed",False),("receive_only_relay_allowed",1),
+                            ("receive_only_verified",False),("embedding_dimensions",383),("mode","relay")):
+            bad=copy.deepcopy(self.recv);bad["receiver"][field]=value
+            with self.subTest(field=field),self.assertRaises(ValueError):r.verify(self.ctx,*self.s,bad)
+        bad=copy.deepcopy(self.s);bad[0]["source"]["mode"]="direct"
+        with self.assertRaises(ValueError):r.verify(self.ctx,*bad,self.recv)
+        with self.assertRaises(ValueError):r.verify(self.ctx,*self.s,self.recv,hosted=False)
 
 if __name__=="__main__":unittest.main(verbosity=2)

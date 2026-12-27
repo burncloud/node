@@ -68,6 +68,11 @@ class TicketTests(unittest.TestCase):
         with self.assertRaises(ValueError):w.create_recipient(self.c,p,k,now=self.now)
         self.assertFalse(p.exists())
 
+    def test_receive_relay_context_requires_hosted_run(self):
+        ctx={**self.c,"mode":"receive-relay"}
+        w.context(ctx)
+        with self.assertRaises(ValueError):w.context({**ctx,"run":0})
+
     def test_receive_direct_context_must_bind_exact_mode(self):
         self.assertEqual(w.context({**self.c,"mode":"receive-direct"})["mode"],"receive-direct")
         self.sealed()
