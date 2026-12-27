@@ -11,6 +11,15 @@ on:
         required: false
         type: string
   push:
+    # Feature branches use the full pull-request integration build; do not
+    # repeat it on the branch push. Keep main/release and tag builds.
+    branches:
+      - main
+      - 'release/**'
+      - 'releases/**'
+      - 'release-*'
+    tags:
+      - '**'
     paths:
       - 'src/**'
       - 'Cargo.toml'
