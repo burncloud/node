@@ -16,6 +16,7 @@ on:
       - 'scripts/read-sccache-arm-log.ps1'
       - 'scripts/test-sccache-arm-log.ps1'
       - 'scripts/diagnose-llama-cmake-configure.ps1'
+      - 'scripts/diagnose-native-rust-wrapper.ps1'
       - 'scripts/summarize-cmake-configure-probes.py'
       - 'scripts/test-summarize-cmake-configure-probes.py'
   workflow_dispatch:
@@ -126,6 +127,7 @@ jobs:
           }
           & ./scripts/measure-sccache-diagnostic-log.ps1 -Log "$root/sccache-error.log" -Counters "$root/diagnostics/diagnostics.json" -Report "$root/diagnostics/log-proof.json"
           & ./scripts/diagnose-llama-cmake-configure.ps1 -Sccache $exe -DiagnosticRoot "$root/llama-configure" -FocusedSyntaxLog "$root/sccache-error.log"
+          & ./scripts/diagnose-native-rust-wrapper.ps1 -Sccache $exe -DiagnosticRoot "$root/rust-wrapper"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -134,6 +136,7 @@ jobs:
             ${{ runner.temp }}/burncloud-cache-probe/diagnostics/diagnostics.json
             ${{ runner.temp }}/burncloud-cache-probe/diagnostics/log-proof.json
             ${{ runner.temp }}/burncloud-cache-probe/llama-configure/configure-diagnostic.json
+            ${{ runner.temp }}/burncloud-cache-probe/rust-wrapper/rust-wrapper-diagnostic.json
           if-no-files-found: warn
           retention-days: 7
       - uses: actions/upload-artifact@v4
