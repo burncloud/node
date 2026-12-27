@@ -100,7 +100,7 @@ def openssl(*args,input_bytes=None):
 
 
 def context(data):
-    need(isinstance(data,dict) and set(data) in (CTX_FIELDS,CTX_FIELDS|{"network_profile"}),"invalid context fields")
+    need(isinstance(data,dict) and set(data) in (CTX_FIELDS,CTX_FIELDS|{"network_profile"},CTX_FIELDS|{"network_profile","owned_relay_config_sha256"}),"invalid context fields")
     need(data["repo"]=="burncloud/node","incorrect repository")
     for key in ("repository_id","run","attempt","candidate_run","candidate_artifact","weight_size"):
         need(type(data[key]) is int,"invalid numeric context")
@@ -109,6 +109,9 @@ def context(data):
     need(data["mode"] in ("direct","relay","receive-direct","receive-relay") and (data["run"]>0 or data["mode"] in ("direct","receive-direct")),"local test cannot authorize relay")
     if "network_profile" in data:
         need(data["network_profile"]==RELAY_PROFILE and data["mode"]=="receive-relay" and data["run"]>0 and data["attempt"]==1,"invalid restricted receiver profile")
+    if "owned_relay_config_sha256" in data:
+        need(data.get("network_profile")==RELAY_PROFILE and isinstance(data["owned_relay_config_sha256"],str) and
+             HEX64.fullmatch(data["owned_relay_config_sha256"]),"owned relay configuration requires exact restricted hosted context")
     need(isinstance(data["candidate_source"],str) and HEX40.fullmatch(data["candidate_source"]),"invalid source")
     for k in ("candidate_zip_sha256","candidate_archive_sha256","binary_sha256","weight_sha256"):
         need(isinstance(data[k],str) and HEX64.fullmatch(data[k]),"invalid digest")

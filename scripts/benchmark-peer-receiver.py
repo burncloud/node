@@ -8,6 +8,7 @@ counts and sampled route categories appear in the report. The caller owns the
 source authorization and network access. Direct is default; relay is opt-in.
 """
 import argparse
+import benchmark_owned_relay as owned_relay
 import base64
 import math
 import stat
@@ -308,6 +309,7 @@ def main():
     p.add_argument("--parallelism", type=int, default=6, help="explicit benchmark lane count; does not change product defaults")
     p.add_argument("--report", required=True, type=Path)
     p.add_argument("--diagnostic", type=Path, help="new redacted failure-only receipt")
+    owned_relay.add_arguments(p)
     args = p.parse_args()
     if args.diagnostic is not None and (args.diagnostic.resolve() == args.report.resolve() or
             args.diagnostic.exists() or args.diagnostic.is_symlink()):
@@ -325,6 +327,7 @@ def main():
 
 def run(args,p,diag):
     import sys
+    config = owned_relay.load(args.owned_relay_config, args.owned_relay_sha256, args.mode)
     if not re.fullmatch(r"[0-9a-f]{64}", args.sha256) or args.size <= 0 or not 1 <= args.deadline <= 86400 or not 50 <= args.poll_ms <= 10000 or not 1 <= args.min_sources <= 32 or not 1 <= args.parallelism <= 16:
         p.error("invalid digest, size, deadline, poll interval or lane count")
     binary = args.binary.resolve(strict=True)
@@ -353,6 +356,7 @@ def run(args,p,diag):
         env = {"HOME": str(root), "PATH": str(root), "BURNCLOUD_MODELS": str(root / "models"),
                "BURNCLOUD_REGISTRY": "off", "BURNCLOUD_HOST": "127.0.0.1:0", "BURNCLOUD_P2P": args.mode,
                "BURNCLOUD_P2P_PARALLELISM": str(args.parallelism)}
+        owned_relay.configured_env(env, config)
         with subprocess.Popen([str(binary), "serve"], stderr=subprocess.PIPE,
                               stdout=subprocess.DEVNULL, env=env, text=True) as proc:
             try:
@@ -378,6 +382,7 @@ def run(args,p,diag):
                 if runtime.get("product") != "BurnCloud Node":
                     raise RuntimeError("unexpected runtime")
                 before = request(host, "/api/p2p")
+                owned_relay.verify_policy(before, config)
                 diag.observe_status(before)
                 if (not isinstance(before, dict) or type(before.get("parallelism")) is not int
                         or before["parallelism"] != args.parallelism):
@@ -475,6 +480,7 @@ def run(args,p,diag):
                     diag.scope = "postcondition"
                     diag.reason = "invalid_source_accounting"
                     raise RuntimeError("invalid verified-source accounting") from None
+                owned_relay.verify_policy(status, config)
                 data = {"version":runtime.get("version"),"binary_sha256":build_hash,
                         "binary_pin_verified":args.binary_sha256 is not None,"mode":args.mode,"weight_sha256":args.sha256,"size":args.size,
                         "receiver_parallelism":diag.receiver_parallelism,
@@ -502,6 +508,7 @@ def run(args,p,diag):
                     else:
                         raise RuntimeError("receive-only sharing unexpectedly allowed")
                     final_status = request(host, "/api/p2p")
+                    owned_relay.verify_policy(final_status, config)
                     verify_receive_only_status(final_status, relay_allowed)
                     if any(secret in json.dumps(final_status).encode() for secret in secrets):
                         raise RuntimeError("receive-only final status exposed a capability")
@@ -529,6 +536,8 @@ def run(args,p,diag):
             diag.reason = "insufficient_verified_sources"
             raise RuntimeError("requested distinct verified contributors not observed")
         diag.mark("report")
+        if config is not None:
+            data.update(owned_relay_config_sha256=args.owned_relay_sha256, relay_policy="custom")
         with args.report.open("x", encoding="utf-8") as f:
             json.dump(data,f,indent=2);f.write("\n")
         print(f"Verified cold peer-only transfer: {args.size} bytes, {elapsed:.2f}s; report {args.report}")

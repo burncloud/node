@@ -47,9 +47,20 @@ jobs:
           python3 scripts/test_wan_host_diagnostic.py
           python3 scripts/test-continuity-journal.py
           python3 scripts/test-ci-linux-dependency-cache.py
+      - name: Offline parallel CI routing and final-gate controls
+        if: github.event_name == 'pull_request'
+        run: |
+          set -euo pipefail
+          python3 scripts/test-ci-acceptance-gate.py
+          python3 scripts/test-ci-runtime-groups.py
       - run: cargo clippy --locked --no-default-features --all-targets -- -D warnings
       - run: cargo test --locked --no-default-features -- --test-threads=1
-  linux-cpu:
+  linux-cpu-candidate:
+    outputs:
+      full_id: ${{ steps.cpu_candidate_upload.outputs.artifact-id }}
+      full_digest: ${{ steps.cpu_candidate_upload.outputs.artifact-digest }}
+      runtime_id: ${{ steps.runtime_candidate_upload.outputs.artifact-id }}
+      runtime_digest: ${{ steps.runtime_candidate_upload.outputs.artifact-digest }}
     permissions:
       contents: read
       actions: read
@@ -64,9 +75,11 @@ jobs:
       - name: Prepare pinned Jammy build and clean runtime containers
         run: |
           docker build --platform linux/amd64 --target builder --tag burncloud-node-build:jammy deploy/portable-build
-          docker build --platform linux/amd64 --target runtime --tag burncloud-node-runtime:jammy deploy/portable-build
           bash scripts/run-portable-build.sh rustc --version
-          docker run --rm --pull never --network none burncloud-node-runtime:jammy ldd --version
+          if [[ "$GITHUB_EVENT_NAME" != pull_request ]]; then
+            docker build --platform linux/amd64 --target runtime --tag burncloud-node-runtime:jammy deploy/portable-build
+            docker run --rm --pull never --network none burncloud-node-runtime:jammy ldd --version
+          fi
       - name: Locate trusted main dependency cache (optional optimization)
         id: deps_probe
         if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'pull_request' && github.event.pull_request.base.ref == 'main' && github.event.pull_request.head.repo.full_name == github.repository)
@@ -178,7 +191,7 @@ jobs:
           bash scripts/test-runtime-package.sh "$runtime" "$version" "$binary_sha"
           python3 scripts/test-verify-runtime-package.py --dist dist-runtime --manifest dist/release-candidate.json
       - name: Download frozen previous candidate for 0.3.2 transition
-        if: github.head_ref == 'chore/0.3.2-candidate' || github.ref_name == 'chore/0.3.2-candidate'
+        if: github.event_name != 'pull_request' && (github.head_ref == 'chore/0.3.2-candidate' || github.ref_name == 'chore/0.3.2-candidate')
         uses: actions/download-artifact@v4
         with:
           name: burncloud-node-linux-x86_64
@@ -186,6 +199,7 @@ jobs:
           run-id: 51706781717
           path: ${{ runner.temp }}/burncloud-previous-candidate
       - name: Real systemd user-manager smoke from exact runtime-only package (hosted VM)
+        if: github.event_name != 'pull_request'
         timeout-minutes: 8
         run: |
           set -- dist-runtime/burncloud-node-*-linux-x86_64-runtime.tar.gz
@@ -199,6 +213,7 @@ jobs:
             bash deploy/test-user-systemd.sh "$1"
           fi
       - name: Real loopback peer benchmark and isolated source lifecycle
+        if: github.event_name != 'pull_request'
         timeout-minutes: 7
         run: |
           temporary=$(mktemp -d "${RUNNER_TEMP}/burncloud-peer.XXXXXXXX")
@@ -215,82 +230,15 @@ jobs:
           cmp "$package/burncloud" target/release/burncloud
           python3 scripts/test-benchmark-sender.py --binary "$package/burncloud" --sender "$package/scripts/benchmark-peer-sender.py" --receiver "$package/scripts/benchmark-peer-receiver.py" --fixture "$fixture" --sha256 "$pin"
       - name: Install distro-signed QEMU user emulator for CPU profile acceptance
+        if: github.event_name != 'pull_request'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends qemu-user-static
           qemu-x86_64-static --version
       - name: Actual clean Jammy inference, browser and resilience of extracted CPU candidate
+        if: github.event_name != 'pull_request'
         timeout-minutes: 12
-        run: |
-          temporary=$(mktemp -d "${RUNNER_TEMP}/burncloud-ui.XXXXXXXX")
-          trap 'rm -rf -- "$temporary"' EXIT
-          chat_pin=f535f83ec568d040f88ddc04a199fa6da90923bbb41d4dcaed02caa924d6ef57
-          embed_pin=797b70c4edf85907fe0a49eb85811256f65fa0f7bf52166b147fd16be2be4662
-          curl -fLsS --retry 2 --max-time 180 "https://registry.ollama.ai/v2/library/smollm2/blobs/sha256:$chat_pin" -o "$temporary/chat.gguf"
-          curl -fLsS --retry 2 --max-time 180 "https://registry.ollama.ai/v2/library/all-minilm/blobs/sha256:$embed_pin" -o "$temporary/embed.gguf"
-          printf '%s  %s\n%s  %s\n' "$chat_pin" "$temporary/chat.gguf" "$embed_pin" "$temporary/embed.gguf" | sha256sum -c
-          browser=$(command -v google-chrome || command -v chromium || command -v chromium-browser)
-          "$browser" --version
-          python3 -m venv "$temporary/venv"
-          "$temporary/venv/bin/python" -m pip install --disable-pip-version-check playwright==1.62.0
-          set -- dist/burncloud-node-*-linux-x86_64.tar.gz
-          test "$#" = 1
-          tar -xzf "$1" -C "$temporary"
-          candidate="$temporary/$(basename "$1" .tar.gz)/burncloud"
-          cmp "$candidate" target/release/burncloud
-          # GPU build and acceptance are owned by the independent backend.
-          # Retain a fail-closed dependency check on the actual extracted CPU
-          # artifact before subsequent tests, with no GPU toolkit or execution.
-          python3 scripts/verify-cpu-abi.py --binary "$candidate" --dependencies-only
-          # The independent user package must contain the exact already checked
-          # ELF, but none of the CI/acceptance tools. Execute that package here.
-          version=$(target/release/burncloud --version | cut -d' ' -f2)
-          runtime="dist-runtime/burncloud-node-$version-linux-x86_64-runtime.tar.gz"
-          python3 scripts/verify-runtime-package.py --dist dist-runtime --manifest dist/release-candidate.json
-          tar -xzf "$runtime" -C "$temporary"
-          runtime_root="$temporary/$(basename "$runtime" .tar.gz)"
-          cmp "$runtime_root/burncloud" "$candidate"
-          (cd "$runtime_root" && sha256sum -c SHA256SUMS)
-          # Run the exact extracted binary in a clean Ubuntu 22.04 userspace
-          # with the network disabled, not just in the build image.
-          image=burncloud-node-runtime:jammy
-          binary="/candidate/$(basename "$runtime" .tar.gz)/burncloud"
-          docker_run=(docker run --rm --pull never --network none --platform linux/amd64 --user "$(id -u):$(id -g)" --mount "type=bind,source=$temporary,target=/candidate,readonly" --env HOME=/tmp "$image")
-          "${docker_run[@]}" /bin/sh -ec '! command -v python && ! command -v python3'
-          "${docker_run[@]}" "$binary" --version
-          "${docker_run[@]}" "$binary" infer /candidate/chat.gguf "What is the capital of France?" --num-predict 12 --sha256 "$chat_pin" --json > "$temporary/jammy-text.json"
-          "${docker_run[@]}" "$binary" infer /candidate/embed.gguf "hello world" --embed --sha256 "$embed_pin" --json > "$temporary/jammy-embed.json"
-          python3 - "$temporary/jammy-text.json" "$temporary/jammy-embed.json" <<'PY'
-          import json, math, sys
-          text = json.load(open(sys.argv[1]))
-          embed = json.load(open(sys.argv[2]))
-          assert "Paris" in text["response"] and text["eval_count"] > 0
-          assert len(embed["embeddings"]) == 1 and len(embed["embeddings"][0]) == 384
-          assert all(math.isfinite(x) for x in embed["embeddings"][0])
-          print("PASS actual runtime-only candidate, Python-free clean Jammy userspace, network disabled, Paris and 384 finite dims")
-          PY
-          python3 "$temporary/$(basename "$1" .tar.gz)/scripts/test-cpu-isa.py" --qemu "$(command -v qemu-x86_64-static)" --binary "$candidate" --embed "$temporary/embed.gguf"
-          # Test actual external client protocols with hash-locked wheels,
-          # in a separate venv; local fixture requests cannot use remote keys.
-          python3 -c 'import sys; assert sys.version_info[:2] == (3,12), sys.version'
-          python3 -m venv "$temporary/sdk-venv"
-          "$temporary/sdk-venv/bin/python" -m pip install --disable-pip-version-check --only-binary=:all: --require-hashes -r "$temporary/$(basename "$1" .tar.gz)/scripts/requirements-sdk-linux-x86_64-py312.txt"
-          "$temporary/sdk-venv/bin/python" -m pip check
-          "$temporary/sdk-venv/bin/python" "$temporary/$(basename "$1" .tar.gz)/scripts/test-sdk-acceptance.py" --binary "$candidate" --manifest dist/release-candidate.json --chat "$temporary/chat.gguf" --embed "$temporary/embed.gguf"
-          "$temporary/venv/bin/python" scripts/test-ui.py --binary "$candidate" --browser "$browser" --chat "$temporary/chat.gguf" --embed "$temporary/embed.gguf" \
-            --manifest dist/release-candidate.json --evidence-dir "$RUNNER_TEMP/burncloud-node-ui-evidence"
-          "$temporary/venv/bin/python" scripts/test-ui-peer.py --binary "$candidate" --browser "$browser" --fixture "$temporary/embed.gguf" \
-            --sender "$temporary/$(basename "$1" .tar.gz)/scripts/benchmark-peer-sender.py" \
-            --receiver "$temporary/$(basename "$1" .tar.gz)/scripts/benchmark-peer-receiver.py" \
-            --manifest dist/release-candidate.json --evidence-dir "$RUNNER_TEMP/burncloud-node-ui-peer-evidence"
-          python3 "$temporary/$(basename "$1" .tar.gz)/scripts/test-runtime-resilience.py" --binary "$candidate" --manifest dist/release-candidate.json --chat "$temporary/chat.gguf" --embed "$temporary/embed.gguf" --seconds 30 --concurrency 4 --report "$temporary/resilience.json" --continuity-journal "$temporary/resilience.ndjson"
-          python3 "$temporary/$(basename "$1" .tar.gz)/scripts/verify-continuity-journal.py" --seconds 30 --journal "$temporary/resilience.ndjson" --report "$temporary/resilience.json" --trusted-manifest dist/release-candidate.json
-          python3 scripts/test-smart-deploy.py --binary "$candidate" --manifest dist/release-candidate.json --chat "$temporary/chat.gguf" --embed "$temporary/embed.gguf"
-          python3 scripts/test-owner-admission.py --binary "$candidate" --manifest dist/release-candidate.json --chat "$temporary/chat.gguf" --embed "$temporary/embed.gguf"
-          python3 scripts/test-router-worker.py --binary "$candidate" --manifest dist/release-candidate.json --chat "$temporary/chat.gguf" --report "$RUNNER_TEMP/burncloud-node-worker-contract.json"
-          python3 scripts/test-rust-pilot.py --binary "$candidate" --pilot-binary "$candidate" --manifest dist/release-candidate.json --chat "$temporary/chat.gguf" --embed "$temporary/embed.gguf" --authorized-nonproduction --require-same-binary --evidence-dir "$RUNNER_TEMP/burncloud-rust-pilot-evidence"
-          "$temporary/venv/bin/python" scripts/test-smart-ui.py --binary "$candidate" --browser "$browser" --chat "$temporary/chat.gguf" --embed "$temporary/embed.gguf" --manifest dist/release-candidate.json --evidence-dir "$RUNNER_TEMP/burncloud-node-smart-ui-evidence"
-          "$temporary/venv/bin/python" scripts/test-owner-ui.py --binary "$candidate" --browser "$browser" --chat "$temporary/chat.gguf" --embed "$temporary/embed.gguf" --manifest dist/release-candidate.json --evidence-dir "$RUNNER_TEMP/burncloud-node-owner-ui-evidence"
+        run: bash scripts/ci-runtime-acceptance.sh all
       - name: Verify candidate manifest and artifact layout
         run: |
           set -- dist/burncloud-node-*-linux-x86_64.tar.gz
@@ -298,6 +246,7 @@ jobs:
           python3 scripts/test-release-artifact.py "$1" "$1.sha256" dist/release-candidate.json
           python3 scripts/test-select-endurance-artifact.py
       - uses: actions/upload-artifact@v4
+        if: github.event_name != 'pull_request'
         with:
           name: burncloud-node-ui-evidence
           path: |
@@ -308,6 +257,7 @@ jobs:
           if-no-files-found: error
           retention-days: 7
       - uses: actions/upload-artifact@v4
+        if: github.event_name != 'pull_request'
         with:
           name: burncloud-node-ui-peer-evidence
           path: |
@@ -317,6 +267,7 @@ jobs:
           if-no-files-found: error
           retention-days: 7
       - uses: actions/upload-artifact@v4
+        if: github.event_name != 'pull_request'
         with:
           name: burncloud-node-rust-pilot-evidence
           path: |
@@ -326,6 +277,7 @@ jobs:
           if-no-files-found: error
           retention-days: 7
       - uses: actions/upload-artifact@v4
+        if: github.event_name != 'pull_request'
         with:
           name: burncloud-node-smart-ui-evidence
           path: |
@@ -334,6 +286,7 @@ jobs:
           if-no-files-found: error
           retention-days: 7
       - uses: actions/upload-artifact@v4
+        if: github.event_name != 'pull_request'
         with:
           name: burncloud-node-owner-ui-evidence
           path: |
@@ -342,6 +295,7 @@ jobs:
           if-no-files-found: error
           retention-days: 7
       - uses: actions/upload-artifact@v4
+        if: github.event_name != 'pull_request'
         with:
           name: burncloud-node-worker-contract-evidence
           path: ${{ runner.temp }}/burncloud-node-worker-contract.json
@@ -399,3 +353,198 @@ jobs:
           path: ${{ runner.temp }}/burncloud-linux-ci-deps/cache-receipt.json
           if-no-files-found: error
           retention-days: 30
+
+  linux-pr-acceptance:
+    name: linux-pr-acceptance (${{ matrix.group }})
+    if: github.event_name == 'pull_request'
+    needs: linux-cpu-candidate
+    permissions:
+      contents: read
+      actions: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        group: [core, browser, resilience, peer-systemd]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Fetch exact same-run full and runtime-only artifacts by ID and SHA
+        timeout-minutes: 5
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          FULL_ARTIFACT_ID: ${{ needs.linux-cpu-candidate.outputs.full_id }}
+          FULL_ARTIFACT_DIGEST: ${{ needs.linux-cpu-candidate.outputs.full_digest }}
+          RUNTIME_ARTIFACT_ID: ${{ needs.linux-cpu-candidate.outputs.runtime_id }}
+          RUNTIME_ARTIFACT_DIGEST: ${{ needs.linux-cpu-candidate.outputs.runtime_digest }}
+        run: |
+          set -euo pipefail
+          handoff="$RUNNER_TEMP/verified-candidate"
+          python3 scripts/ci-acceptance-candidate.py --out "$handoff"
+          test ! -e dist && test ! -e dist-runtime && test ! -e target
+          mv "$handoff/dist" "$handoff/dist-runtime" "$handoff/target" .
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test -z "$(git status --porcelain --untracked-files=all)"
+      - name: Prepare pinned clean runtime container
+        if: matrix.group == 'core'
+        run: |
+          docker build --platform linux/amd64 --target runtime --tag burncloud-node-runtime:jammy deploy/portable-build
+          docker run --rm --pull never --network none burncloud-node-runtime:jammy ldd --version
+      - name: Install distro-signed QEMU user emulator for CPU profile acceptance
+        if: matrix.group == 'core'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qemu-user-static
+          qemu-x86_64-static --version
+      - name: Run assigned actual clean runtime test group (same extracted ELF)
+        if: matrix.group != 'peer-systemd'
+        timeout-minutes: 12
+        env:
+          ACCEPTANCE_GROUP: ${{ matrix.group }}
+        run: bash scripts/ci-runtime-acceptance.sh "$ACCEPTANCE_GROUP"
+      - name: Download frozen previous candidate for 0.3.2 transition
+        if: matrix.group == 'peer-systemd' && (github.head_ref == 'chore/0.3.2-candidate' || github.ref_name == 'chore/0.3.2-candidate')
+        uses: actions/download-artifact@v4
+        with:
+          name: burncloud-node-linux-x86_64
+          github-token: ${{ github.token }}
+          run-id: 51706781717
+          path: ${{ runner.temp }}/burncloud-previous-candidate
+      - name: Real systemd user-manager smoke from exact runtime-only package (hosted VM)
+        if: matrix.group == 'peer-systemd'
+        timeout-minutes: 8
+        run: |
+          set -- dist-runtime/burncloud-node-*-linux-x86_64-runtime.tar.gz
+          test "$#" = 1 && test -f "$1"
+          python3 scripts/verify-runtime-package.py --dist dist-runtime --manifest dist/release-candidate.json
+          if [[ "${GITHUB_HEAD_REF:-${GITHUB_REF_NAME}}" == chore/0.3.2-candidate ]]; then
+            prev="$RUNNER_TEMP/burncloud-previous-candidate/burncloud-node-0.3.1-linux-x86_64.tar.gz"
+            python3 scripts/verify-release-candidate.py --archive "$prev" --checksum "$prev.sha256" --source-sha fcae089e714c9d012a5b2ec5eb66433fade7ad71 --version 0.3.1 --archive-sha256 215d38dc41abeb5e3c2b3bce1fa39eefa5bf2817bbbfa660b98f6b2017f6fdb6
+            bash deploy/test-user-systemd.sh "$1" "$prev" 215d38dc41abeb5e3c2b3bce1fa39eefa5bf2817bbbfa660b98f6b2017f6fdb6
+          else
+            bash deploy/test-user-systemd.sh "$1"
+          fi
+      - name: Real loopback peer benchmark and isolated source lifecycle
+        if: matrix.group == 'peer-systemd'
+        timeout-minutes: 7
+        run: |
+          temporary=$(mktemp -d "${RUNNER_TEMP}/burncloud-peer.XXXXXXXX")
+          trap 'rm -rf -- "$temporary"' EXIT
+          fixture="$temporary/all-minilm.gguf"
+          pin=797b70c4edf85907fe0a49eb85811256f65fa0f7bf52166b147fd16be2be4662
+          curl -fLsS --retry 2 --max-time 180 "https://registry.ollama.ai/v2/library/all-minilm/blobs/sha256:$pin" -o "$fixture"
+          printf '%s  %s\n' "$pin" "$fixture" | sha256sum -c
+          python3 scripts/test-benchmark-peer.py --binary target/release/burncloud --fixture "$fixture" --sha256 "$pin"
+          set -- dist/burncloud-node-*-linux-x86_64.tar.gz
+          test "$#" = 1
+          tar -xzf "$1" -C "$temporary"
+          package="$temporary/$(basename "$1" .tar.gz)"
+          cmp "$package/burncloud" target/release/burncloud
+          python3 scripts/test-benchmark-sender.py --binary "$package/burncloud" --sender "$package/scripts/benchmark-peer-sender.py" --receiver "$package/scripts/benchmark-peer-receiver.py" --fixture "$fixture" --sha256 "$pin"
+      - name: Publish exact UI evidence
+        uses: actions/upload-artifact@v4
+        if: matrix.group == 'browser'
+        with:
+          name: burncloud-node-ui-evidence
+          path: |
+            ${{ runner.temp }}/burncloud-node-ui-evidence/chat.png
+            ${{ runner.temp }}/burncloud-node-ui-evidence/embedding.png
+            ${{ runner.temp }}/burncloud-node-ui-evidence/mobile-emulated.png
+            ${{ runner.temp }}/burncloud-node-ui-evidence/ui-evidence.json
+          if-no-files-found: error
+          retention-days: 7
+      - name: Publish exact UI peer evidence
+        uses: actions/upload-artifact@v4
+        if: matrix.group == 'browser'
+        with:
+          name: burncloud-node-ui-peer-evidence
+          path: |
+            ${{ runner.temp }}/burncloud-node-ui-peer-evidence/p2p-receive.png
+            ${{ runner.temp }}/burncloud-node-ui-peer-evidence/p2p-inference.png
+            ${{ runner.temp }}/burncloud-node-ui-peer-evidence/ui-peer-evidence.json
+          if-no-files-found: error
+          retention-days: 7
+      - name: Publish exact Rust pilot evidence
+        uses: actions/upload-artifact@v4
+        if: matrix.group == 'resilience'
+        with:
+          name: burncloud-node-rust-pilot-evidence
+          path: |
+            ${{ runner.temp }}/burncloud-rust-pilot-evidence/report.json
+            ${{ runner.temp }}/burncloud-rust-pilot-evidence/receipts.ndjson
+            ${{ runner.temp }}/burncloud-rust-pilot-evidence/tampered.ndjson
+          if-no-files-found: error
+          retention-days: 7
+      - name: Publish exact smart UI evidence
+        uses: actions/upload-artifact@v4
+        if: matrix.group == 'browser'
+        with:
+          name: burncloud-node-smart-ui-evidence
+          path: |
+            ${{ runner.temp }}/burncloud-node-smart-ui-evidence/smart-deploy.png
+            ${{ runner.temp }}/burncloud-node-smart-ui-evidence/smart-ui-evidence.json
+          if-no-files-found: error
+          retention-days: 7
+      - name: Publish exact owner UI evidence
+        uses: actions/upload-artifact@v4
+        if: matrix.group == 'browser'
+        with:
+          name: burncloud-node-owner-ui-evidence
+          path: |
+            ${{ runner.temp }}/burncloud-node-owner-ui-evidence/owner-control.png
+            ${{ runner.temp }}/burncloud-node-owner-ui-evidence/owner-ui-evidence.json
+          if-no-files-found: error
+          retention-days: 7
+      - name: Publish exact Worker contract evidence
+        uses: actions/upload-artifact@v4
+        if: matrix.group == 'resilience'
+        with:
+          name: burncloud-node-worker-contract-evidence
+          path: ${{ runner.temp }}/burncloud-node-worker-contract.json
+          if-no-files-found: error
+          retention-days: 7
+
+  # Preserve the previous required check name; do not replace it with a
+  # build-only green check. Main/tags keep the original sequential acceptance.
+  linux-cpu:
+    if: always()
+    needs: [linux-cpu-candidate, linux-pr-acceptance]
+    permissions:
+      contents: read
+      actions: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: Require every original Linux acceptance gate
+        env:
+          PRODUCER: ${{ needs.linux-cpu-candidate.result }}
+          ACCEPTANCE: ${{ needs.linux-pr-acceptance.result }}
+        run: |
+          set -euo pipefail
+          test "$PRODUCER" = success
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            test "$ACCEPTANCE" = success
+          else
+            test "$ACCEPTANCE" = skipped
+          fi
+      - uses: actions/checkout@v4
+        if: github.event_name == 'pull_request'
+        with:
+          persist-credentials: false
+      - name: Independently require all four exact successful PR cells and evidence steps
+        if: github.event_name == 'pull_request'
+        timeout-minutes: 2
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EXPECTED_JOB_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          jobs="$RUNNER_TEMP/acceptance-jobs.json"
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?filter=all&per_page=100" > "$jobs"
+          flags=()
+          if [[ "${GITHUB_HEAD_REF:-}" == chore/0.3.2-candidate ]]; then
+            flags+=(--frozen-transition)
+          fi
+          python3 scripts/ci-acceptance-gate.py --jobs "$jobs" --run "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT" --head "$EXPECTED_JOB_HEAD" "${flags[@]}"

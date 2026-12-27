@@ -72,6 +72,7 @@ def main():
         assert not (root / "docs/measurements.json").exists()
         assert (root / "scripts/benchmark-peer-receiver.py").read_bytes() == Path("scripts/benchmark-peer-receiver.py").read_bytes()
         assert (root / "scripts/benchmark-peer-sender.py").read_bytes() == Path("scripts/benchmark-peer-sender.py").read_bytes()
+        assert (root / "scripts/benchmark_owned_relay.py").read_bytes() == Path("scripts/benchmark_owned_relay.py").read_bytes()
         assert (root / "scripts/verify-release-candidate.py").read_bytes() == Path("scripts/verify-release-candidate.py").read_bytes()
         assert (root / "scripts/verify-cpu-abi.py").read_bytes() == Path("scripts/verify-cpu-abi.py").read_bytes()
         assert (root / "scripts/test-runtime-resilience.py").read_bytes() == Path("scripts/test-runtime-resilience.py").read_bytes()

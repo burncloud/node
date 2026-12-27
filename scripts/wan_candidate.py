@@ -46,7 +46,7 @@ def sha(path):
     with path.open("rb") as f:return hashlib.file_digest(f,"sha256").hexdigest()
 
 
-def verify_candidate_zip(raw,zip_sha,source,run,artifact,out,script_root,repository_id,workflow_run,attempt,mode,network_profile="unrestricted"):
+def verify_candidate_zip(raw,zip_sha,source,run,artifact,out,script_root,repository_id,workflow_run,attempt,mode,network_profile="unrestricted",owned_relay_sha256=None):
     w.need(sha(raw)==zip_sha,"original candidate ZIP mismatch")
     verifier=runpy.run_path(str(script_root/"verify-release-candidate.py"))
     archive_name="burncloud-node-0.3.2-linux-x86_64.tar.gz"
@@ -66,13 +66,15 @@ def verify_candidate_zip(raw,zip_sha,source,run,artifact,out,script_root,reposit
         t.extractall(out,filter="data")
     extracted=out/"burncloud-node-0.3.2-linux-x86_64";binary=extracted/"burncloud"
     w.need(sha(binary)==verified["binary_sha256"],"extracted ELF hash mismatch")
-    for name in ("benchmark-peer-sender.py","benchmark-peer-receiver.py"):
+    for name in ("benchmark-peer-sender.py","benchmark-peer-receiver.py","benchmark_owned_relay.py"):
         w.need(sha(extracted/"scripts"/name)==sha(script_root/name),"extracted benchmark script differs from exact checkout")
     ctx=w.context({"repo":"burncloud/node","repository_id":repository_id,"run":workflow_run,"attempt":attempt,
         "candidate_source":source,"candidate_run":run,"candidate_artifact":artifact,"candidate_zip_sha256":zip_sha,"candidate_archive_sha256":archive_sha,
         "binary_sha256":verified["binary_sha256"],"weight_sha256":FIXTURE_SHA,"weight_size":FIXTURE_SIZE,"mode":mode})
     if network_profile!="unrestricted":
         ctx=w.context(dict(ctx,network_profile=network_profile))
+    if owned_relay_sha256 is not None:
+        ctx=w.context(dict(ctx,owned_relay_config_sha256=owned_relay_sha256))
     return ctx
 
 
@@ -88,7 +90,7 @@ def retrieve(a):
     with tempfile.TemporaryDirectory(prefix="burncloud-wan-candidate-") as t:
         raw=Path(t)/"raw.zip"
         rb["fetch_exact"](endpoint,token,str(a.artifact_id),str(a.source_run),a.zip_sha,raw)
-        ctx=verify_candidate_zip(raw,a.zip_sha,a.source,a.source_run,a.artifact_id,a.out,root,repo_id,workflow_run,attempt,a.mode,a.network_profile)
+        ctx=verify_candidate_zip(raw,a.zip_sha,a.source,a.source_run,a.artifact_id,a.out,root,repo_id,workflow_run,attempt,a.mode,a.network_profile,a.owned_relay_sha256)
     w.write_new(a.context,w.encode(ctx))
     print("Exact original CPU candidate and matching source scripts verified.")
 
@@ -100,6 +102,7 @@ def main():
     s.add_argument("--artifact-id",type=int,required=True);s.add_argument("--zip-sha",required=True);s.add_argument("--out",type=Path,required=True)
     s.add_argument("--context",type=Path,required=True);s.add_argument("--script-root",type=Path,required=True);s.add_argument("--mode",choices=("direct","relay","receive-direct","receive-relay"),required=True)
     s.add_argument("--network-profile", choices=("unrestricted",w.RELAY_PROFILE),default="unrestricted")
+    s.add_argument("--owned-relay-sha256",help="explicit independently authorized owner-config digest, not URL")
     a=p.parse_args()
     if a.action=="authorize":
         j=authorize_request(a.source,a.cwd)
