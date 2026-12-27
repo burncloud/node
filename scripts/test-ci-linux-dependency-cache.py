@@ -3,12 +3,18 @@ import copy
 import importlib.util
 import io
 import json
+import os
+import shutil
+import subprocess
 import sys
+import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 import zipfile
 from pathlib import Path
 
+sys.dont_write_bytecode=True
 spec=importlib.util.spec_from_file_location("cache_policy",Path(__file__).with_name("ci-linux-dependency-cache.py"))
 p=importlib.util.module_from_spec(spec)
 spec.loader.exec_module(p)
@@ -88,6 +94,103 @@ class CachePolicy(unittest.TestCase):
             with self.assertRaises(ValueError):p.exact_main_cache("burncloud/node",key)
         with patch.object(p,"gh",return_value={"total_count":1,"actions_caches":[{"key":key+"-prefix","ref":"refs/heads/main"}]}):
             self.assertFalse(p.exact_main_cache("burncloud/node",key))
+
+    def test_actual_prepare_emits_complete_trusted_outputs_and_verify_consumes_them(self):
+        m,*_=fixture()
+        payload=b"synthetic dependency bytes; no executable"
+        m["archive_bytes"]=len(payload)
+        m["archive_sha256"]=p.digest(payload)
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d)
+            out=root/"github-output"
+            env={"GITHUB_OUTPUT":str(out),"GITHUB_REPOSITORY":"burncloud/node",
+                 "GITHUB_REPOSITORY_ID":str(REPO)}
+            with patch.dict(os.environ,env,clear=False),patch.object(p,"inputs",return_value=INPUT),patch.object(p,"discover",return_value=m):
+                p.prepare(SimpleNamespace(root=str(root),toolchain="c"*64,base=BASE,mode="pr"))
+            values=dict(line.split("=",1) for line in out.read_text().splitlines())
+            self.assertEqual(values,{"restore":"true","publish":"false","cache_key":m["cache_key"],
+                                     "receipt_sha256":p.file_digest(root/"trusted-receipt.json"),
+                                     "archive_sha256":m["archive_sha256"]})
+            self.assertTrue(out.read_text().endswith("restore=true\n"))
+            (root/"dependency.tar.zst").write_bytes(payload)
+            trusted={"TRUSTED_RECEIPT_SHA256":values["receipt_sha256"],
+                     "TRUSTED_ARCHIVE_SHA256":values["archive_sha256"],
+                     "TRUSTED_CACHE_KEY":values["cache_key"]}
+            with patch.dict(os.environ,trusted,clear=False):
+                p.verify_restore(SimpleNamespace(root=str(root)))
+            for k in trusted:
+                with patch.dict(os.environ,{**trusted,k:""},clear=False):
+                    with self.assertRaises(ValueError): p.verify_restore(SimpleNamespace(root=str(root)))
+
+    def test_invalid_output_record_never_leaves_partial_restore(self):
+        key=fixture()[-1]
+        with tempfile.TemporaryDirectory() as d:
+            out=Path(d)/"github-output"
+            out.write_text("unchanged=existing\n")
+            valid={"cache_key":key,"receipt_sha256":"a"*64,"archive_sha256":"b"*64,
+                   "publish":"false","restore":"true"}
+            broken=[{**valid,name:value} for name,value in [
+                ("receipt_sha256","wrong"),("archive_sha256","a"*63),
+                ("cache_key","bad-key"),("restore","true\nother=true"),
+                ("unexpected","true"),("publish","true")]]
+            broken += [{k:v for k,v in valid.items() if k!=missing} for missing in valid]
+            broken += [{"publish":"false","restore":"true"}]
+            for record in broken:
+                with self.subTest(record=record),patch.dict(os.environ,{"GITHUB_OUTPUT":str(out)},clear=False):
+                    with self.assertRaises(ValueError):
+                        p.emit_outputs(record)
+                self.assertEqual(out.read_text(),"unchanged=existing\n")
+
+    def test_cold_prepare_and_publish_exact_output_record(self):
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d)
+            out=root/"github-output"
+            env={"GITHUB_OUTPUT":str(out),"GITHUB_REPOSITORY":"burncloud/node",
+                 "GITHUB_REPOSITORY_ID":str(REPO)}
+            with patch.dict(os.environ,env,clear=False),patch.object(p,"inputs",return_value=INPUT),patch.object(p,"discover",return_value=None):
+                p.prepare(SimpleNamespace(root=str(root),toolchain="c"*64,base=BASE,mode="main"))
+            self.assertEqual(dict(line.split("=",1) for line in out.read_text().splitlines()),
+                             {"publish":"true","restore":"false"})
+            out.write_text("")
+            payload=b"synthetic bounded dependency archive"
+            (root/"dependency.tar.zst").write_bytes(payload)
+            env.update(GITHUB_EVENT_NAME="push",GITHUB_REF="refs/heads/main",GITHUB_SHA=SOURCE,
+                       GITHUB_RUN_ID=str(RUN),GITHUB_RUN_ATTEMPT="1")
+            with patch.dict(os.environ,env,clear=False),patch.object(p,"git",side_effect=[SOURCE,TREE]):
+                p.publish_receipt(SimpleNamespace(root=str(root)))
+            values=dict(line.split("=",1) for line in out.read_text().splitlines())
+            self.assertEqual(values,{"key":fixture()[-1],"artifact_name":NAME,"ready":"true"})
+            m=json.loads((root/"cache-receipt.json").read_text())
+            self.assertEqual(m["archive_sha256"],p.digest(payload))
+
+    def test_real_dynamic_readback_import_leaves_no_bytecode(self):
+        # Use a subprocess with bytecode writes enabled by default. Actual
+        # import must not modify the checkout (the old loader did).
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d)
+            for file in ("ci-linux-dependency-cache.py","verify-uploaded-candidate.py"):
+                shutil.copyfile(Path(__file__).with_name(file),root/file)
+            env=dict(os.environ)
+            env.pop("PYTHONDONTWRITEBYTECODE",None)
+            subprocess.run([sys.executable,"-c",
+                "import runpy; m=runpy.run_path('ci-linux-dependency-cache.py'); assert m['load_readback']().NoRedirect"],
+                cwd=root,env=env,check=True)
+            self.assertEqual({x.name for x in root.iterdir()},{"ci-linux-dependency-cache.py","verify-uploaded-candidate.py"})
+
+    def test_workflow_consumers_require_success_and_clean_checkout(self):
+        workflow=(Path(__file__).resolve().parent.parent/".github/workflows/check.yml").read_text()
+        def step(name):
+            return workflow.split("      - name: "+name+"\n",1)[1].split("\n      - ",1)[0]
+        for name in ("Restore exact trusted dependency archive (PR only)",
+                     "Verify and extract dependency-only cache, else cold build",
+                     "Snapshot cold main dependencies without product binaries (optional)"):
+            self.assertIn("steps.deps_probe.outcome == 'success'",step(name))
+        self.assertIn("steps.deps_restore.outcome == 'success'",step("Verify and extract dependency-only cache, else cold build"))
+        for name in ("Save exact bounded dependency archive from verified cold main","Publish tiny provenance receipt (main only)"):
+            self.assertIn("steps.deps_snapshot.outcome == 'success'",step(name))
+        self.assertIn("steps.deps_save.outcome == 'success'",step("Publish tiny provenance receipt (main only)"))
+        self.assertIn("git status --porcelain --untracked-files=all",step("Require exact clean checkout after optional cache steps"))
+        self.assertLess(workflow.index("Require exact clean checkout after optional cache steps"),workflow.index("cargo build --locked --release --timings"))
 
     def test_current_input_includes_build_configuration(self):
         captured=p.inputs("c"*64)
