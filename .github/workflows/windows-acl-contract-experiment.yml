@@ -28,7 +28,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Pinned Rust unavailable' }
           rustup override set 1.92.0
           if ($LASTEXITCODE -ne 0) { throw 'Rust override failed' }
-      - name: Run actual native Windows synthetic credential contract
+      - name: Run selected immutable native Windows synthetic contract
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -51,8 +51,10 @@ jobs:
             'pass: hardlink rejected',
             'pass: pinned root and directory reject rename',
             'pass: final and ancestor junction rejected',
-            'pass: atomic replacement and readback',
-            'synthetic credential contract passed; product integration and physical host still unverified'
+            'pass: independent-process lock exclusion and serialized immutable writes',
+            'pass: process exit after data sync denies stale revocation on fresh restart',
+            'pass: process exit after commit sync preserves revocation; cap refuses further writes',
+            'selected immutable synthetic contract passed; product integration and physical host still unverified'
           )
           $exact = ($nativeExit -eq 0) -and (($lines -join "`n") -ceq ($expected -join "`n"))
           $known = @($lines | Where-Object { $_ -cin $expected })
@@ -76,7 +78,9 @@ jobs:
             result = $result
             native_exit_code = $nativeExit
             known_prefix = $prefix
-            scope = 'native Windows CI synthetic credential files only; no product integration, GPU, physical host, or release approval'
+            selected_storage = 'immutable append-only fixture'
+            legacy_replace = 'not selected; prior MoveFileEx sharing conflict diagnostic retained'
+            scope = 'native Windows CI synthetic process-exit tests only; no power-loss guarantee, product integration, GPU, physical host, or release approval'
             checks = $known
           } | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath "$env:RUNNER_TEMP/windows-acl-contract.json" -Encoding UTF8
           if (-not $exact) { throw 'Native synthetic contract failed; diagnostic only' }
