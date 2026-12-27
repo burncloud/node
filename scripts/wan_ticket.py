@@ -27,6 +27,7 @@ MAX_CIPHER=96*1024
 MAX_TTL=1200
 FORMAT="CMS AuthEnvelopedData AES-256-GCM RSA-OAEP SHA-256"
 CTX_FIELDS={"repo","repository_id","run","attempt","candidate_source","candidate_run","candidate_artifact","candidate_zip_sha256","candidate_archive_sha256","binary_sha256","weight_sha256","weight_size","mode"}
+RELAY_PROFILE="receiver-nonloopback-udp-blocked-v1"
 HEX40=re.compile(r"[0-9a-f]{40}\Z")
 HEX64=re.compile(r"[0-9a-f]{64}\Z")
 TICKET=re.compile(rb"(?:burncloud1_|olama1_)[A-Za-z0-9_-]+\Z")
@@ -99,13 +100,15 @@ def openssl(*args,input_bytes=None):
 
 
 def context(data):
-    need(isinstance(data,dict) and set(data)==CTX_FIELDS,"invalid context fields")
+    need(isinstance(data,dict) and set(data) in (CTX_FIELDS,CTX_FIELDS|{"network_profile"}),"invalid context fields")
     need(data["repo"]=="burncloud/node","incorrect repository")
     for key in ("repository_id","run","attempt","candidate_run","candidate_artifact","weight_size"):
         need(type(data[key]) is int,"invalid numeric context")
     need(data["repository_id"]>0 and data["run"]>=0 and data["attempt"]>=1 and data["candidate_run"]>0 and
          data["candidate_artifact"]>0 and 0<data["weight_size"]<=1024**3,"invalid context bounds")
     need(data["mode"] in ("direct","relay","receive-direct","receive-relay") and (data["run"]>0 or data["mode"] in ("direct","receive-direct")),"local test cannot authorize relay")
+    if "network_profile" in data:
+        need(data["network_profile"]==RELAY_PROFILE and data["mode"]=="receive-relay" and data["run"]>0 and data["attempt"]==1,"invalid restricted receiver profile")
     need(isinstance(data["candidate_source"],str) and HEX40.fullmatch(data["candidate_source"]),"invalid source")
     for k in ("candidate_zip_sha256","candidate_archive_sha256","binary_sha256","weight_sha256"):
         need(isinstance(data[k],str) and HEX64.fullmatch(data[k]),"invalid digest")

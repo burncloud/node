@@ -1,0 +1,87 @@
+name: Disposable hosted UDP-scope preflight (not WAN)
+on:
+  push:
+    branches: ['test/relay-udp-scope-preflight-once-20261228']
+    paths:
+      - '.github/workflows/relay-scope-preflight.yml'
+permissions:
+  contents: read
+jobs:
+  scope-only:
+    if: github.repository == 'burncloud/node' && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Offline proof and cleanup controls
+        run: |
+          set -euo pipefail
+          python3 scripts/test_wan_relay_scope.py
+          python3 scripts/test_wan_relay_proof.py
+          python3 scripts/test_wan_candidate.py
+          python3 scripts/test_wan_ticket.py
+          python3 scripts/test_wan_artifact.py
+          python3 scripts/test_wan_host_diagnostic.py
+          python3 scripts/test_wan_report.py
+      - name: Actual disposable runner scope, DNS and loopback; no model or peer
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$RUNNER_OS" = Linux
+          if ! command -v nft >/dev/null; then
+            timeout 90 sudo -n apt-get -qq update
+            timeout 90 sudo -n apt-get -qy install --no-install-recommends nftables
+          fi
+          mkdir -m 700 "$RUNNER_TEMP/relay-scope-preflight"
+          PYTHONPATH=scripts python3 - <<'PY'
+          import json, os, socket, subprocess
+          from pathlib import Path
+          import wan_relay_scope as scope
+          import wan_ticket as w
+
+          root = Path(os.environ["RUNNER_TEMP"])/"relay-scope-preflight"
+          # This is deliberately a synthetic scope-control context, not an
+          # artifact manifest or candidate inference result.
+          sha = os.environ["GITHUB_SHA"]
+          run = int(os.environ["GITHUB_RUN_ID"])
+          ctx = {"repo":os.environ["GITHUB_REPOSITORY"],
+                 "repository_id":int(os.environ["GITHUB_REPOSITORY_ID"]),
+                 "run":run,"attempt":1,"candidate_source":sha,"candidate_run":run,
+                 "candidate_artifact":1,"candidate_zip_sha256":"0"*64,
+                 "candidate_archive_sha256":"0"*64,"binary_sha256":"0"*64,
+                 "weight_sha256":"0"*64,"weight_size":1,"mode":"receive-relay",
+                 "network_profile":w.RELAY_PROFILE}
+          w.write_new(root/"context.json",w.encode(ctx))
+          with scope.scoped_udp_block(ctx,ownership_path=root/"scope-owner.json") as receipt:
+              with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as receiver, socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as sender:
+                  receiver.bind(("127.0.0.1",0))
+                  receiver.settimeout(2)
+                  sender.sendto(b"verified-local-udp",receiver.getsockname())
+                  assert receiver.recv(64)==b"verified-local-udp"
+              assert socket.getaddrinfo("github.com",443,type=socket.SOCK_STREAM)
+          tree=subprocess.check_output(["git","rev-parse","HEAD^{tree}"],text=True).strip()
+          result={"schema":1,"kind":"scope-preflight-only","source":sha,"tree":tree,
+                  "run":run,"probe_packets":receipt["probe_packets"],
+                  "scope_rule_sha256":receipt["rule_sha256"],
+                  "loopback_udp":True,"dns_resolved":True,
+                  "cleanup_verified":receipt["cleanup_verified"],
+                  "actual_peer_transfer":False,"gpu_test":False}
+          w.write_new(root/"scope-report.json",w.encode(result))
+          print(json.dumps(result,sort_keys=True))
+          PY
+      - name: Fallback cleanup of own rule only
+        if: always()
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/relay-scope-preflight"
+          if test -f "$root/scope-owner.json"; then
+            python3 scripts/wan_relay_scope.py --context "$root/context.json" --ownership "$root/scope-owner.json" cleanup
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: relay-scope-preflight-only
+          path: ${{ runner.temp }}/relay-scope-preflight/scope-report.json
+          if-no-files-found: error
+          retention-days: 7

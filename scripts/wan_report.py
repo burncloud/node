@@ -3,12 +3,13 @@
 import argparse,json,math
 from pathlib import Path
 import wan_ticket as w
+import wan_relay_proof as relay
 
 
 def verify(ctx,first,second,receiver,hosted=True):
     w.context(ctx)
     w.need(all(type(r.get("schema")) is int and r["schema"]==1 and r.get("context")==ctx for r in (first,second,receiver)),"report context mismatch")
-    w.need(set(first)==set(second)=={"schema","context","slot","kernel","source"} and set(receiver)=={"schema","context","kernel","receiver"} and type(first.get("slot")) is int and type(second.get("slot")) is int and first["slot"]==1 and second["slot"]==2,"source slot or envelope mismatch")
+    w.need(set(first)==set(second)=={"schema","context","slot","kernel","source"} and set(receiver)==({"schema","context","kernel","receiver"}|({"isolation"} if ctx.get("network_profile")==w.RELAY_PROFILE else set())) and type(first.get("slot")) is int and type(second.get("slot")) is int and first["slot"]==1 and second["slot"]==2,"source slot or envelope mismatch")
     kernels=[r.get("kernel") for r in (first,second,receiver)]
     w.need(all(isinstance(k,str) and w.HEX64.fullmatch(k) for k in kernels),"missing kernel evidence")
     if hosted:w.need(ctx["run"]>0 and len(set(kernels))==3,"distinct hosted kernels not proved")
@@ -47,6 +48,8 @@ def verify(ctx,first,second,receiver,hosted=True):
                      "same-host Linux CPU local transport smoke only, no WAN or hosted-runner claim.")}
     if ctx["mode"] in ("receive-direct","receive-relay"):
         result.update(receive_only_verified=True, receive_only_relay_allowed=r["receive_only_relay_allowed"], embedding_dimensions=384)
+    if ctx.get("network_profile")==w.RELAY_PROFILE:
+        result=relay.bind_verified_result(ctx,result,receiver["isolation"])
     return result
 
 
