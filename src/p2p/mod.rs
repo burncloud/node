@@ -308,23 +308,30 @@ impl Service {
     }
 }
 
+fn initial_config(root: &Path, windows_local_only: bool) -> Result<Config> {
+    if windows_local_only {
+        return Ok(Config::default());
+    }
+    let cfg = match std::fs::read(root.join("p2p/state.json")) {
+        Ok(data) => serde_json::from_slice::<Config>(&data).context("invalid peer state")?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Config::default(),
+        Err(e) => return Err(e.into()),
+    };
+    for (name, g) in &cfg.shares {
+        ensure!(
+            name == &normalize(name)? && valid_hex(&g.cap),
+            "invalid share state"
+        );
+        g.content.check()?;
+    }
+    for t in cfg.peers.values() {
+        t.validate()?;
+    }
+    Ok(cfg)
+}
+
 impl Network {
     pub fn new(root: PathBuf) -> Result<Self> {
-        let cfg = match std::fs::read(root.join("p2p/state.json")) {
-            Ok(data) => serde_json::from_slice::<Config>(&data).context("invalid peer state")?,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Config::default(),
-            Err(e) => return Err(e.into()),
-        };
-        for (name, g) in &cfg.shares {
-            ensure!(
-                name == &normalize(name)? && valid_hex(&g.cap),
-                "invalid share state"
-            );
-            g.content.check()?;
-        }
-        for t in cfg.peers.values() {
-            t.validate()?;
-        }
         let mode = crate::config::var("BURNCLOUD_P2P")
             .unwrap_or_else(|_| if cfg!(windows) { "off" } else { "direct" }.into());
         ensure!(
@@ -335,6 +342,9 @@ impl Network {
             !cfg!(windows) || mode == "off",
             "Windows private P2P identity ACL and lifecycle are not yet verified; native Windows pilot is local-only"
         );
+        // Windows currently has no verified private capability storage. A
+        // local-only Windows pilot must not open or parse a legacy peer state.
+        let cfg = initial_config(&root, cfg!(windows))?;
         let rate = |name| -> Result<Limits> {
             let n = number(name, 0, 0, 1 << 40)?;
             ensure!(
@@ -496,5 +506,33 @@ impl Network {
             content,
         };
         Ok(json!({"ticket":t.encode()?,"model":m.name,"digest":m.digest,"size":m.size}))
+    }
+}
+
+#[cfg(test)]
+mod local_only_state_tests {
+    use super::*;
+
+    #[test]
+    fn windows_local_only_does_not_parse_or_modify_existing_peer_state() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        std::fs::create_dir(root.path().join("p2p"))?;
+        let state = root.path().join("p2p/state.json");
+        let fake = b"not a peer state; synthetic only";
+        std::fs::write(&state, fake)?;
+        let cfg = initial_config(root.path(), true)?;
+        assert!(cfg.peers.is_empty() && cfg.shares.is_empty());
+        assert_eq!(std::fs::read(&state)?, fake);
+        assert!(initial_config(root.path(), false).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn disabled_windows_state_reader_never_creates_missing_state() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let cfg = initial_config(root.path(), true)?;
+        assert!(cfg.peers.is_empty() && cfg.shares.is_empty());
+        assert!(!root.path().join("p2p").exists());
+        Ok(())
     }
 }

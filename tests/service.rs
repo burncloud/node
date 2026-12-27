@@ -21,7 +21,15 @@ struct Server {
 }
 impl Server {
     async fn start() -> Result<Self> {
+        Self::start_with_peer_state(None).await
+    }
+    async fn start_with_peer_state(state: Option<&[u8]>) -> Result<Self> {
         let root = tempfile::tempdir()?;
+        if let Some(bytes) = state {
+            let peer_dir = root.path().join("models/p2p");
+            std::fs::create_dir_all(&peer_dir)?;
+            std::fs::write(peer_dir.join("state.json"), bytes)?;
+        }
         let mut cmd = Command::new(EXE);
         for key in std::env::vars_os().map(|(name, _)| name) {
             let var = key.to_string_lossy().to_ascii_lowercase();
@@ -107,6 +115,36 @@ impl Server {
     async fn models(&self) -> Result<Value> {
         Ok(serde_json::from_str(&self.cli(&["ps", "--json"]).await?)?)
     }
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn local_only_windows_never_loads_unverified_legacy_peer_state() -> Result<()> {
+    let fake = b"malformed synthetic peer state";
+    let s = Server::start_with_peer_state(Some(fake)).await?;
+    let status: Value = s
+        .client
+        .get(format!("{}/api/p2p", s.url))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(status["enabled"], false);
+    assert_eq!(status["peers"], json!([]));
+    assert_eq!(status["shares"], json!([]));
+    let response = s
+        .client
+        .post(format!("{}/api/p2p/unshare", s.url))
+        .json(&json!({"model":"demo"}))
+        .send()
+        .await?;
+    assert!(response.status().is_success());
+    assert_eq!(
+        std::fs::read(s.root.path().join("models/p2p/state.json"))?,
+        fake
+    );
+    Ok(())
 }
 
 #[tokio::test]
