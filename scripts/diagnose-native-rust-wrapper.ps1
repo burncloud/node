@@ -1,7 +1,8 @@
 # Hosted Windows diagnostic: isolate the locked seed Rust build with only
 # RUSTC_WRAPPER, without llama.cpp, CUDA, compiler-launcher or full A/B.
 param([Parameter(Mandatory=$true)][string]$Sccache,
-      [Parameter(Mandatory=$true)][string]$DiagnosticRoot)
+      [Parameter(Mandatory=$true)][string]$DiagnosticRoot,
+      [switch]$IsolateLockedProbes)
 $ErrorActionPreference='Stop'
 $root=[IO.Path]::GetFullPath($DiagnosticRoot)
 $runner=[IO.Path]::GetFullPath($env:RUNNER_TEMP).TrimEnd('\')
@@ -28,6 +29,14 @@ try {
     Remove-Item Env:RUSTC_WORKSPACE_WRAPPER -ErrorAction SilentlyContinue
     Remove-Item Env:SCCACHE_IGNORE_SERVER_IO_ERROR -ErrorAction SilentlyContinue
     $env:RUSTC_WRAPPER=$Sccache
+    if ($IsolateLockedProbes) {
+        $wrapper=@(& (Join-Path $PSScriptRoot 'prepare-locked-rust-probe-wrapper.ps1') -Root (Join-Path $root 'wrapper') -Sccache $Sccache)
+        if ($wrapper.Count -lt 1 -or -not (Test-Path -LiteralPath $wrapper[-1] -PathType Leaf)) { throw 'Pinned wrapper setup failed' }
+        $env:RUSTC_WRAPPER=$wrapper[-1]
+        $env:RUSTC=$env:BURNCLOUD_PROBE_RUSTC
+        if ($env:CARGO_ENCODED_RUSTFLAGS -or $env:RUSTFLAGS) { throw 'Unexpected compiler flag override in isolated experiment' }
+        $report.probe_wrapper_sha256=(Get-FileHash -LiteralPath $env:RUSTC_WRAPPER -Algorithm SHA256).Hash.ToLowerInvariant()
+    }
     $env:CARGO_TARGET_DIR=Join-Path $root 'target'
     $env:CARGO_BUILD_JOBS='3'
     $env:SCCACHE_DIR=Join-Path $root 'compiler-cache'
@@ -65,7 +74,20 @@ try {
     $binary=Join-Path $env:CARGO_TARGET_DIR 'release/burncloud.exe'
     if ($code -ne 0 -or -not (Test-Path -LiteralPath $binary -PathType Leaf)) { throw 'Actual seed build failed' }
     if ($stats.stats.compile_requests -lt 1 -or -not $report.cache_log.count_matches) { throw 'Rust wrapper observation unavailable' }
-    $report.result='rust-wrapper-diagnostics-completed'
+    if ($IsolateLockedProbes) {
+        $files=@(Get-ChildItem -LiteralPath $env:BURNCLOUD_PROBE_AUDIT -File)
+        $receipts=@($files | ForEach-Object {Get-Content -LiteralPath $_.FullName -Raw | ConvertFrom-Json -AsHashtable})
+        $report.direct_probe_receipts=$receipts
+        $ids=@($receipts | ForEach-Object {$_.id} | Sort-Object)
+        if ($files.Count -ne 3 -or ($ids -join ',') -cne 'anyhow_unstable,proc_macro2_unstable,thiserror_unstable' -or
+            @($receipts | Where-Object {$_.exit -ne 1 -or $_.e0554 -ne $true}).Count -ne 0 -or
+            $stats.stats.compile_fails -ne 0 -or $stats.stats.cache_read_errors -ne 0 -or $stats.stats.cache_write_errors -ne 0) {
+            throw 'Exact unstable probe receipts or unexplained compiler/cache errors failed'
+        }
+        $report.result='locked-probe-isolation-seed-completed'
+    } else {
+        $report.result='rust-wrapper-diagnostics-completed'
+    }
 } finally {
     if ($running) { & $Sccache --stop-server | Out-Null }
     $report | ConvertTo-Json -Depth 12 | Set-Content -LiteralPath (Join-Path $root 'rust-wrapper-diagnostic.json') -Encoding utf8
