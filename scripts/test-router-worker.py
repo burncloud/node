@@ -138,6 +138,86 @@ def assert_real(response):
     return usage["total_tokens"]
 
 
+
+def queue_drain_probe(server, worker, key, report):
+    """Require an observed active+queued pair and a pause with real work still in flight.
+
+    A hosted machine can finish a short generation before a subsequent request
+    passes authentication. Only retry an observation miss if both actual jobs
+    succeeded and every admission counter reconciles. Any HTTP, accounting or
+    consent failure fails immediately. Larger real prompts widen the window;
+    no simulated delay, queue injection, or hidden test-only product endpoint.
+    """
+    attempts = report.setdefault("queue_drain_attempts", [])
+    tokens = 0
+    def summary(s):
+        return {k:s["state"][k] for k in ("active","queued","accepted","completed","failed","canceled_before_start","accepting_new_work")}
+
+    for repeats in (128, 256, 512):
+        initial = wait_state(server, lambda s:s["state"]["active"]==0 and s["state"]["queued"]==0)
+        before = summary(initial)
+        record = {"prompt_repeats":repeats,"before":before,"observed_overlap":False,"pause_snapshot":None}
+        attempts.append(record)
+        messages = []
+        for phrase in ("apple orange pear ", "river mountain forest "):
+            body = payload(512)
+            body["temperature"] = 0
+            body["messages"][0]["content"] = ("Read these test words: " + phrase*repeats +
+                "Now list the integers from 1 to 500, separated by commas. Start with 1, 2, 3,")
+            messages.append(body)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            jobs = [pool.submit(send,worker,PATH,body,key) for body in messages]
+            deadline = time.monotonic() + 20
+            while time.monotonic() < deadline:
+                state = server.checked("/api/admission")
+                if state["state"]["active"]==1 and state["state"]["queued"]==1:
+                    record["observed_overlap"] = True
+                    record["overlap_snapshot"] = summary(state)
+                    require(state["state"]["accepted"]==before["accepted"]+2,
+                            "unexpected admission count during overlap")
+                    closed = server.checked("/api/admission",{"accepting_new_work":False})
+                    record["pause_snapshot"] = summary(closed)
+                    require(closed["state"]["accepting_new_work"] is False,
+                            "owner pause did not close intake")
+                    ready(worker,key,False)
+                    require(send(worker,PATH,payload(),key=key)[0]==503,
+                            "new remote work admitted during owner pause")
+                    break
+                if all(job.done() for job in jobs):
+                    break
+                time.sleep(.005)
+            responses = [job.result(timeout=120) for job in jobs]
+            record["http_statuses"] = [response[0] for response in responses]
+            # Explicitly surface a second request's HTTP error instead of
+            # hiding it behind an environmental observation timeout.
+            tokens += sum(assert_real(response) for response in responses)
+        finished = wait_state(server,lambda s:s["state"]["active"]==0 and s["state"]["queued"]==0)
+        after = summary(finished)
+        record["after"] = after
+        require(after["accepted"]==before["accepted"]+2 and after["completed"]==before["completed"]+2
+                and after["failed"]==before["failed"] and after["canceled_before_start"]==before["canceled_before_start"],
+                "queue probe lost, canceled or miscounted a real request")
+        paused = record["pause_snapshot"]
+        if paused is not None:
+            require(finished["drained"], "paused queue did not drain")
+            require(paused["accepted"]==before["accepted"]+2, "unexpected count at owner pause")
+            if paused["active"]+paused["queued"]>0:
+                record["result"] = "actual-overlap-and-inflight-pause-observed"
+                return tokens
+            # Both jobs completed before the owner POST was processed. This
+            # is a failed observation, not evidence of draining. Restore using
+            # explicit owner actions before trying the next bounded real pair.
+            server.checked("/api/admission",{"accepting_new_work":True})
+            ready(worker,key,False)
+            require(send(worker,PATH,payload(),key=key)[0]==503,"local resume opened shared intake")
+            server.checked("/api/worker/consent",{"accepting_shared_work":True})
+            ready(worker,key)
+        else:
+            require(after["accepting_new_work"], "intake closed without owner pause")
+            ready(worker,key)
+        record["result"] = "both-real-jobs-completed-but-overlap-pause-not-observed"
+    raise AssertionError("actual active+queued and inflight owner pause not observed after three bounded real pairs")
+
 def main():
     cli = argparse.ArgumentParser(description=__doc__)
     for name in ("binary","chat"):
@@ -356,23 +436,7 @@ def main():
                 require(len(usage_frames)==1 and usage_frames[0].get("total_tokens",0)>0,
                         "missing or duplicate SSE usage")
                 assert_meter(usage_frames[0])
-                initial=wait_state(server,lambda s:s["state"]["active"]==0 and s["state"]["queued"]==0)
-                long=payload(512)
-                long["messages"][0]["content"]="List the integers from 1 to 500, separated by commas. Start with 1, 2, 3,"
-                with ThreadPoolExecutor(max_workers=2) as pool:
-                    first=pool.submit(send,worker,PATH,long,key)
-                    wait_state(server,lambda s:s["state"]["active"]==1)
-                    second=pool.submit(send,worker,PATH,payload(32),key)
-                    wait_state(server,lambda s:s["state"]["queued"]==1)
-                    server.checked("/api/admission",{"accepting_new_work":False})
-                    ready(worker,key,False)
-                    require(send(worker,PATH,payload(),key=key)[0]==503,
-                            "new remote work admitted during owner pause")
-                    tokens+=assert_real(first.result(timeout=120))+assert_real(second.result(timeout=120))
-                drained=wait_state(server,lambda s:s["drained"])
-                require(drained["state"]["accepted"]==initial["state"]["accepted"]+2
-                        and drained["state"]["completed"]==initial["state"]["completed"]+2,
-                        "owner pause canceled or charged a rejected inference")
+                tokens+=queue_drain_probe(server,worker,key,report)
                 server.checked("/api/admission",{"accepting_new_work":True})
                 ready(worker,key,False)
                 require(send(worker,PATH,payload(),key=key)[0] == 503,
