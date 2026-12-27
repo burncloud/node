@@ -18,6 +18,7 @@ def verify(ctx,first,second,receiver,hosted=True):
                s["version"]=="0.3.2" and s["weight_sha256"]==ctx["weight_sha256"] and s["mode"]==({"receive-direct":"direct","receive-relay":"relay"}.get(ctx["mode"],ctx["mode"])) and type(s["size"]) is int and s["size"]==ctx["weight_size"] and isinstance(s["local_node_id"],str) and w.HEX64.fullmatch(s["local_node_id"]) and s["upload_limit_bps"]==8*1024**2 and type(s["hold_seconds"]) in (int,float) and math.isfinite(s["hold_seconds"]) and 0<=s["hold_seconds"]<=721 and type(s.get("uploaded_application_bytes")) is int and s["uploaded_application_bytes"]>=0 for s in senders),"source proof inconsistent")
     w.need(r["binary_pin_verified"] is True and r["binary_sha256"]==ctx["binary_sha256"] and r["weight_sha256"]==ctx["weight_sha256"]
            and r["version"]=="0.3.2" and r["mode"]==ctx["mode"] and type(r["min_sources"]) is int and r["min_sources"]==2 and
+           type(r.get("receiver_parallelism")) is int and r["receiver_parallelism"]==(2 if ctx["mode"]=="receive-relay" else 6) and
            all(type(r[k]) is int for k in ("size","peer_bytes","origin_bytes","reused_bytes")) and r["size"]==r["peer_bytes"]==ctx["weight_size"] and
            r["origin_bytes"]==r["reused_bytes"]==0 and r["verified"] is True,"receiver proof inconsistent")
     if ctx["mode"] in ("receive-direct","receive-relay"):
@@ -40,7 +41,7 @@ def verify(ctx,first,second,receiver,hosted=True):
            abs(ctx["weight_size"]/1024**2/elapsed-goodput)<=max(.02, goodput*.01),"timing/goodput inconsistent")
     result = {"result":"pass","context":ctx,"hosted_three_distinct_kernels":hosted,"kernel_count":len(set(kernels)),
             "source_grants_revoked":True,"verified_peer_bytes":ctx["weight_size"],"origin_bytes":0,"reused_bytes":0,
-            "receiver_application_goodput_mib_s":r["application_goodput_mib_s"],"sampled_sources":contrib,
+            "receiver_application_goodput_mib_s":r["application_goodput_mib_s"],"receiver_parallelism":r["receiver_parallelism"],"sampled_sources":contrib,
             "scope":("three distinct hosted Linux runner kernels, verified cold two-source traffic; route samples are not wire accounting, "
                      "geography/operators/NAT/Xunlei, physical GPU and production SLA unproved." if hosted else
                      "same-host Linux CPU local transport smoke only, no WAN or hosted-runner claim.")}

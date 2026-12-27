@@ -25,13 +25,21 @@ class HostDiagnostics(unittest.TestCase):
         self.assertEqual(h.ticket_route_counts(self.ticket([{"Ip":"10.0.0.1:0"}]))["unknown"],1)
         self.assertEqual(h.ticket_route_counts(self.ticket([{"Ip":"127.0.0.1:8"}]*65))["unknown"],1)
     def test_child_receipt_exact_schema_and_types(self):
-        good={"schema":1,"result":"inconclusive","phase":"transfer","reason":"no_reachable_peer_piece_table",
-              "http_status":400,"peer_bytes_observed":0}
+        good={"schema":2,"result":"inconclusive","phase":"transfer","reason":"no_reachable_peer_piece_table",
+              "http_status":400,"peer_bytes_observed":0,
+              "observation":{"scope":"fetch_reply","last_stage":"finding peers","terminal_state":"interrupted","endpoint_initialized":True,
+                  "poll_samples":100,"receiver_parallelism":2,"max_retries":2,"process_before_cleanup":"running","transfer_elapsed_ms":120000}}
         self.assertEqual(h.validate_child_diagnostic(good,100),good)
         for key,bad in (("phase","raw-address"),("reason","burncloud1_secret"),("http_status",False),
                         ("peer_bytes_observed",101),("schema",True),("result","pass")):
             with self.subTest(key=key),self.assertRaises(ValueError):h.validate_child_diagnostic({**good,key:bad},100)
         with self.assertRaises(ValueError):h.validate_child_diagnostic({**good,"url":"secret"},100)
+        for key,bad in (("scope","private URL"),("last_stage","burncloud1_secret"),("terminal_state","secret"),("endpoint_initialized",1),
+                        ("poll_samples",65536),("receiver_parallelism",17),("max_retries",True),("process_before_cleanup","private pid"),
+                        ("transfer_elapsed_ms",86500001)):
+            with self.subTest(key=key),self.assertRaises(ValueError):
+                h.validate_child_diagnostic({**good,"observation":{**good["observation"],key:bad}},100)
+        with self.assertRaises(ValueError):h.validate_child_diagnostic({**good,"observation":{**good["observation"],"raw":"secret"}},100)
     def test_terminal_failure_is_bound_and_never_success_envelope(self):
         failed={"schema":1,"context":self.ctx,"kernel":"1"*64,
                 "failure":h.fallback_diagnostic("receiver_process","rejected"),"ticket_route_counts":[]}

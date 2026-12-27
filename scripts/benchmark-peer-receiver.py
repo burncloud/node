@@ -12,6 +12,7 @@ import base64
 import math
 import stat
 import hashlib
+import http.client
 import json
 from pathlib import Path
 import re
@@ -137,7 +138,41 @@ DIAGNOSTIC_PHASES = {"preflight", "startup", "transfer", "weight_verification",
                      "accounting", "embedding", "isolation", "shutdown", "output_scan", "report"}
 DIAGNOSTIC_REASONS = {"failure", "http_error", "no_reachable_peer_piece_table",
                       "wrong_ticket_content", "download_cancelled", "too_many_transfers",
-                      "request_timeout", "request_error", "transfer_incomplete"}
+                      "request_timeout", "request_error", "transfer_incomplete",
+                      "loopback_refused", "loopback_disconnected", "loopback_reset",
+                      "loopback_incomplete_response", "invalid_json_response",
+                      "loopback_transport_error", "observation_deadline"}
+
+
+# Only exact product status labels may enter the failure receipt. Never retain
+# returned node IDs, model names, addresses, raw errors, or capabilities.
+DIAGNOSTIC_STAGES = {"none", "unknown", "finding peers", "checking saved pieces",
+                     "downloading verified pieces", "retrying piece on another source",
+                     "verifying sha256 digest", "using verified local weight"}
+DIAGNOSTIC_TERMINAL_STATES = {"none", "success", "interrupted"}
+DIAGNOSTIC_SCOPES = {"not_applicable", "fetch_reply", "status_poll", "deadline", "postcondition"}
+DIAGNOSTIC_PROCESS_STATES = {"not_started", "running", "exited", "signaled"}
+
+
+def classify_request_failure(error):
+    # urllib wraps socket errors (including timeouts) in URLError in some
+    # versions. Classify by exception type, never by its message or URL.
+    cause = error.reason if isinstance(error, urllib.error.URLError) else error
+    if isinstance(cause, TimeoutError):
+        return "request_timeout"
+    if isinstance(cause, http.client.RemoteDisconnected):
+        return "loopback_disconnected"
+    if isinstance(cause, ConnectionRefusedError):
+        return "loopback_refused"
+    if isinstance(cause, (ConnectionResetError, BrokenPipeError)):
+        return "loopback_reset"
+    if isinstance(cause, (http.client.IncompleteRead, http.client.BadStatusLine)):
+        return "loopback_incomplete_response"
+    if isinstance(cause, (json.JSONDecodeError, UnicodeDecodeError)):
+        return "invalid_json_response"
+    if isinstance(cause, OSError) or isinstance(error, urllib.error.URLError):
+        return "loopback_transport_error"
+    return "request_error"
 
 
 class Diagnostic:
@@ -148,6 +183,15 @@ class Diagnostic:
         self.reason = "failure"
         self.http_status = None
         self.peer_bytes_observed = 0
+        self.scope = "not_applicable"
+        self.stage = "none"
+        self.terminal_state = "none"
+        self.node_initialized = None
+        self.poll_samples = 0
+        self.receiver_parallelism = None
+        self.max_retries = 0
+        self.process_state = "not_started"
+        self.transfer_elapsed_ms = None
 
     def mark(self, phase):
         assert phase in DIAGNOSTIC_PHASES
@@ -160,11 +204,54 @@ class Diagnostic:
             count = task.get("peer_bytes")
             if type(count) is int and 0 <= count <= self.size:
                 self.peer_bytes_observed = max(self.peer_bytes_observed, count)
+            stage = task.get("status")
+            if isinstance(stage, str) and stage in ("success", "interrupted"):
+                self.terminal_state = stage
+            else:
+                self.stage = stage if isinstance(stage, str) and stage in DIAGNOSTIC_STAGES else "unknown"
+            retries = task.get("retries")
+            if type(retries) is int and 0 <= retries <= 2**32-1:
+                self.max_retries = max(self.max_retries, retries)
+
+    def observe_status(self, status):
+        if not isinstance(status, dict):
+            return
+        self.poll_samples = min(self.poll_samples + 1, 65535)
+        parallelism = status.get("parallelism")
+        if type(parallelism) is int and 1 <= parallelism <= 16:
+            self.receiver_parallelism = parallelism
+        node = status.get("node_id")
+        if self.node_initialized is not True:
+            if node == "":
+                self.node_initialized = False
+            elif isinstance(node, str) and re.fullmatch(r"[0-9a-f]{64}", node):
+                self.node_initialized = True
+        tasks = status.get("active") or []
+        if isinstance(tasks, dict):
+            tasks = [tasks]
+        if isinstance(tasks, list):
+            self.observe(tasks)
+        if not tasks and isinstance(status.get("last"), dict):
+            self.observe([status["last"]])
+
+    def observe_process(self, returncode):
+        self.process_state = "running" if returncode is None else "signaled" if returncode < 0 else "exited"
+
+    def elapsed(self, start):
+        self.transfer_elapsed_ms = min(max(0, round((time.monotonic()-start)*1000)), 86500000)
 
     def failure_receipt(self):
         assert self.phase in DIAGNOSTIC_PHASES and self.reason in DIAGNOSTIC_REASONS
-        return {"schema":1,"result":"inconclusive","phase":self.phase,"reason":self.reason,
-                "http_status":self.http_status,"peer_bytes_observed":self.peer_bytes_observed}
+        assert self.stage in DIAGNOSTIC_STAGES and self.scope in DIAGNOSTIC_SCOPES
+        assert self.terminal_state in DIAGNOSTIC_TERMINAL_STATES
+        assert self.process_state in DIAGNOSTIC_PROCESS_STATES
+        return {"schema":2,"result":"inconclusive","phase":self.phase,"reason":self.reason,
+                "http_status":self.http_status,"peer_bytes_observed":self.peer_bytes_observed,
+                "observation":{"scope":self.scope,"last_stage":self.stage,"terminal_state":self.terminal_state,
+                    "endpoint_initialized":self.node_initialized,"poll_samples":self.poll_samples,
+                    "receiver_parallelism":self.receiver_parallelism,
+                    "max_retries":self.max_retries,"process_before_cleanup":self.process_state,
+                    "transfer_elapsed_ms":self.transfer_elapsed_ms}}
 
     def write_failure(self):
         with self.path.open("x", encoding="utf-8") as f:
@@ -202,6 +289,7 @@ def main():
     p.add_argument("--min-sources", type=int, default=1, help="minimum distinct peers contributing verified bytes")
     p.add_argument("--deadline", type=int, default=1800)
     p.add_argument("--poll-ms", type=int, default=100)
+    p.add_argument("--parallelism", type=int, default=6, help="explicit benchmark lane count; does not change product defaults")
     p.add_argument("--report", required=True, type=Path)
     p.add_argument("--diagnostic", type=Path, help="new redacted failure-only receipt")
     args = p.parse_args()
@@ -221,8 +309,8 @@ def main():
 
 def run(args,p,diag):
     import sys
-    if not re.fullmatch(r"[0-9a-f]{64}", args.sha256) or args.size <= 0 or not 1 <= args.deadline <= 86400 or not 50 <= args.poll_ms <= 10000 or not 1 <= args.min_sources <= 32:
-        p.error("invalid digest, size, deadline or poll interval")
+    if not re.fullmatch(r"[0-9a-f]{64}", args.sha256) or args.size <= 0 or not 1 <= args.deadline <= 86400 or not 50 <= args.poll_ms <= 10000 or not 1 <= args.min_sources <= 32 or not 1 <= args.parallelism <= 16:
+        p.error("invalid digest, size, deadline, poll interval or lane count")
     binary = args.binary.resolve(strict=True)
     if args.report.exists():
         p.error("refusing to overwrite report")
@@ -247,7 +335,8 @@ def run(args,p,diag):
     with tempfile.TemporaryDirectory(prefix="burncloud-wan-receiver-") as temp:
         root = Path(temp)
         env = {"HOME": str(root), "PATH": str(root), "BURNCLOUD_MODELS": str(root / "models"),
-               "BURNCLOUD_REGISTRY": "off", "BURNCLOUD_HOST": "127.0.0.1:0", "BURNCLOUD_P2P": args.mode}
+               "BURNCLOUD_REGISTRY": "off", "BURNCLOUD_HOST": "127.0.0.1:0", "BURNCLOUD_P2P": args.mode,
+               "BURNCLOUD_P2P_PARALLELISM": str(args.parallelism)}
         with subprocess.Popen([str(binary), "serve"], stderr=subprocess.PIPE,
                               stdout=subprocess.DEVNULL, env=env, text=True) as proc:
             try:
@@ -272,8 +361,12 @@ def run(args,p,diag):
                 runtime = request(host, "/api/runtime")
                 if runtime.get("product") != "BurnCloud Node":
                     raise RuntimeError("unexpected runtime")
+                before = request(host, "/api/p2p")
+                diag.observe_status(before)
+                if (not isinstance(before, dict) or type(before.get("parallelism")) is not int
+                        or before["parallelism"] != args.parallelism):
+                    raise RuntimeError("actual receiver lane count differs")
                 if receive_only:
-                    before = request(host, "/api/p2p")
                     verify_receive_only_status(before, relay_allowed)
                     if before.get("node_id") != "":
                         raise RuntimeError("unexpected preexisting receive-only identity")
@@ -286,42 +379,60 @@ def run(args,p,diag):
                     try:
                         result["response"] = request(host, "/api/p2p/fetch", {"model":"wan-benchmark", "tickets":tickets,"stream":False}, timeout=args.deadline)
                     except urllib.error.HTTPError as error:
-                        diag.http_status = error.code if type(error.code) is int and 100 <= error.code <= 599 else None
-                        diag.reason = classify_http_failure(error)
-                        result["error"] = "peer fetch failed; no benchmark report written"
-                    except (TimeoutError,):
-                        diag.reason = "request_timeout"
-                        result["error"] = "peer fetch failed; no benchmark report written"
-                    except Exception:
-                        diag.reason = "request_error"
-                        result["error"] = "peer fetch failed; no benchmark report written"
+                        result["http_status"] = error.code if type(error.code) is int and 100 <= error.code <= 599 else None
+                        result["reason"] = classify_http_failure(error)
+                        result["error"] = True
+                    except Exception as error:
+                        result["reason"] = classify_request_failure(error)
+                        result["error"] = True
                     finally:
                         done.set()
                 worker = threading.Thread(target=transfer, daemon=True)
                 worker.start()
                 while not done.wait(args.poll_ms / 1000):
-                    stats = request(host, "/api/p2p")
-                    tasks = stats.get("active") or []
-                    if isinstance(tasks, dict):
-                        tasks = [tasks]
-                    diag.observe(tasks)
-                    if any(t.get("peer_bytes", 0) > 0 for t in tasks) and first_verified is None:
-                        first_verified = round((time.monotonic() - start) * 1000)
-                    if time.monotonic() - start > args.deadline:
+                    # The observer owns diagnostics. The fetch thread only
+                    # records its result; cleanup cannot race/overwrite a
+                    # deadline or a failed local management poll.
+                    remaining = args.deadline - (time.monotonic() - start)
+                    if remaining <= 0:
+                        diag.scope = "deadline"
+                        diag.reason = "observation_deadline"
+                        diag.elapsed(start)
                         raise RuntimeError("deadline exceeded")
+                    try:
+                        stats = request(host, "/api/p2p", timeout=min(5, remaining))
+                    except urllib.error.HTTPError as error:
+                        diag.scope = "status_poll"
+                        diag.reason = classify_http_failure(error)
+                        diag.http_status = error.code if type(error.code) is int and 100 <= error.code <= 599 else None
+                        diag.elapsed(start)
+                        raise RuntimeError("local management HTTP observation failed") from None
+                    except Exception as error:
+                        diag.scope = "status_poll"
+                        diag.reason = classify_request_failure(error)
+                        diag.elapsed(start)
+                        raise RuntimeError("local management observation failed") from None
+                    diag.observe_status(stats)
+                    if diag.peer_bytes_observed > 0 and first_verified is None:
+                        first_verified = round((time.monotonic() - start) * 1000)
                 worker.join()
                 elapsed = time.monotonic() - start
+                diag.elapsed(start)
                 if result.get("error") or result.get("response", {}).get("status") != "success":
-                    if not result.get("error"): diag.reason = "transfer_incomplete"
+                    diag.scope = "fetch_reply" if result.get("error") else "postcondition"
+                    diag.reason = result.get("reason", "transfer_incomplete")
+                    diag.http_status = result.get("http_status")
                     try:
                         final = request(host, "/api/p2p")
-                        if isinstance(final.get("last"),dict): diag.observe([final["last"]])
+                        diag.observe_status(final)
                     except Exception:
                         pass
                     raise RuntimeError("transfer did not report success")
                 status = request(host, "/api/p2p")
                 stats = status["last"]
-                diag.observe([stats])
+                diag.observe_status(status)
+                if type(status.get("parallelism")) is not int or status["parallelism"] != args.parallelism:
+                    raise RuntimeError("actual receiver lane count changed")
                 diag.mark("weight_verification")
                 env["BURNCLOUD_HOST"] = host
                 verify = json.loads(subprocess.check_output([str(binary), "deploy", "wan-benchmark", "--offline", "--verify-only", "--json"], env=env, text=True, timeout=120, stderr=subprocess.DEVNULL))
@@ -335,6 +446,7 @@ def run(args,p,diag):
                 validate_sources(stats, args.size, args.min_sources, len(tickets), args.mode)
                 data = {"version":runtime.get("version"),"binary_sha256":build_hash,
                         "binary_pin_verified":args.binary_sha256 is not None,"mode":args.mode,"weight_sha256":args.sha256,"size":args.size,
+                        "receiver_parallelism":diag.receiver_parallelism,
                         "elapsed_seconds":round(elapsed,3),"application_goodput_mib_s":round(args.size / (1024**2) / elapsed,3),
                         "first_verified_piece_observed_ms":first_verified,"poll_ms":args.poll_ms,
                         "peer_bytes":stats["peer_bytes"],"origin_bytes":stats["origin_bytes"],"reused_bytes":stats["reused_bytes"],"min_sources":args.min_sources,
@@ -363,6 +475,7 @@ def run(args,p,diag):
                         raise RuntimeError("receive-only final status exposed a capability")
                 diag.mark("shutdown")
             finally:
+                diag.observe_process(proc.poll())
                 if proc.poll() is None:
                     proc.terminate()
                     try: proc.wait(timeout=10)
