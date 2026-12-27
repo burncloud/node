@@ -1,0 +1,117 @@
+"""Offline fail-closed CPU endurance dedupe controls; no network or real soak."""
+import copy
+from datetime import datetime, timezone, timedelta
+import json
+from pathlib import Path
+import runpy
+import unittest
+from unittest import mock
+import tempfile
+import zipfile
+import hashlib
+
+m = runpy.run_path(str(Path(__file__).with_name("reuse-endurance-evidence.py")))
+
+
+def fixture():
+    base={"version":"0.3.2","source_sha":"a"*40,"ci_run_id":"11","binary_sha256":"b"*64,
+          "archive_sha256":"c"*64,"packaging_tree":"clean","result":"bytes-verified"}
+    old={"artifact_id":"42","artifact_sha256":"d"*64,"candidate":base,"original_three_files_byte_identical":True}
+    new=copy.deepcopy(old);new["candidate"].update(source_sha="e"*40,ci_run_id="12",archive_sha256="f"*64)
+    burst={"success":2,"expected_503":14}
+    report={"result":"pass","candidate":copy.deepcopy(base),
+            "fixtures":{"chat_sha256":m["CHAT"],"embed_sha256":m["EMBED"]},
+            "host":{"system":"Linux","machine":"x86_64","logical_cpus":4},
+            "overload":{"runtime_version":"0.3.2","metadata_responsive":True,"recovery_real_inference":True,
+                        "explicit_gpu_request_rejected":True,"explicit_cpu_vram_zero":True,
+                        **{k:copy.deepcopy(burst) for k in ("native","openai","anthropic")}},
+            "soak":{"duration_s":2701.1,"requested_seconds":2700,"concurrency":4,"errors":0,
+                    "post_soak_weight_verification":True,"post_restart_real_inference":True,
+                    "requests":{"text":{"success":100,"p95_ms":10},"embedding":{"success":90,"p95_ms":12}}}}
+    return old,report,new
+
+
+class Reuse(unittest.TestCase):
+    def test_identical_runtime_different_source_archive_reused(self):
+        old,report,new=fixture()
+        a,b=m["validate_actual"](old,report,new)
+        self.assertNotEqual(a["source_sha"],b["source_sha"]);self.assertEqual(a["binary_sha256"],b["binary_sha256"])
+
+    def test_changed_runtime_or_invalid_candidate_never_reused(self):
+        for key,val in (("binary_sha256","0"*64),("version","0.3.3"),("source_sha","bad"),("packaging_tree","dirty")):
+            old,report,new=fixture();new["candidate"][key]=val
+            with self.subTest(key=key),self.assertRaises(ValueError):m["validate_actual"](old,report,new)
+
+    def test_incomplete_or_false_pass_rejected(self):
+        for key,val in (("duration_s",2699.9),("errors",1),("errors",False),("concurrency",2),
+                        ("post_restart_real_inference",False),("post_soak_weight_verification",False)):
+            old,report,new=fixture();report["soak"][key]=val
+            with self.subTest(key=key),self.assertRaises(ValueError):m["validate_actual"](old,report,new)
+        old,report,new=fixture();report["soak"]["requests"]["embedding"]["success"]=0
+        with self.assertRaises(ValueError):m["validate_actual"](old,report,new)
+        old,report,new=fixture();report["result"]="reused-identical-runtime-not-new-soak"
+        with self.assertRaises(ValueError):m["validate_actual"](old,report,new)
+
+    def test_prior_raw_zip_exact(self):
+        old,report,_=fixture()
+        with tempfile.TemporaryDirectory() as d:
+            z=Path(d)/"actual.zip"
+            with zipfile.ZipFile(z,"w") as f:
+                f.writestr("endurance-readback.json",json.dumps(old))
+                f.writestr("endurance-report.json",json.dumps(report))
+            self.assertEqual(m["read_zip"](z,z.stat().st_size,hashlib.sha256(z.read_bytes()).hexdigest()),(old,report))
+            with self.assertRaises(ValueError):m["read_zip"](z,z.stat().st_size,"0"*64)
+            with zipfile.ZipFile(z,"a") as f:f.writestr("extra",b"x")
+            with self.assertRaises(ValueError):m["read_zip"](z,z.stat().st_size,hashlib.sha256(z.read_bytes()).hexdigest())
+
+    def test_workflow_selection_cancellation_failure_and_age(self):
+        old,report,new=fixture()
+        actual=m["find_reuse"]
+        g=actual.__globals__
+        now=datetime.now(timezone.utc)
+        def run(rid, conclusion="success", age=0):
+            return {"id":rid,"path":m["WORKFLOW"],"name":"Main candidate endurance (CPU)",
+                    "head_sha":"a"*40,"head_branch":"main","event":"workflow_run",
+                    "status":"completed","conclusion":conclusion,
+                    "created_at":(now-timedelta(days=age)).isoformat(),
+                    "repository":{"id":99,"full_name":"burncloud/node"},
+                    "head_repository":{"id":99,"full_name":"burncloud/node"}}
+        with tempfile.TemporaryDirectory() as td:
+            d=Path(td);z=d/"actual.zip"
+            with zipfile.ZipFile(z,"w") as f:
+                f.writestr("endurance-readback.json",json.dumps(old))
+                f.writestr("endurance-report.json",json.dumps(report))
+            sha=hashlib.sha256(z.read_bytes()).hexdigest()
+            artifact={"id":51,"name":m["NAME"],"expired":False,"size_in_bytes":z.stat().st_size,
+                      "digest":"sha256:"+sha,"workflow_run":{"id":42,"head_sha":"a"*40,
+                      "repository_id":99,"head_repository_id":99}}
+            def execute(runs, art=artifact):
+                def api(repo,suffix,token,helper):
+                    if "actions/workflows/" in suffix:return {"workflow_runs":runs}
+                    if "actions/runs/42/artifacts" in suffix:return {"total_count":1,"artifacts":[art]}
+                    raise AssertionError("unexpected prior artifact request")
+                def fetch(endpoint,token,aid,rid,digest,target,name):
+                    self.assertEqual((aid,rid,digest),("51","42",sha));target.write_bytes(z.read_bytes())
+                with mock.patch.dict(g,{"api":api,"same_contract":lambda *_:"a"*64,
+                                        "verify_packaged_harness":lambda *_:None}),mock.patch.object(
+                        runpy,"run_path",return_value={"fetch_exact":fetch}):
+                    return actual(new,d,"burncloud/node","mock-token","100")
+            result=execute([run(43,"cancelled"),run(42)])
+            self.assertEqual(result["ignored_cancelled_run_ids"],[43])
+            self.assertEqual(result["prior_endurance_run_id"],42)
+            self.assertIsNone(execute([run(43,"failure"),run(42)]))
+            self.assertIsNone(execute([run(43,"timed_out"),run(42)]))
+            self.assertIsNone(execute([run(42,age=8)]))
+            bad=copy.deepcopy(artifact);bad["workflow_run"]["head_repository_id"]=100
+            with self.assertRaises(ValueError):execute([run(42)],bad)
+
+    def test_actual_execution_contract_not_reuse_policy(self):
+        workflow=(Path(__file__).resolve().parent.parent/m["WORKFLOW"]).read_bytes()
+        old=workflow.replace(b"        if: steps.reuse.outputs.enabled != 'true'\n",b"")
+        self.assertEqual(m["contract"](old),m["contract"](workflow))
+        with self.assertRaises(ValueError):m["contract"](workflow.replace(b"--seconds 2700",b"--seconds 30"))
+        with self.assertRaises(ValueError):m["contract"](workflow.replace(b"ubuntu-24.04",b"ubuntu-22.04"))
+
+
+if __name__=="__main__":
+    unittest.main(verbosity=2)
