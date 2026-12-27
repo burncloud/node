@@ -15,14 +15,14 @@ def verify(ctx,first,second,receiver,hosted=True):
     else:w.need(ctx["run"]==0 and ctx["mode"] in ("direct","receive-direct"),"local scope cannot report WAN")
     senders=[first["source"],second["source"]];r=receiver["receiver"]
     w.need(all(s.get("share_revoked") is True and s["binary_sha256"]==ctx["binary_sha256"] and
-               s["version"]=="0.3.2" and s["weight_sha256"]==ctx["weight_sha256"] and s["mode"]==("direct" if ctx["mode"]=="receive-direct" else ctx["mode"]) and type(s["size"]) is int and s["size"]==ctx["weight_size"] and isinstance(s["local_node_id"],str) and w.HEX64.fullmatch(s["local_node_id"]) and s["upload_limit_bps"]==8*1024**2 and type(s["hold_seconds"]) in (int,float) and math.isfinite(s["hold_seconds"]) and 0<=s["hold_seconds"]<=721 and type(s.get("uploaded_application_bytes")) is int and s["uploaded_application_bytes"]>=0 for s in senders),"source proof inconsistent")
+               s["version"]=="0.3.2" and s["weight_sha256"]==ctx["weight_sha256"] and s["mode"]==({"receive-direct":"direct","receive-relay":"relay"}.get(ctx["mode"],ctx["mode"])) and type(s["size"]) is int and s["size"]==ctx["weight_size"] and isinstance(s["local_node_id"],str) and w.HEX64.fullmatch(s["local_node_id"]) and s["upload_limit_bps"]==8*1024**2 and type(s["hold_seconds"]) in (int,float) and math.isfinite(s["hold_seconds"]) and 0<=s["hold_seconds"]<=721 and type(s.get("uploaded_application_bytes")) is int and s["uploaded_application_bytes"]>=0 for s in senders),"source proof inconsistent")
     w.need(r["binary_pin_verified"] is True and r["binary_sha256"]==ctx["binary_sha256"] and r["weight_sha256"]==ctx["weight_sha256"]
            and r["version"]=="0.3.2" and r["mode"]==ctx["mode"] and type(r["min_sources"]) is int and r["min_sources"]==2 and
            all(type(r[k]) is int for k in ("size","peer_bytes","origin_bytes","reused_bytes")) and r["size"]==r["peer_bytes"]==ctx["weight_size"] and
            r["origin_bytes"]==r["reused_bytes"]==0 and r["verified"] is True,"receiver proof inconsistent")
-    if ctx["mode"]=="receive-direct":
+    if ctx["mode"] in ("receive-direct","receive-relay"):
         w.need(r.get("receive_only_verified") is True and type(r.get("embedding_dimensions")) is int and
-               r["embedding_dimensions"]==384,"receiver-only isolation/inference proof incomplete")
+               r["embedding_dimensions"]==384 and r.get("receive_only_relay_allowed") is (ctx["mode"]=="receive-relay"),"receiver-only isolation/inference proof incomplete")
     contrib=r["sources"];ids={s["local_node_id"] for s in senders}
     w.need(len(ids)==len(contrib)==2 and {s["node_id"] for s in contrib}==ids,"source identities do not match")
     sent={s["local_node_id"]:s["uploaded_application_bytes"] for s in senders}
@@ -44,8 +44,8 @@ def verify(ctx,first,second,receiver,hosted=True):
             "scope":("three distinct hosted Linux runner kernels, verified cold two-source traffic; route samples are not wire accounting, "
                      "geography/operators/NAT/Xunlei, physical GPU and production SLA unproved." if hosted else
                      "same-host Linux CPU local transport smoke only, no WAN or hosted-runner claim.")}
-    if ctx["mode"]=="receive-direct":
-        result.update(receive_only_verified=True, embedding_dimensions=384)
+    if ctx["mode"] in ("receive-direct","receive-relay"):
+        result.update(receive_only_verified=True, receive_only_relay_allowed=r["receive_only_relay_allowed"], embedding_dimensions=384)
     return result
 
 

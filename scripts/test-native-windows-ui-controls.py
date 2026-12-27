@@ -44,6 +44,11 @@ class Controls(unittest.TestCase):
                 rows.append({'file': name, 'sha256': hashlib.sha256(body).hexdigest(),
                              'viewport': {'width': w, 'height': h}})
             M['validate_captures']({'screenshots': rows}, root)
+            extra = root / 'unreported.txt'
+            extra.write_bytes(b'synthetic unwanted file')
+            with self.assertRaises(ValueError):
+                M['validate_captures']({'screenshots': rows}, root)
+            extra.unlink()
             for mode in ('duplicate', 'hash', 'viewport', 'missing'):
                 bad = copy.deepcopy(rows)
                 if mode == 'duplicate': bad[1] = bad[0]

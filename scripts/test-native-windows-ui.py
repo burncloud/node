@@ -15,7 +15,8 @@ import tempfile
 CHAT_SHA = 'f535f83ec568d040f88ddc04a199fa6da90923bbb41d4dcaed02caa924d6ef57'
 EMBED_SHA = '797b70c4edf85907fe0a49eb85811256f65fa0f7bf52166b147fd16be2be4662'
 CAPTURES = {'chat.png': (1280, 800), 'embedding.png': (1280, 800),
-            'mobile-emulated.png': (390, 844), 'receive-only.png': (1280, 800)}
+            'mobile-emulated.png': (390, 844), 'receive-only.png': (1280, 800),
+            'receive-relay-idle.png': (1280, 800)}
 
 
 def require(condition, message):
@@ -50,6 +51,10 @@ def validate_captures(report, directory):
     rows = report['screenshots']
     require(len(rows) == len(CAPTURES) and {x['file'] for x in rows} == set(CAPTURES),
             'missing or duplicate native UI screenshots')
+    # The workflow publishes this whole newly staged capture directory.
+    # Reject unreported files or directories before the identity report is added.
+    require({p.name for p in directory.iterdir()} == set(CAPTURES),
+            'unexpected or missing native UI capture directory members')
     for row in rows:
         path = directory / row['file']
         require(path.is_file() and not path.is_symlink() and sha(path) == row['sha256'],
@@ -65,17 +70,19 @@ def validate_captures(report, directory):
 
 
 
-def receive_only_ui(a, base, root, capture_dir):
+def receive_only_ui(a, base, root, capture_dir, mode="receive-direct"):
     """Actual native browser on an explicitly enabled, fresh receiver-only daemon."""
     from playwright.sync_api import expect, sync_playwright
     server = base['Server'](a.binary, root, 2)
-    server.env['BURNCLOUD_P2P'] = 'receive-direct'
+    require(mode in ('receive-direct','receive-relay'), 'invalid explicit receive mode')
+    relay_allowed = mode == 'receive-relay'
+    server.env['BURNCLOUD_P2P'] = mode
     root.mkdir()
     try:
         server.start()
         status = server.checked('/api/p2p')
         require(status.get('enabled') is True and status.get('receive_only') is True and
-                status.get('relay') is False and status.get('node_id') == '' and
+                status.get('relay') is relay_allowed and status.get('node_id') == '' and
                 status.get('shares') == [] and status.get('peers') == [], 'unexpected fresh receiver state')
         with sync_playwright() as pw:
             browser = pw.chromium.launch(executable_path=str(a.browser), headless=True,
@@ -98,6 +105,10 @@ def receive_only_ui(a, base, root, capture_dir):
                     page.locator('#lang').click()
                 page.locator('#peerMenu').click()
                 expect(page.locator('#peerStatus')).to_contain_text('Receive only')
+                if relay_allowed:
+                    expect(page.locator('#peerStatus')).to_contain_text('relay allowed')
+                else:
+                    expect(page.locator('#peerStatus')).not_to_contain_text('relay allowed')
                 expect(page.locator('#peerContent')).to_be_visible()
                 expect(page.locator('#receive')).to_be_visible()
                 expect(page.locator('#peerFetch')).to_be_visible()
@@ -106,7 +117,7 @@ def receive_only_ui(a, base, root, capture_dir):
                 require(page.locator('#privateIn').input_value() == '' and page.locator('#shareTicket').input_value() == '',
                         'unexpected private input content')
                 require(not external and not errors, 'receiver UI requested external data or had JS failure')
-                path = capture_dir / 'receive-only.png'
+                path = capture_dir / ('receive-relay-idle.png' if relay_allowed else 'receive-only.png')
                 page.screenshot(path=str(path), animations='disabled')
                 row = {'file':path.name, 'sha256':sha(path), 'viewport':page.viewport_size,
                        'captured_at':datetime.now(timezone.utc).isoformat()}
@@ -161,6 +172,8 @@ def main():
             server.verify('ui-embed', EMBED_SHA)
         report['screenshots'].append(receive_only_ui(a, base, Path(tmp)/'receiver-ui', capture_dir))
         report['checks'].append('receiver-only UI shows just Receive; no sharing/saved source, no endpoint or peer-state creation')
+        report['screenshots'].append(receive_only_ui(a, base, Path(tmp)/'receiver-relay-idle-ui', capture_dir, 'receive-relay'))
+        report['checks'].append('explicit relay-allowed receiver UI is distinct, idle, with no endpoint or peer-state creation')
         require(sha(a.binary) == a.sha256 and sha(a.browser) == browser_sha and
                 sha(a.pilot_report) == native['pilot_report_sha256'],
                 'native executable, browser or prerequisite changed')

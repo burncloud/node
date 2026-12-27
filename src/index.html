@@ -1115,7 +1115,7 @@ function renderPeerStatus(state) {
   }
   const rate=k=>state[k]?size(state[k])+'/s':t('无限制|Unlimited');
   $('peerStatus').textContent = [
-    t(state.receive_only?'仅接收 · 临时身份，不共享或保存凭证|Receive only · ephemeral identity, no sharing or saved tickets':state.relay?'允许中继|Relay enabled':'仅直连|Direct only'),
+    t(state.receive_only?(state.relay?'仅接收 · 允许中继，不共享或保存凭证|Receive only · relay allowed, no sharing or saved tickets':'仅接收 · 临时身份，不共享或保存凭证|Receive only · ephemeral identity, no sharing or saved tickets'):state.relay?'允许中继|Relay enabled':'仅直连|Direct only'),
     t('并发数 |Parallelism ')+state.parallelism,
     state.node_id ? t('本机 |Local ')+compactId(state.node_id) : ''
   ].filter(Boolean).join(' · ');
@@ -1153,7 +1153,7 @@ function renderPeerStatus(state) {
     }
     $('peerTransfers').append(meter);
   }
-  const signature=JSON.stringify([state.receive_only,state.shares,state.peers,models.map(m=>m.name)]);
+  const signature=JSON.stringify([state.receive_only,state.relay,state.shares,state.peers,models.map(m=>m.name)]);
   if (signature!==peerState) {
     peerState=signature;
     peerLists(state);

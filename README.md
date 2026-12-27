@@ -226,7 +226,7 @@ curl http://127.0.0.1:11434/v1/chat/completions -H 'Content-Type: application/js
 | BURNCLOUD_MAX_LOADED_MODELS | 1 | 可设 1–32。按最近使用顺序淘汰，权重相同的别名共享同一个槽 |
 | BURNCLOUD_MAX_QUEUE | 16 | 可设 1–256。推理串行执行，队列满时返回 503 |
 | BURNCLOUD_NUM_THREAD | 自动 | 小于 512 MiB 的权重默认 1 线程，其他最多 8。请求和模型的 num_thread 优先 |
-| BURNCLOUD_P2P | direct（Windows: off） | off 禁用，receive-direct 仅按显式凭证直连接收，不共享或保存凭证；direct/relay 分享模式仍仅在非 Windows 使用。[端口、并发、读写限速与节点清单](docs/p2p.md) |
+| BURNCLOUD_P2P | direct（Windows: off） | off 禁用，receive-direct 仅按显式凭证直连接收，receive-relay 显式允许受支持的公共中继，仅接收；两者不共享或保存凭证；direct/relay 分享模式仍仅在非 Windows 使用。[端口、并发、读写限速与节点清单](docs/p2p.md) |
 | BURNCLOUD_DEBUG | 未设置 | 设置后输出原生引擎日志 |
 
 默认驻留 5 分钟。请求中 `keep_alive` 可用秒数、`"30s"`、`"5m"` 等时间值。0 表示完成即卸载，负值表示不按时间卸载。模型仍可能因槽位不足而被淘汰。上下文范围为 32–32768，默认 4096，实际以模型能力和可用内存为限。请根据内存设置驻留数量。每次请求新建上下文，不跨请求复用 KV 缓存。
@@ -277,7 +277,7 @@ python3 scripts/check_sdks.py
 
 普通本机 UI/API 行为不变；仅当显式设置 `BURNCLOUD_WORKER_PORT`（数字 IPv4 回环端口，0 用于隔离测试）、`BURNCLOUD_WORKER_MODEL`（精确规范模型名，如 `chat:latest`）、`BURNCLOUD_WORKER_SHA256`（`sha256:` 加完整权重摘要）、`BURNCLOUD_WORKER_KEY_FILE`（Unix 当前有效用户所有、仅所有者可访问、单硬链接的普通文件，拒绝最终路径符号链接；Windows 使用下面显式创建的私有密钥文件）时，另开认证 Worker 回环接口。可选 `BURNCLOUD_WORKER_MAX_TOKENS`（默认 512，最多 4096）。没有公开监听、自动下载、外部注册或管理接口；未配置时无 Worker。
 
-Windows 原生实验用独立终端运行 `burncloud worker-key-init --directory C:\absolute\owner-only-worker-keys`（选择有授权、尚未创建的本地 NTFS 专用绝对目录，其父路径须存在）。命令只生成 256 位随机密钥与绑定提交标记，不打印密钥、不修改既有 ACL 或覆盖既有记录。设置 `BURNCLOUD_WORKER_KEY_FILE` 为生成的 `worker.key` 的绝对路径；必须保留同目录提交标记。密钥文件与标记均须为当前所有者的受保护普通文件，拒绝广泛 ACL、硬链接、重解析路径、旧式或不完整密钥。遇到中断或文件损坏应停止共享并重新选择新的授权专用目录；不会自动迁移或修复旧密钥。经正确 Bearer 认证的每次请求及本机共享控制均重新核对私有密钥；运行中发现标记或 ACL 变化即撤销当前共享授权，恢复文件不会自动接单。Windows P2P 默认关闭；可显式启用 `receive-direct` 仅接收，不开放节点分享或中继。无 WSL，无自动对外接单。
+Windows 原生实验用独立终端运行 `burncloud worker-key-init --directory C:\absolute\owner-only-worker-keys`（选择有授权、尚未创建的本地 NTFS 专用绝对目录，其父路径须存在）。命令只生成 256 位随机密钥与绑定提交标记，不打印密钥、不修改既有 ACL 或覆盖既有记录。设置 `BURNCLOUD_WORKER_KEY_FILE` 为生成的 `worker.key` 的绝对路径；必须保留同目录提交标记。密钥文件与标记均须为当前所有者的受保护普通文件，拒绝广泛 ACL、硬链接、重解析路径、旧式或不完整密钥。遇到中断或文件损坏应停止共享并重新选择新的授权专用目录；不会自动迁移或修复旧密钥。经正确 Bearer 认证的每次请求及本机共享控制均重新核对私有密钥；运行中发现标记或 ACL 变化即撤销当前共享授权，恢复文件不会自动接单。Windows P2P 默认关闭；`receive-direct` 仅直连接收，`receive-relay` 则需显式选择并了解公共中继的连接元数据暴露；两者均不开放节点分享。无 WSL，无自动对外接单。
 
 每次正确认证的共享请求及本机共享状态/启动检查都重新核验私有密钥；启动预热完成后再核验一次。发现密钥内容、当前访问权限或路径有效性异常即撤销共享接单，恢复文件不自动重新接单。此机制在请求或本机检查时检测，不是后台文件监视器；Unix 密钥目录须由设备所有者控制。
 

@@ -290,29 +290,31 @@ impl Daemon {
 #[tokio::test]
 async fn receive_only_rejects_fixed_port_and_saved_source_configuration() -> Result<()> {
     let tmp = tempdir()?;
-    for (key, value) in [
-        ("BURNCLOUD_P2P_PORT", "0"),
-        ("BURNCLOUD_P2P_SOURCES", "untrusted-source-file"),
-    ] {
-        let root = tmp.path().join(key);
-        let output = timeout(
-            Duration::from_secs(20),
-            Daemon::command()
-                .arg("serve")
-                .env("BURNCLOUD_HOST", "127.0.0.1:0")
-                .env("BURNCLOUD_MODELS", &root)
-                .env("BURNCLOUD_REGISTRY", "off")
-                .env("BURNCLOUD_P2P", "receive-direct")
-                .env(key, value)
-                .stdin(Stdio::null())
-                .output(),
-        )
-        .await??;
-        assert!(!output.status.success());
-        assert!(String::from_utf8_lossy(&output.stderr).contains(
-            "receiver-only P2P requires explicit per-request tickets and ephemeral ports"
-        ));
-        assert!(!root.join("p2p").exists());
+    for mode in ["receive-direct", "receive-relay"] {
+        for (key, value) in [
+            ("BURNCLOUD_P2P_PORT", "0"),
+            ("BURNCLOUD_P2P_SOURCES", "untrusted-source-file"),
+        ] {
+            let root = tmp.path().join(mode).join(key);
+            let output = timeout(
+                Duration::from_secs(20),
+                Daemon::command()
+                    .arg("serve")
+                    .env("BURNCLOUD_HOST", "127.0.0.1:0")
+                    .env("BURNCLOUD_MODELS", &root)
+                    .env("BURNCLOUD_REGISTRY", "off")
+                    .env("BURNCLOUD_P2P", mode)
+                    .env(key, value)
+                    .stdin(Stdio::null())
+                    .output(),
+            )
+            .await??;
+            assert!(!output.status.success());
+            assert!(String::from_utf8_lossy(&output.stderr).contains(
+                "receiver-only P2P requires explicit per-request tickets and ephemeral ports"
+            ));
+            assert!(!root.join("p2p").exists());
+        }
     }
     Ok(())
 }
@@ -424,6 +426,49 @@ async fn native_loopback_seed(
         }
     });
     Ok((seed, ticket, saved_test_cap, sessions))
+}
+
+#[tokio::test]
+async fn receive_relay_is_explicit_and_idle_without_authorized_fetch() -> Result<()> {
+    let data = weights(9);
+    let (_seed, ticket, saved_test_cap, mut sessions) = native_loopback_seed(data).await?;
+    let tmp = tempdir()?;
+    let dest = tmp.path().join("receive-relay");
+    std::fs::create_dir_all(dest.join("p2p"))?;
+    for leaf in ["state.json", "identity.key", "identity.port"] {
+        std::fs::write(dest.join("p2p").join(leaf), b"untrusted legacy fixture")?;
+    }
+    let receiver = Daemon::with_mode(&dest, None, None, None, Some("receive-relay")).await?;
+    let state = receiver.status().await?;
+    assert_eq!(state["receive_only"], true);
+    assert_eq!(state["relay"], true);
+    assert_eq!(state["node_id"], "");
+    assert_eq!(state["peers"], json!([]));
+    assert_eq!(state["shares"], json!([]));
+    assert!(
+        receiver
+            .post("p2p/add", json!({"tickets":[ticket]}))
+            .await
+            .is_err()
+    );
+    assert!(
+        receiver
+            .post("p2p/share", json!({"model":"missing"}))
+            .await
+            .is_err()
+    );
+    assert_eq!(receiver.status().await?["node_id"], "");
+    receiver.kill().await?;
+    for leaf in ["state.json", "identity.key", "identity.port"] {
+        assert_eq!(
+            std::fs::read(dest.join("p2p").join(leaf))?,
+            b"untrusted legacy fixture"
+        );
+    }
+    assert_eq!(std::fs::read_dir(dest.join("p2p"))?.count(), 3);
+    assert_no_test_capability(&dest, &ticket, &saved_test_cap)?;
+    sessions.abort_all();
+    Ok(())
 }
 
 #[tokio::test]
