@@ -54,6 +54,9 @@ jobs:
             'pass: independent-process lock exclusion and serialized immutable writes',
             'pass: process exit after data sync denies stale revocation on fresh restart',
             'pass: process exit after commit sync preserves revocation; cap refuses further writes',
+            'pass: private Worker key first-use, fresh-process hash readback and no overwrite',
+            'pass: uncommitted, mismatched and oversized Worker credential records fail closed',
+            'pass: Worker key and commit broad ACL, hardlink and broad root rejected',
             'selected immutable synthetic contract passed; product integration and physical host still unverified'
           )
           $exact = ($nativeExit -eq 0) -and (($lines -join "`n") -ceq ($expected -join "`n"))
@@ -69,12 +72,14 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Source tree unavailable' }
           $probe = 'experiments/windows-acl-contract/src/main.rs'
           $lock = 'experiments/windows-acl-contract/Cargo.lock'
+          $worker = 'experiments/windows-acl-contract/src/worker_key_contract.rs'
           [ordered]@{
             source_sha = $source
             source_tree = $tree
             run_id = $env:GITHUB_RUN_ID
             probe_sha256 = (Get-FileHash -Algorithm SHA256 -LiteralPath $probe).Hash.ToLowerInvariant()
             lock_sha256 = (Get-FileHash -Algorithm SHA256 -LiteralPath $lock).Hash.ToLowerInvariant()
+            worker_sha256 = (Get-FileHash -Algorithm SHA256 -LiteralPath $worker).Hash.ToLowerInvariant()
             result = $result
             native_exit_code = $nativeExit
             known_prefix = $prefix

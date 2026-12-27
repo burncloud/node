@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 #[cfg(any(windows, test))]
+mod worker_key_contract;
+#[cfg(any(windows, test))]
 mod journal_format {
     use sha2::{Digest, Sha256};
 
@@ -65,7 +67,7 @@ mod native {
         })
     }
 
-    fn change_fake_acl(path: &Path, grant: bool) -> io::Result<()> {
+    pub(crate) fn change_fake_acl(path: &Path, grant: bool) -> io::Result<()> {
         // Test-only system command on a freshly created synthetic fixture.
         let mut command = Command::new("icacls.exe");
         command.arg(path);
@@ -385,6 +387,16 @@ mod native {
         }
     }
 
+    pub(crate) fn run_worker_key_read_child(parent: &Path) -> io::Result<()> {
+        let child = ChildGuard(
+            Command::new(std::env::current_exe()?)
+                .arg("--synthetic-worker-key-child")
+                .arg(parent)
+                .spawn()?,
+        );
+        wait_child(child, 0).map(|_| ())
+    }
+
     fn process_fixture() -> io::Result<(tempfile::TempDir, ProcessFixture)> {
         let temp = tempfile::Builder::new()
             .prefix("burncloud-acl-process-")
@@ -483,6 +495,13 @@ mod native {
 
     pub fn run() -> io::Result<()> {
         let args: Vec<_> = std::env::args_os().skip(1).collect();
+        if let [flag, parent] = args.as_slice() {
+            ensure(
+                flag == "--synthetic-worker-key-child",
+                "invalid Worker child flag",
+            )?;
+            return crate::worker_key_contract::child_read(Path::new(parent));
+        }
         if let [flag, root, operation] = args.as_slice() {
             ensure(flag == "--synthetic-child", "invalid child flag")?;
             return child_mode(
@@ -693,6 +712,10 @@ mod native {
             stage(
                 "selected independent immutable process contract",
                 independent_process_probe,
+            )?;
+            stage(
+                "selected private Worker key contract",
+                crate::worker_key_contract::native_probe,
             )?;
             println!(
                 "selected immutable synthetic contract passed; product integration and physical host still unverified"
