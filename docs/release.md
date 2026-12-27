@@ -17,6 +17,14 @@ ZIP 必须恰好包含 tar、tar 的 SHA-256 文件与原 CI 的身份清单三�
 
 CPU 发行包的构建主机与目标用户空间分开：保留标准 GitHub-hosted Ubuntu 24.04 runner，使用固定 amd64 digest 的 Ubuntu 22.04 构建容器（Rust 1.92.0、独立固定官方工具链镜像）进行 release build/clippy/test/doc，避免旧 runner 镜像退役后影响。宿主检查目标 ELF 符号版本边界（GLIBC ≤ 2.35、GLIBCXX ≤ 3.4.29、CXXABI ≤ 1.3.13、拒绝私有或较新 DT_RELR ABI），并在仅装运行库的独立干净 Ubuntu 22.04 容器中以禁网方式对同一份解压程序实际生成文字与 384 维向量。随后在真实 Ubuntu 24.04 VM 运行 systemd 等验收。旧宿主的 GLIBC_2.38 失败不应以重装系统或本机编译结果掩盖。容器实测不是完整旧版 VM/systemd 或 CPU 指令集覆盖；其他发行版仍须验证实际主机。每次记录 exact binary SHA 与 ABI 结果。 Linux x86_64 优化推理包明确固定 SSE4.2/AVX/AVX2/FMA/F16C/BMI2，禁用 AVX-512、AMX；实际包在 QEMU 模拟旧 CPU 及逐项屏蔽指令集时应正常退出并报告缺失能力，Haswell 级模拟 CPU 实际 384 维向量推理应通过，文字推理仍在原生 CPU 与干净用户空间实测（模拟仅证明受限指令集行为，不代替物理 CPU 验收）。
 
+### 快速开发 CI 与 Windows 原生发行门禁
+
+普通功能 PR 只跑本仓库的 Rust/Linux CPU 门禁；普通 feature push 不重复启动同一 PR 的整套作业。Windows 原生 CPU 完整编译与实测由独立的 Native Windows CPU pilot (no GPU) 工作流负责：仅 Windows 专属路径、构建工具链/依赖、直接 Windows 验收脚本或显式 ci/native-windows-request.json 变更触发 PR 检查，普通 main/共享源变更没有自动 Windows 重编译。混合平台源码中实际改变 Windows 行为时，应显式请求本工作流或在关联 PR 中手动运行，并验收准确的源码 SHA；不能仅依赖文件名过滤判断兼容性。
+
+Windows seed 检查与完整原生 CPU 检查在独立作业并行执行，原有编译、Clippy、测试、真实 GGUF/Worker/浏览器推理和制品校验保留；所有实际触发的作业必须全部通过。未触发不代表通过。
+
+**正式发行前强制**：从已验证的 main 精确提交冻结 release candidate（发行分支或显式 workflow_dispatch，使用精确 SHA 核对结果），执行两项原生 Windows CI；下载并核对该次实际 EXE、源码/run/权重摘要与 GUI 证据。再对同一最终签名发行包执行实际普通用户安装/首启/升级、回滚、卸载与原生 GGUF 验收，不使用 WSL。所有正式目标平台都需要同一冻结源码和实际对应制品的证据；无 Windows 实测证据不得宣布完成正式 Windows 发布。标签释放本身不等同于验收通过，必须先在发行候选完成验收，不得用新构建替换已验证字节。
+
 ### CUDA 独立后端与正式 GPU 验收
 CUDA 工具链、SM89/SM100/SM103 与原生 Windows SM86 构建、链接检查、授权加密测试制品、GPU 遥测及实机验收已迁至独立后端仓库。Node 的普通代码变更只运行本仓库正常 CPU、接口及产品测试，不触发独立 CUDA 构建。后端通过显式不可变 Node commit/tree/Cargo.lock 绑定构建输入，仅在后端代码、工具链或明确的发布源码 pin 变更时构建；手动授权验收是独立入口。
 

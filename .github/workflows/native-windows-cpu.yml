@@ -1,35 +1,43 @@
 name: Native Windows CPU pilot (no GPU)
 on:
+  # Full native Windows acceptance is intentionally not a default main/feature
+  # push gate. A release-candidate branch/tag is a frozen native acceptance event.
   push:
-    paths:
-      - 'src/**'
-      - 'tests/**'
-      - 'Cargo.toml'
-      - 'Cargo.lock'
-      - '.github/workflows/native-windows-cpu.yml'
-      - 'scripts/test-native-cpu-pilot.py'
-      - 'scripts/test-ui.py'
-      - 'scripts/test-native-windows-ui.py'
-      - 'scripts/test-native-windows-ui-controls.py'
-      - 'scripts/requirements-ui-windows-x86_64-py312.txt'
-      - 'scripts/test-runtime-resilience.py'
-      - 'scripts/test-router-worker.py'
-      - 'scripts/windows-notices.py'
-      - 'scripts/test-windows-notices.py'
-      - 'THIRD-PARTY-NOTICES.txt'
-      - 'WINDOWS-THIRD-PARTY-NOTICES.txt'
+    branches:
+      - release
+      - releases
+      - 'release/**'
+      - 'releases/**'
+      - 'release-*'
+    tags:
+      - '**'
+  # Windows-specific code/toolchain/direct test changes are checked before
+  # merge. Shared mixed-platform source changes may explicitly request this
+  # workflow by changing ci/native-windows-request.json or dispatching it.
   pull_request:
     paths:
-      - 'src/**'
-      - 'tests/**'
+      - 'src/*windows*.rs'
+      - 'src/**/*windows*.rs'
+      - 'src/windows/**'
+      - 'src/**/windows/**'
+      - 'tests/*windows*.rs'
+      - 'tests/**/*windows*.rs'
+      - 'tests/windows/**'
+      - 'tests/**/windows/**'
+      - 'deploy/windows/**'
+      - 'windows/**'
+      - '.cargo/**'
+      - 'rust-toolchain'
+      - 'rust-toolchain.toml'
       - 'Cargo.toml'
       - 'Cargo.lock'
       - '.github/workflows/native-windows-cpu.yml'
+      - 'ci/native-windows-request.json'
       - 'scripts/test-native-cpu-pilot.py'
       - 'scripts/test-ui.py'
       - 'scripts/test-native-windows-ui.py'
       - 'scripts/test-native-windows-ui-controls.py'
-      - 'scripts/requirements-ui-windows-x86_64-py312.txt'
+      - 'scripts/requirements-ui-windows-*.txt'
       - 'scripts/test-runtime-resilience.py'
       - 'scripts/test-router-worker.py'
       - 'scripts/windows-notices.py'
@@ -37,9 +45,48 @@ on:
       - 'THIRD-PARTY-NOTICES.txt'
       - 'WINDOWS-THIRD-PARTY-NOTICES.txt'
   workflow_dispatch:
+# Superseded PR revisions have no acceptance value; never cancel main/tag
+# or explicitly dispatched candidate proofs.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 permissions:
   contents: read
 jobs:
+  windows-seed:
+    runs-on: windows-2025
+    timeout-minutes: 25
+    env:
+      CARGO_BUILD_JOBS: '3'
+      CMAKE_BUILD_PARALLEL_LEVEL: '3'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      GGML_NATIVE: 'OFF'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install pinned Rust and verify native tools
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          rustup toolchain install 1.92.0 --profile minimal --component clippy,rustfmt
+          if ($LASTEXITCODE -ne 0) { throw 'rustup failed' }
+          rustup override set 1.92.0
+          if ($LASTEXITCODE -ne 0) { throw 'rustup override failed' }
+          rustc --version
+          cmake --version
+          python --version
+      - name: Windows seed/local-only checks
+        shell: pwsh
+        run: |
+          cargo fmt --all -- --check
+          if ($LASTEXITCODE -ne 0) { throw 'fmt failed' }
+          cargo clippy --locked --no-default-features --all-targets -- -D warnings
+          if ($LASTEXITCODE -ne 0) { throw 'light clippy failed' }
+          cargo test --locked --no-default-features hardware::tests -- --test-threads=1
+          if ($LASTEXITCODE -ne 0) { throw 'hardware tests failed' }
+          cargo test --locked --no-default-features --test service --test standalone -- --test-threads=1
+          if ($LASTEXITCODE -ne 0) { throw 'local API/CLI seed tests failed' }
   windows-cpu:
     runs-on: windows-2025
     timeout-minutes: 60
@@ -70,17 +117,6 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'notice reader controls failed' }
           python scripts/windows-notices.py --check
           if ($LASTEXITCODE -ne 0) { throw 'native Windows notice coverage unverified' }
-      - name: Windows seed/local-only checks
-        shell: pwsh
-        run: |
-          cargo fmt --all -- --check
-          if ($LASTEXITCODE -ne 0) { throw 'fmt failed' }
-          cargo clippy --locked --no-default-features --all-targets -- -D warnings
-          if ($LASTEXITCODE -ne 0) { throw 'light clippy failed' }
-          cargo test --locked --no-default-features hardware::tests -- --test-threads=1
-          if ($LASTEXITCODE -ne 0) { throw 'hardware tests failed' }
-          cargo test --locked --no-default-features --test service --test standalone -- --test-threads=1
-          if ($LASTEXITCODE -ne 0) { throw 'local API/CLI seed tests failed' }
       - name: Build actual Windows CPU executable
         shell: pwsh
         run: |
