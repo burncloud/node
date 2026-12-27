@@ -148,6 +148,7 @@ struct Shared {
     edit: Mutex<()>,
     enabled: bool,
     relay: bool,
+    relay_mode: iroh::RelayMode,
     receive_only: bool,
     sources: Option<PathBuf>,
     parallelism: usize,
@@ -351,6 +352,15 @@ impl Network {
             "Windows private P2P identity ACL and lifecycle are not yet verified; native Windows pilot is local-only"
         );
         let receive_only = matches!(mode.as_str(), "receive-direct" | "receive-relay");
+        let relay = matches!(mode.as_str(), "relay" | "receive-relay");
+        let configured = match crate::config::var("BURNCLOUD_P2P_RELAY_URLS") {
+            Ok(value) => Some(value),
+            Err(std::env::VarError::NotPresent) => None,
+            Err(std::env::VarError::NotUnicode(_)) => {
+                anyhow::bail!("BURNCLOUD_P2P_RELAY_URLS must be UTF-8")
+            }
+        };
+        let relay_mode = crate::transport::configured_relay_mode(relay, configured.as_deref())?;
         let sources = crate::config::var_os("BURNCLOUD_P2P_SOURCES").map(Into::into);
         ensure!(
             !receive_only
@@ -373,7 +383,8 @@ impl Network {
             config: RwLock::new(cfg),
             edit: Mutex::new(()),
             enabled: mode != "off",
-            relay: matches!(mode.as_str(), "relay" | "receive-relay"),
+            relay,
+            relay_mode,
             receive_only,
             sources,
             parallelism: number("BURNCLOUD_P2P_PARALLELISM", 6, 1, 16)? as usize,
@@ -394,11 +405,11 @@ impl Network {
         self.node
             .get_or_try_init(|| async {
                 if s.receive_only {
-                    return Node::bind_receive_only(s.relay).await;
+                    return Node::bind_receive_only(s.relay_mode.clone()).await;
                 }
                 let root = s.root.join("p2p");
                 tokio::fs::create_dir_all(&root).await?;
-                Node::bind(&root, s.relay, self.service.clone()).await
+                Node::bind(&root, s.relay_mode.clone(), self.service.clone()).await
             })
             .await
     }
@@ -415,7 +426,12 @@ impl Network {
         let peers:Vec<_>=cfg.peers.iter().map(|(id,t)|json!({"id":id,"node_id":t.addr.id.to_string(),"digest":t.content.digest,"size":t.content.size})).collect();
         let shares:Vec<_>=cfg.shares.iter().map(|(m,g)|json!({"model":m,"digest":g.content.digest,"size":g.content.size,"uploaded":g.sent.load(Ordering::Relaxed)})).collect();
         let (active, last) = s.stats.snapshots();
-        json!({"enabled":s.enabled,"relay":s.relay,"receive_only":s.receive_only,"source_file":s.sources.is_some(),"node_id":self.node.get().map(|n|n.address().id.to_string()).unwrap_or_default(),
+        let relay_policy = match &s.relay_mode {
+            iroh::RelayMode::Disabled => "disabled",
+            iroh::RelayMode::Custom(_) => "custom",
+            _ => "public",
+        };
+        json!({"enabled":s.enabled,"relay":s.relay,"relay_policy":relay_policy,"receive_only":s.receive_only,"source_file":s.sources.is_some(),"node_id":self.node.get().map(|n|n.address().id.to_string()).unwrap_or_default(),
             "parallelism":s.parallelism,"upload_limit_bps":s.up.rate,"download_limit_bps":s.down.rate,
             "uploaded":s.stats.uploaded.load(Ordering::Relaxed),"downloaded":s.stats.downloaded.load(Ordering::Relaxed),
             "peers":peers,"shares":shares,"active":active,"last":last})

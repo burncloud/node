@@ -4,13 +4,15 @@
 use crate::p2p::Service;
 use anyhow::{Context, Result, bail, ensure};
 use iroh::{
-    Endpoint, EndpointAddr, NetReportConfig, RelayMode, SecretKey, TransportAddr,
+    Endpoint, EndpointAddr, NetReportConfig, RelayMap, RelayMode, RelayUrl, SecretKey,
+    TransportAddr,
     endpoint::{
         BindOpts, ConnectOptions, Connection, PortmapperConfig, QuicTransportConfig, RecvStream,
         SendStream, presets,
     },
 };
 use std::{
+    collections::BTreeSet,
     fs,
     io::{ErrorKind, Write},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
@@ -113,14 +115,65 @@ fn valid_ip(addr: &SocketAddr) -> bool {
         && !matches!(ip, IpAddr::V6(v) if v.is_unicast_link_local())
 }
 
-fn checked_destination(mut address: EndpointAddr, relay: bool) -> Result<EndpointAddr> {
+/// Only the device owner's explicit configuration may select relay servers.
+/// Private cleartext relay URLs are allowed solely on numeric loopback for
+/// controlled local development and tests; remote relays require HTTPS.
+pub fn configured_relay_mode(relay: bool, configured: Option<&str>) -> Result<RelayMode> {
+    let Some(configured) = configured else {
+        return Ok(if relay {
+            RelayMode::Default
+        } else {
+            RelayMode::Disabled
+        });
+    };
+    ensure!(
+        relay,
+        "BURNCLOUD_P2P_RELAY_URLS requires relay or receive-relay mode"
+    );
+    ensure!(
+        !configured.is_empty() && configured.len() <= 4096,
+        "invalid BURNCLOUD_P2P_RELAY_URLS"
+    );
+    let mut urls = BTreeSet::new();
+    for item in configured.split(',') {
+        let raw = item.trim();
+        ensure!(
+            !raw.is_empty() && raw.len() <= 512 && !raw.contains('@'),
+            "invalid configured relay URL"
+        );
+        let url: RelayUrl = raw
+            .parse()
+            .map_err(|_| anyhow::anyhow!("invalid configured relay URL"))?;
+        let loopback_http = url.scheme() == "http"
+            && matches!(url.host_str(), Some("127.0.0.1" | "[::1]"))
+            && url.port().is_some();
+        ensure!(
+            (url.scheme() == "https" || loopback_http)
+                && url.host_str().is_some()
+                && url.port_or_known_default().is_some_and(|port| port != 0)
+                && url.username().is_empty()
+                && url.password().is_none()
+                && url.path() == "/"
+                && url.query().is_none()
+                && url.fragment().is_none(),
+            "configured relay must be a bare HTTPS URL or explicit numeric loopback HTTP URL"
+        );
+        ensure!(urls.insert(url), "duplicate configured relay URL");
+        ensure!(
+            urls.len() <= 8,
+            "at most eight configured relay URLs are supported"
+        );
+    }
+    Ok(RelayMode::custom(urls))
+}
+
+fn checked_destination(mut address: EndpointAddr, allowed: &RelayMap) -> Result<EndpointAddr> {
     ensure!(address.addrs.len() <= MAX_ADDRS, "too many peer addresses");
-    // Never use a ticket-supplied HTTP server. In direct mode even a valid
-    // production relay hint is stripped; DNS discovery is disabled entirely.
-    let allowed = relay.then(|| RelayMode::Default.relay_map());
+    // A ticket can never choose the relay infrastructure. Direct mode has
+    // an empty allowlist; custom mode uses only the owner's configured map.
     address.addrs.retain(|addr| match addr {
         TransportAddr::Ip(ip) => valid_ip(ip),
-        TransportAddr::Relay(url) => allowed.as_ref().is_some_and(|map| map.contains(url)),
+        TransportAddr::Relay(url) => allowed.contains(url),
         _ => false,
     });
     ensure!(
@@ -132,7 +185,7 @@ fn checked_destination(mut address: EndpointAddr, relay: bool) -> Result<Endpoin
 
 struct State {
     endpoint: Endpoint,
-    relay: bool,
+    allowed_relays: RelayMap,
     listener: Option<JoinHandle<()>>,
 }
 
@@ -149,7 +202,9 @@ impl Drop for State {
 pub struct Node(Arc<State>);
 
 impl Node {
-    pub async fn bind(root: &Path, relay: bool, service: Service) -> Result<Self> {
+    pub async fn bind(root: &Path, relay_mode: RelayMode, service: Service) -> Result<Self> {
+        let allowed_relays = relay_mode.relay_map();
+        let relay = !allowed_relays.is_empty();
         fs::create_dir_all(root)?;
         let (port_v4, port_v6) = listen_ports(root)?;
         let config = QuicTransportConfig::builder()
@@ -171,7 +226,7 @@ impl Node {
                 BindOpts::default().set_is_required(false),
             )?;
         builder = if relay {
-            builder.relay_mode(RelayMode::Default)
+            builder.relay_mode(relay_mode)
         } else {
             builder
                 .relay_mode(RelayMode::Disabled)
@@ -216,7 +271,7 @@ impl Node {
         let listener = tokio::spawn(accept(endpoint.clone(), service));
         Ok(Self(Arc::new(State {
             endpoint,
-            relay,
+            allowed_relays,
             listener: Some(listener),
         })))
     }
@@ -224,7 +279,9 @@ impl Node {
     /// Explicit receiver-only endpoint: no filesystem identity, no saved ports,
     /// no advertised incoming ALPN and no upload accept loop. Iroh provides
     /// a fresh cryptographic identity when no secret key is supplied.
-    pub async fn bind_receive_only(relay: bool) -> Result<Self> {
+    pub async fn bind_receive_only(relay_mode: RelayMode) -> Result<Self> {
+        let allowed_relays = relay_mode.relay_map();
+        let relay = !allowed_relays.is_empty();
         let config = QuicTransportConfig::builder()
             .max_concurrent_bidi_streams((PER_CONNECTION as u32).into())
             .max_concurrent_uni_streams(0u32.into())
@@ -245,7 +302,7 @@ impl Node {
         // Relay is separately and explicitly opted into by the device owner.
         // The direct-only mode must never contact the public relay service.
         let builder = if relay {
-            builder.relay_mode(RelayMode::Default)
+            builder.relay_mode(relay_mode)
         } else {
             builder
                 .relay_mode(RelayMode::Disabled)
@@ -261,7 +318,7 @@ impl Node {
         }
         Ok(Self(Arc::new(State {
             endpoint,
-            relay,
+            allowed_relays,
             listener: None,
         })))
     }
@@ -273,9 +330,10 @@ impl Node {
             ep.id(),
             addr.addrs
                 .into_iter()
-                .filter(|a| {
-                    matches!(a, TransportAddr::Ip(ip) if valid_ip(ip))
-                        || (self.0.relay && a.is_relay())
+                .filter(|a| match a {
+                    TransportAddr::Ip(ip) => valid_ip(ip),
+                    TransportAddr::Relay(url) => self.0.allowed_relays.contains(url),
+                    _ => false,
                 })
                 .take(MAX_ADDRS - 1),
         );
@@ -289,7 +347,7 @@ impl Node {
     }
 
     pub async fn connect(&self, addr: EndpointAddr) -> Result<Peer> {
-        let addr = checked_destination(addr, self.0.relay)?;
+        let addr = checked_destination(addr, &self.0.allowed_relays)?;
         ensure!(
             addr.id != self.0.endpoint.id(),
             "cannot download from this node itself"
@@ -525,8 +583,8 @@ mod tests {
 
     #[tokio::test]
     async fn receiver_endpoint_dials_but_rejects_incoming_and_uses_fresh_identity() -> Result<()> {
-        let receiver = Node::bind_receive_only(false).await?;
-        let outsider = Node::bind_receive_only(false).await?;
+        let receiver = Node::bind_receive_only(RelayMode::Disabled).await?;
+        let outsider = Node::bind_receive_only(RelayMode::Disabled).await?;
         assert_ne!(receiver.address().id, outsider.address().id);
         assert!(receiver.0.listener.is_none());
         let seed = Endpoint::builder(presets::Minimal)
@@ -570,6 +628,62 @@ mod tests {
     }
 
     #[test]
+    fn custom_relays_are_explicit_bounded_and_owner_allowlisted() -> Result<()> {
+        assert_eq!(configured_relay_mode(false, None)?, RelayMode::Disabled);
+        assert_eq!(configured_relay_mode(true, None)?, RelayMode::Default);
+        assert!(configured_relay_mode(false, Some("https://relay.example/")).is_err());
+        for invalid in [
+            "",
+            " ",
+            "https://relay.example/,",
+            "ftp://relay.example/",
+            "http://relay.example:3340/",
+            "http://localhost:3340/",
+            "http://127.0.0.1/",
+            "http://127.0.0.1:0/",
+            "https://name:secret@relay.example/",
+            "https://relay.example/private/",
+            "https://relay.example/?secret=x",
+            "https://relay.example/#secret",
+            "https://relay.example/,https://relay.example",
+        ] {
+            assert!(
+                configured_relay_mode(true, Some(invalid)).is_err(),
+                "accepted invalid relay config"
+            );
+        }
+        let too_many = (1..=9)
+            .map(|n| format!("https://relay{n}.example/"))
+            .collect::<Vec<_>>()
+            .join(",");
+        assert!(configured_relay_mode(true, Some(&too_many)).is_err());
+        let map =
+            configured_relay_mode(true, Some("https://relay.example/, http://127.0.0.1:3340/"))?
+                .relay_map();
+        assert_eq!(map.len(), 2);
+        assert!(configured_relay_mode(true, Some("http://[::1]:3340/")).is_ok());
+        let id = SecretKey::generate().public();
+        let trusted: RelayUrl = "https://relay.example/".parse()?;
+        let local: RelayUrl = "http://127.0.0.1:3340/".parse()?;
+        let rejected: RelayUrl = "https://other.example/".parse()?;
+        for url in [trusted, local] {
+            let addr = EndpointAddr::new(id).with_relay_url(url);
+            assert_eq!(checked_destination(addr.clone(), &map)?, addr);
+        }
+        assert!(
+            checked_destination(EndpointAddr::new(id).with_relay_url(rejected.clone()), &map)
+                .is_err()
+        );
+        let addr = EndpointAddr::new(id)
+            .with_relay_url(rejected)
+            .with_ip_addr("127.0.0.1:2345".parse()?);
+        let filtered = checked_destination(addr, &map)?;
+        assert_eq!(filtered.ip_addrs().count(), 1);
+        assert_eq!(filtered.relay_urls().count(), 0);
+        Ok(())
+    }
+
+    #[test]
     fn reject_malformed_frames_and_invalid_target_urls() -> Result<()> {
         let cap = "0".repeat(CAP_LEN);
         assert_eq!(decode(cap.as_bytes())?, (cap.as_str(), None));
@@ -583,13 +697,16 @@ mod tests {
         let id = SecretKey::generate().public();
         let url = RelayMode::Default.relay_map().urls::<Vec<_>>().remove(0);
         let known = EndpointAddr::new(id).with_relay_url(url);
-        assert!(checked_destination(known.clone(), false).is_err());
-        assert_eq!(checked_destination(known.clone(), true)?, known);
+        assert!(checked_destination(known.clone(), &RelayMap::empty()).is_err());
+        assert_eq!(
+            checked_destination(known.clone(), &RelayMode::Default.relay_map())?,
+            known
+        );
         let address = EndpointAddr::new(id).with_relay_url("https://127.0.0.1/".parse()?);
-        assert!(checked_destination(address.clone(), true).is_err());
+        assert!(checked_destination(address.clone(), &RelayMode::Default.relay_map()).is_err());
         let address = address.with_ip_addr("127.0.0.1:2222".parse()?);
-        for relay in [true, false] {
-            let permitted = checked_destination(address.clone(), relay)?;
+        for allowed in [RelayMode::Default.relay_map(), RelayMap::empty()] {
+            let permitted = checked_destination(address.clone(), &allowed)?;
             assert!(permitted.relay_urls().next().is_none());
             assert_eq!(permitted.ip_addrs().count(), 1);
         }
