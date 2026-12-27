@@ -133,6 +133,63 @@ def verify_embedding(response):
     return len(vector)
 
 
+DIAGNOSTIC_PHASES = {"preflight", "startup", "transfer", "weight_verification",
+                     "accounting", "embedding", "isolation", "shutdown", "output_scan", "report"}
+DIAGNOSTIC_REASONS = {"failure", "http_error", "no_reachable_peer_piece_table",
+                      "wrong_ticket_content", "download_cancelled", "too_many_transfers",
+                      "request_timeout", "request_error", "transfer_incomplete"}
+
+
+class Diagnostic:
+    def __init__(self, path, size):
+        self.path = path
+        self.size = size
+        self.phase = "preflight"
+        self.reason = "failure"
+        self.http_status = None
+        self.peer_bytes_observed = 0
+
+    def mark(self, phase):
+        assert phase in DIAGNOSTIC_PHASES
+        self.phase = phase
+
+    def observe(self, tasks):
+        for task in tasks:
+            if not isinstance(task, dict):
+                continue
+            count = task.get("peer_bytes")
+            if type(count) is int and 0 <= count <= self.size:
+                self.peer_bytes_observed = max(self.peer_bytes_observed, count)
+
+    def failure_receipt(self):
+        assert self.phase in DIAGNOSTIC_PHASES and self.reason in DIAGNOSTIC_REASONS
+        return {"schema":1,"result":"inconclusive","phase":self.phase,"reason":self.reason,
+                "http_status":self.http_status,"peer_bytes_observed":self.peer_bytes_observed}
+
+    def write_failure(self):
+        with self.path.open("x", encoding="utf-8") as f:
+            json.dump(self.failure_receipt(),f,indent=2);f.write("\n")
+
+
+def classify_http_failure(error):
+    # Only a bounded exact known server error becomes a public reason code.
+    # Never retain/print the actual body, URL, exception or tickets.
+    known = {"no reachable peer provided the pinned piece table":"no_reachable_peer_piece_table",
+             "all tickets must pin the same model and piece table":"wrong_ticket_content",
+             "download cancelled":"download_cancelled",
+             "too many active transfers":"too_many_transfers"}
+    try:
+        raw = error.read(4097)
+        if len(raw) <= 4096:
+            body = json.loads(raw)
+            message = body.get("error") if isinstance(body, dict) else None
+            if isinstance(message,str):
+                return known.get(message,"http_error")
+    except (OSError, ValueError, TypeError):
+        pass
+    return "http_error"
+
+
 def main():
     import sys
     p = argparse.ArgumentParser(description=__doc__)
@@ -146,7 +203,24 @@ def main():
     p.add_argument("--deadline", type=int, default=1800)
     p.add_argument("--poll-ms", type=int, default=100)
     p.add_argument("--report", required=True, type=Path)
+    p.add_argument("--diagnostic", type=Path, help="new redacted failure-only receipt")
     args = p.parse_args()
+    if args.diagnostic is not None and (args.diagnostic.resolve() == args.report.resolve() or
+            args.diagnostic.exists() or args.diagnostic.is_symlink()):
+        p.error("diagnostic must be a separate new output path")
+    diag = Diagnostic(args.diagnostic,args.size)
+    try:
+        run(args,p,diag)
+    except Exception:
+        if args.diagnostic is None:
+            raise
+        diag.write_failure()
+        print("Receiver benchmark failed: "+diag.phase+"/"+diag.reason,file=sys.stderr)
+        raise SystemExit(1) from None
+
+
+def run(args,p,diag):
+    import sys
     if not re.fullmatch(r"[0-9a-f]{64}", args.sha256) or args.size <= 0 or not 1 <= args.deadline <= 86400 or not 50 <= args.poll_ms <= 10000 or not 1 <= args.min_sources <= 32:
         p.error("invalid digest, size, deadline or poll interval")
     binary = args.binary.resolve(strict=True)
@@ -168,6 +242,7 @@ def main():
         p.error("expected enough authorized peer tickets on stdin")
     receive_only = args.mode == "receive-direct"
     secrets = receive_only_secrets(tickets) if receive_only else []
+    diag.mark("startup")
     with tempfile.TemporaryDirectory(prefix="burncloud-wan-receiver-") as temp:
         root = Path(temp)
         env = {"HOME": str(root), "PATH": str(root), "BURNCLOUD_MODELS": str(root / "models"),
@@ -201,6 +276,7 @@ def main():
                     verify_receive_only_status(before)
                     if before.get("node_id") != "":
                         raise RuntimeError("unexpected preexisting receive-only identity")
+                diag.mark("transfer")
                 result = {}
                 done = threading.Event()
                 start = time.monotonic()
@@ -208,7 +284,15 @@ def main():
                 def transfer():
                     try:
                         result["response"] = request(host, "/api/p2p/fetch", {"model":"wan-benchmark", "tickets":tickets,"stream":False}, timeout=args.deadline)
+                    except urllib.error.HTTPError as error:
+                        diag.http_status = error.code if type(error.code) is int and 100 <= error.code <= 599 else None
+                        diag.reason = classify_http_failure(error)
+                        result["error"] = "peer fetch failed; no benchmark report written"
+                    except (TimeoutError,):
+                        diag.reason = "request_timeout"
+                        result["error"] = "peer fetch failed; no benchmark report written"
                     except Exception:
+                        diag.reason = "request_error"
                         result["error"] = "peer fetch failed; no benchmark report written"
                     finally:
                         done.set()
@@ -219,6 +303,7 @@ def main():
                     tasks = stats.get("active") or []
                     if isinstance(tasks, dict):
                         tasks = [tasks]
+                    diag.observe(tasks)
                     if any(t.get("peer_bytes", 0) > 0 for t in tasks) and first_verified is None:
                         first_verified = round((time.monotonic() - start) * 1000)
                     if time.monotonic() - start > args.deadline:
@@ -226,13 +311,22 @@ def main():
                 worker.join()
                 elapsed = time.monotonic() - start
                 if result.get("error") or result.get("response", {}).get("status") != "success":
+                    if not result.get("error"): diag.reason = "transfer_incomplete"
+                    try:
+                        final = request(host, "/api/p2p")
+                        if isinstance(final.get("last"),dict): diag.observe([final["last"]])
+                    except Exception:
+                        pass
                     raise RuntimeError("transfer did not report success")
                 status = request(host, "/api/p2p")
                 stats = status["last"]
+                diag.observe([stats])
+                diag.mark("weight_verification")
                 env["BURNCLOUD_HOST"] = host
                 verify = json.loads(subprocess.check_output([str(binary), "deploy", "wan-benchmark", "--offline", "--verify-only", "--json"], env=env, text=True, timeout=120, stderr=subprocess.DEVNULL))
                 if verify.get("digest") != "sha256:" + args.sha256 or verify.get("size") != args.size or not verify.get("verified"):
                     raise RuntimeError("final weight pin mismatch")
+                diag.mark("accounting")
                 if stats.get("peer_bytes") != args.size or stats.get("origin_bytes") != 0 or stats.get("reused_bytes") != 0:
                     raise RuntimeError("not a cold peer-only transfer")
                 if stats.get("digest") != "sha256:" + args.sha256:
@@ -246,12 +340,15 @@ def main():
                         "sources":stats.get("sources"),"retries":stats.get("retries"),"hedges":stats.get("hedges"),
                         "route_note":"completion-time route samples are not path-level wire byte accounting; first verified observation is not TTFB", "verified":True}
                 if receive_only:
+                    diag.mark("isolation")
                     verify_receive_only_status(status)
                     if any(secret in json.dumps(status).encode() for secret in secrets):
                         raise RuntimeError("receive-only status exposed a capability")
+                    diag.mark("embedding")
                     data["embedding_dimensions"] = verify_embedding(request(
                         host, "/api/embed", {"model":"wan-benchmark", "input":"receiver-only actual GGUF"},
                         timeout=120))
+                    diag.mark("isolation")
                     try:
                         request(host, "/api/p2p/share", {"model":"wan-benchmark"})
                     except urllib.error.HTTPError as error:
@@ -263,6 +360,7 @@ def main():
                     verify_receive_only_status(final_status)
                     if any(secret in json.dumps(final_status).encode() for secret in secrets):
                         raise RuntimeError("receive-only final status exposed a capability")
+                diag.mark("shutdown")
             finally:
                 if proc.poll() is None:
                     proc.terminate()
@@ -272,7 +370,9 @@ def main():
                         if receive_only:
                             raise RuntimeError("receiver-only shutdown exceeded bound") from None
         if receive_only:
+            diag.mark("output_scan")
             data["receive_only_verified"] = inspect_receive_only_output(root, secrets)
+        diag.mark("report")
         with args.report.open("x", encoding="utf-8") as f:
             json.dump(data,f,indent=2);f.write("\n")
         print(f"Verified cold peer-only transfer: {args.size} bytes, {elapsed:.2f}s; report {args.report}")

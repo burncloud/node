@@ -1,6 +1,8 @@
 """Offline negative controls for receive-only proof; no real network or weights."""
 import base64
 import json
+import io
+import urllib.error
 from pathlib import Path
 import runpy
 import tempfile
@@ -38,5 +40,23 @@ class ReceiveTests(unittest.TestCase):
         embed=r["verify_embedding"];self.assertEqual(embed({"embeddings":[[0.5]*384]}),384)
         for v in ([0]*384,[1]*383,[1]*383+[float("inf")],[False]*384):
             with self.assertRaises(RuntimeError):embed({"embeddings":[v]})
+
+    def test_http_failure_reason_is_closed_and_body_never_returned(self):
+        classify=r["classify_http_failure"]
+        def err(body):
+            return urllib.error.HTTPError("http://127.0.0.1:1/api/p2p/fetch",400,"error",{},io.BytesIO(body))
+        self.assertEqual(classify(err(b'{"error":"no reachable peer provided the pinned piece table"}')),
+                         "no_reachable_peer_piece_table")
+        for body in (b'{"error":"burncloud1_sensitive-ticket"}',b'not-json',b'x'*5000,
+                     b'{"error":"no reachable peer provided the pinned piece table: private address"}'):
+            self.assertEqual(classify(err(body)),"http_error")
+        with tempfile.TemporaryDirectory() as t:
+            output=Path(t)/"diag.json";diag=r["Diagnostic"](output,100)
+            diag.mark("transfer");diag.reason="no_reachable_peer_piece_table";diag.http_status=400
+            diag.observe([{"peer_bytes":9},{"peer_bytes":True},{"peer_bytes":120},{"private":"secret"}])
+            diag.write_failure()
+            self.assertEqual(json.loads(output.read_text()),{"schema":1,"result":"inconclusive",
+                "phase":"transfer","reason":"no_reachable_peer_piece_table","http_status":400,"peer_bytes_observed":9})
+            with self.assertRaises(FileExistsError):diag.write_failure()
 
 if __name__=="__main__":unittest.main(verbosity=2)
