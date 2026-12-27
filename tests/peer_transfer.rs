@@ -124,6 +124,17 @@ impl Daemon {
         upload: Option<usize>,
         mode: Option<&str>,
     ) -> Result<Self> {
+        Self::with_mode_and_relays(root, registry, download, upload, mode, None).await
+    }
+
+    async fn with_mode_and_relays(
+        root: &Path,
+        registry: Option<&str>,
+        download: Option<usize>,
+        upload: Option<usize>,
+        mode: Option<&str>,
+        relays: Option<&str>,
+    ) -> Result<Self> {
         let mut cmd = Self::command();
         cmd.arg("serve")
             .env("BURNCLOUD_HOST", "127.0.0.1:0")
@@ -136,6 +147,9 @@ impl Daemon {
             .env("BURNCLOUD_REGISTRY_TOKEN", AUTH);
         if let Some(mode) = mode {
             cmd.env("BURNCLOUD_P2P", mode);
+        }
+        if let Some(relays) = relays {
+            cmd.env("BURNCLOUD_P2P_RELAY_URLS", relays);
         }
         if root.join("sources.txt").is_file() {
             cmd.env("BURNCLOUD_P2P_SOURCES", root.join("sources.txt"));
@@ -349,6 +363,13 @@ fn assert_no_test_capability(root: &Path, ticket: &str, cap: &str) -> Result<()>
 async fn native_loopback_seed(
     data: Bytes,
 ) -> Result<(iroh::Endpoint, String, String, tokio::task::JoinSet<()>)> {
+    native_seed(data, None).await
+}
+
+async fn native_seed(
+    data: Bytes,
+    relay: Option<iroh::RelayUrl>,
+) -> Result<(iroh::Endpoint, String, String, tokio::task::JoinSet<()>)> {
     use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
     use iroh::{
         Endpoint, EndpointAddr, NetReportConfig, RelayMode,
@@ -367,21 +388,43 @@ async fn native_loopback_seed(
     getrandom::fill(&mut secret)
         .map_err(|_| anyhow::anyhow!("test seed randomness unavailable"))?;
     let cap = hex::encode(secret);
-    let seed = Endpoint::builder(presets::Minimal)
-        .relay_mode(RelayMode::Disabled)
+    let builder = Endpoint::builder(presets::Minimal)
         .portmapper_config(PortmapperConfig::Disabled)
-        .net_report_config(NetReportConfig::minimal())
         .alpns(vec![b"burncloud/gguf/1".to_vec()])
-        .clear_ip_transports()
-        .bind_addr((Ipv4Addr::LOCALHOST, 0))?
-        .bind()
-        .await?;
-    let addr = EndpointAddr::new(seed.id()).with_ip_addr(
-        seed.bound_sockets()
-            .into_iter()
-            .find(SocketAddr::is_ipv4)
-            .context("test seeder socket")?,
-    );
+        .clear_ip_transports();
+    let (seed, addr) = if let Some(relay) = relay {
+        // No direct listener or transport is allowed on these relay-only test
+        // seeders. This must not turn into a direct-loopback success.
+        let seed = builder
+            .relay_mode(RelayMode::custom([relay.clone()]))
+            .bind()
+            .await?;
+        timeout(TIMEOUT, seed.online()).await?;
+        ensure!(
+            seed.bound_sockets().is_empty(),
+            "test seeder has a direct socket"
+        );
+        ensure!(
+            seed.addr().relay_urls().any(|u| u == &relay),
+            "test seeder did not register expected relay"
+        );
+        let addr = EndpointAddr::new(seed.id()).with_relay_url(relay);
+        (seed, addr)
+    } else {
+        let seed = builder
+            .relay_mode(RelayMode::Disabled)
+            .net_report_config(NetReportConfig::minimal())
+            .bind_addr((Ipv4Addr::LOCALHOST, 0))?
+            .bind()
+            .await?;
+        let addr = EndpointAddr::new(seed.id()).with_ip_addr(
+            seed.bound_sockets()
+                .into_iter()
+                .find(SocketAddr::is_ipv4)
+                .context("test seeder socket")?,
+        );
+        (seed, addr)
+    };
     let ticket =
         format!("burncloud1_{}", URL_SAFE_NO_PAD.encode(serde_json::to_vec(&json!({
         "addr":addr,"cap":cap,"content":{"digest":hash,"size":data.len(),"index":digest(&table)}
@@ -539,6 +582,103 @@ async fn receive_only_accepts_native_test_seed_without_saving_capabilities() -> 
 #[tokio::test]
 #[ignore = "requires the existing digest-pinned real embedding GGUF"]
 async fn receive_only_two_native_seeders_real_embedding() -> Result<()> {
+    receive_two_native_seeders_real_embedding(None).await
+}
+
+#[cfg(feature = "inference")]
+#[tokio::test]
+#[ignore = "requires explicit owned loopback iroh relay and digest-pinned real embedding GGUF"]
+async fn receive_only_two_custom_relay_seeders_real_embedding() -> Result<()> {
+    receive_two_native_seeders_real_embedding(Some(owned_test_relay_url()?)).await
+}
+
+fn owned_test_relay_url() -> Result<iroh::RelayUrl> {
+    let configured =
+        std::env::var("BURNCLOUD_TEST_RELAY_URL").context("owned loopback test relay URL")?;
+    let relay: iroh::RelayUrl = configured.parse()?;
+    ensure!(
+        relay.scheme() == "http"
+            && relay.host_str() == Some("127.0.0.1")
+            && relay.port().is_some()
+            && relay.path() == "/"
+            && relay.username().is_empty()
+            && relay.password().is_none()
+            && relay.query().is_none()
+            && relay.fragment().is_none(),
+        "test requires a dedicated numeric loopback relay, never public infrastructure"
+    );
+    Ok(relay)
+}
+
+#[tokio::test]
+#[ignore = "requires an explicit owned loopback iroh relay"]
+async fn custom_relay_share_advertises_only_configured_relay() -> Result<()> {
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+    let relay = owned_test_relay_url()?;
+    let configured = relay.to_string();
+    let tmp = tempdir()?;
+    let data = weights(9);
+    let hash = digest(&data);
+    let seed = Daemon::with_mode_and_relays(
+        &tmp.path().join("seed"),
+        None,
+        None,
+        None,
+        Some("relay"),
+        Some(&configured),
+    )
+    .await?;
+    seed.install(&data, &hash).await?;
+    let ticket = seed.share().await?;
+    let json: Value = serde_json::from_slice(
+        &URL_SAFE_NO_PAD.decode(
+            ticket
+                .strip_prefix("burncloud1_")
+                .context("test ticket prefix")?,
+        )?,
+    )?;
+    let addr: iroh::EndpointAddr = serde_json::from_value(json["addr"].clone())?;
+    assert_eq!(addr.relay_urls().cloned().collect::<Vec<_>>(), vec![relay]);
+    assert_eq!(seed.status().await?["relay_policy"], "custom");
+    let dest = tmp.path().join("receiver");
+    let receiver = Daemon::with_mode_and_relays(
+        &dest,
+        None,
+        None,
+        None,
+        Some("receive-relay"),
+        Some(&configured),
+    )
+    .await?;
+    receiver
+        .cli(&["p2p", "fetch", "received", "-"], &format!("{ticket}\n"))
+        .await?;
+    receiver.verify("received", &hash).await?;
+    let status = receiver.status().await?;
+    assert_eq!(status["relay_policy"], "custom");
+    assert_eq!(status["last"]["peer_bytes"], data.len());
+    assert_eq!(status["last"]["origin_bytes"], 0);
+    assert_eq!(status["last"]["reused_bytes"], 0);
+    assert_eq!(status["shares"], json!([]));
+    assert_eq!(status["peers"], json!([]));
+    seed.post("p2p/unshare", json!({"model":"demo"})).await?;
+    assert_eq!(seed.status().await?["shares"], json!([]));
+    receiver.kill().await?;
+    seed.kill().await?;
+    assert_no_test_capability(
+        &dest,
+        &ticket,
+        json["cap"].as_str().context("test capability")?,
+    )?;
+    println!(
+        "PASS actual custom-relay Node source ticket and receiver: {} verified bytes, exact owner relay only; direct route allowed",
+        data.len()
+    );
+    Ok(())
+}
+
+#[cfg(feature = "inference")]
+async fn receive_two_native_seeders_real_embedding(relay: Option<iroh::RelayUrl>) -> Result<()> {
     let path =
         PathBuf::from(std::env::var_os("BURNCLOUD_TEST_EMBED").context("pinned embedding path")?);
     const PIN: &str = "sha256:797b70c4edf85907fe0a49eb85811256f65fa0f7bf52166b147fd16be2be4662";
@@ -552,8 +692,8 @@ async fn receive_only_two_native_seeders_real_embedding() -> Result<()> {
         "unexpected real embedding weight digest"
     );
 
-    let (a, ticket_a, cap_a, mut sessions_a) = native_loopback_seed(data.clone()).await?;
-    let (b, ticket_b, cap_b, mut sessions_b) = native_loopback_seed(data.clone()).await?;
+    let (a, ticket_a, cap_a, mut sessions_a) = native_seed(data.clone(), relay.clone()).await?;
+    let (b, ticket_b, cap_b, mut sessions_b) = native_seed(data.clone(), relay.clone()).await?;
     ensure!(
         a.id() != b.id() && cap_a != cap_b,
         "independent seeder identities required"
@@ -564,8 +704,24 @@ async fn receive_only_two_native_seeders_real_embedding() -> Result<()> {
     for leaf in ["state.json", "identity.key", "identity.port"] {
         std::fs::write(dest.join("p2p").join(leaf), b"untrusted legacy fixture")?;
     }
-    let receiver = Daemon::with_mode(&dest, None, None, None, Some("receive-direct")).await?;
+    let mode = if relay.is_some() {
+        "receive-relay"
+    } else {
+        "receive-direct"
+    };
+    let configured = relay.as_ref().map(ToString::to_string);
+    let receiver =
+        Daemon::with_mode_and_relays(&dest, None, None, None, Some(mode), configured.as_deref())
+            .await?;
     let before = receiver.status().await?;
+    assert_eq!(
+        before["relay_policy"],
+        if relay.is_some() {
+            "custom"
+        } else {
+            "disabled"
+        }
+    );
     assert_eq!(before["receive_only"], true);
     assert_eq!(before["node_id"], "");
     receiver
@@ -592,12 +748,19 @@ async fn receive_only_two_native_seeders_real_embedding() -> Result<()> {
         let bytes = source["bytes"].as_u64().context("source bytes")?;
         let routes = &source["sampled_route_bytes"];
         assert!(bytes > 0);
-        assert_eq!(routes["relay"], 0);
-        assert_eq!(
-            routes["direct"].as_u64().context("direct route bytes")?
-                + routes["unknown"].as_u64().context("unknown route bytes")?,
-            bytes
-        );
+        if relay.is_some() {
+            assert_eq!(source["route"], "relay");
+            assert_eq!(routes["relay"], bytes);
+            assert_eq!(routes["direct"], 0);
+            assert_eq!(routes["unknown"], 0);
+        } else {
+            assert_eq!(routes["relay"], 0);
+            assert_eq!(
+                routes["direct"].as_u64().context("direct route bytes")?
+                    + routes["unknown"].as_u64().context("unknown route bytes")?,
+                bytes
+            );
+        }
         contribution.push(bytes);
         total += bytes;
     }
@@ -641,7 +804,8 @@ async fn receive_only_two_native_seeders_real_embedding() -> Result<()> {
     b.close().await;
     // Deliberately excludes all tickets, capabilities and node identities.
     println!(
-        "PASS native receiver-only actual GGUF: two source contributions {:?}; {} verified bytes; 384 embedding dimensions; no new persisted capabilities",
+        "PASS native receiver-only actual GGUF: mode {}; two source contributions {:?}; {} verified bytes; 384 embedding dimensions; no new persisted capabilities",
+        mode,
         contribution,
         data.len()
     );

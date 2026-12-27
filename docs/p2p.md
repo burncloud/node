@@ -27,7 +27,7 @@ burncloud serve
 
 从另一个终端打开本机网页「P2P 传输」接收模型，或将通过可信私密渠道取得的凭证逐行通过标准输入传给 `burncloud p2p fetch 本地名称 -`。不保存来源凭证、不分享权重、不接受入站 QUIC 协议连接、不使用外部中继或固定端口。每次进程重新启动生成新的临时节点身份；不会读取或迁移旧的 `p2p/state.json`、`identity.key`、`identity.port`。下载的已校验权重和分片进度仍可保留；再次下载必须重新提供有效凭证。不要同时配置 `BURNCLOUD_P2P_SOURCES` 或 `BURNCLOUD_P2P_PORT`。Windows 分享模式 direct/relay 仍关闭。
 
-另一种独立的显式选项是 `BURNCLOUD_P2P=receive-relay`。仅在所有参与设备拥有者授权使用 Iroh 默认公共中继，并接受中继服务可观察 IP、临时节点标识、连接时序及流量元数据时启用。中继允许而非强制，仍尽可能直连；不会接受票据任意中继 URL、不会映射端口、不会保存分享凭证或开启入站分享协议。启动服务器但不发起已授权下载，不建立 P2P 端点或中继连接。不能使用此模式偷偷替代直连验收，且不得仅凭路径采样声称真实中继链路流量。正式公网与原生 Windows 实际中继下载尚待验证。
+另一种独立的显式选项是 `BURNCLOUD_P2P=receive-relay`。仅在所有参与设备拥有者授权使用所配置的中继（未指定时为 Iroh 默认公共中继），并接受中继服务可观察 IP、临时节点标识、连接时序及流量元数据时启用。中继允许而非强制，仍尽可能直连；不会接受票据任意中继 URL、不会映射端口、不会保存分享凭证或开启入站分享协议。启动服务器但不发起已授权下载，不建立 P2P 端点或中继连接。不能使用此模式偷偷替代直连验收，且不得仅凭路径采样声称真实中继链路流量。正式公网与原生 Windows 实际中继下载尚待验证。
 
 仅接收不等于公网 NAT 穿透或跨运营商性能达标；连接失败应重查授权来源，不降低摘要或分片校验。
 
@@ -72,7 +72,8 @@ burncloud p2p status --json
 
 | 变量 | 默认值 | 行为 |
 | --- | --- | --- |
-| BURNCLOUD_P2P | direct | direct 只使用可达的直连地址。receive-direct 仅接收、只允许直连，不持久化凭证或身份。off 禁用收发。relay 允许使用 iroh 默认公共中继和直连协商 |
+| BURNCLOUD_P2P | direct | direct 只使用可达的直连地址。receive-direct 仅接收、只允许直连，不持久化凭证或身份。off 禁用收发。relay / receive-relay 允许使用已配置的中继和直连协商（未设置自定义时为 iroh 默认公共中继） |
+| BURNCLOUD_P2P_RELAY_URLS | 未设置 | 仅 relay / receive-relay 模式可设置；逗号分隔最多 8 个去重的中继 URL，仅 HTTPS（显式非默认端口的数字回环 HTTP 地址用于本地测试）。不允许账号、密码、路径前缀、查询或片段。 |
 | BURNCLOUD_P2P_PORT | 自动 | IPv4 和 IPv6 的 UDP 端口分别持久化。也可设置固定端口，如 41134 |
 | BURNCLOUD_P2P_PARALLELISM | 6 | 每个任务 1–16 个并发分片请求 |
 | BURNCLOUD_P2P_UPLOAD_BPS | 0 | 每个服务的共享权重上传限速，单位为字节/秒 |
@@ -89,7 +90,17 @@ cat a.ticket b.ticket > team.ticket
 BURNCLOUD_P2P_SOURCES="$PWD/team.ticket" burncloud serve
 ```
 
-在受控内网里，优先使用直连。允许接收机访问分享机的 UDP 端口。网络地址或端口变化时重新导出凭证。跨 NAT 直连失败时，可在双方启用 `BURNCLOUD_P2P=relay` 并重新导出凭证。此选项会连接外部中继基础设施，可能产生外部流量并暴露连接元数据。是否能打洞、是否能中继及中继速度取决于网络和服务可用性。没有验证公网穿透或公共中继的可用性。
+在受控内网里，优先使用直连。允许接收机访问分享机的 UDP 端口。网络地址或端口变化时重新导出凭证。跨 NAT 直连失败时，可在双方启用 `BURNCLOUD_P2P=relay`（接收端也可以使用 `receive-relay`）并重新导出凭证。此选项会连接中继基础设施，可能产生外部流量并暴露连接元数据。是否能打洞、是否能中继及中继速度取决于网络和服务可用性。
+
+对于生产或大文件中继，应使用所有者明确控制的专用中继，而不是把 iroh 的公共开发中继当成有吞吐保证的服务；[iroh 官方文档](https://docs.iroh.computer/relays/rate-limiting)说明公共中继实施限速，具体限值未公布。双方可明确配置同一套可信 HTTPS 中继，例如（使用自己的实际域名）：
+
+```sh
+BURNCLOUD_P2P=relay BURNCLOUD_P2P_RELAY_URLS='https://relay-a.example.test/,https://relay-b.example.test/' burncloud serve
+```
+
+接收端使用相同受信任列表和 `BURNCLOUD_P2P=receive-relay`。列表不接受凭证内指定的任意服务器；配置自定义中继后，不隐式访问默认公共中继，但有效直连仍然优先。远程 HTTPS 使用正常证书验证；没有暴露管理接口的需求。裸 `http://127.0.0.1:3340/` 或 `http://[::1]:3340/` 只允许在明确控制的本机开发测试使用，不允许远程明文中继。安装或配置专用中继属于独立基础设施工作，节点本身不启动中继服务。
+
+开发验收可在独立 Linux 测试机上使用明确构建的 `iroh-relay 1.7.0` 和上述固定摘要的小型嵌入模型，执行 `bash scripts/test-owned-relay.sh /path/to/iroh-relay /path/to/all-minilm.gguf`。脚本仅绑定本机回环，自动停止自己启动的中继；实际 Node 分享端必须只广告所配置的中继，另由两个仅能走中继、没有直连传输的测试源向真正的接收端传输完整 GGUF 并验证嵌入。这是本机专用中继协议验收，不是跨公网、生产 TLS 或真实 GPU 证明。
 
 ## HTTP 下载和网络切换
 
@@ -123,6 +134,8 @@ HTTPS 直连和常规仓库下载共用有序写入逻辑。剩余文件至少 1
 | POST /api/pull | model，可选 tickets 数组、p2p、stream | 默认尝试匹配节点，p2p 为 false 时仅使用仓库 |
 
 `stream` 默认打开，逐行返回 JSON，客户端须检查末条 success 或 error。状态中的 `peer_bytes`、`origin_bytes`、`reused_bytes` 分别表示有效节点字节、有效仓库分片字节、已复用字节。`completed` 为三者之和。`sources` 只计已验证、首次写入的有效贡献，含节点 ID、总有效字节 `bytes`、所有完成时路由采样的汇总 `route`（仅观察到直连 `direct`、仅观察到中继 `relay`、两者均见 `mixed`、存在无法识别的采样且未同时确认两种路径 `unknown`）、最后一次采样 `last_route`，及按完成时采样归类的有效字节 `sampled_route_bytes`（直连、中继、未知三项合计等于 `bytes`）。这些不是实际链路字节计量：一个分片传输中途可能切换路径，或者采样时无法获取当前路径。公网测速不能把最后一次采样标签或这些归类字节当作实际直连/中继流量证据。`speed_bps` 以本次任务经过时间计算平均有效字节/秒。`retries` 记录失败，`hedges` 记录慢分片的额外请求。上传量表示进入发送流程的权重字节，不代表远端确认接收。累计计数重启归零。
+
+`relay_policy` 为 `disabled`、`public` 或 `custom`，仅标识所有者的配置方式，不暴露中继地址或代表当前连接路由。
 
 `last` 只记录最近一次分片任务，不包括随后可能发生的普通仓库回退和模型清单写入。请以命令退出码或 API 最终响应判断安装是否成功。
 
