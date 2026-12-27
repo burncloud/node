@@ -67,7 +67,12 @@ try {
             $directCode=$LASTEXITCODE
         } finally {$PSNativeCommandUseErrorActionPreference=$old}
         $raw=Get-Content -LiteralPath $stderr -Raw -ErrorAction SilentlyContinue
-        $codes=@([regex]::Matches([string]$raw,'\bE\d{4}\b') | ForEach-Object {$_.Value} | Sort-Object -Unique)
+        # A successful stable probe can produce an empty stderr, for which
+        # PowerShell Get-Content -Raw returns null. No error code is then correct.
+        $codes=@()
+        if ($null -ne $raw -and $raw.Length -gt 0) {
+            $codes=@([regex]::Matches($raw,'\bE\d{4}\b') | ForEach-Object {$_.Value} | Sort-Object -Unique)
+        }
         if (($case.negative -and ($directCode -eq 0 -or $codes -notcontains 'E0554')) -or (-not $case.negative -and $directCode -ne 0)) { throw 'Unexpected stable feature probe result' }
         & $Sccache --zero-stats | Out-Null
         if ($LASTEXITCODE -ne 0) { throw 'Probe cache counters unavailable' }
