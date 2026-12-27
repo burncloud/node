@@ -37,6 +37,8 @@ pub struct Hardware {
     pub inference_build: bool,
     pub cpu_preflight: Option<bool>,
     pub gpu_offload_supported: Option<bool>,
+    /// Declared native CUDA architectures from this build, not measured device placement.
+    pub cuda_build_targets: Option<Vec<&'static str>>,
     pub memory_total_bytes: Option<u64>,
     pub memory_available_bytes: Option<u64>,
     pub cgroup_headroom_bytes: Option<u64>,
@@ -321,14 +323,36 @@ async fn nvidia_gpus() -> (&'static str, Vec<Gpu>) {
     }
 }
 
-fn supported_gpu(gpu: &Gpu, profile: Profile) -> bool {
+/// The separate CUDA build preflights set this exact CMake input and verify
+/// the actual cubins. Treat missing, duplicate or unrecognised values as unknown;
+/// never infer a compiled architecture from generic backend capability alone.
+fn cuda_build_targets(raw: Option<&str>) -> Option<Vec<&'static str>> {
+    let mut targets = Vec::new();
+    for target in raw?.split(';') {
+        let capability = match target {
+            "86-real" => "8.6",
+            "89-real" => "8.9",
+            "100-real" => "10.0",
+            "103-real" => "10.3",
+            "120-real" => "12.0",
+            _ => return None,
+        };
+        if targets.contains(&capability) {
+            return None;
+        }
+        targets.push(capability);
+    }
+    Some(targets)
+}
+
+fn supported_gpu(gpu: &Gpu, profile: Profile, cuda_targets: &[&str]) -> bool {
     let mig = gpu.mig_mode.to_ascii_lowercase();
     let mig = mig.trim_matches(['[', ']']);
     let mig_ok = mig == "disabled"
-        || (gpu.compute_capability == "8.9" && matches!(mig, "n/a" | "not supported"));
-    // Native compilation and real acceptance infrastructure currently cover
-    // these targets; this selection still isn't measured inference/VRAM use.
-    matches!(gpu.compute_capability.as_str(), "8.9" | "10.0" | "10.3")
+        || (matches!(gpu.compute_capability.as_str(), "8.6" | "8.9")
+            && matches!(mig, "n/a" | "not supported"));
+    // An exact build target still isn't evidence of real inference/VRAM use.
+    cuda_targets.contains(&gpu.compute_capability.as_str())
         && mig_ok
         && gpu.free_bytes >= profile.min_gpu_headroom_bytes
 }
@@ -345,7 +369,9 @@ fn recommend(hardware: &Hardware, profile: Profile) -> Recommendation {
     let gpu_eligible = cpu_eligible
         && hardware.gpu_offload_supported == Some(true)
         && !hardware.gpu_visibility_filtered
-        && matches!(hardware.gpus.as_slice(), [gpu] if supported_gpu(gpu, profile));
+        && hardware.cuda_build_targets.as_deref().is_some_and(|targets| {
+            matches!(hardware.gpus.as_slice(), [gpu] if supported_gpu(gpu, profile, targets))
+        });
     let (compute, reason) = if gpu_eligible {
         (
             Compute::GpuEstimate,
@@ -407,6 +433,7 @@ pub async fn snapshot(gpu_offload_supported: Option<bool>) -> Report {
         inference_build: cfg!(feature = "inference"),
         cpu_preflight,
         gpu_offload_supported,
+        cuda_build_targets: cuda_build_targets(option_env!("CMAKE_CUDA_ARCHITECTURES")),
         memory_total_bytes,
         memory_available_bytes,
         cgroup_headroom_bytes,
@@ -502,6 +529,55 @@ mod tests {
     }
 
     #[test]
+    fn cuda_targets_are_exact_and_fail_closed() {
+        assert_eq!(cuda_build_targets(Some("86-real")), Some(vec!["8.6"]));
+        assert_eq!(
+            cuda_build_targets(Some("89-real;100-real;103-real")),
+            Some(vec!["8.9", "10.0", "10.3"])
+        );
+        assert_eq!(cuda_build_targets(Some("120-real")), Some(vec!["12.0"]));
+        for invalid in [
+            None,
+            Some(""),
+            Some("86"),
+            Some("86-virtual"),
+            Some("86-real;"),
+            Some("86-real;86-real"),
+            Some("89-real;native"),
+            Some(" 86-real"),
+            Some("unsupported-real"),
+        ] {
+            assert_eq!(cuda_build_targets(invalid), None, "{invalid:?}");
+        }
+    }
+
+    #[test]
+    fn gpu_recommendation_requires_exact_build_target_and_observed_headroom() {
+        let profile = PROFILES[0];
+        let mut gpu = parse_gpus("0, NVIDIA RTX 3060, 12288, 10000, 8.6, 580.95.05, [N/A]")
+            .unwrap()
+            .remove(0);
+        assert!(supported_gpu(&gpu, profile, &["8.6"]));
+        assert!(!supported_gpu(&gpu, profile, &["8.9", "10.0", "10.3"]));
+        assert!(!supported_gpu(&gpu, profile, &[]));
+        gpu.mig_mode = "Enabled".into();
+        assert!(!supported_gpu(&gpu, profile, &["8.6"]));
+        gpu.mig_mode = "[N/A]".into();
+        gpu.free_bytes = profile.min_gpu_headroom_bytes - 1;
+        assert!(!supported_gpu(&gpu, profile, &["8.6"]));
+        let ada = parse_gpus("0, NVIDIA RTX 4090, 24576, 20000, 8.9, 580.95.05, [N/A]")
+            .unwrap()
+            .remove(0);
+        assert!(!supported_gpu(&ada, profile, &["8.6"]));
+        assert!(supported_gpu(&ada, profile, &["8.9", "10.0", "10.3"]));
+        let blackwell = parse_gpus("0, NVIDIA B200, 184320, 160000, 10.0, 580.95.05, Disabled")
+            .unwrap()
+            .remove(0);
+        assert!(!supported_gpu(&blackwell, profile, &["8.6"]));
+        assert!(supported_gpu(&blackwell, profile, &["8.9", "10.0", "10.3"]));
+    }
+
+    #[test]
     fn recommendations_fail_closed_and_do_not_claim_placement() {
         let mut hw = Hardware {
             os: "linux",
@@ -510,6 +586,7 @@ mod tests {
             inference_build: true,
             cpu_preflight: Some(true),
             gpu_offload_supported: Some(true),
+            cuda_build_targets: cuda_build_targets(Some("89-real;100-real;103-real")),
             memory_total_bytes: Some(8 * GIB),
             memory_available_bytes: Some(4 * GIB),
             cgroup_headroom_bytes: None,
@@ -519,6 +596,12 @@ mod tests {
             gpus: parse_gpus("0, NVIDIA RTX 4090, 24576, 20000, 8.9, 580.95.05, [N/A]").unwrap(),
         };
         let profile = PROFILES[0];
+        assert_eq!(recommend(&hw, profile).compute, Compute::GpuEstimate);
+        hw.cuda_build_targets = None;
+        assert_eq!(recommend(&hw, profile).compute, Compute::Cpu);
+        hw.cuda_build_targets = cuda_build_targets(Some("86-real"));
+        assert_eq!(recommend(&hw, profile).compute, Compute::Cpu);
+        hw.gpus = parse_gpus("0, NVIDIA RTX 3060, 12288, 10000, 8.6, 580.95.05, [N/A]").unwrap();
         assert_eq!(recommend(&hw, profile).compute, Compute::GpuEstimate);
         hw.gpu_visibility_filtered = true;
         assert_eq!(recommend(&hw, profile).compute, Compute::Cpu);

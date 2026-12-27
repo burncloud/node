@@ -2,7 +2,7 @@
 
 BurnCloud Node 0.3.2 是候选版本，尚不等于正式上线。Linux CPU 的普通 CI 在打包后生成 `release-candidate.json`，记录确切源码、压缩包及程序 SHA-256、构建 run ID、版本。这个记录和 SHA-256 检查不证明二进制来源的独立签名、不证明所有目标硬件/网络通过，也不授权发布。
 
-1. 选择已合并到 main 且对应 main CI 的实际两项作业均全部成功的确切提交。不要使用 PR 合成合并提交、过期制品、dirty 本地包或旧测量报告作为发布素材。
+1. 选择已合并到 main 且对应 main CI 的所有适用作业（包括最终汇总门禁）全部成功的确切提交。不要使用 PR 合成合并提交、过期制品、dirty 本地包或旧测量报告作为发布素材。
 2. 下载该次 CI 的原始 `burncloud-node-linux-x86_64` artifact，记录 GitHub 所报外层摘要和内层 tar 的独立可信 SHA-256。核对 `release-candidate.json`、tar 附带摘要、包内 `BUILD-INFO` 与 `SHA256SUMS`。不必先执行未校验程序；从可信源码运行检查器：
 
 ```sh
@@ -31,6 +31,8 @@ Windows seed 检查与完整原生 CPU 检查在独立作业并行执行，原�
 
 ### CUDA 独立后端与正式 GPU 验收
 CUDA 工具链、SM89/SM100/SM103 与原生 Windows SM86 构建、链接检查、授权加密测试制品、GPU 遥测及实机验收已迁至独立后端仓库。Node 的普通代码变更只运行本仓库正常 CPU、接口及产品测试，不触发独立 CUDA 构建。后端通过显式不可变 Node commit/tree/Cargo.lock 绑定构建输入，仅在后端代码、工具链或明确的发布源码 pin 变更时构建；手动授权验收是独立入口。
+
+GPU 智能推荐须同时满足当前进程报告的 GPU offload 能力、单卡可见性、模型预估显存与实际构建目标匹配。`hardware.cuda_build_targets` 仅显示构建时声明的原生 CUDA 目标（由独立后端固定 `CMAKE_CUDA_ARCHITECTURES` 并核对实际 cubin），不是设备实测。未声明、未知或重复的目标均不自动推荐 GPU；Windows SM86 构建不应推荐 SM89/SM100/SM103 的设备，反之亦然。实际放置仍以对应签名候选和真实 GPU 遥测为准。
 
 CPU 包继续强制真实 ELF ABI 和依赖检查，Windows CPU 包继续拒绝 GPU offload；不打包 CUDA DLL 或驱动。CUDA 编译成功不算 GPU 实测。正式发布 GPU 版本必须核对同一 Node 源码 commit/tree、后端 commit/tree/run、精确候选摘要、实际授权物理 GPU 的真实文字和向量推理、GPU 放置/显存/利用率、稳定性与故障回退。既有内部加密制品继续按原历史来源和权限核验，新仓库不继承旧的一次性证书或请求。
 
