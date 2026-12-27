@@ -1,0 +1,79 @@
+name: Isolated native CPU dependency-cache experiment
+on:
+  push:
+    branches: [test/ci-cpu-target-cache-20261227]
+    paths:
+      - '.github/workflows/ci-cpu-dependency-cache-experiment.yml'
+      - 'scripts/benchmark-native-windows-cpu-dependencies.ps1'
+      - 'scripts/benchmark-portable-linux-cpu-dependencies.sh'
+permissions:
+  contents: read
+concurrency:
+  group: isolated-cpu-cache-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  native-cpu-dependency-cache:
+    # Windows is an explicitly requested separate experiment, not part of
+    # routine Linux acceleration work or automatic PR builds.
+    if: github.ref == 'refs/heads/test/ci-cpu-target-cache-20261227' && contains(github.event.head_commit.message, '[windows-cache-lab]')
+    runs-on: windows-2025
+    timeout-minutes: 70
+    env:
+      CARGO_BUILD_JOBS: '3'
+      CMAKE_BUILD_PARALLEL_LEVEL: '3'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      GGML_NATIVE: 'OFF'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify pinned native build tools
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          rustup toolchain install 1.92.0 --profile minimal
+          if ($LASTEXITCODE -ne 0) { throw 'Rust installation failed' }
+          rustup override set 1.92.0
+          if ($LASTEXITCODE -ne 0) { throw 'Rust override failed' }
+          rustc --version
+          cmake --version
+          python --version
+      - name: Actual cold and dependency-restored warm native build, exact real CPU inference
+        shell: pwsh
+        run: |
+          & ./scripts/benchmark-native-windows-cpu-dependencies.ps1
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: native-windows-cpu-dependency-cache-measurement
+          path: |
+            ${{ runner.temp }}/burncloud-cpu-cache-lab/evidence/cold.json
+            ${{ runner.temp }}/burncloud-cpu-cache-lab/evidence/warm.json
+            ${{ runner.temp }}/burncloud-cpu-cache-lab/evidence/comparison.json
+            ${{ runner.temp }}/burncloud-cpu-cache-lab/evidence/cold-pilot.json
+            ${{ runner.temp }}/burncloud-cpu-cache-lab/evidence/warm-pilot.json
+          if-no-files-found: warn
+          retention-days: 7
+
+  portable-linux-cpu-dependency-cache:
+    if: github.ref == 'refs/heads/test/ci-cpu-target-cache-20261227'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Actual cold and dependency-restored warm portable build, clean Jammy inference
+        run: bash scripts/benchmark-portable-linux-cpu-dependencies.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: portable-linux-cpu-dependency-cache-measurement
+          path: |
+            ${{ runner.temp }}/burncloud-linux-cache-lab/evidence/cold.json
+            ${{ runner.temp }}/burncloud-linux-cache-lab/evidence/warm.json
+            ${{ runner.temp }}/burncloud-linux-cache-lab/evidence/comparison.json
+            ${{ runner.temp }}/burncloud-linux-cache-lab/evidence/cold-pilot.json
+            ${{ runner.temp }}/burncloud-linux-cache-lab/evidence/warm-pilot.json
+          if-no-files-found: warn
+          retention-days: 7
