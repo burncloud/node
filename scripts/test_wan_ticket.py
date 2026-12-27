@@ -68,6 +68,12 @@ class TicketTests(unittest.TestCase):
         with self.assertRaises(ValueError):w.create_recipient(self.c,p,k,now=self.now)
         self.assertFalse(p.exists())
 
+    def test_receive_direct_context_must_bind_exact_mode(self):
+        self.assertEqual(w.context({**self.c,"mode":"receive-direct"})["mode"],"receive-direct")
+        self.sealed()
+        with self.assertRaises(ValueError):
+            w.open_ticket({**self.c,"mode":"receive-direct"},self.pub,self.priv,self.out,1,now=self.now)
+
     def test_ciphertext_symlink_refused(self):
         self.sealed()
         path=self.out/"ticket.cms";separate=self.root/"separate";path.rename(separate);path.symlink_to(separate)

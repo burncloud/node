@@ -24,6 +24,7 @@ def main():
     p.add_argument('--sha256',required=True)
     p.add_argument('--receiver',type=Path,default=Path(__file__).resolve().with_name('benchmark-peer-receiver.py'))
     p.add_argument('--sender',type=Path,default=Path(__file__).resolve().with_name('benchmark-peer-sender.py'))
+    p.add_argument('--receiver-mode',choices=('direct','receive-direct'),default='direct')
     args=p.parse_args()
     binary=args.binary.resolve(strict=True); fixture=args.fixture.resolve(strict=True)
     assert digest(fixture)==args.sha256
@@ -76,11 +77,14 @@ def main():
             assert tickets[0]!=tickets[1]
             report=root/'receiver.json'
             cmd=[sys.executable,str(args.receiver.resolve(strict=True)),'--binary',str(binary),'--binary-sha256',digest(binary),
-                 '--sha256',args.sha256,'--size',str(size),'--mode','direct','--min-sources','2','--deadline','90',
+                 '--sha256',args.sha256,'--size',str(size),'--mode',args.receiver_mode,'--min-sources','2','--deadline','90',
                  '--report',str(report)]
             subprocess.run(cmd,input='\n'.join(tickets)+'\n',text=True,check=True,timeout=120)
             data=json.loads(report.read_text());assert data['verified'] and data['binary_pin_verified'] and data['peer_bytes']==size
             assert data['origin_bytes']==data['reused_bytes']==0
+            if args.receiver_mode=='receive-direct':
+                assert data['receive_only_verified'] is True and data['embedding_dimensions']==384
+                print('actual receiver-only model inference and absence of persisted capabilities: PASS',flush=True)
             assert len(data['sources'])==2 and all(x['bytes']>0 for x in data['sources'])
             assert sum(x['bytes'] for x in data['sources'])==size
             for src in data['sources']:
@@ -131,7 +135,7 @@ def main():
                 senders.append(src)
             assert {x['local_node_id'] for x in senders}=={x['node_id'] for x in data['sources']}
             print('private grants removed, explicit revoke, no ticket logs: PASS',flush=True)
-            print(json.dumps({'source_reports':senders,'receiver':data,'scope':'same host direct-only loopback, not WAN'},indent=2))
+            print(json.dumps({'source_reports':senders,'receiver':data,'scope':'same host direct-only loopback, not WAN','receiver_mode':args.receiver_mode},indent=2))
             insufficient=root/'insufficient.json'
             bad=cmd[:]
             bad[bad.index('--report')+1]=str(insufficient)

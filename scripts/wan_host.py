@@ -34,7 +34,7 @@ def safe_source_start(ctx,binary,fixture,sender,source_dir):
     w.mkdir(source_dir)
     command=["python3",str(sender.resolve(strict=True)),"--binary",str(binary.resolve(strict=True)),
              "--binary-sha256",ctx["binary_sha256"],"--fixture",str(fixture.resolve(strict=True)),
-             "--sha256",ctx["weight_sha256"],"--mode",ctx["mode"],"--ticket-file",str(source_dir/"ticket"),
+             "--sha256",ctx["weight_sha256"],"--mode","direct" if ctx["mode"]=="receive-direct" else ctx["mode"],"--ticket-file",str(source_dir/"ticket"),
              "--report",str(source_dir/"raw-report.json"),"--hold-seconds","720","--upload-bps",str(8*1024**2)]
     with (source_dir/"private.log").open("xb") as log:
         os.chmod(source_dir/"private.log",0o600)
@@ -103,6 +103,9 @@ def receive(ctx,binary,receiver,public,private,bundle1,bundle2,report):
            raw.get("weight_sha256")==ctx["weight_sha256"] and raw.get("peer_bytes")==ctx["weight_size"] and
            raw.get("origin_bytes")==raw.get("reused_bytes")==0 and raw.get("verified") is True and
            len(raw.get("sources",[]))==2,"receiver cold peer-only proof incomplete")
+    if ctx["mode"]=="receive-direct":
+        w.need(raw.get("receive_only_verified") is True and type(raw.get("embedding_dimensions")) is int and
+               raw["embedding_dimensions"]==384,"receiver-only isolation/inference proof incomplete")
     w.write_new(report,w.encode({"schema":1,"context":ctx,"kernel":kernel_hash(ctx),"receiver":raw}))
     print("Actual cold two-source receipt verified; no decrypted capability logged.")
 

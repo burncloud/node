@@ -30,7 +30,7 @@ def authorize_request(source,cwd=None):
         j=w.parse(raw)
         w.need(isinstance(j,dict) and set(j)==MARKER_KEYS and type(j["schema"]) is int and j["schema"]==1 and
                isinstance(j["request_id"],str) and re.fullmatch(r"[a-z0-9][a-z0-9.-]{7,63}",j["request_id"]) and
-               j["scope"]=="synthetic-three-host-ci" and j["mode"] in ("direct","relay"),"invalid WAN smoke request")
+               j["scope"]=="synthetic-three-host-ci" and j["mode"] in ("direct","relay","receive-direct"),"invalid WAN smoke request")
         return j
     current=read(source,True)
     previous=read(parent,False)
@@ -95,7 +95,7 @@ def main():
     s=sub.add_parser("authorize");s.add_argument("--source",required=True);s.add_argument("--cwd",type=Path,default=Path("."))
     s=sub.add_parser("retrieve");s.add_argument("--source",required=True);s.add_argument("--source-run",type=int,required=True)
     s.add_argument("--artifact-id",type=int,required=True);s.add_argument("--zip-sha",required=True);s.add_argument("--out",type=Path,required=True)
-    s.add_argument("--context",type=Path,required=True);s.add_argument("--script-root",type=Path,required=True);s.add_argument("--mode",choices=("direct","relay"),required=True)
+    s.add_argument("--context",type=Path,required=True);s.add_argument("--script-root",type=Path,required=True);s.add_argument("--mode",choices=("direct","relay","receive-direct"),required=True)
     a=p.parse_args()
     if a.action=="authorize":
         j=authorize_request(a.source,a.cwd)

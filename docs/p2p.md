@@ -70,7 +70,7 @@ burncloud p2p status --json
 
 | 变量 | 默认值 | 行为 |
 | --- | --- | --- |
-| BURNCLOUD_P2P | direct | direct 只使用可达的直连地址。off 禁用收发。relay 允许使用 iroh 默认公共中继和直连协商 |
+| BURNCLOUD_P2P | direct | direct 只使用可达的直连地址。receive-direct 仅接收、只允许直连，不持久化凭证或身份。off 禁用收发。relay 允许使用 iroh 默认公共中继和直连协商 |
 | BURNCLOUD_P2P_PORT | 自动 | IPv4 和 IPv6 的 UDP 端口分别持久化。也可设置固定端口，如 41134 |
 | BURNCLOUD_P2P_PARALLELISM | 6 | 每个任务 1–16 个并发分片请求 |
 | BURNCLOUD_P2P_UPLOAD_BPS | 0 | 每个服务的共享权重上传限速，单位为字节/秒 |
@@ -155,3 +155,7 @@ cat a.ticket b.ticket | python3 scripts/benchmark-peer-receiver.py \
 `--min-sources 2` 要求至少两个不同节点实际贡献通过校验的正字节，并校验贡献/路径采样计数守恒；两份相同票据或未贡献第二节点不会被误报成双源成功。用于正式候选验收时传入独立核对的 `--binary-sha256`，不匹配即拒绝。`relay` 仅在双方授权且允许公共中继元数据暴露时单独试验（`--mode relay`，发送端也按中继文档配置）；报告不会覆盖已有文件。归档的报告包括二进制及权重 SHA-256、总耗时、有效吞吐、首次观察到已验证分片的时间（不是网络首字节 TTFB）、每个节点/源站/复用字节与路由采样。节点 ID 和路由记录不含凭证，但对外分享报告前仍应确认授权。实际路径流量不能从采样归类推导。每轮应固定权重、接收机器、并发/限速及可用种子，冷缓存测试 direct-only 与 relay-enabled；与迅雷不能控制相同来源时只称用户体验比较，不作性能等价结论。
 
 `python3 scripts/test-benchmark-peer.py --binary target/release/burncloud --fixture "$BURNCLOUD_TEST_EMBED" --sha256 "$EXPECTED_SHA256"` 是同机双节点回归，包括完整摘要、冷缓存、采样字节守恒和禁止覆盖报告，不是公网验收。另一个 `scripts/test-benchmark-sender.py` 在同一台主机上实测两份私票安全发布、实际双源传输、错误摘要与重复票、撤销及父进程强杀后停止源端；同样不代表跨公网或运营商性能。
+
+### 接收模式跨机器专项验收
+
+仅在显式一次性 CI 请求中使用三个独立 Linux runner：两台提供固定公开 all-minilm 权重并分别签发短时凭证，接收机使用 `receive-direct`，凭证只通过受限加密制品临时传递。必须证明同一已校验候选程序、两台来源的正字节贡献及字节守恒、零仓库和零断点复用、实际 384 维非零有限向量、接收状态禁止共享、退出后无新持久化凭证/身份、两台源撤销授权。若直连因 NAT 或防火墙失败，不能用普通 relay 成功或同机测试代替该专项通过。三个独立 runner 也不能证明跨运营商、迅雷对标或正式生产 SLA。

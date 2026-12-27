@@ -36,4 +36,26 @@ class ReportTests(unittest.TestCase):
             z=copy.deepcopy(self.recv);z["receiver"][field]=value
             with self.subTest(field=field),self.assertRaises(ValueError):r.verify(self.ctx,*self.s,z)
 
+    def test_receive_only_requires_direct_sources_real_embedding_and_isolation(self):
+        self.ctx["mode"]="receive-direct"
+        for source in self.s:source["source"]["mode"]="direct"
+        proof=self.recv["receiver"]
+        proof.update(mode="receive-direct",receive_only_verified=True,embedding_dimensions=384)
+        proof["sources"][1].update(route="direct",last_route="direct",
+                                   sampled_route_bytes={"direct":512*1024,"relay":0,"unknown":0})
+        result=r.verify(self.ctx,*self.s,self.recv)
+        self.assertTrue(result["receive_only_verified"])
+        self.assertEqual(result["embedding_dimensions"],384)
+        for field,value in (("receive_only_verified",False),("receive_only_verified",1),
+                            ("embedding_dimensions",383),("embedding_dimensions",384.0),("mode","direct")):
+            bad=copy.deepcopy(self.recv);bad["receiver"][field]=value
+            with self.subTest(field=field,value=value),self.assertRaises(ValueError):
+                r.verify(self.ctx,*self.s,bad)
+        bad=copy.deepcopy(self.recv)
+        bad["receiver"]["sources"][1].update(route="relay",last_route="relay",
+                                             sampled_route_bytes={"direct":0,"relay":512*1024,"unknown":0})
+        with self.assertRaises(ValueError):r.verify(self.ctx,*self.s,bad)
+        bad=copy.deepcopy(self.s);bad[0]["source"]["mode"]="receive-direct"
+        with self.assertRaises(ValueError):r.verify(self.ctx,*bad,self.recv)
+
 if __name__=="__main__":unittest.main(verbosity=2)
