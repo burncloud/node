@@ -44,6 +44,7 @@ jobs:
           python3 scripts/test_wan_candidate.py
           python3 scripts/test_wan_report.py
           python3 scripts/test-continuity-journal.py
+          python3 scripts/test-ci-linux-dependency-cache.py
       - run: cargo clippy --locked --no-default-features --all-targets -- -D warnings
       - run: cargo test --locked --no-default-features -- --test-threads=1
   linux-cpu:
@@ -64,7 +65,42 @@ jobs:
           docker build --platform linux/amd64 --target runtime --tag burncloud-node-runtime:jammy deploy/portable-build
           bash scripts/run-portable-build.sh rustc --version
           docker run --rm --pull never --network none burncloud-node-runtime:jammy ldd --version
+      - name: Locate trusted main dependency cache (optional optimization)
+        id: deps_probe
+        if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'pull_request' && github.event.pull_request.base.ref == 'main' && github.event.pull_request.head.repo.full_name == github.repository)
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CACHE_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: bash scripts/ci-linux-dependency-cache.sh prepare
+      - name: Restore exact trusted dependency archive (PR only)
+        id: deps_restore
+        if: github.event_name == 'pull_request' && steps.deps_probe.outputs.restore == 'true'
+        continue-on-error: true
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          key: ${{ steps.deps_probe.outputs.cache_key }}
+          path: ${{ runner.temp }}/burncloud-linux-ci-deps/dependency.tar.zst
+      - name: Verify and extract dependency-only cache, else cold build
+        if: github.event_name == 'pull_request' && steps.deps_probe.outputs.restore == 'true'
+        env:
+          EXACT_CACHE_HIT: ${{ steps.deps_restore.outputs.cache-hit }}
+          TRUSTED_RECEIPT_SHA256: ${{ steps.deps_probe.outputs.receipt_sha256 }}
+          TRUSTED_ARCHIVE_SHA256: ${{ steps.deps_probe.outputs.archive_sha256 }}
+          TRUSTED_CACHE_KEY: ${{ steps.deps_probe.outputs.cache_key }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          git diff --exit-code HEAD --
+          bash scripts/ci-linux-dependency-cache.sh restore
       - run: bash scripts/run-portable-build.sh cargo build --locked --release --timings
+      - name: Snapshot cold main dependencies without product binaries (optional)
+        id: deps_snapshot
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.deps_probe.outputs.publish == 'true'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/ci-linux-dependency-cache.sh snapshot
       - name: Record bounded native CPU build timing
         run: |
           python3 - <<'PY'
@@ -333,3 +369,22 @@ jobs:
           ARTIFACT_ID: ${{ steps.runtime_candidate_upload.outputs.artifact-id }}
           ARTIFACT_DIGEST: ${{ steps.runtime_candidate_upload.outputs.artifact-digest }}
         run: python3 scripts/verify-runtime-package.py --dist dist-runtime --manifest dist/release-candidate.json --readback
+      # These optional cache steps run only AFTER every original main
+      # acceptance gate, original artifact upload and exact readback succeeded.
+      - name: Save exact bounded dependency archive from verified cold main
+        id: deps_save
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.deps_snapshot.outputs.ready == 'true'
+        continue-on-error: true
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          key: ${{ steps.deps_snapshot.outputs.key }}
+          path: ${{ runner.temp }}/burncloud-linux-ci-deps/dependency.tar.zst
+      - name: Publish tiny provenance receipt (main only)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.deps_snapshot.outputs.ready == 'true' && steps.deps_save.outcome == 'success'
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.deps_snapshot.outputs.artifact_name }}
+          path: ${{ runner.temp }}/burncloud-linux-ci-deps/cache-receipt.json
+          if-no-files-found: error
+          retention-days: 30
