@@ -47,23 +47,48 @@ def regular(path, limit):
     return meta
 
 
+def file_identity(meta):
+    return meta.st_dev, meta.st_ino, meta.st_size
+
+
+def stable_read_metadata(before, opened, final, after, *, windows):
+    # CPython Windows path stat and descriptor stat can expose different
+    # meanings of ctime (creation vs metadata change time), even for the
+    # same file. Compare each API with itself and compare only common
+    # identity, last-write and birth-time fields between the two views.
+    # See https://github.com/python/cpython/issues/157671 and Python 3.12
+    # os.stat_result documentation. No tolerance or skipped mutation check.
+    views = (before, opened, final, after)
+    identity = file_identity(before)
+    need(identity[1] > 0 and all(file_identity(v) == identity for v in views),
+         "input identity changed while reading")
+    need(all(stat.S_ISREG(v.st_mode) and v.st_nlink == 1
+             and not getattr(v, "st_file_attributes", 0) & 0x400 for v in views),
+         "input regular-file/link state changed while reading")
+    need(all(v.st_mtime_ns == before.st_mtime_ns for v in views),
+         "input modification time changed while reading")
+    if windows:
+        birth = getattr(before, "st_birthtime_ns", None)
+        need(type(birth) is int and all(getattr(v, "st_birthtime_ns", None) == birth for v in views),
+             "input birth time changed or unavailable")
+        need(before.st_ctime_ns == after.st_ctime_ns and opened.st_ctime_ns == final.st_ctime_ns,
+             "input change time changed within one metadata view")
+    else:
+        need(all(v.st_ctime_ns == before.st_ctime_ns for v in views),
+             "input change time changed while reading")
+
+
 def read_bounded(path, limit):
     meta = regular(path, limit)
     with path.open("rb") as stream:
         held = os.fstat(stream.fileno())
-        need((held.st_dev, held.st_ino, held.st_size) ==
-             (meta.st_dev, meta.st_ino, meta.st_size), "input changed while opening")
+        need(file_identity(held) == file_identity(meta), "input changed while opening")
         data = stream.read(limit + 1)
         final = os.fstat(stream.fileno())
-    after = path.lstat()
-    need(len(data) == meta.st_size and len(data) <= limit
-         and (final.st_dev, final.st_ino, final.st_size, final.st_mtime_ns, final.st_ctime_ns) ==
-         (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns)
-         and (meta.st_size, meta.st_mtime_ns, meta.st_ctime_ns) ==
-         (after.st_size, after.st_mtime_ns, after.st_ctime_ns)
-         and stat.S_ISREG(after.st_mode) and after.st_nlink == 1
-         and not getattr(after, "st_file_attributes", 0) & 0x400,
-         "input changed while reading")
+        # Keep the original descriptor open through the final path check.
+        after = path.lstat()
+        stable_read_metadata(meta, held, final, after, windows=os.name == "nt")
+        need(len(data) == meta.st_size and len(data) <= limit, "input length changed while reading")
     return data
 
 

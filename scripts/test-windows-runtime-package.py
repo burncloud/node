@@ -8,6 +8,7 @@ import stat
 import struct
 import tempfile
 import unittest
+from types import SimpleNamespace
 import zipfile
 
 m = runpy.run_path(str(Path(__file__).with_name("windows-runtime-package.py")))
@@ -96,6 +97,30 @@ class RuntimePackageControls(unittest.TestCase):
                 path,sha=self.rewritten(change)
                 with self.assertRaises(ValueError): m["verify"](path,sha,*self.identity)
         self.assertFalse((self.root.parent/"escape").exists())
+
+    def test_separate_windows_timestamp_views_without_weakening_identity(self):
+        def snapshot(**changes):
+            values = dict(st_dev=1, st_ino=24, st_size=512, st_mode=stat.S_IFREG | 0o600,
+                          st_nlink=1, st_file_attributes=0, st_mtime_ns=150, st_ctime_ns=100,
+                          st_birthtime_ns=100)
+            values.update(changes)
+            return SimpleNamespace(**values)
+        path = snapshot()
+        descriptor = snapshot(st_ctime_ns=160)
+        check = m["stable_read_metadata"]
+        check(path, descriptor, descriptor, path, windows=True)
+        with self.assertRaises(ValueError):
+            check(path, descriptor, descriptor, path, windows=False)
+        for view, replacement in (
+            (0, snapshot(st_ino=0)), (1, snapshot(st_ino=25)), (2, snapshot(st_size=513)),
+            (2, snapshot(st_nlink=2)), (3, snapshot(st_file_attributes=0x400)),
+            (2, snapshot(st_ctime_ns=161)), (3, snapshot(st_ctime_ns=101)),
+            (1, snapshot(st_mtime_ns=151)), (2, snapshot(st_birthtime_ns=101)),
+        ):
+            views = [path, descriptor, descriptor, path]
+            views[view] = replacement
+            with self.subTest(view=view, replacement=vars(replacement)), self.assertRaises(ValueError):
+                check(*views, windows=True)
 
     def test_rejects_hardlinked_inputs(self):
         link=self.root/"hardlinked.exe";os.link(self.inputs["burncloud.exe"],link)
