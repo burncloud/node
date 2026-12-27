@@ -79,6 +79,18 @@ def validate_sources(stats, size, minimum, maximum, mode):
     return sources
 
 
+def verified_accounting_observation(stats, size, required, maximum, mode):
+    # One or more positive contributors establish a structurally valid
+    # transfer, not necessarily the requested multi-source acceptance.
+    # Keep only aggregate counters in an inconclusive report.
+    sources = validate_sources(stats, size, 1, maximum, mode)
+    return {"weight_verified": True, "peer_bytes": size, "origin_bytes": 0, "reused_bytes": 0,
+            "positive_source_count": len(sources), "required_source_count": required,
+            "sampled_route_bytes": {kind: sum(s["sampled_route_bytes"][kind] for s in sources)
+                                    for kind in ("direct", "relay", "unknown")},
+            "embedding_dimensions": None, "receive_only_verified": False}
+
+
 def receive_only_secrets(tickets):
     # Decode the existing bounded ticket format without ever logging its grant.
     secrets = []
@@ -141,7 +153,9 @@ DIAGNOSTIC_REASONS = {"failure", "http_error", "no_reachable_peer_piece_table",
                       "request_timeout", "request_error", "transfer_incomplete",
                       "loopback_refused", "loopback_disconnected", "loopback_reset",
                       "loopback_incomplete_response", "invalid_json_response",
-                      "loopback_transport_error", "observation_deadline"}
+                      "loopback_transport_error", "observation_deadline",
+                      "invalid_source_accounting", "insufficient_verified_sources",
+                      "weight_verification_failed", "not_cold_peer_only", "digest_mismatch"}
 
 
 # Only exact product status labels may enter the failure receipt. Never retain
@@ -192,6 +206,7 @@ class Diagnostic:
         self.max_retries = 0
         self.process_state = "not_started"
         self.transfer_elapsed_ms = None
+        self.accounting = None
 
     def mark(self, phase):
         assert phase in DIAGNOSTIC_PHASES
@@ -245,8 +260,9 @@ class Diagnostic:
         assert self.stage in DIAGNOSTIC_STAGES and self.scope in DIAGNOSTIC_SCOPES
         assert self.terminal_state in DIAGNOSTIC_TERMINAL_STATES
         assert self.process_state in DIAGNOSTIC_PROCESS_STATES
-        return {"schema":2,"result":"inconclusive","phase":self.phase,"reason":self.reason,
+        return {"schema":3,"result":"inconclusive","phase":self.phase,"reason":self.reason,
                 "http_status":self.http_status,"peer_bytes_observed":self.peer_bytes_observed,
+                "accounting":self.accounting,
                 "observation":{"scope":self.scope,"last_stage":self.stage,"terminal_state":self.terminal_state,
                     "endpoint_initialized":self.node_initialized,"poll_samples":self.poll_samples,
                     "receiver_parallelism":self.receiver_parallelism,
@@ -436,14 +452,29 @@ def run(args,p,diag):
                 diag.mark("weight_verification")
                 env["BURNCLOUD_HOST"] = host
                 verify = json.loads(subprocess.check_output([str(binary), "deploy", "wan-benchmark", "--offline", "--verify-only", "--json"], env=env, text=True, timeout=120, stderr=subprocess.DEVNULL))
-                if verify.get("digest") != "sha256:" + args.sha256 or verify.get("size") != args.size or not verify.get("verified"):
+                if (verify.get("digest") != "sha256:" + args.sha256
+                        or type(verify.get("size")) is not int or verify["size"] != args.size
+                        or verify.get("verified") is not True):
+                    diag.reason = "weight_verification_failed"
+                    diag.scope = "postcondition"
                     raise RuntimeError("final weight pin mismatch")
                 diag.mark("accounting")
-                if stats.get("peer_bytes") != args.size or stats.get("origin_bytes") != 0 or stats.get("reused_bytes") != 0:
+                if (any(type(stats.get(k)) is not int for k in ("peer_bytes", "origin_bytes", "reused_bytes"))
+                        or stats["peer_bytes"] != args.size or stats["origin_bytes"] != 0 or stats["reused_bytes"] != 0):
+                    diag.reason = "not_cold_peer_only"
+                    diag.scope = "postcondition"
                     raise RuntimeError("not a cold peer-only transfer")
                 if stats.get("digest") != "sha256:" + args.sha256:
+                    diag.reason = "digest_mismatch"
+                    diag.scope = "postcondition"
                     raise RuntimeError("transfer stats weight digest mismatch")
-                validate_sources(stats, args.size, args.min_sources, len(tickets), args.mode)
+                try:
+                    diag.accounting = verified_accounting_observation(stats, args.size, args.min_sources,
+                                                                      len(tickets), args.mode)
+                except (RuntimeError, ValueError, TypeError, KeyError):
+                    diag.scope = "postcondition"
+                    diag.reason = "invalid_source_accounting"
+                    raise RuntimeError("invalid verified-source accounting") from None
                 data = {"version":runtime.get("version"),"binary_sha256":build_hash,
                         "binary_pin_verified":args.binary_sha256 is not None,"mode":args.mode,"weight_sha256":args.sha256,"size":args.size,
                         "receiver_parallelism":diag.receiver_parallelism,
@@ -461,6 +492,7 @@ def run(args,p,diag):
                     data["embedding_dimensions"] = verify_embedding(request(
                         host, "/api/embed", {"model":"wan-benchmark", "input":"receiver-only actual GGUF"},
                         timeout=120))
+                    diag.accounting["embedding_dimensions"] = data["embedding_dimensions"]
                     diag.mark("isolation")
                     try:
                         request(host, "/api/p2p/share", {"model":"wan-benchmark"})
@@ -487,6 +519,15 @@ def run(args,p,diag):
             diag.mark("output_scan")
             data["receive_only_verified"] = inspect_receive_only_output(root, secrets)
             data["receive_only_relay_allowed"] = relay_allowed
+            diag.accounting["receive_only_verified"] = True
+        # Do not punish functional verified delivery by skipping usable model
+        # checks. But a single-source success cannot become a multi-source
+        # passing receipt, even if every other condition was satisfied.
+        if diag.accounting["positive_source_count"] < args.min_sources:
+            diag.mark("accounting")
+            diag.scope = "postcondition"
+            diag.reason = "insufficient_verified_sources"
+            raise RuntimeError("requested distinct verified contributors not observed")
         diag.mark("report")
         with args.report.open("x", encoding="utf-8") as f:
             json.dump(data,f,indent=2);f.write("\n")

@@ -115,11 +115,26 @@ def main():
             # peer fetch, not just an input-count or synthetic check.
             duplicate=root/'duplicate.json'
             bad=cmd[:];bad[bad.index('--report')+1]=str(duplicate)
+            diagnostic=root/'duplicate-diagnostic.json'
+            bad.extend(['--diagnostic',str(diagnostic)])
             result=subprocess.run(bad,input=tickets[0]+'\n'+tickets[0]+'\n',
                                   text=True,capture_output=True,timeout=120)
             assert result.returncode!=0 and not duplicate.exists()
-            assert all(t not in (result.stdout+result.stderr) for t in tickets)
-            assert 'not enough verified sources' in result.stderr
+            receipt_text=diagnostic.read_text()
+            assert all(t not in (result.stdout+result.stderr+receipt_text) for t in tickets)
+            receipt=json.loads(receipt_text)
+            assert receipt['schema']==3 and receipt['result']=='inconclusive'
+            assert receipt['phase']=='accounting' and receipt['reason']=='insufficient_verified_sources'
+            accounting=receipt['accounting']
+            assert accounting['weight_verified'] is True and accounting['peer_bytes']==size
+            assert accounting['origin_bytes']==accounting['reused_bytes']==0
+            assert accounting['positive_source_count']==1 and accounting['required_source_count']==2
+            assert sum(accounting['sampled_route_bytes'].values())==size
+            assert accounting['sampled_route_bytes']['relay']==0
+            if args.receiver_mode=='receive-direct':
+                assert accounting['receive_only_verified'] is True and accounting['embedding_dimensions']==384
+            else:
+                assert accounting['receive_only_verified'] is False and accounting['embedding_dimensions'] is None
             print('duplicated live ticket cannot masquerade as two sources: PASS',flush=True)
             for proc in procs:proc.terminate()
             for proc in procs:assert proc.wait(timeout=15)==0
