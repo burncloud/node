@@ -13,7 +13,6 @@ path = "src/main.rs"
 [features]
 default = ["inference"]
 inference = ["dep:llama-cpp-2", "dep:encoding_rs", "dep:subtle", "dep:hol-cigar-windows-ipc"]
-cuda = ["inference", "llama-cpp-2/cuda"]
 metal = ["inference", "llama-cpp-2/metal"]
 vulkan = ["inference", "llama-cpp-2/vulkan"]
 rocm = ["inference", "llama-cpp-2/rocm"]

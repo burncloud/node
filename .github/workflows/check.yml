@@ -153,23 +153,10 @@ jobs:
           tar -xzf "$1" -C "$temporary"
           candidate="$temporary/$(basename "$1" .tar.gz)/burncloud"
           cmp "$candidate" target/release/burncloud
-          # Hardware acceptance is a separate authorized GPU-host task. On
-          # this CPU runner only verify parser counterexamples and that the
-          # actual CPU artifact cannot enter the GPU harness's execution path.
-          python3 scripts/test-gpu-acceptance-parser.py
-          python3 - "$candidate" dist/release-candidate.json <<'PY'
-          import json, runpy, sys
-          from pathlib import Path
-          harness = runpy.run_path('scripts/test-gpu-acceptance.py')
-          manifest = json.load(open(sys.argv[2]))
-          try:
-              harness['cpu_or_gpu_preflight'](Path(sys.argv[1]), manifest['binary_sha256'], manifest['source_sha'])
-          except harness['AcceptanceFailure'] as error:
-              assert 'not a CUDA-linked candidate' in str(error)
-              print('PASS actual CPU candidate refused before GPU/driver execution')
-          else:
-              raise AssertionError('CPU executable passed CUDA preflight')
-          PY
+          # GPU build and acceptance are owned by the independent backend.
+          # Retain a fail-closed dependency check on the actual extracted CPU
+          # artifact before subsequent tests, with no GPU toolkit or execution.
+          python3 scripts/verify-cpu-abi.py --binary "$candidate" --dependencies-only
           # The independent user package must contain the exact already checked
           # ELF, but none of the CI/acceptance tools. Execute that package here.
           version=$(target/release/burncloud --version | cut -d' ' -f2)
@@ -224,7 +211,6 @@ jobs:
           set -- dist/burncloud-node-*-linux-x86_64.tar.gz
           test "$#" = 1
           python3 scripts/test-release-artifact.py "$1" "$1.sha256" dist/release-candidate.json
-          python3 scripts/test-private-cuda-test-artifact.py
           python3 scripts/test-select-endurance-artifact.py
       - uses: actions/upload-artifact@v4
         with:
