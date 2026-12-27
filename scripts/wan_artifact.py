@@ -75,6 +75,23 @@ def extract_small(zip_path,receipt,kind,out):
     for name,value in data.items():w.write_new(out/name,value)
 
 
+def validate_terminal_report(ctx,data):
+    # A source can safely stop on either outcome, but only this exact run's
+    # context and typed envelope qualify. Failure can never be audited as pass.
+    w.need(isinstance(data,dict) and type(data.get("schema")) is int and data["schema"]==1
+           and data.get("context")==ctx and isinstance(data.get("kernel"),str)
+           and w.HEX64.fullmatch(data["kernel"]),"wrong terminal receiver envelope")
+    if set(data)=={"schema","context","kernel","receiver"}:
+        w.need(isinstance(data["receiver"],dict) and data["receiver"].get("verified") is True,
+               "invalid successful receiver envelope")
+    else:
+        w.need(set(data)=={"schema","context","kernel","failure","ticket_route_counts"}
+               and isinstance(data["failure"],dict) and data["failure"].get("result")=="inconclusive"
+               and isinstance(data["ticket_route_counts"],list) and len(data["ticket_route_counts"]) in (0,2),
+               "invalid failed receiver envelope")
+    return True
+
+
 def wait_artifact(ctx,kind,slot,out,receipt_path,timeout,readback_path):
     w.need(type(timeout) is int and 1<=timeout<=600,"invalid bounded wait")
     w.need(not out.exists() and not out.is_symlink() and not receipt_path.exists() and receipt_path.resolve().parent!=out.resolve(),"refuse overwrite/receipt inside bundle")
@@ -98,6 +115,8 @@ def wait_artifact(ctx,kind,slot,out,receipt_path,timeout,readback_path):
                 original=Path(t)/"raw.zip"
                 rb["fetch_exact"](artifact_endpoint,token,str(selected["id"]),str(ctx["run"]),selected["sha256"],original,selected["name"])
                 extract_small(original,selected,kind,out)
+            if kind=="result":
+                validate_terminal_report(ctx,w.parse(w.read_file(out/"receiver-report.json",96*1024)))
             w.write_new(receipt_path,w.encode(selected))
             print(f"Exact rendezvous artifact {selected['id']} verified; no capability logged.")
             return

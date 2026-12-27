@@ -44,6 +44,7 @@ jobs:
           python3 scripts/test_wan_candidate.py
           python3 scripts/test_wan_report.py
           python3 scripts/test_wan_receiver.py
+          python3 scripts/test_wan_host_diagnostic.py
           python3 scripts/test-continuity-journal.py
           python3 scripts/test-ci-linux-dependency-cache.py
       - run: cargo clippy --locked --no-default-features --all-targets -- -D warnings

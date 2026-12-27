@@ -6,7 +6,7 @@ minutes. Recorded process ID/start time are verified with a Linux pidfd
 before cleanup. Reports contain only redacted actual benchmark data and a
 run-salted kernel boot hash, not private tickets, addresses or credentials.
 """
-import argparse,hashlib,json,os,re,select,signal,subprocess,tempfile,time
+import argparse,base64,hashlib,ipaddress,json,os,re,select,signal,subprocess,tempfile,time
 from pathlib import Path
 import wan_ticket as w
 
@@ -87,27 +87,112 @@ def stop_source(ctx,source_dir,slot,report):
     print("Exact source stopped; private grant revoked.")
 
 
+def ticket_route_counts(ticket):
+    """Report only categories of addresses, never the address, port, ID or grant."""
+    counts={"loopback":0,"non_global":0,"global":0,"relay":0,"unknown":0}
+    try:
+        encoded=ticket.split("_",1)[1]
+        raw=base64.urlsafe_b64decode(encoded+"="*(-len(encoded)%4))
+        addresses=json.loads(raw)["addr"]["addrs"]
+        if not isinstance(addresses,list) or len(addresses)>64:
+            raise ValueError()
+    except (ValueError,KeyError,IndexError,TypeError):
+        counts["unknown"]=1
+        return counts
+    for item in addresses:
+        try:
+            if not isinstance(item,dict) or len(item)!=1:
+                raise ValueError()
+            if set(item)=={"Relay"} and isinstance(item["Relay"],str):
+                counts["relay"]+=1
+                continue
+            if set(item)!={"Ip"} or not isinstance(item["Ip"],str) or len(item["Ip"])>128:
+                raise ValueError()
+            host,port=item["Ip"].rsplit(":",1)
+            if not port.isdecimal() or not 1<=int(port)<=65535:
+                raise ValueError()
+            ip=ipaddress.ip_address(host.strip("[]"))
+            key="loopback" if ip.is_loopback else "global" if ip.is_global and not (ip.is_multicast or ip.is_unspecified or ip.is_reserved or ip.is_link_local) else "non_global"
+            counts[key]+=1
+        except (ValueError,TypeError):
+            counts["unknown"]+=1
+    return counts
+
+
+DIAG_PHASES={"preflight","startup","transfer","weight_verification","accounting",
+             "embedding","isolation","shutdown","output_scan","report"}
+DIAG_REASONS={"failure","http_error","no_reachable_peer_piece_table","wrong_ticket_content",
+              "download_cancelled","too_many_transfers","request_timeout","request_error","transfer_incomplete"}
+
+
+def validate_child_diagnostic(data,size):
+    w.need(isinstance(data,dict) and set(data)=={"schema","result","phase","reason","http_status","peer_bytes_observed"} and
+           type(data["schema"]) is int and data["schema"]==1 and data["result"]=="inconclusive" and
+           data["phase"] in DIAG_PHASES and data["reason"] in DIAG_REASONS and
+           (data["http_status"] is None or type(data["http_status"]) is int and 100<=data["http_status"]<=599) and
+           type(data["peer_bytes_observed"]) is int and 0<=data["peer_bytes_observed"]<=size,
+           "invalid bounded receiver diagnostic")
+    return data
+
+
+class ReceiverFailure(ValueError):
+    pass
+
+
+def failure_receipt(ctx,report,diag,routes):
+    w.write_new(report,w.encode({"schema":1,"context":ctx,"kernel":kernel_hash(ctx),
+                                 "failure":diag,"ticket_route_counts":routes}))
+    print("Receiver failed; wrote a bounded diagnostic only, no capability or address logged.")
+
+
+def fallback_diagnostic(phase,reason):
+    return {"schema":1,"result":"inconclusive","phase":phase,"reason":reason,
+            "http_status":None,"peer_bytes_observed":0}
+
+
 def receive(ctx,binary,receiver,public,private,bundle1,bundle2,report):
-    w.need(sha(binary)==ctx["binary_sha256"],"receiver candidate mismatch")
-    t1=w.open_ticket(ctx,public,private,bundle1,1);t2=w.open_ticket(ctx,public,private,bundle2,2)
-    w.need(t1!=t2,"duplicate capability")
-    with tempfile.TemporaryDirectory(prefix="burncloud-wan-receive-") as t:
-        result=Path(t)/"result.json"
-        cmd=["python3",str(receiver.resolve(strict=True)),"--binary",str(binary.resolve(strict=True)),
-             "--binary-sha256",ctx["binary_sha256"],"--sha256",ctx["weight_sha256"],"--size",str(ctx["weight_size"]),
-             "--mode",ctx["mode"],"--min-sources","2","--deadline","120","--report",str(result)]
-        p=subprocess.run(cmd,input=(t1+"\n"+t2+"\n").encode(),stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=145)
-        w.need(p.returncode==0,"receiver benchmark failed")
-        raw=w.parse(w.read_file(result,96*1024))
-    w.need(raw.get("binary_pin_verified") is True and raw.get("binary_sha256")==ctx["binary_sha256"] and
-           raw.get("weight_sha256")==ctx["weight_sha256"] and raw.get("peer_bytes")==ctx["weight_size"] and
-           raw.get("origin_bytes")==raw.get("reused_bytes")==0 and raw.get("verified") is True and
-           len(raw.get("sources",[]))==2,"receiver cold peer-only proof incomplete")
-    if ctx["mode"]=="receive-direct":
-        w.need(raw.get("receive_only_verified") is True and type(raw.get("embedding_dimensions")) is int and
-               raw["embedding_dimensions"]==384,"receiver-only isolation/inference proof incomplete")
-    w.write_new(report,w.encode({"schema":1,"context":ctx,"kernel":kernel_hash(ctx),"receiver":raw}))
-    print("Actual cold two-source receipt verified; no decrypted capability logged.")
+    phase="candidate";routes=[]
+    try:
+        w.need(sha(binary)==ctx["binary_sha256"],"receiver candidate mismatch")
+        phase="authorization"
+        t1=w.open_ticket(ctx,public,private,bundle1,1);t2=w.open_ticket(ctx,public,private,bundle2,2)
+        w.need(t1!=t2,"duplicate capability")
+        routes=[ticket_route_counts(t1),ticket_route_counts(t2)]
+        phase="receiver_process"
+        with tempfile.TemporaryDirectory(prefix="burncloud-wan-receive-") as t:
+            result=Path(t)/"result.json";diagnostic=Path(t)/"diagnostic.json"
+            cmd=["python3",str(receiver.resolve(strict=True)),"--binary",str(binary.resolve(strict=True)),
+                 "--binary-sha256",ctx["binary_sha256"],"--sha256",ctx["weight_sha256"],"--size",str(ctx["weight_size"]),
+                 "--mode",ctx["mode"],"--min-sources","2","--deadline","120","--report",str(result),
+                 "--diagnostic",str(diagnostic)]
+            try:
+                p=subprocess.run(cmd,input=(t1+"\n"+t2+"\n").encode(),stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=145)
+            except subprocess.TimeoutExpired:
+                failure_receipt(ctx,report,fallback_diagnostic(phase,"child_timeout"),routes)
+                raise ReceiverFailure("receiver child timed out") from None
+            if p.returncode!=0:
+                try:
+                    diag=validate_child_diagnostic(w.parse(w.read_file(diagnostic,2048)),ctx["weight_size"])
+                except (OSError,ValueError,TypeError,KeyError):
+                    diag=fallback_diagnostic(phase,"invalid_or_missing_diagnostic")
+                failure_receipt(ctx,report,diag,routes)
+                raise ReceiverFailure("receiver benchmark failed")
+            raw=w.parse(w.read_file(result,96*1024))
+        phase="proof"
+        w.need(raw.get("binary_pin_verified") is True and raw.get("binary_sha256")==ctx["binary_sha256"] and
+               raw.get("weight_sha256")==ctx["weight_sha256"] and raw.get("peer_bytes")==ctx["weight_size"] and
+               raw.get("origin_bytes")==raw.get("reused_bytes")==0 and raw.get("verified") is True and
+               len(raw.get("sources",[]))==2,"receiver cold peer-only proof incomplete")
+        if ctx["mode"]=="receive-direct":
+            w.need(raw.get("receive_only_verified") is True and type(raw.get("embedding_dimensions")) is int and
+                   raw["embedding_dimensions"]==384,"receiver-only isolation/inference proof incomplete")
+        w.write_new(report,w.encode({"schema":1,"context":ctx,"kernel":kernel_hash(ctx),"receiver":raw}))
+        print("Actual cold two-source receipt verified; no decrypted capability logged.")
+    except ReceiverFailure:
+        raise
+    except (OSError,ValueError,TypeError,KeyError,subprocess.SubprocessError):
+        failure_receipt(ctx,report,fallback_diagnostic(phase,"rejected"),routes)
+        raise ReceiverFailure("receiver benchmark rejected") from None
 
 
 def main():

@@ -52,6 +52,7 @@ jobs:
           python3 scripts/test_wan_candidate.py
           python3 scripts/test_wan_report.py
           python3 scripts/test_wan_receiver.py
+          python3 scripts/test_wan_host_diagnostic.py
       - name: Select original successful main CPU artifact
         if: steps.request.outputs.enabled == 'true'
         id: original
@@ -110,6 +111,7 @@ jobs:
           set -e
           test "$rc1" = 0 && test "$rc2" = 0
       - name: Actual cold peer-only transfer from two distinct sources; no ticket logged
+        id: receiver_benchmark
         run: |
           set -euo pipefail
           root="$RUNNER_TEMP/wan"
@@ -117,6 +119,7 @@ jobs:
           mkdir -m 700 "$root/result"
           python3 scripts/wan_host.py receive --context "$root/context.json" --binary "$pkg/burncloud" --receiver "$pkg/scripts/benchmark-peer-receiver.py" --public "$root/public" --private "$root/receiver-private" --bundle1 "$root/cipher1" --bundle2 "$root/cipher2" --report "$root/result/receiver-report.json"
       - uses: actions/upload-artifact@v4
+        if: always() && steps.receiver_benchmark.outcome != 'skipped'
         with:
           name: wan-result-attempt-${{ github.run_attempt }}
           path: ${{ runner.temp }}/wan/result/receiver-report.json
