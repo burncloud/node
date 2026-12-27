@@ -425,6 +425,46 @@ def main():
                         server.checked("/api/worker/consent",{"accepting_shared_work":True})
                         ready(worker,key)
                         tokens+=assert_real(send(worker,PATH,payload(),key=key))
+                if os.name == "posix":
+                    # All mutations concern a freshly generated isolated key.
+                    # A credential becoming unsafe must revoke shared intake,
+                    # and restoring the original bytes must not reopen it.
+                    original_key = key_file.read_bytes()
+                    alias = root / "worker-key-alias"
+                    for change in ("mode", "content", "removed", "hardlink", "symlink"):
+                        try:
+                            if change == "mode":
+                                key_file.chmod(0o644)
+                            elif change == "content":
+                                key_file.write_text(secrets.token_hex(32)+"\n")
+                            elif change == "removed":
+                                key_file.unlink()
+                            elif change == "hardlink":
+                                os.link(key_file, alias)
+                            else:
+                                key_file.rename(alias)
+                                key_file.symlink_to(alias)
+                            if change == "removed":
+                                require(server.checked("/api/worker/consent")["accepting_shared_work"] is False,
+                                        "local owner status did not observe missing credential")
+                            require(send(worker,PATH,payload(),key=key)[0] == 401,
+                                    "unsafe or changed live POSIX credential accepted inference")
+                            require(server.checked("/api/worker/consent")["accepting_shared_work"] is False,
+                                    "live POSIX credential drift did not revoke shared intake")
+                            status,_=server.request("/api/worker/consent",{"accepting_shared_work":True})
+                            require(status==503, "invalid live POSIX credential reactivated Worker")
+                        finally:
+                            key_file.unlink(missing_ok=True)
+                            alias.unlink(missing_ok=True)
+                            fd=os.open(key_file,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
+                            with os.fdopen(fd,"wb") as out:
+                                out.write(original_key)
+                        ready(worker,key,False)
+                        require(send(worker,PATH,payload(),key=key)[0]==503,
+                                "POSIX credential restoration silently reopened shared intake")
+                        server.checked("/api/worker/consent",{"accepting_shared_work":True})
+                        ready(worker,key)
+                        tokens+=assert_real(send(worker,PATH,payload(),key=key))
                 sse=payload(16,True)
                 sse["service_tier"]="default"
                 sse["stream_options"]={"include_usage":True}
@@ -488,6 +528,8 @@ def main():
                     report["checks"].append("live key ACL and commit drift revoke shared consent; restoring credential does not reopen intake")
             finally:
                 server.stop()
+                if os.name == "posix":
+                    report["checks"].append("live POSIX key mode/content/deletion/hardlink/symlink revoke consent; restoration does not reopen")
                 # Never record the key or raw environment/config in evidence.
                 for log in root.glob("server-*.log"):
                     require(key not in log.read_text(errors="replace"),"key leaked to runtime log")
