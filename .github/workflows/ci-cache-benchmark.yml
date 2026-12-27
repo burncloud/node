@@ -15,6 +15,9 @@ on:
       - 'scripts/test-sccache-diagnostic-log.ps1'
       - 'scripts/read-sccache-arm-log.ps1'
       - 'scripts/test-sccache-arm-log.ps1'
+      - 'scripts/diagnose-llama-cmake-configure.ps1'
+      - 'scripts/summarize-cmake-configure-probes.py'
+      - 'scripts/test-summarize-cmake-configure-probes.py'
   workflow_dispatch:
     inputs:
       full_ab:
@@ -43,6 +46,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Benchmark controls failed' }
           & ./scripts/test-sccache-diagnostic-log.ps1
           & ./scripts/test-sccache-arm-log.ps1
+          python scripts/test-summarize-cmake-configure-probes.py
+          if ($LASTEXITCODE -ne 0) { throw 'Configure receipt controls failed' }
       - name: Fetch exact verified sccache security release 0.23.0
         shell: pwsh
         run: |
@@ -120,6 +125,7 @@ jobs:
             if ($LASTEXITCODE -ne 0) { throw 'Focused compiler cache shutdown failed' }
           }
           & ./scripts/measure-sccache-diagnostic-log.ps1 -Log "$root/sccache-error.log" -Counters "$root/diagnostics/diagnostics.json" -Report "$root/diagnostics/log-proof.json"
+          & ./scripts/diagnose-llama-cmake-configure.ps1 -Sccache $exe -DiagnosticRoot "$root/llama-configure" -FocusedSyntaxLog "$root/sccache-error.log"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -127,6 +133,7 @@ jobs:
           path: |
             ${{ runner.temp }}/burncloud-cache-probe/diagnostics/diagnostics.json
             ${{ runner.temp }}/burncloud-cache-probe/diagnostics/log-proof.json
+            ${{ runner.temp }}/burncloud-cache-probe/llama-configure/configure-diagnostic.json
           if-no-files-found: warn
           retention-days: 7
       - uses: actions/upload-artifact@v4
