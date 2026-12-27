@@ -2,6 +2,9 @@
 import base64
 import json
 import io
+import http.client
+import http.server
+import threading
 import urllib.error
 from pathlib import Path
 import runpy
@@ -58,8 +61,63 @@ class ReceiveTests(unittest.TestCase):
             diag.mark("transfer");diag.reason="no_reachable_peer_piece_table";diag.http_status=400
             diag.observe([{"peer_bytes":9},{"peer_bytes":True},{"peer_bytes":120},{"private":"secret"}])
             diag.write_failure()
-            self.assertEqual(json.loads(output.read_text()),{"schema":1,"result":"inconclusive",
-                "phase":"transfer","reason":"no_reachable_peer_piece_table","http_status":400,"peer_bytes_observed":9})
+            self.assertEqual(json.loads(output.read_text()),{"schema":2,"result":"inconclusive",
+                "phase":"transfer","reason":"no_reachable_peer_piece_table","http_status":400,"peer_bytes_observed":9,
+                "observation":{"scope":"not_applicable","last_stage":"unknown","terminal_state":"none","endpoint_initialized":None,
+                    "poll_samples":0,"receiver_parallelism":None,"max_retries":0,"process_before_cleanup":"not_started","transfer_elapsed_ms":None}})
             with self.assertRaises(FileExistsError):diag.write_failure()
+
+    def test_closed_request_error_classifier_including_wrapped_timeouts(self):
+        classify=r["classify_request_failure"]
+        secret="burncloud1_secret-private-address"
+        cases=[(TimeoutError(secret),"request_timeout"),
+               (urllib.error.URLError(TimeoutError(secret)),"request_timeout"),
+               (http.client.RemoteDisconnected(secret),"loopback_disconnected"),
+               (ConnectionRefusedError(secret),"loopback_refused"),
+               (urllib.error.URLError(ConnectionResetError(secret)),"loopback_reset"),
+               (http.client.IncompleteRead(b"secret"),"loopback_incomplete_response"),
+               (json.JSONDecodeError(secret,"",0),"invalid_json_response"),
+               (urllib.error.URLError(secret),"loopback_transport_error"),
+               (RuntimeError(secret),"request_error")]
+        for err, expected in cases:
+            with self.subTest(expected=expected):
+                self.assertEqual(classify(err),expected)
+                self.assertNotIn(secret,classify(err))
+
+    def test_real_isolated_loopback_failure_types(self):
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self,*args): pass
+            def do_GET(self):
+                if self.path=="/disconnect":
+                    self.close_connection=True
+                else:
+                    self.send_response(200);self.end_headers();self.wfile.write(b"synthetic-invalid-json")
+        server=http.server.HTTPServer(("127.0.0.1",0),Handler)
+        thread=threading.Thread(target=server.serve_forever,daemon=True);thread.start()
+        try:
+            host="http://127.0.0.1:"+str(server.server_port)
+            for path, expected in (("/disconnect","loopback_disconnected"),("/invalid","invalid_json_response")):
+                with self.assertRaises(Exception) as exc:r["request"](host,path,timeout=2)
+                self.assertEqual(r["classify_request_failure"](exc.exception),expected)
+        finally:
+            server.shutdown();server.server_close();thread.join(timeout=2)
+        self.assertFalse(thread.is_alive())
+
+    def test_observation_retains_only_bounded_types_and_labels(self):
+        diag=r["Diagnostic"](None,100)
+        diag.observe_status({"node_id":"","active":[{"status":"finding peers","retries":2,"peer_bytes":0}]})
+        self.assertIs(diag.node_initialized,False)
+        self.assertEqual(diag.stage,"finding peers")
+        diag.observe_status({"node_id":"a"*64,"active":[{"status":"downloading verified pieces","peer_bytes":9,"retries":4}]})
+        self.assertIs(diag.node_initialized,True)
+        diag.observe_status({"node_id":"burncloud1_private", "active":[{"status":"capability=secret", "peer_bytes":101,"retries":2**32}]})
+        diag.observe_status({"node_id":"a"*64, "active":[], "last":{"status":"interrupted","peer_bytes":9,"retries":4}})
+        diag.observe_process(-9)
+        data=diag.failure_receipt();obs=data["observation"]
+        self.assertEqual((obs["last_stage"],obs["terminal_state"],obs["poll_samples"],obs["max_retries"],obs["process_before_cleanup"]),("unknown","interrupted",4,4,"signaled"))
+        self.assertIs(obs["endpoint_initialized"],True)
+        self.assertEqual(data["peer_bytes_observed"],9)
+        self.assertNotIn("secret",json.dumps(data))
+        self.assertNotIn("a"*64,json.dumps(data))
 
 if __name__=="__main__":unittest.main(verbosity=2)

@@ -122,16 +122,39 @@ def ticket_route_counts(ticket):
 DIAG_PHASES={"preflight","startup","transfer","weight_verification","accounting",
              "embedding","isolation","shutdown","output_scan","report"}
 DIAG_REASONS={"failure","http_error","no_reachable_peer_piece_table","wrong_ticket_content",
-              "download_cancelled","too_many_transfers","request_timeout","request_error","transfer_incomplete"}
+              "download_cancelled","too_many_transfers","request_timeout","request_error","transfer_incomplete",
+              "loopback_refused","loopback_disconnected","loopback_reset","loopback_incomplete_response",
+              "invalid_json_response","loopback_transport_error","observation_deadline"}
+
+
+DIAG_STAGES={"none","unknown","finding peers","checking saved pieces","downloading verified pieces",
+             "retrying piece on another source","verifying sha256 digest","using verified local weight"}
+DIAG_TERMINAL_STATES={"none","success","interrupted"}
+DIAG_SCOPES={"not_applicable","fetch_reply","status_poll","deadline","postcondition"}
+DIAG_PROCESS_STATES={"not_started","running","exited","signaled"}
 
 
 def validate_child_diagnostic(data,size):
-    w.need(isinstance(data,dict) and set(data)=={"schema","result","phase","reason","http_status","peer_bytes_observed"} and
-           type(data["schema"]) is int and data["schema"]==1 and data["result"]=="inconclusive" and
+    w.need(isinstance(data,dict) and set(data)=={"schema","result","phase","reason","http_status","peer_bytes_observed","observation"} and
+           type(data["schema"]) is int and data["schema"]==2 and data["result"]=="inconclusive" and
            data["phase"] in DIAG_PHASES and data["reason"] in DIAG_REASONS and
            (data["http_status"] is None or type(data["http_status"]) is int and 100<=data["http_status"]<=599) and
            type(data["peer_bytes_observed"]) is int and 0<=data["peer_bytes_observed"]<=size,
            "invalid bounded receiver diagnostic")
+    obs=data["observation"]
+    w.need(isinstance(obs,dict) and set(obs)=={"scope","last_stage","terminal_state","endpoint_initialized","poll_samples",
+                                              "receiver_parallelism","max_retries","process_before_cleanup","transfer_elapsed_ms"} and
+           isinstance(obs["scope"],str) and obs["scope"] in DIAG_SCOPES and
+           isinstance(obs["last_stage"],str) and obs["last_stage"] in DIAG_STAGES and
+           isinstance(obs["terminal_state"],str) and obs["terminal_state"] in DIAG_TERMINAL_STATES and
+           (obs["endpoint_initialized"] is None or type(obs["endpoint_initialized"]) is bool) and
+           type(obs["poll_samples"]) is int and 0<=obs["poll_samples"]<=65535 and
+           (obs["receiver_parallelism"] is None or type(obs["receiver_parallelism"]) is int and 1<=obs["receiver_parallelism"]<=16) and
+           type(obs["max_retries"]) is int and 0<=obs["max_retries"]<=2**32-1 and
+           isinstance(obs["process_before_cleanup"],str) and obs["process_before_cleanup"] in DIAG_PROCESS_STATES and
+           (obs["transfer_elapsed_ms"] is None or type(obs["transfer_elapsed_ms"]) is int and
+            0<=obs["transfer_elapsed_ms"]<=86500000),
+           "invalid bounded receiver observation")
     return data
 
 
@@ -161,9 +184,14 @@ def receive(ctx,binary,receiver,public,private,bundle1,bundle2,report):
         phase="receiver_process"
         with tempfile.TemporaryDirectory(prefix="burncloud-wan-receive-") as t:
             result=Path(t)/"result.json";diagnostic=Path(t)/"diagnostic.json"
+            # Previous receive-relay smoke prepared 3 pieces per source but
+            # committed zero receiver bytes within the deadline. Run this
+            # explicitly lower-lane synthetic trial to limit public dev/test
+            # relay contention; differing hosted networks preclude causality.
+            parallelism=2 if ctx["mode"]=="receive-relay" else 6
             cmd=["python3",str(receiver.resolve(strict=True)),"--binary",str(binary.resolve(strict=True)),
                  "--binary-sha256",ctx["binary_sha256"],"--sha256",ctx["weight_sha256"],"--size",str(ctx["weight_size"]),
-                 "--mode",ctx["mode"],"--min-sources","2","--deadline","120","--report",str(result),
+                 "--mode",ctx["mode"],"--min-sources","2","--parallelism",str(parallelism),"--deadline","120","--report",str(result),
                  "--diagnostic",str(diagnostic)]
             try:
                 p=subprocess.run(cmd,input=(t1+"\n"+t2+"\n").encode(),stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=145)
@@ -173,6 +201,7 @@ def receive(ctx,binary,receiver,public,private,bundle1,bundle2,report):
             if p.returncode!=0:
                 try:
                     diag=validate_child_diagnostic(w.parse(w.read_file(diagnostic,2048)),ctx["weight_size"])
+                    w.need(diag["observation"]["receiver_parallelism"] in (None,parallelism),"wrong receiver lane count")
                 except (OSError,ValueError,TypeError,KeyError):
                     diag=fallback_diagnostic(phase,"invalid_or_missing_diagnostic")
                 failure_receipt(ctx,report,diag,routes)
@@ -180,6 +209,7 @@ def receive(ctx,binary,receiver,public,private,bundle1,bundle2,report):
             raw=w.parse(w.read_file(result,96*1024))
         phase="proof"
         w.need(raw.get("binary_pin_verified") is True and raw.get("binary_sha256")==ctx["binary_sha256"] and
+               type(raw.get("receiver_parallelism")) is int and raw["receiver_parallelism"]==parallelism and
                raw.get("weight_sha256")==ctx["weight_sha256"] and raw.get("peer_bytes")==ctx["weight_size"] and
                raw.get("origin_bytes")==raw.get("reused_bytes")==0 and raw.get("verified") is True and
                len(raw.get("sources",[]))==2,"receiver cold peer-only proof incomplete")
