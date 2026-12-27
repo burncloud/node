@@ -124,7 +124,9 @@ DIAG_PHASES={"preflight","startup","transfer","weight_verification","accounting"
 DIAG_REASONS={"failure","http_error","no_reachable_peer_piece_table","wrong_ticket_content",
               "download_cancelled","too_many_transfers","request_timeout","request_error","transfer_incomplete",
               "loopback_refused","loopback_disconnected","loopback_reset","loopback_incomplete_response",
-              "invalid_json_response","loopback_transport_error","observation_deadline"}
+              "invalid_json_response","loopback_transport_error","observation_deadline",
+              "invalid_source_accounting","insufficient_verified_sources","weight_verification_failed",
+              "not_cold_peer_only","digest_mismatch"}
 
 
 DIAG_STAGES={"none","unknown","finding peers","checking saved pieces","downloading verified pieces",
@@ -135,8 +137,8 @@ DIAG_PROCESS_STATES={"not_started","running","exited","signaled"}
 
 
 def validate_child_diagnostic(data,size):
-    w.need(isinstance(data,dict) and set(data)=={"schema","result","phase","reason","http_status","peer_bytes_observed","observation"} and
-           type(data["schema"]) is int and data["schema"]==2 and data["result"]=="inconclusive" and
+    w.need(isinstance(data,dict) and set(data)=={"schema","result","phase","reason","http_status","peer_bytes_observed","observation","accounting"} and
+           type(data["schema"]) is int and data["schema"]==3 and data["result"]=="inconclusive" and
            data["phase"] in DIAG_PHASES and data["reason"] in DIAG_REASONS and
            (data["http_status"] is None or type(data["http_status"]) is int and 100<=data["http_status"]<=599) and
            type(data["peer_bytes_observed"]) is int and 0<=data["peer_bytes_observed"]<=size,
@@ -155,6 +157,27 @@ def validate_child_diagnostic(data,size):
            (obs["transfer_elapsed_ms"] is None or type(obs["transfer_elapsed_ms"]) is int and
             0<=obs["transfer_elapsed_ms"]<=86500000),
            "invalid bounded receiver observation")
+    acct=data["accounting"]
+    if acct is not None:
+        w.need(isinstance(acct,dict) and set(acct)=={"weight_verified","peer_bytes","origin_bytes","reused_bytes",
+                      "positive_source_count","required_source_count","sampled_route_bytes","embedding_dimensions","receive_only_verified"}
+               and acct["weight_verified"] is True
+               and all(type(acct[k]) is int for k in ("peer_bytes","origin_bytes","reused_bytes","positive_source_count","required_source_count"))
+               and acct["peer_bytes"]==size and acct["origin_bytes"]==acct["reused_bytes"]==0
+               and 1<=acct["positive_source_count"]<=32 and 1<=acct["required_source_count"]<=32
+               and (acct["embedding_dimensions"] is None or type(acct["embedding_dimensions"]) is int and acct["embedding_dimensions"]==384)
+               and type(acct["receive_only_verified"]) is bool
+               and (not acct["receive_only_verified"] or acct["embedding_dimensions"]==384),
+               "invalid verified partial accounting")
+        routes=acct["sampled_route_bytes"]
+        w.need(isinstance(routes,dict) and set(routes)=={"direct","relay","unknown"} and
+               all(type(v) is int and 0<=v<=size for v in routes.values()) and sum(routes.values())==size,
+               "invalid aggregate route samples")
+    if data["reason"]=="insufficient_verified_sources":
+        w.need(acct is not None and acct["positive_source_count"]<acct["required_source_count"]
+               and data["phase"]=="accounting" and data["peer_bytes_observed"]==size
+               and obs["scope"]=="postcondition" and obs["terminal_state"]=="success",
+               "invalid single-source-only observation")
     return data
 
 
@@ -202,6 +225,14 @@ def receive(ctx,binary,receiver,public,private,bundle1,bundle2,report):
                 try:
                     diag=validate_child_diagnostic(w.parse(w.read_file(diagnostic,2048)),ctx["weight_size"])
                     w.need(diag["observation"]["receiver_parallelism"] in (None,parallelism),"wrong receiver lane count")
+                    if diag["accounting"] is not None:
+                        a=diag["accounting"]
+                        w.need(a["required_source_count"]==2,"wrong requested source threshold")
+                        if ctx["mode"] in ("direct","receive-direct"):
+                            w.need(a["sampled_route_bytes"]["relay"]==0,"direct diagnostic claims relay")
+                        if diag["reason"]=="insufficient_verified_sources" and ctx["mode"] in ("receive-direct","receive-relay"):
+                            w.need(a["embedding_dimensions"]==384 and a["receive_only_verified"] is True,
+                                   "partial functional proof incomplete")
                 except (OSError,ValueError,TypeError,KeyError):
                     diag=fallback_diagnostic(phase,"invalid_or_missing_diagnostic")
                 failure_receipt(ctx,report,diag,routes)

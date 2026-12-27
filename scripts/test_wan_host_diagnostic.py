@@ -25,8 +25,8 @@ class HostDiagnostics(unittest.TestCase):
         self.assertEqual(h.ticket_route_counts(self.ticket([{"Ip":"10.0.0.1:0"}]))["unknown"],1)
         self.assertEqual(h.ticket_route_counts(self.ticket([{"Ip":"127.0.0.1:8"}]*65))["unknown"],1)
     def test_child_receipt_exact_schema_and_types(self):
-        good={"schema":2,"result":"inconclusive","phase":"transfer","reason":"no_reachable_peer_piece_table",
-              "http_status":400,"peer_bytes_observed":0,
+        good={"schema":3,"result":"inconclusive","phase":"transfer","reason":"no_reachable_peer_piece_table",
+              "http_status":400,"peer_bytes_observed":0,"accounting":None,
               "observation":{"scope":"fetch_reply","last_stage":"finding peers","terminal_state":"interrupted","endpoint_initialized":True,
                   "poll_samples":100,"receiver_parallelism":2,"max_retries":2,"process_before_cleanup":"running","transfer_elapsed_ms":120000}}
         self.assertEqual(h.validate_child_diagnostic(good,100),good)
@@ -40,6 +40,22 @@ class HostDiagnostics(unittest.TestCase):
             with self.subTest(key=key),self.assertRaises(ValueError):
                 h.validate_child_diagnostic({**good,"observation":{**good["observation"],key:bad}},100)
         with self.assertRaises(ValueError):h.validate_child_diagnostic({**good,"observation":{**good["observation"],"raw":"secret"}},100)
+    def test_partial_functional_proof_is_bounded_and_never_success(self):
+        good={"schema":3,"result":"inconclusive","phase":"accounting","reason":"insufficient_verified_sources",
+              "http_status":None,"peer_bytes_observed":100,
+              "observation":{"scope":"postcondition","last_stage":"verifying sha256 digest","terminal_state":"success","endpoint_initialized":True,
+                  "poll_samples":20,"receiver_parallelism":2,"max_retries":0,"process_before_cleanup":"running","transfer_elapsed_ms":9100},
+              "accounting":{"weight_verified":True,"peer_bytes":100,"origin_bytes":0,"reused_bytes":0,
+                            "positive_source_count":1,"required_source_count":2,"sampled_route_bytes":{"direct":0,"relay":100,"unknown":0},
+                            "embedding_dimensions":384,"receive_only_verified":True}}
+        self.assertEqual(h.validate_child_diagnostic(good,100),good)
+        for key,bad in (("positive_source_count",2),("peer_bytes",101),("weight_verified",1),
+                        ("sampled_route_bytes",{"direct":0,"relay":99,"unknown":0}),
+                        ("receive_only_verified",1),("origin_bytes",1),("embedding_dimensions",383)):
+            with self.subTest(key=key),self.assertRaises(ValueError):
+                h.validate_child_diagnostic({**good,"accounting":{**good["accounting"],key:bad}},100)
+        with self.assertRaises(ValueError):h.validate_child_diagnostic({**good,"accounting":None},100)
+
     def test_terminal_failure_is_bound_and_never_success_envelope(self):
         failed={"schema":1,"context":self.ctx,"kernel":"1"*64,
                 "failure":h.fallback_diagnostic("receiver_process","rejected"),"ticket_route_counts":[]}

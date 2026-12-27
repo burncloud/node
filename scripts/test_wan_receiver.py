@@ -61,8 +61,8 @@ class ReceiveTests(unittest.TestCase):
             diag.mark("transfer");diag.reason="no_reachable_peer_piece_table";diag.http_status=400
             diag.observe([{"peer_bytes":9},{"peer_bytes":True},{"peer_bytes":120},{"private":"secret"}])
             diag.write_failure()
-            self.assertEqual(json.loads(output.read_text()),{"schema":2,"result":"inconclusive",
-                "phase":"transfer","reason":"no_reachable_peer_piece_table","http_status":400,"peer_bytes_observed":9,
+            self.assertEqual(json.loads(output.read_text()),{"schema":3,"result":"inconclusive",
+                "phase":"transfer","reason":"no_reachable_peer_piece_table","http_status":400,"peer_bytes_observed":9,"accounting":None,
                 "observation":{"scope":"not_applicable","last_stage":"unknown","terminal_state":"none","endpoint_initialized":None,
                     "poll_samples":0,"receiver_parallelism":None,"max_retries":0,"process_before_cleanup":"not_started","transfer_elapsed_ms":None}})
             with self.assertRaises(FileExistsError):diag.write_failure()
@@ -119,5 +119,18 @@ class ReceiveTests(unittest.TestCase):
         self.assertEqual(data["peer_bytes_observed"],9)
         self.assertNotIn("secret",json.dumps(data))
         self.assertNotIn("a"*64,json.dumps(data))
+
+    def test_single_source_structural_proof_is_not_dual_source_acceptance(self):
+        one={"status":"success","total":100,"completed":100,"peers":1,
+             "sources":[{"node_id":"a"*64,"bytes":100,"sampled_route_bytes":{"direct":0,"relay":100,"unknown":0},
+                         "route":"relay","last_route":"relay"}]}
+        result=r["verified_accounting_observation"](one,100,2,2,"receive-relay")
+        self.assertEqual((result["positive_source_count"],result["required_source_count"]),(1,2))
+        self.assertEqual(result["sampled_route_bytes"],{"direct":0,"relay":100,"unknown":0})
+        self.assertNotIn("a"*64,json.dumps(result))
+        with self.assertRaises(RuntimeError):r["validate_sources"](one,100,2,2,"receive-relay")
+        with self.assertRaises(RuntimeError):r["verified_accounting_observation"](one,100,2,2,"receive-direct")
+        bad={**one,"sources":[{**one["sources"][0],"bytes":99}]}
+        with self.assertRaises(RuntimeError):r["verified_accounting_observation"](bad,100,2,2,"receive-relay")
 
 if __name__=="__main__":unittest.main(verbosity=2)
