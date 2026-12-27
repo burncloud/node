@@ -1,0 +1,75 @@
+name: Native Windows ACL contract experiment
+on:
+  push:
+    branches: [test/windows-acl-contract-20261227]
+    paths:
+      - 'experiments/windows-acl-contract/**'
+      - '.github/workflows/windows-acl-contract-experiment.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: windows-acl-contract-experiment-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  actual-windows-contract:
+    if: github.ref == 'refs/heads/test/windows-acl-contract-20261227'
+    runs-on: windows-2022
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Pinned native Rust
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          rustup toolchain install 1.92.0 --profile minimal --component clippy,rustfmt
+          if ($LASTEXITCODE -ne 0) { throw 'Pinned Rust unavailable' }
+          rustup override set 1.92.0
+          if ($LASTEXITCODE -ne 0) { throw 'Rust override failed' }
+      - name: Run actual native Windows synthetic credential contract
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $manifest = 'experiments/windows-acl-contract/Cargo.toml'
+          cargo fmt --manifest-path $manifest -- --check
+          if ($LASTEXITCODE -ne 0) { throw 'Format check failed' }
+          cargo clippy --locked --manifest-path $manifest -- -D warnings
+          if ($LASTEXITCODE -ne 0) { throw 'Native Clippy failed' }
+          $lines = @(cargo run --locked --manifest-path $manifest --quiet)
+          if ($LASTEXITCODE -ne 0) { throw 'Native synthetic contract failed' }
+          $expected = @(
+            'pass: protected directory anchored to process owner',
+            'pass: create-new and same-handle read with write/rename exclusion',
+            'pass: atomic replacement and readback',
+            'pass: broad synthetic ACL rejected and restored',
+            'pass: hardlink rejected',
+            'pass: pinned root and directory reject rename',
+            'pass: final and ancestor junction rejected',
+            'synthetic credential contract passed; product integration and physical host still unverified'
+          )
+          if (($lines -join "`n") -cne ($expected -join "`n")) { throw 'Unexpected synthetic evidence' }
+          $source = (git rev-parse HEAD).Trim()
+          if ($LASTEXITCODE -ne 0 -or $source -cne $env:GITHUB_SHA) { throw 'Incorrect source' }
+          $tree = (git rev-parse 'HEAD^{tree}').Trim()
+          if ($LASTEXITCODE -ne 0) { throw 'Source tree unavailable' }
+          $probe = 'experiments/windows-acl-contract/src/main.rs'
+          $lock = 'experiments/windows-acl-contract/Cargo.lock'
+          [ordered]@{
+            source_sha = $source
+            source_tree = $tree
+            run_id = $env:GITHUB_RUN_ID
+            probe_sha256 = (Get-FileHash -Algorithm SHA256 -LiteralPath $probe).Hash.ToLowerInvariant()
+            lock_sha256 = (Get-FileHash -Algorithm SHA256 -LiteralPath $lock).Hash.ToLowerInvariant()
+            result = 'pass'
+            scope = 'native Windows CI synthetic credential files only; no product integration, GPU, physical host, or release approval'
+            checks = $lines
+          } | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath "$env:RUNNER_TEMP/windows-acl-contract.json" -Encoding UTF8
+          $lines | Write-Output
+      - uses: actions/upload-artifact@v4
+        with:
+          name: native-windows-acl-contract-experiment
+          path: ${{ runner.temp }}/windows-acl-contract.json
+          if-no-files-found: error
+          retention-days: 7

@@ -1,0 +1,11 @@
+[package]
+name = "node-win-acl-contract-probe"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.92"
+publish = false
+
+[target.'cfg(windows)'.dependencies]
+hol-cigar-windows-ipc = { version = "=0.9.4", default-features = false }
+tempfile = "=3.27.0"
+windows-sys = { version = "=0.61.2", features = ["Win32_Storage_FileSystem"] }
