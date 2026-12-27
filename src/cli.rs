@@ -31,6 +31,12 @@ enum Command {
     Serve,
     /// Check this executable’s inference CPU requirements without opening a model or server
     CheckCpu,
+    /// Explicitly provision a new private Windows Worker credential (never prints the key)
+    #[cfg(all(windows, feature = "inference"))]
+    WorkerKeyInit {
+        #[arg(long, value_name = "ABSOLUTE_DIRECTORY")]
+        directory: PathBuf,
+    },
     /// Observe local hardware and recommend pinned starter models without a server
     #[command(visible_alias = "recommend")]
     Hardware {
@@ -208,6 +214,15 @@ pub async fn run() -> Result<()> {
     if let Command::Infer(args) = command {
         return args.run().await;
     }
+    #[cfg(all(windows, feature = "inference"))]
+    if let Command::WorkerKeyInit { directory } = command {
+        crate::worker_key_windows::provision(&directory)?;
+        println!(
+            "Private Worker credential created: {}",
+            directory.join("worker.key").display()
+        );
+        return Ok(());
+    }
     if matches!(command, Command::CheckCpu) {
         #[cfg(feature = "inference")]
         crate::cpu::require_inference_cpu()?;
@@ -308,6 +323,8 @@ async fn dispatch(client: &Client, command: Command) -> Result<()> {
     match command {
         #[cfg(feature = "inference")]
         Command::Infer(_) => unreachable!(),
+        #[cfg(all(windows, feature = "inference"))]
+        Command::WorkerKeyInit { .. } => unreachable!(),
         Command::Serve | Command::CheckCpu | Command::Hardware { .. } | Command::Pilot(_) => {
             unreachable!()
         }

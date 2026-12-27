@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Draft acceptance contract for the opt-in Node loopback Router worker.
+"""Acceptance contract for the opt-in Node loopback Router worker.
 
 Uses a separately verified candidate manifest and fixed real chat GGUF; no
 Router/Postgres instance, no remote nodes, no credentials outside the temporary
@@ -15,6 +15,8 @@ from pathlib import Path
 import re
 import runpy
 import secrets
+import subprocess
+import sys
 import tempfile
 import time
 import urllib.error
@@ -136,18 +138,124 @@ def assert_real(response):
     return usage["total_tokens"]
 
 
+
+def queue_drain_probe(server, worker, key, report):
+    """Require an observed active+queued pair and a pause with real work still in flight.
+
+    A hosted machine can finish a short generation before a subsequent request
+    passes authentication. Only retry an observation miss if both actual jobs
+    succeeded and every admission counter reconciles. Any HTTP, accounting or
+    consent failure fails immediately. Larger real prompts widen the window;
+    no simulated delay, queue injection, or hidden test-only product endpoint.
+    """
+    attempts = report.setdefault("queue_drain_attempts", [])
+    tokens = 0
+    def summary(s):
+        return {k:s["state"][k] for k in ("active","queued","accepted","completed","failed","canceled_before_start","accepting_new_work")}
+
+    for repeats in (128, 256, 512):
+        initial = wait_state(server, lambda s:s["state"]["active"]==0 and s["state"]["queued"]==0)
+        before = summary(initial)
+        record = {"prompt_repeats":repeats,"before":before,"observed_overlap":False,"pause_snapshot":None}
+        attempts.append(record)
+        messages = []
+        for phrase in ("apple orange pear ", "river mountain forest "):
+            body = payload(512)
+            body["temperature"] = 0
+            body["messages"][0]["content"] = ("Read these test words: " + phrase*repeats +
+                "Now list the integers from 1 to 500, separated by commas. Start with 1, 2, 3,")
+            messages.append(body)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            jobs = [pool.submit(send,worker,PATH,body,key) for body in messages]
+            deadline = time.monotonic() + 20
+            while time.monotonic() < deadline:
+                state = server.checked("/api/admission")
+                if state["state"]["active"]==1 and state["state"]["queued"]==1:
+                    record["observed_overlap"] = True
+                    record["overlap_snapshot"] = summary(state)
+                    require(state["state"]["accepted"]==before["accepted"]+2,
+                            "unexpected admission count during overlap")
+                    closed = server.checked("/api/admission",{"accepting_new_work":False})
+                    record["pause_snapshot"] = summary(closed)
+                    require(closed["state"]["accepting_new_work"] is False,
+                            "owner pause did not close intake")
+                    ready(worker,key,False)
+                    require(send(worker,PATH,payload(),key=key)[0]==503,
+                            "new remote work admitted during owner pause")
+                    break
+                if all(job.done() for job in jobs):
+                    break
+                time.sleep(.005)
+            responses = [job.result(timeout=120) for job in jobs]
+            record["http_statuses"] = [response[0] for response in responses]
+            # Explicitly surface a second request's HTTP error instead of
+            # hiding it behind an environmental observation timeout.
+            tokens += sum(assert_real(response) for response in responses)
+        finished = wait_state(server,lambda s:s["state"]["active"]==0 and s["state"]["queued"]==0)
+        after = summary(finished)
+        record["after"] = after
+        require(after["accepted"]==before["accepted"]+2 and after["completed"]==before["completed"]+2
+                and after["failed"]==before["failed"] and after["canceled_before_start"]==before["canceled_before_start"],
+                "queue probe lost, canceled or miscounted a real request")
+        paused = record["pause_snapshot"]
+        if paused is not None:
+            require(finished["drained"], "paused queue did not drain")
+            require(paused["accepted"]==before["accepted"]+2, "unexpected count at owner pause")
+            if paused["active"]+paused["queued"]>0:
+                record["result"] = "actual-overlap-and-inflight-pause-observed"
+                return tokens
+            # Both jobs completed before the owner POST was processed. This
+            # is a failed observation, not evidence of draining. Restore using
+            # explicit owner actions before trying the next bounded real pair.
+            server.checked("/api/admission",{"accepting_new_work":True})
+            ready(worker,key,False)
+            require(send(worker,PATH,payload(),key=key)[0]==503,"local resume opened shared intake")
+            server.checked("/api/worker/consent",{"accepting_shared_work":True})
+            ready(worker,key)
+        else:
+            require(after["accepting_new_work"], "intake closed without owner pause")
+            ready(worker,key)
+        record["result"] = "both-real-jobs-completed-but-overlap-pause-not-observed"
+    raise AssertionError("actual active+queued and inflight owner pause not observed after three bounded real pairs")
+
 def main():
     cli = argparse.ArgumentParser(description=__doc__)
-    for name in ("binary","manifest","chat"):
+    for name in ("binary","chat"):
         cli.add_argument("--"+name, type=Path, required=True)
+    candidates = cli.add_mutually_exclusive_group(required=True)
+    candidates.add_argument("--manifest", type=Path)
+    candidates.add_argument("--native-windows-pilot", type=Path)
+    cli.add_argument("--source-sha")
+    cli.add_argument("--sha256")
+    cli.add_argument("--run-id")
     cli.add_argument("--report", type=Path, required=True)
     args = cli.parse_args()
-    for name in ("binary","manifest","chat"):
+    for name in ("binary","chat"):
         setattr(args, name, getattr(args,name).resolve(strict=True))
-    identity = json.loads(args.manifest.read_text())
-    require(identity["packaging_tree"] == "clean"
-            and re.fullmatch("[0-9a-f]{40}",identity["source_sha"])
-            and re.fullmatch("[0-9a-f]{64}",identity["archive_sha256"])
+    native_windows = args.native_windows_pilot is not None
+    if native_windows:
+        require(sys.platform == "win32", "native Windows host required")
+        identity = json.loads(args.native_windows_pilot.read_text())
+        require(identity["result"] == "pass" and identity["os"] == "windows"
+                and identity["source_sha"] == args.source_sha
+                and identity["binary_sha256"] == args.sha256
+                and identity["weights_verified"] is True and identity["cpu_placement"] is True
+                and identity["explicit_gpu_rejected"] is True
+                and isinstance(args.run_id, str) and args.run_id.isdecimal(),
+                "invalid native Windows CPU pilot identity")
+        identity["ci_run_id"] = args.run_id
+        binding = {"native_pilot_sha256": BASE["file_sha"](args.native_windows_pilot), "os":"windows"}
+    else:
+        require(sys.platform == "linux", "Linux artifact requires native Linux host")
+        require(args.source_sha is None and args.sha256 is None and args.run_id is None,
+                "unexpected native identity arguments")
+        identity = json.loads(args.manifest.read_text())
+        require(identity["packaging_tree"] == "clean"
+                and re.fullmatch("[0-9a-f]{64}",identity["archive_sha256"]),
+                "invalid Linux candidate identity")
+        binding = {"archive_sha256":identity["archive_sha256"]}
+    require(re.fullmatch("[0-9a-f]{40}",identity["source_sha"])
+            and re.fullmatch("[0-9a-f]{64}",identity["binary_sha256"])
             and re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+",identity["version"])
             and isinstance(identity["ci_run_id"],str) and identity["ci_run_id"].isdecimal(),
             "invalid candidate identity")
@@ -155,18 +263,39 @@ def main():
             and BASE["file_sha"](args.chat) == CHAT_SHA, "candidate or weights mismatch")
     report = {"source_sha":identity["source_sha"],"binary_sha256":identity["binary_sha256"],
               "ci_run_id":identity["ci_run_id"],"version":identity["version"],
-              "archive_sha256":identity["archive_sha256"],"weight_sha256":CHAT_SHA,"passed":False,
+              **binding,"weight_sha256":CHAT_SHA,"passed":False,
               "scope":"same-host real CPU Worker contract; not actual Router, WAN, GPU or production"}
     require(not args.report.exists(), "report already exists")
     try:
         with tempfile.TemporaryDirectory(prefix="burncloud-worker-contract-") as tmp:
             root=Path(tmp)
             server=BASE["Server"](args.binary,root,2)
-            key=secrets.token_hex(32)
-            key_file=root/"worker.key"
-            fd=os.open(key_file,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
-            with os.fdopen(fd,"w") as out:
-                out.write(key+"\n")
+            if native_windows:
+                private_dir = root / "worker-keys"
+                cmd = [str(args.binary), "worker-key-init", "--directory", str(private_dir)]
+                result = subprocess.run(cmd, env=server.env, cwd=root, stdin=subprocess.DEVNULL,
+                                        capture_output=True, timeout=20)
+                require(result.returncode == 0, "private Worker key provisioning refused")
+                key_file = private_dir / "worker.key"
+                marker_file = private_dir / "worker.key.commit"
+                key_bytes = key_file.read_bytes()
+                require(re.fullmatch(b"[0-9a-f]{64}\n", key_bytes) is not None
+                        and marker_file.stat().st_size == 40, "invalid generated fixture key or marker")
+                key = key_bytes[:-1].decode("ascii")
+                require(key.encode() not in result.stdout+result.stderr, "key leaked from provisioning")
+                original_marker = marker_file.read_bytes()
+                duplicate = subprocess.run(cmd, env=server.env, cwd=root, stdin=subprocess.DEVNULL,
+                                           capture_output=True, timeout=20)
+                require(duplicate.returncode != 0 and key_file.read_bytes() == key_bytes
+                        and marker_file.read_bytes() == original_marker,
+                        "duplicate provisioning changed Worker credential")
+                require(key.encode() not in duplicate.stdout+duplicate.stderr, "key leaked from duplicate provisioning")
+            else:
+                key=secrets.token_hex(32)
+                key_file=root/"worker.key"
+                fd=os.open(key_file,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
+                with os.fdopen(fd,"w") as out:
+                    out.write(key+"\n")
             try:
                 runtime=server.start()
                 require(runtime["gpu_offload_supported"] is False,"CPU-only contract")
@@ -184,6 +313,50 @@ def main():
                     key_file.chmod(0o644)
                     rejected_start(server)
                     key_file.chmod(0o600)
+                elif native_windows:
+                    # All files are fresh synthetic fixtures; no user key or ACL is modified.
+                    for private_file in (key_file, marker_file, private_dir):
+                        grant = subprocess.run(["icacls.exe", str(private_file), "/grant", "*S-1-1-0:R"],
+                                               capture_output=True, timeout=20)
+                        require(grant.returncode == 0, "could not prepare broad synthetic ACL")
+                        try:
+                            rejected_start(server)
+                        finally:
+                            restore = subprocess.run(["icacls.exe", str(private_file), "/remove:g", "*S-1-1-0"],
+                                                     capture_output=True, timeout=20)
+                            require(restore.returncode == 0, "could not restore synthetic ACL")
+                    marker_file.write_bytes(b"x"*40)
+                    try:
+                        rejected_start(server)
+                    finally:
+                        marker_file.write_bytes(original_marker)
+                    hardlink = private_dir / "synthetic-link"
+                    os.link(key_file, hardlink)
+                    try:
+                        rejected_start(server)
+                    finally:
+                        hardlink.unlink()
+                    alias = root / "synthetic-key-junction"
+                    junction = subprocess.run(
+                        ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+                         "$ErrorActionPreference='Stop'; New-Item -ItemType Junction -Path $env:BC_TEST_JUNCTION -Target $env:BC_TEST_TARGET | Out-Null"],
+                        env={**server.env, "BC_TEST_JUNCTION":str(alias), "BC_TEST_TARGET":str(private_dir)},
+                        capture_output=True, timeout=20)
+                    require(junction.returncode == 0, "could not prepare synthetic key directory junction")
+                    server.env["BURNCLOUD_WORKER_KEY_FILE"] = str(alias/"worker.key")
+                    try:
+                        rejected_start(server)
+                    finally:
+                        server.env["BURNCLOUD_WORKER_KEY_FILE"] = str(key_file)
+                        alias.rmdir()
+                    require(private_dir.is_dir(), "junction cleanup affected synthetic key directory")
+                    plain = root / "legacy.key"
+                    plain.write_bytes(key_bytes)
+                    server.env["BURNCLOUD_WORKER_KEY_FILE"] = str(plain)
+                    try:
+                        rejected_start(server)
+                    finally:
+                        server.env["BURNCLOUD_WORKER_KEY_FILE"] = str(key_file)
                 server.env["BURNCLOUD_WORKER_SHA256"]="sha256:"+"0"*64
                 server.start()
                 worker=locate_worker(server)
@@ -222,6 +395,36 @@ def main():
                     require(send(worker,PATH,{**payload(),"service_tier":tier},key=key)[0]==400,
                             "unsupported service tier accepted")
                 tokens=assert_real(send(worker,PATH,{**payload(),"service_tier":"default"},key=key))
+                if native_windows:
+                    # Changed synthetic marker or access policy after the
+                    # listener started must revoke intake, not merely affect startup.
+                    for change in ("marker", "acl"):
+                        if change == "marker":
+                            marker_file.write_bytes(b"x"*40)
+                        else:
+                            result = subprocess.run(["icacls.exe", str(key_file), "/grant", "*S-1-1-0:R"],
+                                                    capture_output=True, timeout=20)
+                            require(result.returncode == 0, "could not prepare live broad synthetic ACL")
+                        try:
+                            require(send(worker,PATH,payload(),key=key)[0] == 401,
+                                    "live credential drift accepted authenticated inference")
+                            require(server.checked("/api/worker/consent")["accepting_shared_work"] is False,
+                                    "live credential drift did not revoke shared consent")
+                            status,_=server.request("/api/worker/consent",{"accepting_shared_work":True})
+                            require(status==503, "invalid live credential reactivated Worker")
+                        finally:
+                            if change == "marker":
+                                marker_file.write_bytes(original_marker)
+                            else:
+                                result = subprocess.run(["icacls.exe", str(key_file), "/remove:g", "*S-1-1-0"],
+                                                        capture_output=True, timeout=20)
+                                require(result.returncode == 0, "live synthetic ACL restore failed")
+                        ready(worker,key,False)
+                        require(send(worker,PATH,payload(),key=key)[0] == 503,
+                                "credential restoration silently reopened shared intake")
+                        server.checked("/api/worker/consent",{"accepting_shared_work":True})
+                        ready(worker,key)
+                        tokens+=assert_real(send(worker,PATH,payload(),key=key))
                 sse=payload(16,True)
                 sse["service_tier"]="default"
                 sse["stream_options"]={"include_usage":True}
@@ -233,23 +436,7 @@ def main():
                 require(len(usage_frames)==1 and usage_frames[0].get("total_tokens",0)>0,
                         "missing or duplicate SSE usage")
                 assert_meter(usage_frames[0])
-                initial=wait_state(server,lambda s:s["state"]["active"]==0 and s["state"]["queued"]==0)
-                long=payload(512)
-                long["messages"][0]["content"]="List the integers from 1 to 500, separated by commas. Start with 1, 2, 3,"
-                with ThreadPoolExecutor(max_workers=2) as pool:
-                    first=pool.submit(send,worker,PATH,long,key)
-                    wait_state(server,lambda s:s["state"]["active"]==1)
-                    second=pool.submit(send,worker,PATH,payload(32),key)
-                    wait_state(server,lambda s:s["state"]["queued"]==1)
-                    server.checked("/api/admission",{"accepting_new_work":False})
-                    ready(worker,key,False)
-                    require(send(worker,PATH,payload(),key=key)[0]==503,
-                            "new remote work admitted during owner pause")
-                    tokens+=assert_real(first.result(timeout=120))+assert_real(second.result(timeout=120))
-                drained=wait_state(server,lambda s:s["drained"])
-                require(drained["state"]["accepted"]==initial["state"]["accepted"]+2
-                        and drained["state"]["completed"]==initial["state"]["completed"]+2,
-                        "owner pause canceled or charged a rejected inference")
+                tokens+=queue_drain_probe(server,worker,key,report)
                 server.checked("/api/admission",{"accepting_new_work":True})
                 ready(worker,key,False)
                 require(send(worker,PATH,payload(),key=key)[0] == 503,
@@ -296,6 +483,9 @@ def main():
                                       "no management routes","bounded input","Router default tier real JSON/SSE with exact meter details; non-default rejected",
                                       "actual active+queued owner pause/drain/resume","explicit shared consent",
                                       "paused restart stays unavailable","explicit unload revokes, local preload cannot reopen","manifest drift"])
+                if native_windows:
+                    report["checks"].append("native generated credential; duplicate, broad key/marker/root ACL, marker tamper, hardlink, directory junction, legacy key refused")
+                    report["checks"].append("live key ACL and commit drift revoke shared consent; restoring credential does not reopen intake")
             finally:
                 server.stop()
                 # Never record the key or raw environment/config in evidence.
