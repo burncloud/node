@@ -107,6 +107,9 @@ def main():
               'scope':'native isolated CPU pilot; no GPU inference, installer, WAN, 24-hour or production claim'}
     if memory_reference is not None:
         result['windows_memory_reference'] = memory_reference
+        # Preserve existing report field, but describe the actual negative cases.
+        # Explicitly configured private loopback Worker is a distinct acceptance.
+        result['windows_share_rejection_scope'] = 'P2P direct/relay and incomplete Worker configuration only'
     with args.report.open('x', encoding='utf-8') as f:
         json.dump(result, f, indent=2)
         f.write('\n')

@@ -30,6 +30,8 @@ mod transport;
 mod verification;
 #[cfg(feature = "inference")]
 mod worker;
+#[cfg(all(windows, feature = "inference"))]
+mod worker_key_windows;
 
 use anyhow::{Context, Result, ensure};
 

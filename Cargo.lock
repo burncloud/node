@@ -344,6 +344,7 @@ dependencies = [
  "getrandom 0.4.4",
  "gotmpl",
  "hex",
+ "hol-cigar-windows-ipc",
  "iroh",
  "llama-cpp-2",
  "reqwest 0.12.28",
@@ -1208,6 +1209,15 @@ name = "hex"
 version = "0.4.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
+
+[[package]]
+name = "hol-cigar-windows-ipc"
+version = "0.9.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7ffd70891543a403534e9fef87915eac807e1a3488e6290cf53dcbf54994e37c"
+dependencies = [
+ "windows-sys 0.61.2",
+]
 
 [[package]]
 name = "http"

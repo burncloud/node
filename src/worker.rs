@@ -18,8 +18,9 @@ use axum::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+#[cfg(not(windows))]
+use std::io::Read;
 use std::{
-    io::Read,
     path::Path,
     sync::Arc,
     time::{Duration, SystemTime},
@@ -37,6 +38,8 @@ struct Config {
     model: String,
     digest: String,
     key_hash: [u8; 32],
+    #[cfg(windows)]
+    key_path: std::path::PathBuf,
     max_tokens: u64,
 }
 
@@ -49,6 +52,12 @@ fn config_value(name: &str) -> Result<Option<String>> {
         .transpose()
 }
 
+#[cfg(windows)]
+fn read_key(path: &Path) -> Result<[u8; 32]> {
+    crate::worker_key_windows::hash_from_path(path)
+}
+
+#[cfg(not(windows))]
 fn read_key(path: &Path) -> Result<[u8; 32]> {
     let metadata = std::fs::symlink_metadata(path).context("invalid Worker key file")?;
     ensure!(
@@ -94,9 +103,10 @@ impl Config {
         if port.is_none() && model.is_none() && digest.is_none() && key.is_none() && max.is_none() {
             return Ok(None);
         }
+        #[cfg(windows)]
         ensure!(
-            !cfg!(windows),
-            "Windows shared Worker requires verified owner-only ACLs; native Windows pilot is local-only"
+            port.is_some() && model.is_some() && digest.is_some() && key.is_some(),
+            "Windows shared Worker requires complete verified private configuration; native Windows pilot is local-only"
         );
         let port = port
             .context("Worker requires BURNCLOUD_WORKER_PORT")?
@@ -118,9 +128,8 @@ impl Config {
                     .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()),
             "invalid Worker digest"
         );
-        let key_hash = read_key(Path::new(
-            &key.context("Worker requires BURNCLOUD_WORKER_KEY_FILE")?,
-        ))?;
+        let key = key.context("Worker requires BURNCLOUD_WORKER_KEY_FILE")?;
+        let key_hash = read_key(Path::new(&key))?;
         let max_tokens = max
             .map_or(Ok(512), |s| s.parse())
             .context("invalid Worker token cap")?;
@@ -133,6 +142,8 @@ impl Config {
             model,
             digest,
             key_hash,
+            #[cfg(windows)]
+            key_path: key.into(),
             max_tokens,
         }))
     }
@@ -217,6 +228,26 @@ impl Worker {
     fn authorized(&self, headers: &HeaderMap) -> bool {
         authorized_hash(headers, &self.0.config.key_hash)
     }
+    #[cfg(windows)]
+    async fn verify_windows_key(&self) -> Result<()> {
+        let path = self.0.config.key_path.clone();
+        let expected = self.0.config.key_hash;
+        // Only a correctly authenticated request (or local owner control)
+        // reaches disk. Never log an invalid credential or restore consent.
+        let valid = tokio::task::spawn_blocking(move || {
+            read_key(&path).is_ok_and(|actual| bool::from(actual.ct_eq(&expected)))
+        })
+        .await
+        .unwrap_or(false);
+        if !valid {
+            self.0.engine.admission().revoke_shared();
+        }
+        ensure!(
+            valid,
+            "private Worker credential changed or became unavailable"
+        );
+        Ok(())
+    }
     fn resident(&self, m: &Model) -> bool {
         self.0
             .engine
@@ -257,6 +288,8 @@ impl Worker {
             .activation
             .try_lock()
             .context("Worker activation already running")?;
+        #[cfg(windows)]
+        self.verify_windows_key().await?;
         let epoch = self.0.engine.admission().begin_shared_activation()?;
         *self.0.active.write().await = None;
         let m = self.0.store.get(&self.0.config.model).await?;
@@ -317,6 +350,8 @@ impl Worker {
         Ok(())
     }
     pub async fn owner_status(&self) -> Value {
+        #[cfg(windows)]
+        let _ = self.verify_windows_key().await;
         json!({"accepting_shared_work":self.0.engine.admission().snapshot().accepting_shared_work,
                "ready":self.current().await.is_ok(),"model":self.0.config.model,
                "scope":"authenticated loopback Worker only; closed on restart or local owner pause"})
@@ -346,6 +381,10 @@ fn authorized_hash(headers: &HeaderMap, key_hash: &[u8; 32]) -> bool {
 }
 async fn authenticate(State(worker): State<Worker>, req: Request, next: Next) -> Response {
     if !worker.authorized(req.headers()) {
+        return error(StatusCode::UNAUTHORIZED, "Worker authentication required");
+    }
+    #[cfg(windows)]
+    if worker.verify_windows_key().await.is_err() {
         return error(StatusCode::UNAUTHORIZED, "Worker authentication required");
     }
     next.run(req).await
