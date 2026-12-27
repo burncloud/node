@@ -17,6 +17,7 @@ on:
       - 'scripts/test-sccache-arm-log.ps1'
       - 'scripts/diagnose-llama-cmake-configure.ps1'
       - 'scripts/diagnose-native-rust-wrapper.ps1'
+      - 'scripts/diagnose-locked-rust-feature-probes.ps1'
       - 'scripts/summarize-cmake-configure-probes.py'
       - 'scripts/test-summarize-cmake-configure-probes.py'
   workflow_dispatch:
@@ -67,16 +68,21 @@ jobs:
           $version = @(& $exe --version)
           if ($LASTEXITCODE -ne 0 -or $version.Count -ne 1 -or $version[0] -cne 'sccache 0.23.0') { throw 'Pinned sccache standard invocation failed' }
           Write-Output $version[0]
-      - name: Native pinned Rust and CUDA build-only tools
+      - name: Native pinned Rust toolchain
         shell: pwsh
         run: |
           rustup toolchain install 1.92.0 --profile minimal --component rustfmt
           if ($LASTEXITCODE -ne 0) { throw 'Pinned Rust unavailable' }
           rustup override set 1.92.0
           if ($LASTEXITCODE -ne 0) { throw 'Rust override failed' }
+      - name: Native pinned CUDA build-only tools
+        if: github.event_name != 'push' || !contains(github.event.head_commit.message, '[rust-feature-probes]')
+        shell: pwsh
+        run: |
           python scripts/fetch-cuda-redist-windows.py --dest "$env:RUNNER_TEMP/burncloud-cuda13-native"
           if ($LASTEXITCODE -ne 0) { throw 'Pinned CUDA SDK unavailable' }
       - name: Focused CUDA launcher MSVC alias validation (no full build)
+        if: github.event_name != 'push' || !contains(github.event.head_commit.message, '[rust-feature-probes]')
         shell: pwsh
         run: |
           $exe = Join-Path $env:RUNNER_TEMP 'sccache-experiment-tool/sccache.exe'
@@ -129,7 +135,7 @@ jobs:
           & ./scripts/diagnose-llama-cmake-configure.ps1 -Sccache $exe -DiagnosticRoot "$root/llama-configure" -FocusedSyntaxLog "$root/sccache-error.log"
           & ./scripts/diagnose-native-rust-wrapper.ps1 -Sccache $exe -DiagnosticRoot "$root/rust-wrapper"
       - uses: actions/upload-artifact@v4
-        if: always()
+        if: always() && (github.event_name != 'push' || !contains(github.event.head_commit.message, '[rust-feature-probes]'))
         with:
           name: native-windows-cuda-cache-counter-diagnostics
           path: |
@@ -140,14 +146,29 @@ jobs:
           if-no-files-found: warn
           retention-days: 7
       - uses: actions/upload-artifact@v4
+        if: github.event_name != 'push' || !contains(github.event.head_commit.message, '[rust-feature-probes]')
         with:
           name: native-windows-cuda-cache-msvc-probe
           path: ${{ runner.temp }}/burncloud-cache-probe/probe.json
           if-no-files-found: error
           retention-days: 7
 
+      - name: Focused exact locked Rust feature probes (no full build)
+        if: github.event_name == 'push' && contains(github.event.head_commit.message, '[rust-feature-probes]')
+        shell: pwsh
+        run: |
+          $exe=Join-Path $env:RUNNER_TEMP 'sccache-experiment-tool/sccache.exe'
+          & ./scripts/diagnose-locked-rust-feature-probes.ps1 -Sccache $exe -DiagnosticRoot "$env:RUNNER_TEMP/burncloud-rust-feature-probes"
+      - uses: actions/upload-artifact@v4
+        if: always() && github.event_name == 'push' && contains(github.event.head_commit.message, '[rust-feature-probes]')
+        with:
+          name: native-windows-rust-feature-probe-diagnostics
+          path: ${{ runner.temp }}/burncloud-rust-feature-probes/feature-probe-diagnostic.json
+          if-no-files-found: warn
+          retention-days: 7
+
       - name: Same-runner full native Windows SM86 cold and warm experiment
-        if: (github.event_name == 'workflow_dispatch' && inputs.full_ab) || (github.event_name == 'push' && contains(github.event.head_commit.message, '[full-cache-ab]'))
+        if: (github.event_name == 'workflow_dispatch' && inputs.full_ab) || (github.event_name == 'push' && contains(github.event.head_commit.message, '[full-cache-ab]') && !contains(github.event.head_commit.message, '[rust-feature-probes]'))
         timeout-minutes: 85
         shell: pwsh
         run: |
@@ -155,7 +176,7 @@ jobs:
           & ./scripts/benchmark-native-windows-cache.ps1 -Toolkit "$env:RUNNER_TEMP/burncloud-cuda13-native" -Sccache $exe -ExperimentRoot "$env:RUNNER_TEMP/burncloud-native-cache-ab"
           if ($LASTEXITCODE -ne 0) { throw 'Full cold/warm experiment failed' }
       - uses: actions/upload-artifact@v4
-        if: always() && ((github.event_name == 'workflow_dispatch' && inputs.full_ab) || (github.event_name == 'push' && contains(github.event.head_commit.message, '[full-cache-ab]')))
+        if: always() && ((github.event_name == 'workflow_dispatch' && inputs.full_ab) || (github.event_name == 'push' && contains(github.event.head_commit.message, '[full-cache-ab]') && !contains(github.event.head_commit.message, '[rust-feature-probes]')))
         with:
           name: native-windows-cuda-cache-full-diagnostics
           path: |
@@ -164,7 +185,7 @@ jobs:
           if-no-files-found: warn
           retention-days: 7
       - uses: actions/upload-artifact@v4
-        if: (github.event_name == 'workflow_dispatch' && inputs.full_ab) || (github.event_name == 'push' && contains(github.event.head_commit.message, '[full-cache-ab]'))
+        if: (github.event_name == 'workflow_dispatch' && inputs.full_ab) || (github.event_name == 'push' && contains(github.event.head_commit.message, '[full-cache-ab]') && !contains(github.event.head_commit.message, '[rust-feature-probes]'))
         with:
           name: native-windows-cuda-cache-ab
           path: |
