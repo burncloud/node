@@ -148,6 +148,7 @@ struct Shared {
     edit: Mutex<()>,
     enabled: bool,
     relay: bool,
+    receive_only: bool,
     sources: Option<PathBuf>,
     parallelism: usize,
     stats: Stats,
@@ -239,6 +240,10 @@ impl Shared {
     where
         F: FnOnce(&mut Config) -> Result<()>,
     {
+        ensure!(
+            !self.receive_only,
+            "receiver-only P2P never saves capabilities"
+        );
         let _guard = self.edit.lock().await;
         let mut cfg = self.config();
         change(&mut cfg)?;
@@ -335,16 +340,23 @@ impl Network {
         let mode = crate::config::var("BURNCLOUD_P2P")
             .unwrap_or_else(|_| if cfg!(windows) { "off" } else { "direct" }.into());
         ensure!(
-            matches!(mode.as_str(), "off" | "direct" | "relay"),
-            "BURNCLOUD_P2P must be off, direct or relay"
+            matches!(mode.as_str(), "off" | "direct" | "relay" | "receive-direct"),
+            "BURNCLOUD_P2P must be off, direct, relay or receive-direct"
         );
         ensure!(
-            !cfg!(windows) || mode == "off",
+            !cfg!(windows) || matches!(mode.as_str(), "off" | "receive-direct"),
             "Windows private P2P identity ACL and lifecycle are not yet verified; native Windows pilot is local-only"
         );
-        // Windows currently has no verified private capability storage. A
-        // local-only Windows pilot must not open or parse a legacy peer state.
-        let cfg = initial_config(&root, cfg!(windows))?;
+        let receive_only = mode == "receive-direct";
+        let sources = crate::config::var_os("BURNCLOUD_P2P_SOURCES").map(Into::into);
+        ensure!(
+            !receive_only
+                || (sources.is_none() && crate::config::var_os("BURNCLOUD_P2P_PORT").is_none()),
+            "receiver-only P2P requires explicit per-request tickets and ephemeral ports"
+        );
+        // Never read legacy private state in receive-only mode (any OS), nor
+        // in default Windows local-only mode. Only explicit request tickets.
+        let cfg = initial_config(&root, cfg!(windows) || receive_only)?;
         let rate = |name| -> Result<Limits> {
             let n = number(name, 0, 0, 1 << 40)?;
             ensure!(
@@ -359,7 +371,8 @@ impl Network {
             edit: Mutex::new(()),
             enabled: mode != "off",
             relay: mode == "relay",
-            sources: crate::config::var_os("BURNCLOUD_P2P_SOURCES").map(Into::into),
+            receive_only,
+            sources,
             parallelism: number("BURNCLOUD_P2P_PARALLELISM", 6, 1, 16)? as usize,
             stats: Stats::default(),
             up: rate("BURNCLOUD_P2P_UPLOAD_BPS")?,
@@ -377,6 +390,9 @@ impl Network {
         s.require()?;
         self.node
             .get_or_try_init(|| async {
+                if s.receive_only {
+                    return Node::bind_receive_only().await;
+                }
                 let root = s.root.join("p2p");
                 tokio::fs::create_dir_all(&root).await?;
                 Node::bind(&root, s.relay, self.service.clone()).await
@@ -396,7 +412,7 @@ impl Network {
         let peers:Vec<_>=cfg.peers.iter().map(|(id,t)|json!({"id":id,"node_id":t.addr.id.to_string(),"digest":t.content.digest,"size":t.content.size})).collect();
         let shares:Vec<_>=cfg.shares.iter().map(|(m,g)|json!({"model":m,"digest":g.content.digest,"size":g.content.size,"uploaded":g.sent.load(Ordering::Relaxed)})).collect();
         let (active, last) = s.stats.snapshots();
-        json!({"enabled":s.enabled,"relay":s.relay,"source_file":s.sources.is_some(),"node_id":self.node.get().map(|n|n.address().id.to_string()).unwrap_or_default(),
+        json!({"enabled":s.enabled,"relay":s.relay,"receive_only":s.receive_only,"source_file":s.sources.is_some(),"node_id":self.node.get().map(|n|n.address().id.to_string()).unwrap_or_default(),
             "parallelism":s.parallelism,"upload_limit_bps":s.up.rate,"download_limit_bps":s.down.rate,
             "uploaded":s.stats.uploaded.load(Ordering::Relaxed),"downloaded":s.stats.downloaded.load(Ordering::Relaxed),
             "peers":peers,"shares":shares,"active":active,"last":last})
@@ -448,6 +464,7 @@ impl Network {
     pub async fn share(&self, store: &Store, name: &str) -> Result<Value> {
         let s = &self.service.0;
         s.require()?;
+        ensure!(!s.receive_only, "receiver-only P2P does not share weights");
         let _permit = s
             .indexing
             .try_acquire()

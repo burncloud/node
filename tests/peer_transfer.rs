@@ -114,6 +114,16 @@ impl Daemon {
         download: Option<usize>,
         upload: Option<usize>,
     ) -> Result<Self> {
+        Self::with_mode(root, registry, download, upload, None).await
+    }
+
+    async fn with_mode(
+        root: &Path,
+        registry: Option<&str>,
+        download: Option<usize>,
+        upload: Option<usize>,
+        mode: Option<&str>,
+    ) -> Result<Self> {
         let mut cmd = Self::command();
         cmd.arg("serve")
             .env("BURNCLOUD_HOST", "127.0.0.1:0")
@@ -124,6 +134,9 @@ impl Daemon {
                 registry.unwrap_or("http://127.0.0.1:0"),
             )
             .env("BURNCLOUD_REGISTRY_TOKEN", AUTH);
+        if let Some(mode) = mode {
+            cmd.env("BURNCLOUD_P2P", mode);
+        }
         if root.join("sources.txt").is_file() {
             cmd.env("BURNCLOUD_P2P_SOURCES", root.join("sources.txt"));
         }
@@ -272,6 +285,407 @@ impl Daemon {
         assert!(!info.to_string().contains(SECRET));
         Ok(info)
     }
+}
+
+#[tokio::test]
+async fn receive_only_rejects_fixed_port_and_saved_source_configuration() -> Result<()> {
+    let tmp = tempdir()?;
+    for (key, value) in [
+        ("BURNCLOUD_P2P_PORT", "0"),
+        ("BURNCLOUD_P2P_SOURCES", "untrusted-source-file"),
+    ] {
+        let root = tmp.path().join(key);
+        let output = timeout(
+            Duration::from_secs(20),
+            Daemon::command()
+                .arg("serve")
+                .env("BURNCLOUD_HOST", "127.0.0.1:0")
+                .env("BURNCLOUD_MODELS", &root)
+                .env("BURNCLOUD_REGISTRY", "off")
+                .env("BURNCLOUD_P2P", "receive-direct")
+                .env(key, value)
+                .stdin(Stdio::null())
+                .output(),
+        )
+        .await??;
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains(
+            "receiver-only P2P requires explicit per-request tickets and ephemeral ports"
+        ));
+        assert!(!root.join("p2p").exists());
+    }
+    Ok(())
+}
+
+fn assert_no_test_capability(root: &Path, ticket: &str, cap: &str) -> Result<()> {
+    for entry in std::fs::read_dir(root)? {
+        let entry = entry?;
+        let p = entry.path();
+        let meta = std::fs::symlink_metadata(&p)?;
+        ensure!(
+            !meta.file_type().is_symlink(),
+            "unexpected generated test path link"
+        );
+        if meta.is_dir() {
+            assert_no_test_capability(&p, ticket, cap)?;
+        } else if meta.is_file() {
+            ensure!(
+                meta.len() <= 128 * MIB as u64,
+                "unexpected oversized test output"
+            );
+            let bytes = std::fs::read(&p)?;
+            assert!(!bytes.windows(ticket.len()).any(|x| x == ticket.as_bytes()));
+            assert!(!bytes.windows(cap.len()).any(|x| x == cap.as_bytes()));
+        }
+    }
+    Ok(())
+}
+
+/// Test-only loopback seeder, not a Windows production P2P share mode. It
+/// implements the existing bounded v1 wire protocol with explicit test weights and
+/// never reads a model store, real secret, or registry credential.
+async fn native_loopback_seed(
+    data: Bytes,
+) -> Result<(iroh::Endpoint, String, String, tokio::task::JoinSet<()>)> {
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+    use iroh::{
+        Endpoint, EndpointAddr, NetReportConfig, RelayMode,
+        endpoint::{PortmapperConfig, presets},
+    };
+    use std::net::{Ipv4Addr, SocketAddr};
+    use tokio::task::JoinSet;
+    const PIECE: usize = 4 * MIB;
+    let hash = digest(&data);
+    let table: Bytes = data
+        .chunks(PIECE)
+        .flat_map(|p| Sha256::digest(p).to_vec())
+        .collect::<Vec<_>>()
+        .into();
+    let mut secret = [0u8; 32];
+    getrandom::fill(&mut secret)
+        .map_err(|_| anyhow::anyhow!("test seed randomness unavailable"))?;
+    let cap = hex::encode(secret);
+    let seed = Endpoint::builder(presets::Minimal)
+        .relay_mode(RelayMode::Disabled)
+        .portmapper_config(PortmapperConfig::Disabled)
+        .net_report_config(NetReportConfig::minimal())
+        .alpns(vec![b"burncloud/gguf/1".to_vec()])
+        .clear_ip_transports()
+        .bind_addr((Ipv4Addr::LOCALHOST, 0))?
+        .bind()
+        .await?;
+    let addr = EndpointAddr::new(seed.id()).with_ip_addr(
+        seed.bound_sockets()
+            .into_iter()
+            .find(SocketAddr::is_ipv4)
+            .context("test seeder socket")?,
+    );
+    let ticket =
+        format!("burncloud1_{}", URL_SAFE_NO_PAD.encode(serde_json::to_vec(&json!({
+        "addr":addr,"cap":cap,"content":{"digest":hash,"size":data.len(),"index":digest(&table)}
+    }))?));
+    let mut sessions = JoinSet::new();
+    let endpoint = seed.clone();
+    let seed_data = data.clone();
+    let saved_test_cap = cap.clone();
+    sessions.spawn(async move {
+        let mut clients = JoinSet::new();
+        loop {
+            tokio::select! {
+                _=clients.join_next(), if !clients.is_empty()=>{},
+                incoming=endpoint.accept()=>{
+                    let Some(incoming)=incoming else {break};
+                    let data=seed_data.clone(); let table=table.clone(); let cap=cap.clone();
+                    clients.spawn(async move {
+                        let Ok(Ok(conn))=timeout(TIMEOUT,incoming).await else {return};
+                        let mut streams=JoinSet::new();
+                        loop {
+                            tokio::select! {
+                                _=streams.join_next(), if !streams.is_empty()=>{},
+                                incoming=conn.accept_bi(), if streams.len()<8=>{
+                                    let Ok((mut send,mut recv))=incoming else {break};
+                                    let cap=cap.clone(); let data=data.clone(); let table=table.clone();
+                                    streams.spawn(async move {
+                                        let request=timeout(TIMEOUT,recv.read_to_end(68)).await??;
+                                        let body=if request==cap.as_bytes(){Some(table)} else if request.len()==68 && request.starts_with(cap.as_bytes()) {
+                                            let i=u32::from_be_bytes(request[64..].try_into()?) as usize;
+                                            i.checked_mul(PIECE).filter(|&start|start<data.len()).map(|start|data.slice(start..(start+PIECE).min(data.len())))
+                                        } else {None};
+                                        if let Some(b)=body{send.write_all(&[0]).await?;send.write_all(&b).await?;}else{send.write_all(&[1]).await?;}
+                                        send.finish()?;
+                                        Ok::<_,anyhow::Error>(())
+                                    });
+                                }
+                            }
+                        }
+                    });
+                }
+            }
+        }
+    });
+    Ok((seed, ticket, saved_test_cap, sessions))
+}
+
+#[tokio::test]
+async fn receive_only_accepts_native_test_seed_without_saving_capabilities() -> Result<()> {
+    let data = weights(9);
+    let hash = digest(&data);
+    let (_seed, ticket, saved_test_cap, mut sessions) = native_loopback_seed(data.clone()).await?;
+    let tmp = tempdir()?;
+    let dest = tmp.path().join("receiver");
+    std::fs::create_dir_all(dest.join("p2p"))?;
+    for leaf in ["state.json", "identity.key", "identity.port"] {
+        std::fs::write(dest.join("p2p").join(leaf), b"untrusted legacy fixture")?;
+    }
+    let receiver = Daemon::with_mode(&dest, None, None, None, Some("receive-direct")).await?;
+    assert_eq!(receiver.status().await?["receive_only"], true);
+    assert!(
+        receiver
+            .post("p2p/add", json!({"tickets":[ticket]}))
+            .await
+            .is_err()
+    );
+    receiver
+        .cli(&["p2p", "fetch", "received", "-"], &format!("{ticket}\n"))
+        .await?;
+    receiver.verify("received", &hash).await?;
+    let status = receiver.status().await?;
+    assert_eq!(status["last"]["peer_bytes"], data.len());
+    assert_eq!(status["last"]["origin_bytes"], 0);
+    assert_eq!(status["uploaded"], 0);
+    assert_eq!(status["shares"], json!([]));
+    assert_eq!(status["peers"], json!([]));
+    assert!(
+        receiver
+            .post("p2p/share", json!({"model":"received"}))
+            .await
+            .is_err()
+    );
+    let id = status["node_id"]
+        .as_str()
+        .context("test receiver ID")?
+        .to_owned();
+    assert!(!id.is_empty());
+    receiver.kill().await?;
+    let receiver = Daemon::with_mode(&dest, None, None, None, Some("receive-direct")).await?;
+    assert_eq!(receiver.status().await?["node_id"], "");
+    receiver
+        .cli(
+            &["p2p", "fetch", "received", "-", "--replace"],
+            &format!("{ticket}\n"),
+        )
+        .await?;
+    assert_ne!(receiver.status().await?["node_id"], id);
+    receiver.verify("received", &hash).await?;
+    receiver.kill().await?;
+    for leaf in ["state.json", "identity.key", "identity.port"] {
+        assert_eq!(
+            std::fs::read(dest.join("p2p").join(leaf))?,
+            b"untrusted legacy fixture"
+        );
+    }
+    assert_eq!(std::fs::read_dir(dest.join("p2p"))?.count(), 3);
+    assert_no_test_capability(&dest, &ticket, &saved_test_cap)?;
+    sessions.abort_all();
+    Ok(())
+}
+
+#[cfg(feature = "inference")]
+#[tokio::test]
+#[ignore = "requires the existing digest-pinned real embedding GGUF"]
+async fn receive_only_two_native_seeders_real_embedding() -> Result<()> {
+    let path =
+        PathBuf::from(std::env::var_os("BURNCLOUD_TEST_EMBED").context("pinned embedding path")?);
+    const PIN: &str = "sha256:797b70c4edf85907fe0a49eb85811256f65fa0f7bf52166b147fd16be2be4662";
+    ensure!(
+        std::fs::metadata(&path)?.len() == 45_949_216,
+        "unexpected embedding weights size"
+    );
+    let data = Bytes::from(tokio::fs::read(path).await?);
+    ensure!(
+        digest(&data) == PIN,
+        "unexpected real embedding weight digest"
+    );
+
+    let (a, ticket_a, cap_a, mut sessions_a) = native_loopback_seed(data.clone()).await?;
+    let (b, ticket_b, cap_b, mut sessions_b) = native_loopback_seed(data.clone()).await?;
+    ensure!(
+        a.id() != b.id() && cap_a != cap_b,
+        "independent seeder identities required"
+    );
+    let tmp = tempdir()?;
+    let dest = tmp.path().join("receiver");
+    std::fs::create_dir_all(dest.join("p2p"))?;
+    for leaf in ["state.json", "identity.key", "identity.port"] {
+        std::fs::write(dest.join("p2p").join(leaf), b"untrusted legacy fixture")?;
+    }
+    let receiver = Daemon::with_mode(&dest, None, None, None, Some("receive-direct")).await?;
+    let before = receiver.status().await?;
+    assert_eq!(before["receive_only"], true);
+    assert_eq!(before["node_id"], "");
+    receiver
+        .cli(
+            &["p2p", "fetch", "received", "-"],
+            &format!("{ticket_a}\n{ticket_b}\n"),
+        )
+        .await?;
+    receiver.verify("received", PIN).await?;
+    let status = receiver.status().await?;
+    assert_eq!(status["last"]["peer_bytes"], data.len());
+    assert_eq!(status["last"]["origin_bytes"], 0);
+    assert_eq!(status["last"]["reused_bytes"], 0);
+    assert_eq!(status["uploaded"], 0);
+    assert_eq!(status["shares"], json!([]));
+    assert_eq!(status["peers"], json!([]));
+    let sources = status["last"]["sources"]
+        .as_array()
+        .context("source counters")?;
+    assert_eq!(sources.len(), 2);
+    let mut total = 0_u64;
+    let mut contribution = Vec::new();
+    for source in sources {
+        let bytes = source["bytes"].as_u64().context("source bytes")?;
+        let routes = &source["sampled_route_bytes"];
+        assert!(bytes > 0);
+        assert_eq!(routes["relay"], 0);
+        assert_eq!(
+            routes["direct"].as_u64().context("direct route bytes")?
+                + routes["unknown"].as_u64().context("unknown route bytes")?,
+            bytes
+        );
+        contribution.push(bytes);
+        total += bytes;
+    }
+    assert_eq!(total, data.len() as u64);
+    assert!(!status.to_string().contains(&ticket_a) && !status.to_string().contains(&ticket_b));
+    let response = receiver
+        .post(
+            "embed",
+            json!({"model":"received","input":"native receiver-only verification"}),
+        )
+        .await?;
+    let vector = response["embeddings"][0]
+        .as_array()
+        .context("real embedding vector")?;
+    assert_eq!(vector.len(), 384);
+    assert!(
+        vector
+            .iter()
+            .all(|x| x.as_f64().is_some_and(f64::is_finite))
+    );
+    assert!(vector.iter().any(|x| x.as_f64().is_some_and(|v| v != 0.0)));
+    assert!(
+        receiver
+            .post("p2p/share", json!({"model":"received"}))
+            .await
+            .is_err()
+    );
+    receiver.kill().await?;
+    for leaf in ["state.json", "identity.key", "identity.port"] {
+        assert_eq!(
+            std::fs::read(dest.join("p2p").join(leaf))?,
+            b"untrusted legacy fixture"
+        );
+    }
+    assert_eq!(std::fs::read_dir(dest.join("p2p"))?.count(), 3);
+    assert_no_test_capability(&dest, &ticket_a, &cap_a)?;
+    assert_no_test_capability(&dest, &ticket_b, &cap_b)?;
+    sessions_a.abort_all();
+    sessions_b.abort_all();
+    a.close().await;
+    b.close().await;
+    // Deliberately excludes all tickets, capabilities and node identities.
+    println!(
+        "PASS native receiver-only actual GGUF: two source contributions {:?}; {} verified bytes; 384 embedding dimensions; no new persisted capabilities",
+        contribution,
+        data.len()
+    );
+    Ok(())
+}
+
+#[cfg(not(windows))]
+#[tokio::test]
+async fn receive_only_fetches_verified_pieces_without_persistent_capabilities() -> Result<()> {
+    let tmp = tempdir()?;
+    let src = Daemon::start(&tmp.path().join("seed"), None, None).await?;
+    let data = weights(9);
+    let hash = digest(&data);
+    src.install(&data, &hash).await?;
+    let ticket = src.share().await?;
+    let dest = tmp.path().join("receiver");
+    std::fs::create_dir_all(dest.join("p2p"))?;
+    for leaf in ["state.json", "identity.key", "identity.port"] {
+        std::fs::write(dest.join("p2p").join(leaf), b"legacy untrusted fixture")?;
+    }
+    let receiver = Daemon::with_mode(&dest, None, None, None, Some("receive-direct")).await?;
+    let status = receiver.status().await?;
+    assert_eq!(status["receive_only"], true);
+    assert_eq!(status["node_id"], "");
+    assert!(
+        receiver
+            .post("p2p/add", json!({"tickets":[ticket]}))
+            .await
+            .is_err()
+    );
+    assert!(
+        receiver
+            .post("p2p/share", json!({"model":"missing"}))
+            .await
+            .is_err()
+    );
+    assert!(
+        receiver
+            .post("p2p/remove", json!({"id":"unknown"}))
+            .await
+            .is_err()
+    );
+    receiver
+        .post("p2p/unshare", json!({"model":"missing"}))
+        .await?;
+    receiver
+        .cli(&["p2p", "fetch", "received", "-"], &format!("{ticket}\n"))
+        .await?;
+    receiver.verify("received", &hash).await?;
+    let status = receiver.status().await?;
+    assert_eq!(status["last"]["peer_bytes"], data.len());
+    assert_eq!(status["last"]["origin_bytes"], 0);
+    assert_eq!(status["uploaded"], 0);
+    assert_eq!(status["peers"], json!([]));
+    assert_eq!(status["shares"], json!([]));
+    assert!(!status.to_string().contains(&ticket));
+    let first_id = status["node_id"]
+        .as_str()
+        .context("receiver identity")?
+        .to_owned();
+    assert!(!first_id.is_empty());
+    assert!(
+        receiver
+            .post("p2p/share", json!({"model":"received"}))
+            .await
+            .is_err()
+    );
+    receiver.kill().await?;
+    let receiver = Daemon::with_mode(&dest, None, None, None, Some("receive-direct")).await?;
+    assert_eq!(receiver.status().await?["node_id"], "");
+    receiver
+        .cli(
+            &["p2p", "fetch", "received", "-", "--replace"],
+            &format!("{ticket}\n"),
+        )
+        .await?;
+    assert_ne!(receiver.status().await?["node_id"], first_id);
+    receiver.verify("received", &hash).await?;
+    receiver.kill().await?;
+    for leaf in ["state.json", "identity.key", "identity.port"] {
+        assert_eq!(
+            std::fs::read(dest.join("p2p").join(leaf))?,
+            b"legacy untrusted fixture"
+        );
+    }
+    // Only the old fake capability files exist; no new private state directory
+    // material was published by the receiver.
+    assert_eq!(std::fs::read_dir(dest.join("p2p"))?.count(), 3);
+    Ok(())
 }
 
 #[tokio::test]

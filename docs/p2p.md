@@ -16,6 +16,19 @@
 
 命令中的模型名请换成实际名称。也可以在本机 [网页](http://127.0.0.1:11434/ui) 的「P2P 传输」里共享、接收、添加来源和查看节点贡献。接收者不会自动对外共享。请只分发有权共享的文件，并另外提供模型许可证及必要说明。
 
+## Windows 原生仅接收模式（无需 WSL）
+
+Windows 默认仍关闭 P2P。如需从已获授权的分享机下载权重，显式设置 `BURNCLOUD_P2P=receive-direct`（Linux 也支持此模式）。在 PowerShell 中启动：
+
+```powershell
+$env:BURNCLOUD_P2P='receive-direct'
+burncloud serve
+```
+
+从另一个终端打开本机网页「P2P 传输」接收模型，或将通过可信私密渠道取得的凭证逐行通过标准输入传给 `burncloud p2p fetch 本地名称 -`。不保存来源凭证、不分享权重、不接受入站 QUIC 协议连接、不使用外部中继或固定端口。每次进程重新启动生成新的临时节点身份；不会读取或迁移旧的 `p2p/state.json`、`identity.key`、`identity.port`。下载的已校验权重和分片进度仍可保留；再次下载必须重新提供有效凭证。不要同时配置 `BURNCLOUD_P2P_SOURCES` 或 `BURNCLOUD_P2P_PORT`。Windows 分享模式 direct/relay 仍关闭。
+
+仅接收不等于公网 NAT 穿透或跨运营商性能达标；连接失败应重查授权来源，不降低摘要或分片校验。
+
 ## 从两台机器接收同一份模型
 
 先在三台机器上各自启动 `burncloud serve`，再打开各自的第二个终端。若使用预编译包且未安装到 PATH，把命令中的 `burncloud` 换成 `./burncloud`。
