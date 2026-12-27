@@ -51,6 +51,10 @@ def validate_captures(report, directory):
     rows = report['screenshots']
     require(len(rows) == len(CAPTURES) and {x['file'] for x in rows} == set(CAPTURES),
             'missing or duplicate native UI screenshots')
+    # The workflow publishes this whole newly staged capture directory.
+    # Reject unreported files or directories before the identity report is added.
+    require({p.name for p in directory.iterdir()} == set(CAPTURES),
+            'unexpected or missing native UI capture directory members')
     for row in rows:
         path = directory / row['file']
         require(path.is_file() and not path.is_symlink() and sha(path) == row['sha256'],

@@ -244,11 +244,8 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: burncloud-node-native-windows-ui-evidence
-          path: |
-            ${{ runner.temp }}/native-windows-ui/chat.png
-            ${{ runner.temp }}/native-windows-ui/embedding.png
-            ${{ runner.temp }}/native-windows-ui/mobile-emulated.png
-            ${{ runner.temp }}/native-windows-ui/receive-only.png
-            ${{ runner.temp }}/native-windows-ui/ui-evidence.json
+          # The UI test verifies the exact fresh capture directory before
+          # adding the identity report. Ship that complete, bounded directory.
+          path: ${{ runner.temp }}/native-windows-ui/*
           if-no-files-found: error
           retention-days: 7
