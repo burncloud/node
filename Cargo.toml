@@ -12,7 +12,7 @@ path = "src/main.rs"
 
 [features]
 default = ["inference"]
-inference = ["dep:llama-cpp-2", "dep:encoding_rs", "dep:subtle", "dep:hol-cigar-windows-ipc"]
+inference = ["dep:llama-cpp-2", "dep:encoding_rs", "dep:subtle", "dep:hol-cigar-windows-ipc", "dep:rustix"]
 metal = ["inference", "llama-cpp-2/metal"]
 vulkan = ["inference", "llama-cpp-2/vulkan"]
 rocm = ["inference", "llama-cpp-2/rocm"]
@@ -39,6 +39,9 @@ tempfile = "3"
 time = { version = "=0.3.55", features = ["formatting", "parsing", "macros"] }
 tokio = { version = "1", features = ["full"] }
 tokio-util = { version = "0.7", features = ["io"] }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "=1.1.7", optional = true, features = ["fs", "process"] }
 
 [target.'cfg(windows)'.dependencies]
 hol-cigar-windows-ipc = { version = "=0.9.4", optional = true, default-features = false }

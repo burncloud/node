@@ -18,7 +18,7 @@ use axum::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-#[cfg(not(windows))]
+#[cfg(unix)]
 use std::io::Read;
 use std::{
     path::Path,
@@ -38,7 +38,6 @@ struct Config {
     model: String,
     digest: String,
     key_hash: [u8; 32],
-    #[cfg(windows)]
     key_path: std::path::PathBuf,
     max_tokens: u64,
 }
@@ -57,29 +56,51 @@ fn read_key(path: &Path) -> Result<[u8; 32]> {
     crate::worker_key_windows::hash_from_path(path)
 }
 
-#[cfg(not(windows))]
+#[cfg(unix)]
 fn read_key(path: &Path) -> Result<[u8; 32]> {
-    let metadata = std::fs::symlink_metadata(path).context("invalid Worker key file")?;
+    use rustix::{
+        fs::{Mode, OFlags, open},
+        process::geteuid,
+    };
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    // Do not follow a substituted symlink or block opening a FIFO. Validate
+    // ownership and link count on the same handle from which bytes are read.
+    let fd = open(
+        path,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .context("cannot open private Worker key file")?;
+    let mut file = std::fs::File::from(fd);
+    let before = file.metadata()?;
+    let private = |m: &std::fs::Metadata| {
+        m.is_file()
+            && m.uid() == geteuid().as_raw()
+            && m.nlink() == 1
+            && m.len() <= 4096
+            && m.permissions().mode() & 0o077 == 0
+    };
     ensure!(
-        metadata.is_file() && !metadata.file_type().is_symlink(),
-        "Worker key file must be regular"
+        private(&before),
+        "Worker key file must be owner-only with exactly one link"
     );
-    let file = std::fs::File::open(path).context("cannot open Worker key file")?;
-    let metadata = file.metadata()?;
-    ensure!(
-        metadata.is_file() && metadata.len() <= 4096,
-        "invalid Worker key file length"
-    );
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        ensure!(
-            metadata.permissions().mode() & 0o077 == 0,
-            "Worker key file must be owner-only"
-        );
-    }
+    let same = |m: &std::fs::Metadata| {
+        private(m)
+            && m.dev() == before.dev()
+            && m.ino() == before.ino()
+            && m.len() == before.len()
+            && m.mtime() == before.mtime()
+            && m.mtime_nsec() == before.mtime_nsec()
+            && m.ctime() == before.ctime()
+            && m.ctime_nsec() == before.ctime_nsec()
+    };
     let mut key = Vec::new();
-    file.take(4097).read_to_end(&mut key)?;
+    (&mut file).take(4097).read_to_end(&mut key)?;
+    ensure!(
+        same(&file.metadata()?) && same(&std::fs::symlink_metadata(path)?),
+        "Worker key changed while reading"
+    );
     if key.ends_with(b"\n") {
         key.pop();
         if key.ends_with(b"\r") {
@@ -91,6 +112,11 @@ fn read_key(path: &Path) -> Result<[u8; 32]> {
         "invalid Worker key"
     );
     Ok(Sha256::digest(&key).into())
+}
+
+#[cfg(not(any(unix, windows)))]
+fn read_key(_path: &Path) -> Result<[u8; 32]> {
+    bail!("private Worker credentials are unsupported on this platform")
 }
 
 impl Config {
@@ -142,7 +168,6 @@ impl Config {
             model,
             digest,
             key_hash,
-            #[cfg(windows)]
             key_path: key.into(),
             max_tokens,
         }))
@@ -228,8 +253,7 @@ impl Worker {
     fn authorized(&self, headers: &HeaderMap) -> bool {
         authorized_hash(headers, &self.0.config.key_hash)
     }
-    #[cfg(windows)]
-    async fn verify_windows_key(&self) -> Result<()> {
+    async fn verify_key(&self) -> Result<()> {
         let path = self.0.config.key_path.clone();
         let expected = self.0.config.key_hash;
         // Only a correctly authenticated request (or local owner control)
@@ -288,8 +312,7 @@ impl Worker {
             .activation
             .try_lock()
             .context("Worker activation already running")?;
-        #[cfg(windows)]
-        self.verify_windows_key().await?;
+        self.verify_key().await?;
         let epoch = self.0.engine.admission().begin_shared_activation()?;
         *self.0.active.write().await = None;
         let m = self.0.store.get(&self.0.config.model).await?;
@@ -338,6 +361,8 @@ impl Worker {
                 && self.resident(&m),
             "Worker model changed during warm-up"
         );
+        // Recheck after a potentially long warm-up, before publishing readiness.
+        self.verify_key().await?;
         *self.0.active.write().await = Some(Active {
             model: m,
             stamp: before,
@@ -350,8 +375,7 @@ impl Worker {
         Ok(())
     }
     pub async fn owner_status(&self) -> Value {
-        #[cfg(windows)]
-        let _ = self.verify_windows_key().await;
+        let _ = self.verify_key().await;
         json!({"accepting_shared_work":self.0.engine.admission().snapshot().accepting_shared_work,
                "ready":self.current().await.is_ok(),"model":self.0.config.model,
                "scope":"authenticated loopback Worker only; closed on restart or local owner pause"})
@@ -383,8 +407,7 @@ async fn authenticate(State(worker): State<Worker>, req: Request, next: Next) ->
     if !worker.authorized(req.headers()) {
         return error(StatusCode::UNAUTHORIZED, "Worker authentication required");
     }
-    #[cfg(windows)]
-    if worker.verify_windows_key().await.is_err() {
+    if worker.verify_key().await.is_err() {
         return error(StatusCode::UNAUTHORIZED, "Worker authentication required");
     }
     next.run(req).await
@@ -587,6 +610,16 @@ mod tests {
         let link = tmp.path().join("link");
         symlink(&key, &link)?;
         assert!(read_key(&link).is_err());
+        let hardlink = tmp.path().join("hardlink");
+        std::fs::hard_link(&key, &hardlink)?;
+        assert!(read_key(&key).is_err());
+        assert!(read_key(&hardlink).is_err());
+        std::fs::remove_file(&hardlink)?;
+        let initial = read_key(&key)?;
+        std::fs::write(&key, "y".repeat(64))?;
+        assert_ne!(read_key(&key)?, initial);
+        std::fs::remove_file(&key)?;
+        assert!(read_key(&key).is_err());
         Ok(())
     }
 }
