@@ -11,6 +11,8 @@ on:
       - 'scripts/summarize-native-cache-benchmark.py'
       - 'scripts/test-summarize-native-cache-benchmark.py'
       - 'scripts/diagnose-native-windows-cache.ps1'
+      - 'scripts/measure-sccache-diagnostic-log.ps1'
+      - 'scripts/test-sccache-diagnostic-log.ps1'
   workflow_dispatch:
     inputs:
       full_ab:
@@ -37,6 +39,7 @@ jobs:
         run: |
           python scripts/test-summarize-native-cache-benchmark.py
           if ($LASTEXITCODE -ne 0) { throw 'Benchmark controls failed' }
+          & ./scripts/test-sccache-diagnostic-log.ps1
       - name: Fetch exact verified sccache security release 0.23.0
         shell: pwsh
         run: |
@@ -76,6 +79,8 @@ jobs:
           $env:SCCACHE_GHA_ENABLED = 'false'
           $env:SCCACHE_SERVER_PORT = [string](Get-Random -Minimum 43000 -Maximum 55000)
           $env:SCCACHE_ERROR_LOG = Join-Path $root 'sccache-error.log'
+          $env:SCCACHE_LOG = 'sccache::server=debug'
+          $env:SCCACHE_ERROR_LOG_MAX_SIZE = '16M'
           $env:CMAKE_CUDA_COMPILER_LAUNCHER = $exe.Replace('\','/')
           # CMake's compiler ABI try_compile defaults to Debug and emits a
           # shared MSVC PDB (-Zi/-Fd), which sccache explicitly rejects.
@@ -109,12 +114,16 @@ jobs:
             & ./scripts/diagnose-native-windows-cache.ps1 -Sccache $exe -DiagnosticRoot "$root/diagnostics"
           } finally {
             & $exe --stop-server | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw 'Focused compiler cache shutdown failed' }
           }
+          & ./scripts/measure-sccache-diagnostic-log.ps1 -Log "$root/sccache-error.log" -Counters "$root/diagnostics/diagnostics.json" -Report "$root/diagnostics/log-proof.json"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: native-windows-cuda-cache-counter-diagnostics
-          path: ${{ runner.temp }}/burncloud-cache-probe/diagnostics/diagnostics.json
+          path: |
+            ${{ runner.temp }}/burncloud-cache-probe/diagnostics/diagnostics.json
+            ${{ runner.temp }}/burncloud-cache-probe/diagnostics/log-proof.json
           if-no-files-found: warn
           retention-days: 7
       - uses: actions/upload-artifact@v4

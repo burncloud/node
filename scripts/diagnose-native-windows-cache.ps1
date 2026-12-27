@@ -122,6 +122,24 @@ endif()
         $record.stages['explicit_negative_compiler'].compile_requests -lt 1) {
         throw 'Direct compiler negative control was not actually rejected/observed'
     }
+    # A syntax error survives preprocessing, unlike #error. Require the
+    # actual compile-failure counter to increment, for log readback control.
+    $syntaxSource = Join-Path $root 'expected-syntax-fail.c'
+    $syntaxObject = Join-Path $root 'expected-syntax-fail.obj'
+    'int burncloud_syntax_error(void) { return 1 + ; }' | Set-Content -LiteralPath $syntaxSource -Encoding ascii
+    Reset-CacheCounters
+    $oldNativePreference = $PSNativeCommandUseErrorActionPreference
+    try {
+        $PSNativeCommandUseErrorActionPreference = $false
+        & $Sccache $cl /nologo /c /O2 /MD "/Fo$syntaxObject" $syntaxSource
+        $code = $LASTEXITCODE
+    } finally { $PSNativeCommandUseErrorActionPreference = $oldNativePreference }
+    Save-CacheCounters 'explicit_syntax_negative' $code
+    if ($code -eq 0 -or (Test-Path -LiteralPath $syntaxObject) -or
+        $record.stages['explicit_syntax_negative'].compile_requests -lt 1 -or
+        $record.stages['explicit_syntax_negative'].compile_fails -lt 1) {
+        throw 'Actual syntax failure was not recorded by cache counter'
+    }
     # Exercise isolated actual Rust compiler wrapper (no dependency/no network).
     $rust = Join-Path $root 'rust'
     New-Item -ItemType Directory -Path (Join-Path $rust 'src') -Force | Out-Null
