@@ -12,6 +12,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 import tempfile
 import urllib.request
 import tomllib
@@ -92,12 +93,20 @@ def gh(path):
     return json.loads(subprocess.check_output(["gh","api",path],timeout=20))
 
 
-def artifact_zip(repo, artifact, artifact_name, run_id):
-    # Reuse project's proven bounded exact-ID downloader. No authorization is
-    # forwarded across the GitHub API's signed blob-store redirect.
+def load_readback():
+    # Importing the existing bounded downloader must not dirty the exact
+    # packaging checkout with an untracked bytecode file.
+    sys.dont_write_bytecode=True
     spec=importlib.util.spec_from_file_location("artifact_readback",Path(__file__).with_name("verify-uploaded-candidate.py"))
     mod=importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
+    return mod
+
+
+def artifact_zip(repo, artifact, artifact_name, run_id):
+    # Reuse project's proven bounded exact-ID downloader. No authorization is
+    # forwarded across the GitHub API's signed blob-store redirect.
+    mod=load_readback()
     size=artifact.get("size_in_bytes")
     zip_digest=artifact.get("digest","")
     check(integer(size) and 0<size<=64*1024 and zip_digest.startswith("sha256:") and
@@ -200,20 +209,46 @@ def prepare(args):
     if m:
         write_json(root/"trusted-receipt.json",m)
         print("Existing trusted main dependency cache generation found")
-        emit("restore","true" if args.mode=="pr" else "false")
-        emit("cache_key",m["cache_key"])
-        emit("receipt_sha256",file_digest(root/"trusted-receipt.json"))
-        emit("archive_sha256",m["archive_sha256"])
-        emit("publish","false")
+        emit_outputs({
+            "cache_key":m["cache_key"],
+            "receipt_sha256":file_digest(root/"trusted-receipt.json"),
+            "archive_sha256":m["archive_sha256"],
+            "publish":"false",
+            "restore":"true" if args.mode=="pr" else "false",
+        })
     else:
-        emit("restore","false")
-        emit("publish","true" if args.mode=="main" else "false")
+        emit_outputs({"publish":"true" if args.mode=="main" else "false","restore":"false"})
         print("No eligible trusted dependency cache; cold build")
 
 
-def emit(key,value):
-    check(re.fullmatch(r"[a-z_]+",key) is not None and re.fullmatch(r"[A-Za-z0-9_-]+",value) is not None,"invalid output")
-    with open(os.environ["GITHUB_OUTPUT"],"a") as f:f.write(f"{key}={value}\n")
+def emit_outputs(outputs):
+    # Validate the entire record before a single append; restore/ready never
+    # appears ahead of its required provenance outputs. The workflow also
+    # gates every consumer on the producer step's actual successful outcome.
+    keys=set(outputs)
+    if keys=={"publish","restore"}:
+        check(outputs["restore"]=="false","cache miss cannot request restore")
+    elif keys=={"cache_key","receipt_sha256","archive_sha256","publish","restore"}:
+        check(outputs["publish"]=="false","trusted receipt cannot republish")
+    elif keys=={"key","artifact_name","ready"}:
+        check(outputs["ready"]=="true","incomplete publication record")
+    else:
+        raise ValueError("incomplete workflow output record")
+    for key,value in outputs.items():
+        if key in {"restore","publish","ready"}:
+            valid=value in {"true","false"} if isinstance(value,str) else False
+        elif key in {"receipt_sha256","archive_sha256"}:
+            valid=exact_hex(value,64)
+        elif key in {"cache_key","key"}:
+            valid=isinstance(value,str) and re.fullmatch(
+                re.escape(KEY_PREFIX)+r"[a-f0-9]{64}-[a-f0-9]{40}-[1-9][0-9]*-[1-9][0-9]*",value) is not None
+        elif key=="artifact_name":
+            valid=isinstance(value,str) and re.fullmatch(re.escape(ARTIFACT_PREFIX)+r"[a-f0-9]{64}",value) is not None
+        else:
+            valid=False
+        check(valid,"invalid workflow output")
+    with open(os.environ["GITHUB_OUTPUT"],"a") as f:
+        f.write("".join(f"{key}={value}\n" for key,value in outputs.items()))
 
 
 def publish_receipt(args):
@@ -229,7 +264,7 @@ def publish_receipt(args):
        "source_tree":tree,"run_id":rid,"run_attempt":attempt,"input":d,
        "cache_key":key,"archive_bytes":p.stat().st_size,"archive_sha256":file_digest(p)}
     write_json(r/"cache-receipt.json",m)
-    emit("key",key);emit("artifact_name",ARTIFACT_PREFIX+d["fingerprint"]);emit("ready","true")
+    emit_outputs({"key":key,"artifact_name":ARTIFACT_PREFIX+d["fingerprint"],"ready":"true"})
 
 
 def verify_restore(args):
