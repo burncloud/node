@@ -6,6 +6,7 @@ import os
 import runpy
 import tempfile
 import unittest
+from unittest import mock
 
 M = runpy.run_path(str(Path(__file__).with_name('test-native-windows-transition.py')))
 
@@ -38,6 +39,26 @@ class Controls(unittest.TestCase):
             before=M['safe_tree'](root); p.write_bytes(b'b'); self.assertNotEqual(M['safe_tree'](root),before)
             os.link(p,root/'second');
             with self.assertRaises(ValueError):M['safe_tree'](root)
+
+    def test_expected_sid_bound_to_actual_whoami(self):
+        sid='S-1-5-21-123-456-789-101'
+        root=str(Path(tempfile.gettempdir()).resolve())
+        with mock.patch.dict(os.environ, {'SystemRoot':root}), mock.patch.object(
+                M['subprocess'],'check_output',return_value=f'"test-account","{sid}"'.encode()) as call:
+            self.assertEqual(M['verify_expected_sid'](sid),sid)
+            self.assertTrue(str(call.call_args.args[0][0]).endswith('whoami.exe'))
+            self.assertEqual(call.call_args.args[0][1:], ['/user','/fo','csv','/nh'])
+
+    def test_wrong_missing_and_duplicate_sid_fail_closed(self):
+        sid='S-1-5-21-123-456-789-101'
+        root=str(Path(tempfile.gettempdir()).resolve())
+        with mock.patch.dict(os.environ, {'SystemRoot':root}):
+            for result in (b'S-1-5-21-123-456-789-102', b'', (sid+' '+sid).encode()):
+                with mock.patch.object(M['subprocess'],'check_output',return_value=result):
+                    with self.assertRaises(ValueError):M['verify_expected_sid'](sid)
+            with mock.patch.object(M['subprocess'],'check_output') as call:
+                with self.assertRaises(ValueError):M['verify_expected_sid']('S-1-5-32-544')
+                call.assert_not_called()
 
     @unittest.skipUnless(os.name != 'nt','non-Windows refusal test')
     def test_non_windows_refused_before_execution(self):

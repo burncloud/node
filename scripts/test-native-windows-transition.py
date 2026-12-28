@@ -144,6 +144,19 @@ def native_ordinary_user():
     need(not ctypes.windll.shell32.IsUserAnAdmin(), 'elevated token is not ordinary-user evidence')
 
 
+def verify_expected_sid(expected):
+    # Check the native process token, not the inherited account-name environment.
+    need(re.fullmatch(r'S-1-5-21-(?:[0-9]{1,10}-){3}[0-9]{1,10}', expected) is not None,
+         'invalid expected synthetic account SID')
+    win = os.environ.get('SystemRoot') or os.environ.get('WINDIR')
+    need(win and Path(win).is_absolute(), 'Windows system root unavailable')
+    result = subprocess.check_output([str(Path(win)/'System32'/'whoami.exe'),
+                                      '/user', '/fo', 'csv', '/nh'], timeout=10)
+    found = re.findall(rb'S-1-5-21-(?:[0-9]{1,10}-){3}[0-9]{1,10}', result)
+    need(found == [expected.encode('ascii')], 'wrong actual standard user SID')
+    return expected
+
+
 def test_env(root):
     # Deliberately do not inherit tokens, secrets, registry, model paths or proxies.
     env = {k: os.environ[k] for k in ('SystemRoot','WINDIR','SystemDrive','COMSPEC','PATHEXT') if k in os.environ}
@@ -290,7 +303,9 @@ def main():
     for n in ('old-pilot','new-runtime','new-pilot','report','work-dir'):
         q.add_argument('--'+n,type=Path,required=True)
     q.add_argument('--embed',type=Path);q.add_argument('--browser',type=Path);q.add_argument('--screenshot',type=Path)
-    q.add_argument('--verify-only',action='store_true');a=q.parse_args()
+    q.add_argument('--verify-only',action='store_true')
+    q.add_argument('--expected-user-sid');a=q.parse_args()
+    need(not (a.verify_only and a.expected_user_sid), 'SID check requires native execution')
     need((a.browser is None)==(a.screenshot is None) and not (a.verify_only and a.browser), 'invalid screenshot options')
     if a.screenshot is not None:
         need(not a.screenshot.exists() and not a.screenshot.is_symlink(),'screenshot already exists')
@@ -303,7 +318,12 @@ def main():
             result={'result':'originals-verified-only','same_semantic_version':True,'scope':'artifact identity only; no executable executed'}
         else:
             need(a.embed is not None,'missing fixed embedding fixture')
+            if a.expected_user_sid:
+                native_ordinary_user()
+                verify_expected_sid(a.expected_user_sid)
             result=execute(a_slot,b_slot,root,a.embed.resolve(strict=True),a.browser.resolve(strict=True) if a.browser else None)
+            if a.expected_user_sid:
+                result['actual_ordinary_user_sid']=a.expected_user_sid
             if a.screenshot is not None:
                 data=(root/'rollback.png').read_bytes()
                 result['rollback_screenshot_sha256']=sha(data)
