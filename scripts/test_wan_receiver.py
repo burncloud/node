@@ -61,10 +61,12 @@ class ReceiveTests(unittest.TestCase):
             diag.mark("transfer");diag.reason="no_reachable_peer_piece_table";diag.http_status=400
             diag.observe([{"peer_bytes":9},{"peer_bytes":True},{"peer_bytes":120},{"private":"secret"}])
             diag.write_failure()
-            self.assertEqual(json.loads(output.read_text()),{"schema":3,"result":"inconclusive",
+            self.assertEqual(json.loads(output.read_text()),{"schema":4,"result":"inconclusive",
                 "phase":"transfer","reason":"no_reachable_peer_piece_table","http_status":400,"peer_bytes_observed":9,"accounting":None,
                 "observation":{"scope":"not_applicable","last_stage":"unknown","terminal_state":"none","endpoint_initialized":None,
-                    "poll_samples":0,"receiver_parallelism":None,"max_retries":0,"process_before_cleanup":"not_started","transfer_elapsed_ms":None}})
+                    "poll_samples":0,"receiver_parallelism":None,"max_retries":0,"process_before_cleanup":"not_started","transfer_elapsed_ms":None,
+                    "verified_progress_events":0,"first_verified_progress_ms":None,"last_verified_progress_ms":None,
+                    "verified_peer_bytes_in_timed_polls":0,"time_since_last_verified_progress_ms":None}})
             with self.assertRaises(FileExistsError):diag.write_failure()
 
     def test_closed_request_error_classifier_including_wrapped_timeouts(self):
@@ -119,6 +121,35 @@ class ReceiveTests(unittest.TestCase):
         self.assertEqual(data["peer_bytes_observed"],9)
         self.assertNotIn("secret",json.dumps(data))
         self.assertNotIn("a"*64,json.dumps(data))
+
+    def test_timed_progress_distinguishes_stall_from_slow_transfer(self):
+        def collect(final_ms):
+            d=r["Diagnostic"](None,100)
+            for time_ms,amount in ((0,0),(1000,4),(2000,4),(3000,2),(final_ms,8)):
+                d.observe_status({"active":[{"peer_bytes":amount}]}, elapsed_ms=time_ms)
+            d.transfer_elapsed_ms=120000
+            d.observe_status({"last":{"peer_bytes":9}})  # untimed final snapshot
+            return d.failure_receipt()
+        stalled=collect(5000);slow=collect(119000)
+        for data in (stalled,slow):
+            self.assertEqual(data["peer_bytes_observed"],9)
+            obs=data["observation"]
+            self.assertEqual((obs["verified_progress_events"],obs["verified_peer_bytes_in_timed_polls"],
+                              obs["first_verified_progress_ms"]),(2,8,1000))
+        self.assertEqual(stalled["observation"]["time_since_last_verified_progress_ms"],115000)
+        self.assertEqual(slow["observation"]["time_since_last_verified_progress_ms"],1000)
+
+    def test_untimed_high_water_is_not_a_timed_progress_event(self):
+        d=r["Diagnostic"](None,100)
+        d.observe_status({"last":{"peer_bytes":80}})
+        d.observe_status({"active":[]},elapsed_ms=1000)
+        d.observe_status({"active":[{"peer_bytes":10}]},elapsed_ms=2000)
+        d.transfer_elapsed_ms=3000
+        data=d.failure_receipt()
+        self.assertEqual(data["peer_bytes_observed"],80)
+        obs=data["observation"]
+        self.assertEqual((obs["verified_progress_events"],obs["first_verified_progress_ms"],
+                          obs["verified_peer_bytes_in_timed_polls"]),(1,2000,10))
 
     def test_single_source_structural_proof_is_not_dual_source_acceptance(self):
         one={"status":"success","total":100,"completed":100,"peers":1,
