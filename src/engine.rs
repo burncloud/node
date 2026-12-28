@@ -35,7 +35,20 @@ pub enum Event {
     Error(String),
 }
 pub type Output = Receiver<Event>;
-type Snapshot = Arc<Mutex<Vec<Value>>>;
+/// Internal terminal marker translated into a retryable shared-unavailable response.
+pub(crate) const VERIFIED_RESIDENT_LOST: &str = "verified shared model mapping no longer resident";
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct VerifiedResidency {
+    name: String,
+    digest: String,
+    epoch: u64,
+}
+#[derive(Default)]
+struct CacheState {
+    models: Vec<Value>,
+    verified: Vec<VerifiedResidency>,
+}
+type Snapshot = Arc<Mutex<CacheState>>;
 
 struct Job {
     model: Model,
@@ -48,6 +61,7 @@ struct Job {
     tx: Sender<Event>,
     start: Instant,
     ticket: Option<Ticket>,
+    shared: Option<(u64, bool)>,
 }
 struct Resident {
     llama: LlamaModel,
@@ -55,6 +69,7 @@ struct Resident {
     digest: String,
     gpu: i32,
     expires: Option<Instant>,
+    verified_epoch: Option<u64>,
     info: Value,
 }
 /// Slots are ordered least-recently used first. Aliases share one weight mapping.
@@ -65,8 +80,20 @@ struct Cache {
 }
 impl Cache {
     fn publish(&self) {
-        *self.snapshot.lock().unwrap() =
-            self.entries.iter().rev().map(|r| r.info.clone()).collect();
+        *self.snapshot.lock().unwrap() = CacheState {
+            models: self.entries.iter().rev().map(|r| r.info.clone()).collect(),
+            verified: self
+                .entries
+                .iter()
+                .filter_map(|r| {
+                    r.verified_epoch.map(|epoch| VerifiedResidency {
+                        name: r.name.clone(),
+                        digest: r.digest.clone(),
+                        epoch,
+                    })
+                })
+                .collect(),
+        };
     }
     fn expire(&mut self) -> Duration {
         let now = Instant::now();
@@ -89,8 +116,33 @@ impl Cache {
         }
         self.publish();
     }
+    fn has_verified_mapping(&self, j: &Job, epoch: u64) -> bool {
+        self.entries.iter().any(|r| {
+            r.name == j.model.name
+                && r.digest == j.model.digest
+                && r.gpu == j.options.num_gpu
+                && r.verified_epoch == Some(epoch)
+        })
+    }
     fn activate(&mut self, backend: &LlamaBackend, j: &Job) -> Result<&LlamaModel> {
         let gpu = j.options.num_gpu;
+        // Owner activation verified the current path hash: it must construct
+        // a new mapping from that path, never bless a previously mapped local
+        // resident merely because the manifest names the same digest.
+        if matches!(j.shared, Some((_, false))) {
+            self.entries
+                .retain(|r| r.digest != j.model.digest || r.gpu != gpu);
+            self.publish();
+        }
+        // An admitted shared request may execute after another queued local
+        // job evicted or relabeled the verified model. Never load an unchecked
+        // replacement on behalf of that shared request.
+        if let Some((epoch, true)) = j.shared {
+            ensure!(
+                self.has_verified_mapping(j, epoch),
+                "{VERIFIED_RESIDENT_LOST}"
+            );
+        }
         self.entries
             .retain(|r| r.name != j.model.name || (r.digest == j.model.digest && r.gpu == gpu));
         let entry = if let Some(pos) = self
@@ -117,6 +169,9 @@ impl Cache {
                 name: j.model.name.clone(),
                 gpu,
                 expires: None,
+                verified_epoch: j
+                    .shared
+                    .and_then(|(epoch, ready)| (!ready).then_some(epoch)),
                 info: report(j),
             }
         };
@@ -156,6 +211,7 @@ impl Engine {
         let (queue, requests) = mpsc::sync_channel::<Job>(capacity);
         let snapshot = Snapshot::default();
         let info = snapshot.clone();
+        let worker_gate = admission.clone();
         std::thread::Builder::new()
             .name("burncloud-node-inference".into())
             .stack_size(8 * 1024 * 1024)
@@ -178,8 +234,20 @@ impl Engine {
                     if let Some(ticket) = &mut req.ticket {
                         ticket.start();
                     }
-                    let result = process(&backend, &mut cache, &req);
-                    cache.finish(&req);
+                    // Admitted requests may drain after a pause, but a local
+                    // eviction ahead of them must not make them reload an
+                    // unverified model. Do not revoke for ordinary client
+                    // errors or disconnections while the mapping is intact.
+                    let result = if let Some((epoch, true)) = req.shared
+                        && !cache.has_verified_mapping(&req, epoch)
+                    {
+                        worker_gate.revoke_shared_epoch(epoch);
+                        Err(anyhow::anyhow!(VERIFIED_RESIDENT_LOST))
+                    } else {
+                        let result = process(&backend, &mut cache, &req);
+                        cache.finish(&req);
+                        result
+                    };
                     // The worker, not the HTTP connection, determines completion.
                     if let Some(ticket) = &mut req.ticket {
                         ticket.finish(result.is_ok());
@@ -212,7 +280,16 @@ impl Engine {
     }
 
     pub fn ps(&self) -> Vec<Value> {
-        self.snapshot.lock().unwrap().clone()
+        self.snapshot.lock().unwrap().models.clone()
+    }
+
+    pub fn verified_resident(&self, model: &Model, epoch: u64) -> bool {
+        self.snapshot
+            .lock()
+            .unwrap()
+            .verified
+            .iter()
+            .any(|r| r.name == model.name && r.digest == model.digest && r.epoch == epoch)
     }
 
     pub fn submit(&self, model: Model, path: PathBuf, body: Value, embed: bool) -> Result<Output> {
@@ -303,6 +380,7 @@ impl Engine {
             tx,
             start: Instant::now(),
             ticket,
+            shared,
         };
         // Serialize changing intake with sending the job; the worker cannot
         // transition its ticket until this lock is released.

@@ -220,10 +220,56 @@ def queue_drain_probe(server, worker, key, report):
         record["result"] = "both-real-jobs-completed-but-overlap-pause-not-observed"
     raise AssertionError("actual active+queued and inflight owner pause not observed after three bounded real pairs")
 
+def verified_mapping_count(server, path_stat):
+    # Linux acceptance only, read only our isolated child and match actual
+    # device/inode, not the model's advertised manifest digest or pathname.
+    maps = Path(f"/proc/{server.proc.pid}/maps").read_text().splitlines()
+    dev = (os.major(path_stat.st_dev), os.minor(path_stat.st_dev))
+    return sum(1 for line in maps if len(parts := line.split()) >= 5
+               and parts[4].isdigit() and int(parts[4]) == path_stat.st_ino
+               and tuple(int(x, 16) for x in parts[3].split(":")) == dev)
+
+
+def verified_resident_activation_probe(server, worker, key, embed, report):
+    # Both fixtures are known-valid GGUFs with pinned digests. The owner-only
+    # local preload can temporarily map the other valid fixture under a stale
+    # manifest. Restore the exact chat bytes before permitting any Worker use.
+    weight = server.root / "models" / "blobs" / ("sha256-" + CHAT_SHA)
+    original = weight.with_suffix(".resident-test-original")
+    alternate = weight.with_suffix(".resident-test-alternate")
+    expected = weight.stat()
+    os.replace(weight, original)
+    try:
+        shutil.copyfile(embed, weight)
+        require(BASE["file_sha"](weight) == BASE["EMBED_SHA"], "wrong alternate valid fixture")
+        other = weight.stat()
+        loaded = server.checked("/api/generate", {"model":ALIAS,"prompt":"","keep_alive":"30m","stream":False})
+        require(loaded.get("done_reason") == "load" and verified_mapping_count(server, other) > 0,
+                "alternate local mapping not observed")
+        os.replace(weight, alternate)
+    finally:
+        if original.exists():
+            os.replace(original, weight)
+    server.verify(ALIAS, CHAT_SHA)
+    require(verified_mapping_count(server, other) > 0 and verified_mapping_count(server, expected) == 0,
+            "stale mapping precondition not observed")
+    require(server.checked("/api/ps")["models"][0].get("digest") == CHAT_SHA,
+            "stale advertised digest precondition not observed")
+    ready(worker, key, False)
+    server.checked("/api/worker/consent", {"accepting_shared_work":True})
+    ready(worker, key)
+    actual = verified_mapping_count(server, expected)
+    stale = verified_mapping_count(server, other)
+    report["verified_resident_activation"] = {"exact_chat_mapping_count":actual,
+                                               "alternate_mapping_count":stale}
+    require(actual > 0 and stale == 0, "Worker activated using stale local mapping")
+
+
 def main():
     cli = argparse.ArgumentParser(description=__doc__)
     for name in ("binary","chat"):
         cli.add_argument("--"+name, type=Path, required=True)
+    cli.add_argument("--embed", type=Path, help="pinned alternate valid fixture for Linux resident identity control")
     candidates = cli.add_mutually_exclusive_group(required=True)
     candidates.add_argument("--manifest", type=Path)
     candidates.add_argument("--native-windows-pilot", type=Path)
@@ -236,6 +282,7 @@ def main():
         setattr(args, name, getattr(args,name).resolve(strict=True))
     native_windows = args.native_windows_pilot is not None
     if native_windows:
+        require(args.embed is None, "Linux alternate-mapping probe cannot run on Windows")
         require(sys.platform == "win32", "native Windows host required")
         identity = json.loads(args.native_windows_pilot.read_text())
         require(identity["result"] == "pass" and identity["os"] == "windows"
@@ -249,6 +296,9 @@ def main():
         binding = {"native_pilot_sha256": BASE["file_sha"](args.native_windows_pilot), "os":"windows"}
     else:
         require(sys.platform == "linux", "Linux artifact requires native Linux host")
+        require(args.embed is not None, "Linux verified resident activation requires pinned alternate fixture")
+        args.embed = args.embed.resolve(strict=True)
+        require(BASE["file_sha"](args.embed) == BASE["EMBED_SHA"], "wrong alternate fixture digest")
         require(args.source_sha is None and args.sha256 is None and args.run_id is None,
                 "unexpected native identity arguments")
         identity = json.loads(args.manifest.read_text())
@@ -375,8 +425,11 @@ def main():
                         "shared jobs admitted before explicit owner consent")
                 require(server.checked("/api/worker/consent")["accepting_shared_work"] is False,
                         "shared enrollment must default closed")
-                server.checked("/api/worker/consent",{"accepting_shared_work":True})
-                ready(worker,key)
+                if native_windows:
+                    server.checked("/api/worker/consent",{"accepting_shared_work":True})
+                    ready(worker,key)
+                else:
+                    verified_resident_activation_probe(server, worker, key, args.embed, report)
                 require(send(worker,"/v1/models")[0] == 401,"missing authentication accepted")
                 require(send(worker,"/v1/models",key="missing-"+key)[0] == 401,"wrong authentication accepted")
                 require(duplicate_auth(worker,key)==401,"duplicate authentication accepted")
@@ -572,12 +625,13 @@ def main():
                                       "manifest drift revokes consent; exact byte restoration requires explicit reactivation"])
                 if os.name=="posix":
                     report["checks"].append("same-size/mtime weight replacement revokes consent; digest restoration requires explicit reactivation")
+                    report["checks"].append("owner activation cold-loads the true pinned mapping, not the stale locally preloaded alternate GGUF")
                 if native_windows:
                     report["checks"].append("native generated credential; duplicate, broad key/marker/root ACL, marker tamper, hardlink, directory junction, legacy key refused")
                     report["checks"].append("live key ACL and commit drift revoke shared consent; restoring credential does not reopen intake")
             finally:
                 server.stop()
-                if os.name == "posix":
+                if os.name == "posix" and report["passed"]:
                     report["checks"].append("live POSIX key mode/content/deletion/hardlink/symlink revoke consent; restoration does not reopen")
                 # Never record the key or raw environment/config in evidence.
                 for log in root.glob("server-*.log"):

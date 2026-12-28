@@ -214,6 +214,9 @@ async fn infer_with_consent(
 
 async fn next(rx: &mut Output) -> Result<Event> {
     match rx.recv().await.context("inference interrupted")? {
+        Event::Error(e) if e == crate::engine::VERIFIED_RESIDENT_LOST => {
+            Err(crate::admission::SharedClosed.into())
+        }
         Event::Error(e) => bail!("{e}"),
         v => Ok(v),
     }
