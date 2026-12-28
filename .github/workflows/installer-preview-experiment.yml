@@ -1,0 +1,96 @@
+name: TEST ONLY native MSI transactions (no Rust build)
+on:
+  push:
+    branches: [test/native-msi-preview-20261228]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  package:
+    runs-on: ubuntu-24.04
+    # Test-only Linux packaging; native Windows test has no container or WSL.
+    # Match the locally verified distro compiler, never approve a release here.
+    container: debian:13
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: bash
+    outputs:
+      artifact-id: ${{ steps.pair.outputs.artifact-id }}
+      artifact-digest: ${{ steps.pair.outputs.artifact-digest }}
+    steps:
+      - name: Exact distro-signed MSI tools in disposable Linux container
+        run: |
+          set -euo pipefail
+          apt-get update -qq
+          apt-get install -y --no-install-recommends ca-certificates git python3 wixl=0.106+repack-1 msitools=0.106+repack-1
+          test "$(wixl --version)" = 0.106
+          msiinfo --version
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Fetch four pinned original CPU CI artifacts (no rebuild)
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          python3 scripts/installer-preview/fetch_and_verify.py originals --output "$RUNNER_TEMP/msi-preview-inputs"
+      - name: Build and verify exact test-only MSI tables and payload
+        run: |
+          set -euo pipefail
+          python3 scripts/installer-preview/prepare-preview-pair.py --inputs "$RUNNER_TEMP/msi-preview-inputs" --scripts scripts --tools /usr/bin --work "$RUNNER_TEMP/msi-preview-build" --out "$RUNNER_TEMP/msi-preview-pair"
+          python3 scripts/installer-preview/test_offline_handoff.py --pair-dir "$RUNNER_TEMP/msi-preview-pair"
+      - uses: actions/upload-artifact@v4
+        id: pair
+        with:
+          name: TEST-ONLY-unsigned-msi-preview-pair
+          path: ${{ runner.temp }}/msi-preview-pair
+          if-no-files-found: error
+          retention-days: 1
+  native-test:
+    needs: package
+    runs-on: windows-2025
+    timeout-minutes: 18
+    env:
+      PYTHONDONTWRITEBYTECODE: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          architecture: x64
+      - name: Independent exact same-run pair artifact readback
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          PREVIEW_ARTIFACT_ID: ${{ needs.package.outputs.artifact-id }}
+          PREVIEW_ARTIFACT_DIGEST: ${{ needs.package.outputs.artifact-digest }}
+        shell: pwsh
+        run: |
+          python scripts/installer-preview/fetch_and_verify.py pair --output "$env:RUNNER_TEMP/msi-preview-inputs"
+          if ($LASTEXITCODE -ne 0) { throw 'Exact preview pair readback failed' }
+      - name: Native ordinary-user actual install, failed-upgrade recovery, upgrade and uninstall
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python -c "import struct,sys; assert sys.platform=='win32' and sys.version_info[:2]==(3,12) and struct.calcsize('P')==8"
+          if ($LASTEXITCODE -ne 0) { throw 'Native Python test runtime required' }
+          $fixture = Join-Path $env:RUNNER_TEMP 'preview-embed.gguf'
+          curl.exe --fail --location --silent --show-error --max-time 120 'https://registry.ollama.ai/v2/library/all-minilm/blobs/sha256:797b70c4edf85907fe0a49eb85811256f65fa0f7bf52166b147fd16be2be4662' --output $fixture
+          if ($LASTEXITCODE -ne 0 -or (Get-FileHash -LiteralPath $fixture -Algorithm SHA256).Hash.ToLowerInvariant() -ne '797b70c4edf85907fe0a49eb85811256f65fa0f7bf52166b147fd16be2be4662') { throw 'Wrong fixture' }
+          $browser = @(
+              "$env:ProgramFiles/Google/Chrome/Application/chrome.exe",
+              "${env:ProgramFiles(x86)}/Google/Chrome/Application/chrome.exe",
+              "$env:ProgramFiles/Microsoft/Edge/Application/msedge.exe",
+              "${env:ProgramFiles(x86)}/Microsoft/Edge/Application/msedge.exe"
+          ) | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+          if (-not $browser) { throw 'Native Chromium unavailable' }
+          & scripts/installer-preview/run-hosted-standard-user.ps1 -InputRoot "$env:RUNNER_TEMP/msi-preview-inputs" -Fixture $fixture -Browser $browser -Report "$env:RUNNER_TEMP/msi-preview-actual.json" -Screenshot "$env:RUNNER_TEMP/msi-preview-rollback.png"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: TEST-ONLY-native-msi-transaction-evidence
+          path: |
+            ${{ runner.temp }}/msi-preview-actual.json
+            ${{ runner.temp }}/msi-preview-rollback.png
+          if-no-files-found: error
+          retention-days: 7
