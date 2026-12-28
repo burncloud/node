@@ -9,7 +9,7 @@ use crate::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use futures_util::{
-    StreamExt,
+    Stream, StreamExt,
     stream::{self, FuturesUnordered},
 };
 use serde_json::{Value, json};
@@ -17,14 +17,14 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, HashSet, VecDeque},
     path::PathBuf,
-    sync::atomic::Ordering,
+    sync::{Arc, atomic::Ordering},
     time::Duration,
 };
 use tokio::{
     fs::{self, File},
     io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, SeekFrom},
     sync::mpsc::Sender,
-    time::{Instant, timeout, timeout_at},
+    time::{Instant, sleep_until, timeout, timeout_at},
 };
 
 enum Source {
@@ -189,64 +189,114 @@ fn valid(index: &[u8], i: u32, bytes: &[u8]) -> bool {
     index.get(pos..pos + 32) == Some(&Sha256::digest(bytes)[..])
 }
 
+// Recompute eligibility from the real in-flight stream count whenever
+// discovery changes the swarm. A queued spare slot must never outlive its
+// allocation and accidentally turn a slow peer into the dominant sender.
+struct SenderSlot {
+    seed: bool,
+    active: usize,
+    attempted: bool,
+    bad: bool,
+}
+
+impl SenderSlot {
+    fn new(seed: bool) -> Self {
+        Self {
+            seed,
+            active: 0,
+            attempted: false,
+            bad: false,
+        }
+    }
+
+    fn start(&mut self) {
+        self.active += 1;
+        self.attempted = true;
+    }
+}
+
+fn next_source(slots: &[SenderSlot], cursor: usize, allow_extra: bool) -> Option<usize> {
+    let ordered = (0..slots.len()).map(|offset| (cursor + offset) % slots.len());
+    let idle = |&i: &usize| !slots[i].bad && slots[i].active == 0;
+    // A newly verified sender gets an opportunity before redundant streams.
+    ordered
+        .clone()
+        .find(|&i| idle(&i) && !slots[i].attempted)
+        .or_else(|| ordered.clone().find(idle))
+        .or_else(|| {
+            if allow_extra {
+                ordered
+                    .filter(|&i| slots[i].seed && !slots[i].bad)
+                    .min_by_key(|&i| slots[i].active)
+            } else {
+                None
+            }
+        })
+}
+
 struct PieceJob<'a> {
     shared: &'a Shared,
-    sources: &'a [Source],
     content: &'a Content,
     index: &'a [u8],
     tx: &'a Sender<Value>,
 }
 
 impl PieceJob<'_> {
-    async fn read(&self, src: usize, i: u32) -> (usize, u32, Result<Vec<u8>>) {
+    async fn read(&self, src: usize, source: Arc<Source>, i: u32) -> (usize, u32, Result<Vec<u8>>) {
         let task = async {
             let n = piece_len(self.content.size, i)?;
             self.shared.down.pace(n as u64).await;
-            let data = self.sources[src].read(i, n).await?;
+            let data = source.read(i, n).await?;
             ensure!(valid(self.index, i, &data), "piece checksum mismatch");
             Ok(data)
         };
         (src, i, task.await)
     }
 
-    async fn run(&self, partial: &mut Partial, p: &mut Progress) -> Result<()> {
+    async fn run(
+        &self,
+        partial: &mut Partial,
+        p: &mut Progress,
+        sources: Vec<Source>,
+        mut discovery: impl Stream<Item = Result<Source>> + Unpin,
+        discovery_deadline: Instant,
+    ) -> Result<()> {
         let mut tasks = partial.resume(self.content, self.index, p, self.tx).await?;
-        let mut slots = VecDeque::from_iter(0..self.sources.len());
-        let mut bad = HashSet::new();
+        let mut sources: Vec<_> = sources.into_iter().map(Arc::new).collect();
+        let mut slots: Vec<_> = sources
+            .iter()
+            .map(|s| SenderSlot::new(matches!(s.as_ref(), Source::Seed { .. })))
+            .collect();
+        let mut cursor = 0;
+        let mut discovering = true;
+        // Start one real piece immediately. Leave spare streams free for only
+        // a short grace while other handshakes progress, never delay first
+        // useful transfer or wait the entire discovery deadline for extras.
+        let spare_grace = Instant::now() + Duration::from_millis(750);
         let mut inflight = FuturesUnordered::new();
         // Piece -> (original sender, deadline to try one independent sender,
         // outstanding attempts). A late copy never counts twice.
         let mut pending = BTreeMap::new();
         let mut proven = HashSet::new();
-        // Start with a stream for each sender. Give remaining slots to peers
-        // so the origin stays available for recovery without dominating the swarm.
         let parallel = self.shared.parallelism;
-        let seeds = self
-            .sources
-            .iter()
-            .filter(|s| matches!(s, Source::Seed { .. }))
-            .count();
-        if seeds > 0 {
-            for i in self.sources.len()..parallel {
-                slots.push_back((i - self.sources.len()) % seeds);
-            }
-        }
         self.tx
             .send(p.update("downloading verified pieces"))
             .await?;
         let mut last_error = None;
         loop {
             while inflight.len() < parallel && !tasks.is_empty() {
-                let Some(src) = slots.pop_front() else { break };
-                if bad.contains(&src) {
-                    continue;
-                }
+                let allow_extra = !discovering || Instant::now() >= spare_grace;
+                let Some(src) = next_source(&slots, cursor, allow_extra) else {
+                    break;
+                };
                 if let Some(i) = tasks.pop_front() {
+                    slots[src].start();
+                    cursor = (src + 1) % slots.len();
                     pending.insert(i, (src, Some(Instant::now() + Duration::from_secs(3)), 1u8));
-                    inflight.push(self.read(src, i));
+                    inflight.push(self.read(src, Arc::clone(&sources[src]), i));
                 }
             }
-            if pending.is_empty() {
+            if (pending.is_empty() && tasks.is_empty()) || (inflight.is_empty() && !discovering) {
                 break;
             }
             // When an otherwise idle, proven sender is available at the tail,
@@ -257,34 +307,70 @@ impl PieceJob<'_> {
                         .iter()
                         .filter_map(|(&i, &(source, deadline, _))| {
                             let when = deadline?;
-                            let slot = slots.iter().position(|s| {
-                                *s != source && !bad.contains(s) && proven.contains(s)
-                            })?;
+                            let slot = slots
+                                .iter()
+                                .enumerate()
+                                .find(|(id, state)| {
+                                    *id != source
+                                        && !state.bad
+                                        && state.active == 0
+                                        && proven.contains(id)
+                                })
+                                .map(|(id, _)| id)?;
                             Some((when, i, slot))
                         })
                         .min()
                 } else {
                     None
                 };
-            let next = if let Some((when, i, slot)) = hedge {
-                match timeout_at(when, inflight.next()).await {
-                    Ok(next) => next,
-                    Err(_) => {
-                        let other = slots.remove(slot).context("lost backup sender")?;
-                        let task = pending.get_mut(&i).context("lost backup piece")?;
-                        task.1 = None;
-                        task.2 += 1;
-                        p.hedges += 1;
-                        inflight.push(self.read(other, i));
-                        continue;
+            let waiting_for_spare = !tasks.is_empty()
+                && inflight.len() < parallel
+                && discovering
+                && Instant::now() < spare_grace
+                && slots.iter().any(|s| s.seed && !s.bad);
+            // Discovery and useful transfer progress share the original bounded
+            // deadline. A late valid peer can join without delaying the first
+            // sender or restarting a receiver, and fresh peers get the next
+            // freed slot before spare streams from existing sources.
+            let next = tokio::select! {
+                result = timeout_at(discovery_deadline, discovery.next()), if discovering => {
+                    match result {
+                        Ok(Some(Ok(source))) => {
+                            slots.push(SenderSlot::new(matches!(&source, Source::Seed { .. })));
+                            sources.push(Arc::new(source));
+                        }
+                        Ok(Some(Err(_))) => {
+                            p.retries += 1;
+                        }
+                        Ok(None) | Err(_) => discovering = false,
                     }
+                    continue;
                 }
-            } else {
-                inflight.next().await
+                next = inflight.next(), if !inflight.is_empty() => next,
+                () = sleep_until(spare_grace), if waiting_for_spare => continue,
+                () = async {
+                    if let Some((when, _, _)) = hedge {
+                        sleep_until(when).await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {
+                    let (_, i, other) = hedge.context("lost backup deadline")?;
+                    slots[other].start();
+                    let task = pending.get_mut(&i).context("lost backup piece")?;
+                    task.1 = None;
+                    task.2 += 1;
+                    p.hedges += 1;
+                    inflight.push(self.read(other, Arc::clone(&sources[other]), i));
+                    continue;
+                }
             };
             let (src, i, result) = next.context("missing piece response")?;
+            slots[src].active = slots[src]
+                .active
+                .checked_sub(1)
+                .context("sender accounting underflow")?;
             let Some(task) = pending.get_mut(&i) else {
-                slots.push_back(src);
                 continue;
             };
             task.2 -= 1;
@@ -294,21 +380,20 @@ impl PieceJob<'_> {
                     proven.insert(src);
                     partial.write(i, &data).await?;
                     let n = data.len() as u64;
-                    match &self.sources[src] {
+                    match sources[src].as_ref() {
                         Source::Seed { peer, id, .. } => {
                             self.shared.stats.downloaded.fetch_add(n, Ordering::Relaxed);
                             p.record_peer(id.clone(), &peer.route(), n);
                         }
                         Source::Registry(_) => p.origin += n,
                     }
-                    slots.push_back(src);
                     self.tx
                         .send(p.update("downloading verified pieces"))
                         .await?;
                 }
                 Err(e) => {
                     last_error = Some(e);
-                    bad.insert(src);
+                    slots[src].bad = true;
                     if task.2 == 0 {
                         pending.remove(&i);
                         tasks.push_front(i);
@@ -465,30 +550,37 @@ impl Network {
                 .buffer_unordered(super::MAX_PEERS);
             let mut seeds = Vec::new();
             let mut index = None;
-            // An unreachable contact must not block a healthy source. Allow
-            // a short gathering window once one peer supplied a valid table.
+            // An unreachable contact must not block a healthy source. Keep
+            // discovery bounded by this original deadline but start useful
+            // transfers immediately after the first valid piece table.
             let seconds = match (origin.is_some(), s.relay) {
                 (false, _) => 24,
                 (true, true) => 8,
                 (true, false) => 3,
             };
-            let mut deadline = Instant::now() + Duration::from_secs(seconds);
+            let deadline = Instant::now() + Duration::from_secs(seconds);
             while let Ok(Some(result)) = timeout_at(deadline, connected.next()).await {
                 let Ok((peer, t, data)) = result else {
                     p.retries += 1;
                     continue;
                 };
-                if index.is_none() {
-                    deadline = Instant::now() + Duration::from_millis(750);
-                    index = Some(data);
-                }
+                index = Some(data);
                 seeds.push(Source::Seed {
                     peer,
                     id: t.addr.id.to_string(),
                     cap: t.cap,
                 });
+                break;
             }
-            drop(connected);
+            // Every late table has already been verified against the same
+            // pinned content. Drop its bytes instead of retaining another index.
+            let discovery = connected.map(|result| {
+                result.map(|(peer, t, _)| Source::Seed {
+                    peer,
+                    id: t.addr.id.to_string(),
+                    cap: t.cap,
+                })
+            });
             // The registry can complete a previous partial download even when
             // every seed is now offline. Never use local metadata to authorize
             // a peer-only fetch after access has been revoked.
@@ -518,12 +610,12 @@ impl Network {
             let mut partial = Partial::open(path, &c).await?;
             let job = PieceJob {
                 shared: s,
-                sources: &seeds,
                 content: &c,
                 index: &index,
                 tx,
             };
-            job.run(&mut partial, &mut p).await?;
+            job.run(&mut partial, &mut p, seeds, discovery, deadline)
+                .await?;
             tx.send(p.update("verifying sha256 digest")).await?;
             partial.commit(store, &c).await?;
             let _ = fs::remove_file(saved).await;
@@ -555,5 +647,51 @@ mod tests {
         assert_eq!(piece_len(PIECE + 3, 1).unwrap(), 3);
         assert_eq!(piece_len(PIECE * 2, 1).unwrap(), PIECE as usize);
         assert!(piece_len(PIECE, 1).is_err());
+    }
+}
+
+#[cfg(test)]
+mod sender_slots_tests {
+    use super::{SenderSlot, next_source};
+
+    #[test]
+    fn newly_verified_peer_gets_next_free_slot_without_stale_spare() {
+        let mut slots = vec![SenderSlot::new(true)];
+        slots[0].start();
+        assert_eq!(next_source(&slots, 0, false), None);
+        assert_eq!(next_source(&slots, 0, true), Some(0));
+        slots[0].start(); // two in flight before the second peer appeared
+        slots.push(SenderSlot::new(true));
+        slots[0].active -= 1;
+        assert_eq!(next_source(&slots, 0, true), Some(1));
+        slots[1].start();
+        // Fast peer returns first: do not assign another slow stream.
+        slots[1].active -= 1;
+        assert_eq!(next_source(&slots, 0, true), Some(1));
+        slots[1].start();
+        slots[1].active -= 1;
+        assert_eq!(next_source(&slots, 0, true), Some(1));
+    }
+
+    #[test]
+    fn spare_streams_balance_seeds_and_never_expand_origin_or_bad_peer() {
+        let mut slots = vec![
+            SenderSlot::new(true),
+            SenderSlot::new(true),
+            SenderSlot::new(false),
+        ];
+        assert_eq!(next_source(&slots, 0, false), Some(0));
+        slots[0].start();
+        assert_eq!(next_source(&slots, 1, false), Some(1));
+        slots[1].start();
+        assert_eq!(next_source(&slots, 2, false), Some(2));
+        slots[2].start();
+        assert_eq!(next_source(&slots, 0, false), None);
+        slots[0].start();
+        assert_eq!(next_source(&slots, 0, true), Some(1));
+        slots[1].bad = true;
+        assert_eq!(next_source(&slots, 1, true), Some(0));
+        slots[0].bad = true;
+        assert_eq!(next_source(&slots, 0, true), None);
     }
 }

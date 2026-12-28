@@ -3,6 +3,7 @@ import argparse
 import json
 from pathlib import Path
 import re
+import signal
 import runpy
 import sys
 import tempfile
@@ -161,6 +162,9 @@ def slow_tail(binary, fixture):
             assert actual["status"] == "success"
             last, by = complete(receiver, name)
             assert last["hedges"] >= 1 and set(by) == {ai, bi} and min(by.values()) > 0
+            # With an 8:1 sender-cap ratio, a stale spare must not keep
+            # feeding the slow sender. Bound actual slow contribution.
+            assert by[ai] <= 2 * PIECE, "slow source dominated spare streams"
             no_persistence(receiver, [ta, tb])
             revoke(a)
             revoke(b)
@@ -171,6 +175,88 @@ def slow_tail(binary, fixture):
                     "exact_final_sha": True, "receiver_no_capability_or_identity_persisted": True,
                     "elapsed_ms": round((time.monotonic() - begin) * 1000)}
         finally:
+            for d in reversed(daemons):
+                d.stop(True)
+
+
+def late_source(binary, fixture):
+    """Keep first-source progress while a second authorized source is temporarily unavailable."""
+    with tempfile.TemporaryDirectory(prefix="burncloud-late-source-owned-") as td:
+        root = Path(td)
+        daemons = []
+        frozen = False
+
+        def make(name, mode, cap=0):
+            d = Daemon(root / name, mode, binary, fixture, cap)
+            daemons.append(d)
+            return d
+
+        try:
+            early = make("early", "direct", 2 * 1048576)
+            late = make("late", "direct", 4 * 1048576)
+            ta, tb = early.seed(), late.seed()
+            ai, bi = early.status()["node_id"], late.status()["node_id"]
+            assert ai and bi and ai != bi and ta != tb
+            receiver = make("receiver", "receive-direct")
+            BASE["verify_status"](receiver.status())
+            assert receiver.status()["node_id"] == ""
+            pid = receiver.proc.pid
+            name = "late-peer:latest"
+            done, outcome = threading.Event(), {}
+
+            def fetch():
+                try:
+                    outcome["response"] = receiver.api(
+                        "/api/p2p/fetch", {"model": name, "tickets": [ta, tb], "stream": False}, 120)
+                except (OSError, urllib.error.URLError):
+                    outcome["interrupted"] = True
+                finally:
+                    done.set()
+
+            # Only suspend the separately owned test source. The granted ticket
+            # remains unchanged; no unauthorized discovery or other network.
+            late.proc.send_signal(signal.SIGSTOP)
+            frozen = True
+            start = time.monotonic()
+            worker = threading.Thread(target=fetch, daemon=True)
+            worker.start()
+            first, rid = None, None
+            while time.monotonic() - start < 35:
+                assert not done.is_set(), "download ended before late source was restored"
+                state = receiver.status()
+                if state["active"] and state["active"][0]["completed"] >= PIECE:
+                    first, rid = state["active"][0], state["node_id"]
+                    break
+                time.sleep(.05)
+            assert first and rid and first["completed"] < SIZE - PIECE
+            assert set(contributions(first)) == {ai}
+            assert first["origin_bytes"] == first["reused_bytes"] == 0
+            restore_ms = round((time.monotonic() - start) * 1000)
+            assert restore_ms > 750, "late source did not outlast legacy gathering interval"
+            late.proc.send_signal(signal.SIGCONT)
+            frozen = False
+            assert late.status()["shares"]
+            assert done.wait(115)
+            worker.join(2)
+            assert not worker.is_alive() and outcome.get("response", {}).get("status") == "success"
+            last, counts = complete(receiver, name, no_restart_pid=pid, node_id=rid)
+            assert set(counts) == {ai, bi} and counts[bi] > 0
+            assert counts[ai] >= first["completed"]
+            dimensions = BASE["verify_embedding"](receiver.api(
+                "/api/embed", {"model": name, "input": "verified late peer contribution"}, 120))
+            no_persistence(receiver, [ta, tb])
+            revoke(early)
+            revoke(late)
+            return {"result": "pass", "same_receiver_pid_and_identity": True,
+                    "first_verified_bytes_before_restore": first["completed"], "restore_after_ms": restore_ms,
+                    "early_verified_bytes": counts[ai], "late_verified_bytes": counts[bi],
+                    "total_verified_bytes": SIZE, "origin_bytes": 0, "reused_bytes": 0,
+                    "retries": last["retries"], "exact_final_sha": True, "embedding_dimensions": dimensions,
+                    "receiver_no_capability_or_identity_persisted": True,
+                    "elapsed_ms": round((time.monotonic() - start) * 1000)}
+        finally:
+            if frozen:
+                late.proc.send_signal(signal.SIGCONT)
             for d in reversed(daemons):
                 d.stop(True)
 
@@ -193,7 +279,8 @@ def main():
     assert digest(fixture) == SHA and fixture.stat().st_size == SIZE
     result = {"scope": "same-host independent real GGUF peers; app-level sender caps; not WAN, GPU or speed superiority",
               "candidate": m, "weight_sha256": SHA, "weight_bytes": SIZE,
-              "source_loss": live_loss(binary, fixture), "slow_tail": slow_tail(binary, fixture), "result": "pass"}
+              "source_loss": live_loss(binary, fixture), "slow_tail": slow_tail(binary, fixture),
+              "late_source": late_source(binary, fixture), "result": "pass"}
     with args.report.open("x") as f:
         json.dump(result, f, indent=2)
     print(json.dumps(result, indent=2))
