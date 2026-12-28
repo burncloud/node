@@ -269,6 +269,30 @@ WINDOWS_MAINTENANCE_ALIAS = "guard-embed:latest"
 WINDOWS_BACKUP_ALIAS = "guard-chat-backup:latest"
 
 
+def windows_open_for_write(path):
+    # Python's file.open uses the Windows CRT, which can discard the original
+    # GetLastError (e.g. sharing violation becomes errno EACCES/winerror None).
+    # Ask Win32 directly and retain its exact error. Never write any bytes.
+    import ctypes
+    from ctypes import wintypes
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    create = kernel.CreateFileW
+    create.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
+                       wintypes.LPVOID, wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+    create.restype = wintypes.HANDLE
+    close = kernel.CloseHandle
+    close.argtypes = [wintypes.HANDLE]
+    close.restype = wintypes.BOOL
+    # GENERIC_WRITE, all share modes, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL.
+    # The broad share mask on this attempted handle deliberately excludes
+    # conflicts caused by its own sharing choices, not the resident's hold.
+    handle = create(str(path), 0x40000000, 7, None, 3, 0x80, None)
+    if handle == ctypes.c_void_p(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    # A close failure is a harness failure, not proof that opening was denied.
+    require(close(handle), "Windows test write handle could not be closed")
+
+
 def windows_worker_hold_probe(server, worker, key, report):
     weight = server.root / "models" / "blobs" / ("sha256-" + CHAT_SHA)
     alternate = weight.with_suffix(".guard-rename-test")
@@ -283,11 +307,7 @@ def windows_worker_hold_probe(server, worker, key, report):
             if label == "rename" and alternate.exists():
                 os.replace(alternate, weight)
             raise AssertionError("Windows Worker resident allowed model " + label)
-    def open_write():
-        # Opening for write is sufficient; never change mapped fixture bytes.
-        with weight.open("r+b"):
-            pass
-    blocked("write", open_write)
+    blocked("write", lambda: windows_open_for_write(weight))
     blocked("rename", lambda: os.replace(weight, alternate))
     blocked("delete", weight.unlink)
     server.verify(ALIAS, CHAT_SHA)
@@ -302,8 +322,7 @@ def windows_worker_hold_release_probe(server, worker, key, report):
     weight = server.root / "models" / "blobs" / ("sha256-" + CHAT_SHA)
     alternate = weight.with_suffix(".guard-release-test")
     # The preceding owner unload must drop the native resident and its guard.
-    with weight.open("r+b"):
-        pass
+    windows_open_for_write(weight)
     os.replace(weight, alternate)
     os.replace(alternate, weight)
     server.verify(ALIAS, CHAT_SHA)

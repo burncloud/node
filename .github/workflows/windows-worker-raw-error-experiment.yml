@@ -1,0 +1,21 @@
+name: Windows held-file raw error experiment
+on:
+  push:
+    branches: [experiment/windows-worker-raw-error-20261228]
+permissions:
+  contents: read
+jobs:
+  raw-error:
+    runs-on: windows-2025
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Exercise exact test helper on synthetic held file
+        run: python scripts/test-windows-raw-held-error-experiment.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: raw-held-error-proof
+          path: ${{ runner.temp }}/raw-held-error-proof.json
+          if-no-files-found: error
