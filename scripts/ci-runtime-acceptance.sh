@@ -64,6 +64,7 @@ python3 -m venv "$temporary/sdk-venv"
 "$temporary/sdk-venv/bin/python" "$temporary/$(basename "$1" .tar.gz)/scripts/test-sdk-acceptance.py" --binary "$candidate" --manifest dist/release-candidate.json --chat "$temporary/chat.gguf" --embed "$temporary/embed.gguf"
 fi
 if [[ "$group" == all || "$group" == browser ]]; then
+"$temporary/venv/bin/python" scripts/test-peer-error-ui.py --browser "$browser"
 "$temporary/venv/bin/python" scripts/test-ui.py --binary "$candidate" --browser "$browser" --chat "$temporary/chat.gguf" --embed "$temporary/embed.gguf" \
   --manifest dist/release-candidate.json --evidence-dir "$RUNNER_TEMP/burncloud-node-ui-evidence"
 "$temporary/venv/bin/python" scripts/test-ui-peer.py --binary "$candidate" --browser "$browser" --fixture "$temporary/embed.gguf" \

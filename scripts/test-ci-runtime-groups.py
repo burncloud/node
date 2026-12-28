@@ -10,10 +10,10 @@ import unittest
 SCRIPT=Path(__file__).with_name("ci-runtime-acceptance.sh").resolve()
 GROUPS={
  "core":["test-cpu-isa.py","test-sdk-acceptance.py"],
- "browser":["test-ui.py","test-ui-peer.py","test-smart-ui.py","test-owner-ui.py"],
+ "browser":["test-peer-error-ui.py","test-ui.py","test-ui-peer.py","test-smart-ui.py","test-owner-ui.py"],
  "resilience":["test-runtime-resilience.py","verify-continuity-journal.py","test-smart-deploy.py","test-owner-admission.py","test-router-worker.py","test-rust-pilot.py"],
 }
-ALL=[*GROUPS["core"],*GROUPS["browser"][:2],*GROUPS["resilience"],*GROUPS["browser"][2:]]
+ALL=[*GROUPS["core"],*GROUPS["browser"][:3],*GROUPS["resilience"],*GROUPS["browser"][3:]]
 STUB=r'''
 import os,sys,pathlib,json
 from pathlib import Path
