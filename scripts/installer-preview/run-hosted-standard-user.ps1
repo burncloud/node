@@ -8,7 +8,7 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
-if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:RUNNER_OS -ne 'Windows' -or $env:GITHUB_REPOSITORY -ne 'burncloud/node' -or $env:GITHUB_REF -ne 'refs/heads/test/native-msi-preview-20261228') {
+if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:RUNNER_OS -ne 'Windows' -or $env:GITHUB_REPOSITORY -ne 'burncloud/node' -or $env:GITHUB_REF -ne 'refs/heads/test/msi-policy-diagnostic-20261228') {
     throw 'Exact disposable hosted Windows test required'
 }
 if ((Test-Path -LiteralPath $Report) -or (Test-Path -LiteralPath $Screenshot)) { throw 'Outputs already exist' }
@@ -74,6 +74,7 @@ try {
     $credential = [Management.Automation.PSCredential]::new("$env:COMPUTERNAME\$userName",$password)
     $proc = Start-Process -FilePath $py -ArgumentList $argsLine -WorkingDirectory $root -Credential $credential -LoadUserProfile -UseNewEnvironment -PassThru -Wait -RedirectStandardOutput (Join-Path $root 'stdout.log') -RedirectStandardError (Join-Path $root 'stderr.log')
     if ($proc.ExitCode -ne 0) {
+        if (Test-Path -LiteralPath $result -PathType Leaf) { Copy-Item -LiteralPath $result -Destination $Report }
         Get-Content -LiteralPath (Join-Path $root 'stderr.log') -Tail 20
         throw ('MSI ordinary-user experiment failed with exit ' + $proc.ExitCode)
     }

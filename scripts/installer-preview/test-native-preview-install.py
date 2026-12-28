@@ -44,6 +44,46 @@ def path_identity(sid,home,local,roaming,user):
          roaming.resolve()==(home/'AppData'/'Roaming').resolve() and re.fullmatch(r'bcm[0-9a-f]{12}',user) and home.name.casefold()==user.casefold(),
          'not a scoped fresh Windows profile')
 
+POLICY_KEYS=('DisableMSI','DisableUserInstalls','DisableRollback','AlwaysInstallElevated')
+def read_installer_policy():
+    # Observe only the named DWORDs; never alter registry, group policy, trust or UAC.
+    import winreg
+    out={}
+    for label,hive in (('machine',winreg.HKEY_LOCAL_MACHINE),('user',winreg.HKEY_CURRENT_USER)):
+        row={}
+        try:
+            with winreg.OpenKey(hive,r'Software\Policies\Microsoft\Windows\Installer',0,
+                                winreg.KEY_READ|winreg.KEY_WOW64_64KEY) as key:
+                for name in POLICY_KEYS:
+                    try:
+                        value,kind=winreg.QueryValueEx(key,name)
+                        need(kind==winreg.REG_DWORD and type(value) is int,'unexpected MSI policy type')
+                        row[name]=value
+                    except FileNotFoundError:row[name]=None
+        except FileNotFoundError:row={name:None for name in POLICY_KEYS}
+        out[label]=row
+    return out
+
+def policy_block(snapshot):
+    for scope,row in snapshot.items():
+        if row['DisableMSI'] in (1,2):return scope+'-DisableMSI'
+        if row['DisableUserInstalls']==1:return scope+'-DisableUserInstalls'
+        if row['DisableRollback']==1:return scope+'-DisableRollback'
+        if row['AlwaysInstallElevated']==1:return scope+'-AlwaysInstallElevated-unsafe-for-ordinary-user-test'
+    return None
+
+def log_summary(data):
+    # Return only bounded numeric policy values and known markers, never raw logs,
+    # command-line values, paths, credential data or unrelated application records.
+    text=data.decode('utf-16' if data[:2] in (b'\xff\xfe',b'\xfe\xff') else 'utf-8','replace')
+    values={}
+    for scope,name,value in re.findall(r"(?im)\b(machine|user) policy value ['\"]?(DisableMSI|DisableUserInstalls|DisableRollback|AlwaysInstallElevated)['\"]? is (\d+)",text):
+        if len(value)<=10:values[scope.lower()+'.'+name.lower()]=int(value)
+    return {'reported_policies':values,'policy_rejected_marker':bool(re.search(r'(?i)(returning 1625|error 1625|forbidden by system policy|installation is prohibited by system policy)',text)),
+            'software_restriction_marker':bool(re.search(r'(?i)(software restriction policy|AppLocker|software restric)',text)),
+            'remove_action_success':bool(re.search(r'Action ended .*RemoveExistingProducts\. Return value 1',text)),
+            'intentional_failure_marker':'PREVIEW_INTENTIONAL_FAILURE' in text}
+
 def test(args):
     helpers=runpy.run_path(str(args.helpers))
     helpers['native_ordinary_user']()
@@ -71,13 +111,26 @@ def test(args):
     win=Path(os.environ['SystemRoot']);msiexec=win/'System32'/'msiexec.exe'
     need(msiexec.is_file(),'msiexec unavailable')
     results=[]
+    policy=read_installer_policy()
+    def diagnostic(label,reason):
+        return {'result':label,'reason':reason,'ordinary_user_sid':args.sid,'windows_version':sys.getwindowsversion().major*100+sys.getwindowsversion().minor,
+                'windows_build':sys.getwindowsversion().build,'windows_product_type':sys.getwindowsversion().product_type,'policy_snapshot':policy,
+                'A_msi_sha256':a['msi_sha256'],'B_msi_sha256':b['msi_sha256'],'steps':results,
+                'scope':'read-only installer policy diagnostic; no policy change, elevation or completed acceptance claim'}
+    block=policy_block(policy)
+    if block:
+        args.report.write_text(json.dumps(diagnostic('native-installer-policy-blocked',block),indent=2))
+        raise ValueError('explicit installer policy: '+block)
     def invoke(label,op,target,expected):
         log=root/(label+'.log')
         p=subprocess.run([str(msiexec),op,str(target),'/qn','/norestart','/l*v',str(log)],
                          stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=180)
-        need(p.returncode in expected and log.is_file(),label+' unexpected exit '+str(p.returncode))
-        results.append({'step':label,'exit_code':p.returncode})
-        return log.read_bytes()
+        data=log.read_bytes() if log.is_file() and log.stat().st_size<=16*1024*1024 else b''
+        results.append({'step':label,'exit_code':p.returncode,'installer_log_summary':log_summary(data)})
+        if p.returncode not in expected or not data:
+            args.report.write_text(json.dumps(diagnostic('native-installer-policy-blocked' if p.returncode==1625 else 'native-preview-failed',label+' exit '+str(p.returncode)),indent=2))
+            raise ValueError(label+' unexpected exit '+str(p.returncode))
+        return data
     env=helpers['test_env'](root/'isolated-runtime')
     model=Path(env['BURNCLOUD_MODELS'])
     sentinels={}
@@ -101,8 +154,8 @@ def test(args):
         log=invoke('intentional-failed-update','/i',args.failed,{1603})
         # A real failure must happen after the previous package removal action
         # inside the installer transaction, not merely before InstallInitialize.
-        text=log.decode('utf-16' if log[:2] in (b'\xff\xfe',b'\xfe\xff') else 'utf-8','replace')
-        need('PREVIEW_INTENTIONAL_FAILURE' in text and re.search(r'Action ended .*RemoveExistingProducts\. Return value 1',text),'failure was not proven inside upgrade transaction')
+        info=log_summary(log)
+        need(info['intentional_failure_marker'] and info['remove_action_success'],'failure was not proven inside upgrade transaction')
         need(installed(a) and not installed(b),'failed upgrade did not restore registration')
         stage('A-after-failed-B',a,browser=args.browser);preserved(before)
         invoke('successful-update-B','/i',args.b,{0});need(installed(b) and not installed(a),'B registration invalid')
@@ -114,9 +167,13 @@ def test(args):
         report={'result':'native-ordinary-user-test-msi-transaction-pass','ordinary_user_sid':args.sid,
                 'scope':'two real 0.3.2 builds, preview MSI versions only; no production signing, actual cross-version product or GPU claim',
                 'A':a,'B':b,'intentional_failed_msi_sha256':failed['msi_sha256'],
-                'steps':results,'actual_inference_stages':stages,'same_model_bytes':True,'same_default_legacy_sentinels':True,
+                'policy_snapshot':policy,'steps':results,'actual_inference_stages':stages,'same_model_bytes':True,'same_default_legacy_sentinels':True,
                 'preview_install_removed':True}
         args.report.write_text(json.dumps(report,indent=2))
+    except Exception:
+        if not args.report.exists():
+            args.report.write_text(json.dumps(diagnostic('native-preview-failed','actual validation failed after MSI step'),indent=2))
+        raise
     finally:
         # On failure clean only our known installed test-product identities.
         for d in (b,a):

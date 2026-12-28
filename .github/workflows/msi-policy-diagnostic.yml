@@ -1,0 +1,58 @@
+name: TEST ONLY native MSI policy diagnostic (no rebuild)
+on:
+  push:
+    branches: [test/msi-policy-diagnostic-20261228]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  diagnostic:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [windows-2022, windows-2025]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 18
+    env:
+      PYTHONDONTWRITEBYTECODE: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          architecture: x64
+      - name: Fetch original independently verified TEST-ONLY MSI pair
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        shell: pwsh
+        run: |
+          python scripts/installer-preview/fetch_frozen_pair.py --output "$env:RUNNER_TEMP/msi-preview-inputs"
+          if ($LASTEXITCODE -ne 0) { throw 'Exact frozen pair readback failed' }
+      - name: Read installer policy as ordinary user; run transactions only when allowed
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python -c "import struct,sys; assert sys.platform=='win32' and sys.version_info[:2]==(3,12) and struct.calcsize('P')==8"
+          if ($LASTEXITCODE -ne 0) { throw 'Native Python test runtime required' }
+          $fixture = Join-Path $env:RUNNER_TEMP 'preview-embed.gguf'
+          curl.exe --fail --location --silent --show-error --max-time 120 'https://registry.ollama.ai/v2/library/all-minilm/blobs/sha256:797b70c4edf85907fe0a49eb85811256f65fa0f7bf52166b147fd16be2be4662' --output $fixture
+          if ($LASTEXITCODE -ne 0 -or (Get-FileHash -LiteralPath $fixture -Algorithm SHA256).Hash.ToLowerInvariant() -ne '797b70c4edf85907fe0a49eb85811256f65fa0f7bf52166b147fd16be2be4662') { throw 'Wrong fixture' }
+          $browser = @(
+            "$env:ProgramFiles/Google/Chrome/Application/chrome.exe",
+            "${env:ProgramFiles(x86)}/Google/Chrome/Application/chrome.exe",
+            "$env:ProgramFiles/Microsoft/Edge/Application/msedge.exe",
+            "${env:ProgramFiles(x86)}/Microsoft/Edge/Application/msedge.exe"
+          ) | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+          if (-not $browser) { throw 'Native Chromium unavailable' }
+          & scripts/installer-preview/run-hosted-standard-user.ps1 -InputRoot "$env:RUNNER_TEMP/msi-preview-inputs" -Fixture $fixture -Browser $browser -Report "$env:RUNNER_TEMP/msi-preview-actual.json" -Screenshot "$env:RUNNER_TEMP/msi-preview-rollback.png"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: TEST-ONLY-msi-diagnostic-${{ matrix.runner }}
+          path: |
+            ${{ runner.temp }}/msi-preview-actual.json
+            ${{ runner.temp }}/msi-preview-rollback.png
+          if-no-files-found: warn
+          retention-days: 7
