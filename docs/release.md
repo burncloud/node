@@ -77,3 +77,22 @@ python3 scripts/test-real-peer-resume.py \
 跨版本验证使用独立的 GitHub Actions “Exact candidate transition” 工作流（`.github/workflows/accept-candidate.yml`），只下载两份已确定的 CI 制品，不重新构建。先用上面的 ZIP 检查器独立核对当前候选/旧版本原始 ZIP 和内层 tar 摘要，再在 workflow_dispatch 中输入两者的 run ID、源码 SHA、内 tar SHA 和版本。当前默认值固定在已验证的 0.3.2 main df59b05（run 51744858652，GLIBC 2.34 portable CPU 制品，含 CPU 预检）与旧 0.3.1 fcae089（run 51706781717）；默认值不是“最新版本”。新增或修改工作流时，push/PR 路径触发验证这些固定制品。在明确的 GitHub-hosted Ubuntu 实机中，检查两份压缩包、实际安装旧版、升级新版、重启、回滚旧版，核对实际进程可执行 SHA、原模型元数据与真实向量推理。此为真实 systemd user manager linger 测试，不是普通用户登录/注销或目标生产机验收；新候选的二进制 SHA 若变化，就重新填入已核准的新制品。冻包过期或缺失须明确失败并提供对应的已存档制品，不可忽略。该工作流不会创建标签、Release 或部署生产。
 
 4. 只有实际验收通过且批准正式发布后，才从已验证的 main 版本创建不可变版本标签及正式 GitHub Release，并附**完全相同**的包、SHA-256 和 `release-candidate.json`。不要重新构建一个只同名不同哈希的包替换已测试的字节；回滚保留旧版完整制品和配置兼容说明。当前流程从不自动创建标签或发布 Release。
+
+### Windows 正式发行签名门禁（尚未签名或发行）
+
+Windows 便携 CPU 候选与正式安装包分开验收。正式 EXE 及 MSI（若采用 MSI）均需由获授权的发布者独立签名并使用可信时间戳。签名密钥由发布者保管，不进入仓库、CI 日志或验收工具。签名会改变文件摘要，必须冻结签名后的字节、独立核对发布者公开签名证书的 DER SHA-256，并对**同一签名后制品**执行安装、首次启动、模型导入、推理、升级/回滚及卸载验收。测试过的未签名便携候选不能直接替代。
+
+验收机器使用可信、隔离、所有者控制的本机暂存目录，不能使用共享目录或不受信任的安装路径。指定独立获取并核验过的 Microsoft Windows SDK SignTool 可执行文件及其 SHA-256，运行如下仅验证工具（占位符需替换成真实已核验的 64 位小写十六进制摘要）：
+
+```powershell
+& ./scripts/verify-windows-release-signature.ps1 `
+    -Artifact "C:\release-staging\burncloud.exe" `
+    -ArtifactSha256 "REPLACE_WITH_SIGNED_ARTIFACT_SHA256" `
+    -SignerCertificateSha256 "REPLACE_WITH_APPROVED_PUBLISHER_CERT_DER_SHA256" `
+    -SignTool "C:\Program Files (x86)\Windows Kits\10\bin\<sdk-version>\x64\signtool.exe" `
+    -SignToolSha256 "REPLACE_WITH_TRUSTED_SDK_TOOL_SHA256"
+```
+
+工具要求 Windows `Get-AuthenticodeSignature` 状态为 Valid、嵌入签名、匹配指定发布者证书并存在时间戳；使用 SignTool 的 Authenticode 验证策略检查每个嵌入签名，任何错误或警告（含缺时间戳）均失败。验证期间保持候选与 SDK 工具的只读共享句柄并前后核对摘要。不改变证书信任、读取私钥、执行候选或发布制品；机器的信任链/撤销策略仍由 Windows 执行。验收环境、安装/卸载与签名后实际推理需要单独证据。正式发布者证书及真实签名后安装包尚未配置，测试 CI 验证未签名拒绝、模拟错误与托管测试机已安装的第三方签名文件副本（不执行、不修改原文件）；它不是 BurnCloud 正式签名的证明。
+
+参考：[Microsoft SignTool](https://learn.microsoft.com/en-us/windows/win32/seccrypto/signtool) 与 [Get-AuthenticodeSignature](https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.security/get-authenticodesignature)。
