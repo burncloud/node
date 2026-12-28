@@ -11,6 +11,8 @@ import wan_ticket as w
 
 MARKER="ci/wan-smoke-request.json"
 MARKER_KEYS={"schema","request_id","mode","scope"}
+OWNED_SCOPE="synthetic-three-host-ci-owned-relay-only"
+OWNED_PIN="owned_relay_config_sha256"
 FIXTURE_SHA="797b70c4edf85907fe0a49eb85811256f65fa0f7bf52166b147fd16be2be4662"
 FIXTURE_SIZE=45949216
 
@@ -28,10 +30,16 @@ def authorize_request(source,cwd=None):
         w.need(re.fullmatch(r"100644 blob [0-9a-f]{40}\t"+re.escape(MARKER),entry) is not None,"request must be a regular tracked JSON file")
         raw=git("show",commit+":"+MARKER);w.need(len(raw)<=1024,"oversized request")
         j=w.parse(raw)
-        w.need(isinstance(j,dict) and set(j)==MARKER_KEYS and type(j["schema"]) is int and j["schema"]==1 and
-               isinstance(j["request_id"],str) and re.fullmatch(r"[a-z0-9][a-z0-9.-]{7,63}",j["request_id"]) and
-               j["scope"] in ("synthetic-three-host-ci","synthetic-three-host-ci-relay-only") and j["mode"] in ("direct","relay","receive-direct","receive-relay") and
-               (j["scope"]=="synthetic-three-host-ci" or j["mode"]=="receive-relay"),"invalid WAN smoke request")
+        w.need(isinstance(j,dict) and type(j.get("schema")) is int
+               and isinstance(j.get("request_id"),str) and re.fullmatch(r"[a-z0-9][a-z0-9.-]{7,63}",j["request_id"]),"invalid WAN request identity")
+        if j["schema"]==1:
+            w.need(set(j)==MARKER_KEYS and j["scope"] in ("synthetic-three-host-ci","synthetic-three-host-ci-relay-only")
+                   and j["mode"] in ("direct","relay","receive-direct","receive-relay")
+                   and (j["scope"]=="synthetic-three-host-ci" or j["mode"]=="receive-relay"),"invalid legacy WAN smoke request")
+        else:
+            w.need(j["schema"]==2 and set(j)==MARKER_KEYS|{OWNED_PIN} and j["scope"]==OWNED_SCOPE
+                   and j["mode"]=="receive-relay" and isinstance(j[OWNED_PIN],str)
+                   and w.HEX64.fullmatch(j[OWNED_PIN]),"owned relay request requires exact authorized configuration digest")
         return j
     current=read(source,True)
     previous=read(parent,False)
@@ -109,7 +117,8 @@ def main():
         print("enabled="+str(j is not None).lower())
         if j:
             print("mode="+j["mode"])
-            print("network_profile="+(w.RELAY_PROFILE if j["scope"]=="synthetic-three-host-ci-relay-only" else "unrestricted"))
+            print("network_profile="+(w.RELAY_PROFILE if j["scope"] in ("synthetic-three-host-ci-relay-only",OWNED_SCOPE) else "unrestricted"))
+            print("owned_relay_config_sha256="+j.get(OWNED_PIN,""))
     else:retrieve(a)
 
 if __name__=="__main__":

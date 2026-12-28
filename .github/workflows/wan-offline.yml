@@ -24,5 +24,6 @@ jobs:
         run: |
           set -euo pipefail
           python3 scripts/test_benchmark_owned_relay.py
+          python3 scripts/test_wan_owned_relay_config.py
           python3 scripts/test_wan_relay_proof.py
           python3 scripts/test_wan_relay_scope.py

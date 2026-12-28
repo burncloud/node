@@ -40,6 +40,31 @@ class RequestTests(unittest.TestCase):
         self.assertEqual(c.authorize_request(sha,self.root)["scope"],scope)
         sha=self.marker("wan-relay-invalid","receive-direct",scope)
         with self.assertRaises(ValueError):c.authorize_request(sha,self.root)
+    def owned_marker(self,request_id="wan-owned-relay-once",**changes):
+        j={"schema":2,"request_id":request_id,"scope":c.OWNED_SCOPE,"mode":"receive-relay",c.OWNED_PIN:"a"*64}
+        j.update(changes)
+        p=self.root/c.MARKER;p.parent.mkdir(exist_ok=True);p.write_text(json.dumps(j));return self.commit("owned request")
+    def test_owned_scope_requires_pin_and_cannot_repeat(self):
+        old=self.marker("wan-prior-relay","receive-relay","synthetic-three-host-ci-relay-only")
+        self.assertEqual(c.authorize_request(old,self.root)["schema"],1)
+        sha=self.owned_marker();self.assertEqual(c.authorize_request(sha,self.root)[c.OWNED_PIN],"a"*64)
+        sha=self.owned_marker(**{c.OWNED_PIN:"b"*64});self.assertIsNone(c.authorize_request(sha,self.root))
+    def test_owned_schema_upgrade_cannot_replay_and_output_pin_only(self):
+        self.marker("wan-existing-relay","receive-relay","synthetic-three-host-ci-relay-only")
+        sha=self.owned_marker("wan-existing-relay")
+        self.assertIsNone(c.authorize_request(sha,self.root))
+        sha=self.owned_marker("wan-owned-distinct")
+        result=subprocess.check_output(["python3",str(Path(c.__file__).resolve()),"authorize","--source",sha,"--cwd",str(self.root)],text=True)
+        self.assertEqual(result.splitlines(),["enabled=true","mode=receive-relay","network_profile=receiver-nonloopback-udp-blocked-v1","owned_relay_config_sha256="+"a"*64])
+
+    def test_owned_marker_cannot_fallback_or_expose_url(self):
+        for i,invalid in enumerate(({"mode":"direct"},{"schema":1},{"scope":"synthetic-three-host-ci-relay-only"},
+                                    {c.OWNED_PIN:"https://relay.example/"},{c.OWNED_PIN:True},{"url":"https://relay.example/"})):
+            with self.subTest(invalid=invalid):
+                sha=self.owned_marker(f"owned-invalid-{i}",**invalid)
+                # Invalid historical markers conservatively block subsequent authorizations as well.
+                with self.assertRaises(ValueError):c.authorize_request(sha,self.root)
+
     def test_invalid_mode_and_wrong_checkout(self):
         sha=self.marker(mode="unrestricted")
         with self.assertRaises(ValueError):c.authorize_request(sha,self.root)
