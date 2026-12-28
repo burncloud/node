@@ -9,6 +9,11 @@ from unittest import mock
 import tempfile
 import zipfile
 import hashlib
+import os
+import re
+import subprocess
+import sys
+import textwrap
 
 m = runpy.run_path(str(Path(__file__).with_name("reuse-endurance-evidence.py")))
 
@@ -137,6 +142,50 @@ class Reuse(unittest.TestCase):
         self.assertIn("deploy/portable-build/Dockerfile",m["BUILD_INPUTS"])
         self.assertIn("scripts/ci-runtime-acceptance.sh",m["WORKFLOW_INPUTS"])
         self.assertIn("scripts/ci-acceptance-gate.py",m["WORKFLOW_INPUTS"])
+
+    def test_queue_key_and_recheck_fail_closed(self):
+        workflow=(Path(__file__).resolve().parent.parent/m["WORKFLOW"]).read_text()
+        def snippet(name):
+            step=workflow.split("      - name: "+name+"\n",1)[1].split("      - name:",1)[0]
+            match=re.search(r"python3 - <<'PY'[^\n]*\n(.*?)\n {10}PY",step,re.S)
+            self.assertIsNotNone(match)
+            return textwrap.dedent(match.group(1))
+        select=snippet("Bind automatic queue key to verified executable bytes")
+        recheck=snippet("Independently re-read original exact-ID ZIP after waiting")
+        previous,report,current=fixture()
+        with tempfile.TemporaryDirectory() as td:
+            temp=Path(td);env={**os.environ,"RUNNER_TEMP":td,
+                              "SOURCE_SHA":current["candidate"]["source_sha"],
+                              "SOURCE_RUN_ID":current["candidate"]["ci_run_id"],
+                              "EXPECTED_BINARY_SHA":current["candidate"]["binary_sha256"]}
+            def execute(code,value,overrides=None):
+                (temp/"endurance-readback.json").write_text(json.dumps(value))
+                return subprocess.run([sys.executable,"-c",code],env={**env,**(overrides or {})},
+                                      capture_output=True,text=True,timeout=5)
+            result=execute(select,current)
+            self.assertEqual(result.returncode,0)
+            self.assertEqual(result.stdout,"binary_sha256="+env["EXPECTED_BINARY_SHA"]+"\n")
+            self.assertEqual(execute(recheck,current).returncode,0)
+            for key,value in (("source_sha","0"*40),("ci_run_id","999"),("binary_sha256","forged\nother_key=unsafe"),
+                              ("packaging_tree","dirty"),("result","not-verified")):
+                bad=copy.deepcopy(current);bad["candidate"][key]=value
+                with self.subTest(key=key):
+                    result=execute(select,bad)
+                    self.assertNotEqual(result.returncode,0);self.assertEqual(result.stdout,"")
+            bad=copy.deepcopy(current);bad["original_three_files_byte_identical"]=False
+            self.assertNotEqual(execute(select,bad).returncode,0)
+            self.assertNotEqual(execute(recheck,bad).returncode,0)
+            self.assertNotEqual(execute(recheck,current,{"EXPECTED_BINARY_SHA":"0"*64}).returncode,0)
+            self.assertNotEqual(execute(recheck,current,{"SOURCE_RUN_ID":"999"}).returncode,0)
+
+    def test_automatic_queue_does_not_cancel_or_reuse_manual(self):
+        workflow=(Path(__file__).resolve().parent.parent/m["WORKFLOW"]).read_text()
+        self.assertIn("needs: select-key",workflow)
+        self.assertIn("format('auto-{0}', needs.select-key.outputs.binary_sha256)",workflow)
+        self.assertIn("format('manual-{0}', github.run_id)",workflow)
+        self.assertIn("cancel-in-progress: false\n      queue: max",workflow)
+        self.assertIn('[ "$GITHUB_EVENT_NAME" = workflow_dispatch ]',workflow)
+        self.assertIn("if: steps.reuse.outputs.enabled != 'true'",workflow)
 
     def test_actual_execution_contract_not_reuse_policy(self):
         workflow=(Path(__file__).resolve().parent.parent/m["WORKFLOW"]).read_bytes()
