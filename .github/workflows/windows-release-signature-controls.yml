@@ -1,0 +1,28 @@
+name: Windows release signature controls (no build)
+on:
+  pull_request:
+    paths:
+      - 'scripts/verify-windows-release-signature.ps1'
+      - 'scripts/test-windows-release-signature.ps1'
+      - '.github/workflows/windows-release-signature-controls.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'scripts/verify-windows-release-signature.ps1'
+      - 'scripts/test-windows-release-signature.ps1'
+      - '.github/workflows/windows-release-signature-controls.yml'
+permissions:
+  contents: read
+jobs:
+  native-signature-controls:
+    runs-on: windows-2022
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Native signature gate controls, no keys or signing
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & ./scripts/test-windows-release-signature.ps1
