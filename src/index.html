@@ -377,6 +377,7 @@ dialog footer{margin-top:20px}
  </header>
  <section class="summary">
   <div id="peerStatus"></div>
+  <div id="peerRelayNotice" class="muted" hidden></div>
   <div class="metrics muted" id="peerTotals"></div>
   <div id="peerTransfers"></div>
  </section>
@@ -1104,7 +1105,24 @@ function peerLists(state) {
   if (!sources.children.length) sources.append(el('div','modelRow muted',t('尚未保存来源。|No saved sources yet.')));
   peerActions();
 }
+function renderRelayNotice(state) {
+  const notice=$('peerRelayNotice');
+  notice.hidden=!(state?.enabled === true && state.relay === true);
+  notice.textContent='';
+  notice.className='muted';
+  if (notice.hidden) return;
+  if (state.relay_policy==='public') {
+    notice.className='warn';
+    notice.textContent=t('公共开发中继：动态限速，正式使用或大文件请配置自有可信中继。|Public development relays: variable rate limits. For production or large files, configure trusted owned relays.');
+  } else if (state.relay_policy==='custom') {
+    notice.textContent=t('所有者指定中继；速度取决于中继和网络。|Owner-configured relays; speed depends on the relay and network.');
+  } else {
+    notice.className='warn';
+    notice.textContent=t('中继策略未知，不能确认是否为公共或所有者指定中继。|Relay policy unknown; cannot confirm whether relays are public or owner-configured.');
+  }
+}
 function renderPeerStatus(state) {
+  renderRelayNotice(state);
   peerReachability=state.enabled && typeof state.relay==='boolean' ? (state.relay?'relay':'direct') : null;
   $('peerContent').hidden=!state.enabled;
   for (const button of peerDialog.querySelectorAll('[data-page]')) {
@@ -1130,7 +1148,7 @@ function renderPeerStatus(state) {
     el('span','', t('已下载 |Received ')+size(state.downloaded||0)+' ↓'),
     el('span','', t('已上传 |Sent ')+size(state.uploaded||0)+' ↑')
   );
-  $('peerTotals').append(el('span','',t('限速 |Limits ')+rate('download_limit_bps')+' ↓  '+rate('upload_limit_bps')+' ↑'));
+  $('peerTotals').append(el('span','',t('本机限速 |Local limits ')+rate('download_limit_bps')+' ↓  '+rate('upload_limit_bps')+' ↑'));
   const expanded=new Set([...$('peerTransfers').querySelectorAll('details[open]')].map(d=>d.dataset.digest));
   $('peerTransfers').replaceChildren();
   const tasks=state.active || [];
@@ -1178,6 +1196,7 @@ async function peerRefresh() {
     if (id!==peerRevision) return;
     peerReachability=null;
     $('peerStatus').textContent=t('无法获取 P2P 状态。|Cannot load P2P status.');
+    renderRelayNotice(null);
     $('peerContent').hidden=true;
     $('peerTotals').replaceChildren();
     $('peerTransfers').replaceChildren();
@@ -1194,6 +1213,7 @@ async function openPeer(page,model) {
   peerReachability=null;
   $('peerContent').hidden=true;
   $('peerStatus').textContent=t('正在读取传输状态…|Checking transfers…');
+  renderRelayNotice(null);
   $('peerTransfers').replaceChildren();
   $('peerTotals').replaceChildren();
   peerPage(page);
