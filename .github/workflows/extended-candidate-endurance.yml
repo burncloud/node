@@ -115,6 +115,7 @@ jobs:
           curl -fLsS --retry 2 --max-time 300 "https://registry.ollama.ai/v2/library/all-minilm/blobs/sha256:$embed" -o "$RUNNER_TEMP/embed.gguf"
           printf '%s  %s\n%s  %s\n' "$chat" "$RUNNER_TEMP/chat.gguf" "$embed" "$RUNNER_TEMP/embed.gguf" | sha256sum -c
           python3 scripts/test-real-peer-resume.py --binary "$package/burncloud" --manifest "$orig/release-candidate.json" --source-sha "$SOURCE_SHA" --fixture "$RUNNER_TEMP/embed.gguf" --report "$RUNNER_TEMP/peer-resume-report.json"
+          python3 scripts/test-live-peer-failover.py --binary "$package/burncloud" --manifest "$orig/release-candidate.json" --source-sha "$SOURCE_SHA" --fixture "$RUNNER_TEMP/embed.gguf" --report "$RUNNER_TEMP/peer-live-failover-report.json"
       - name: Actual uninterrupted four-hour inference and recovery
         timeout-minutes: 255
         run: |
@@ -130,6 +131,7 @@ jobs:
           path: |
             ${{ runner.temp }}/endurance-readback.json
             ${{ runner.temp }}/peer-resume-report.json
+            ${{ runner.temp }}/peer-live-failover-report.json
             ${{ runner.temp }}/endurance-report.json
           if-no-files-found: error
           retention-days: 7
