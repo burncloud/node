@@ -207,6 +207,10 @@ class Diagnostic:
         self.max_retries = 0
         self.process_state = "not_started"
         self.transfer_elapsed_ms = None
+        self.progress_events = 0
+        self.first_progress_ms = None
+        self.last_progress_ms = None
+        self.timed_peer_bytes = 0
         self.accounting = None
 
     def mark(self, phase):
@@ -214,12 +218,14 @@ class Diagnostic:
         self.phase = phase
 
     def observe(self, tasks):
+        sampled = None
         for task in tasks:
             if not isinstance(task, dict):
                 continue
             count = task.get("peer_bytes")
             if type(count) is int and 0 <= count <= self.size:
                 self.peer_bytes_observed = max(self.peer_bytes_observed, count)
+                sampled = count if sampled is None else max(sampled, count)
             stage = task.get("status")
             if isinstance(stage, str) and stage in ("success", "interrupted"):
                 self.terminal_state = stage
@@ -228,8 +234,9 @@ class Diagnostic:
             retries = task.get("retries")
             if type(retries) is int and 0 <= retries <= 2**32-1:
                 self.max_retries = max(self.max_retries, retries)
+        return sampled
 
-    def observe_status(self, status):
+    def observe_status(self, status, elapsed_ms=None):
         if not isinstance(status, dict):
             return
         self.poll_samples = min(self.poll_samples + 1, 65535)
@@ -245,10 +252,20 @@ class Diagnostic:
         tasks = status.get("active") or []
         if isinstance(tasks, dict):
             tasks = [tasks]
-        if isinstance(tasks, list):
-            self.observe(tasks)
+        sampled = self.observe(tasks) if isinstance(tasks, list) else None
         if not tasks and isinstance(status.get("last"), dict):
-            self.observe([status["last"]])
+            sampled = self.observe([status["last"]])
+        # Only timed polling samples during this transfer establish a progress
+        # timeline. An untimed final HTTP status can establish bytes, but not
+        # when those bytes arrived. Ignore cached/repeated/regressing counts.
+        if (elapsed_ms is not None and sampled is not None and sampled > self.timed_peer_bytes):
+            assert type(elapsed_ms) is int and 0 <= elapsed_ms <= 86500000
+            assert self.last_progress_ms is None or elapsed_ms >= self.last_progress_ms
+            if self.progress_events == 0:
+                self.first_progress_ms = elapsed_ms
+            self.last_progress_ms = elapsed_ms
+            self.progress_events = min(self.progress_events + 1, 65535)
+            self.timed_peer_bytes = sampled
 
     def observe_process(self, returncode):
         self.process_state = "running" if returncode is None else "signaled" if returncode < 0 else "exited"
@@ -261,14 +278,22 @@ class Diagnostic:
         assert self.stage in DIAGNOSTIC_STAGES and self.scope in DIAGNOSTIC_SCOPES
         assert self.terminal_state in DIAGNOSTIC_TERMINAL_STATES
         assert self.process_state in DIAGNOSTIC_PROCESS_STATES
-        return {"schema":3,"result":"inconclusive","phase":self.phase,"reason":self.reason,
+        since_last = (self.transfer_elapsed_ms - self.last_progress_ms
+                      if self.transfer_elapsed_ms is not None and self.last_progress_ms is not None else None)
+        assert since_last is None or since_last >= 0
+        return {"schema":4,"result":"inconclusive","phase":self.phase,"reason":self.reason,
                 "http_status":self.http_status,"peer_bytes_observed":self.peer_bytes_observed,
                 "accounting":self.accounting,
                 "observation":{"scope":self.scope,"last_stage":self.stage,"terminal_state":self.terminal_state,
                     "endpoint_initialized":self.node_initialized,"poll_samples":self.poll_samples,
                     "receiver_parallelism":self.receiver_parallelism,
                     "max_retries":self.max_retries,"process_before_cleanup":self.process_state,
-                    "transfer_elapsed_ms":self.transfer_elapsed_ms}}
+                    "transfer_elapsed_ms":self.transfer_elapsed_ms,
+                    "verified_progress_events":self.progress_events,
+                    "first_verified_progress_ms":self.first_progress_ms,
+                    "last_verified_progress_ms":self.last_progress_ms,
+                    "verified_peer_bytes_in_timed_polls":self.timed_peer_bytes,
+                    "time_since_last_verified_progress_ms":since_last}}
 
     def write_failure(self):
         with self.path.open("x", encoding="utf-8") as f:
@@ -433,9 +458,10 @@ def run(args,p,diag):
                         diag.reason = classify_request_failure(error)
                         diag.elapsed(start)
                         raise RuntimeError("local management observation failed") from None
-                    diag.observe_status(stats)
-                    if diag.peer_bytes_observed > 0 and first_verified is None:
-                        first_verified = round((time.monotonic() - start) * 1000)
+                    observed_ms = min(max(0, round((time.monotonic() - start) * 1000)), 86500000)
+                    diag.observe_status(stats, elapsed_ms=observed_ms)
+                    if diag.first_progress_ms is not None and first_verified is None:
+                        first_verified = diag.first_progress_ms
                 worker.join()
                 elapsed = time.monotonic() - start
                 diag.elapsed(start)

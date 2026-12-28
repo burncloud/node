@@ -151,14 +151,16 @@ DIAG_PROCESS_STATES={"not_started","running","exited","signaled"}
 
 def validate_child_diagnostic(data,size):
     w.need(isinstance(data,dict) and set(data)=={"schema","result","phase","reason","http_status","peer_bytes_observed","observation","accounting"} and
-           type(data["schema"]) is int and data["schema"]==3 and data["result"]=="inconclusive" and
+           type(data["schema"]) is int and data["schema"]==4 and data["result"]=="inconclusive" and
            data["phase"] in DIAG_PHASES and data["reason"] in DIAG_REASONS and
            (data["http_status"] is None or type(data["http_status"]) is int and 100<=data["http_status"]<=599) and
            type(data["peer_bytes_observed"]) is int and 0<=data["peer_bytes_observed"]<=size,
            "invalid bounded receiver diagnostic")
     obs=data["observation"]
     w.need(isinstance(obs,dict) and set(obs)=={"scope","last_stage","terminal_state","endpoint_initialized","poll_samples",
-                                              "receiver_parallelism","max_retries","process_before_cleanup","transfer_elapsed_ms"} and
+                                              "receiver_parallelism","max_retries","process_before_cleanup","transfer_elapsed_ms",
+                                              "verified_progress_events","first_verified_progress_ms","last_verified_progress_ms",
+                                              "verified_peer_bytes_in_timed_polls","time_since_last_verified_progress_ms"} and
            isinstance(obs["scope"],str) and obs["scope"] in DIAG_SCOPES and
            isinstance(obs["last_stage"],str) and obs["last_stage"] in DIAG_STAGES and
            isinstance(obs["terminal_state"],str) and obs["terminal_state"] in DIAG_TERMINAL_STATES and
@@ -170,6 +172,19 @@ def validate_child_diagnostic(data,size):
            (obs["transfer_elapsed_ms"] is None or type(obs["transfer_elapsed_ms"]) is int and
             0<=obs["transfer_elapsed_ms"]<=86500000),
            "invalid bounded receiver observation")
+    events=obs["verified_progress_events"]
+    sampled_bytes=obs["verified_peer_bytes_in_timed_polls"]
+    first,last,age=(obs[k] for k in ("first_verified_progress_ms","last_verified_progress_ms",
+                                   "time_since_last_verified_progress_ms"))
+    elapsed=obs["transfer_elapsed_ms"]
+    w.need(type(events) is int and 0<=events<=obs["poll_samples"] and
+           type(sampled_bytes) is int and 0<=sampled_bytes<=data["peer_bytes_observed"] and
+           ((events==0 and sampled_bytes==0 and first is None and last is None and age is None) or
+            (0<events<=sampled_bytes and type(first) is int and type(last) is int and
+             0<=first<=last<=86500000 and (events!=1 or first==last) and
+             ((elapsed is None and age is None) or
+              (type(elapsed) is int and last<=elapsed and type(age) is int and age==elapsed-last)))),
+           "invalid bounded receiver verified progress observation")
     acct=data["accounting"]
     if acct is not None:
         w.need(isinstance(acct,dict) and set(acct)=={"weight_verified","peer_bytes","origin_bytes","reused_bytes",

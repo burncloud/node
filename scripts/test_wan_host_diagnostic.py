@@ -25,13 +25,15 @@ class HostDiagnostics(unittest.TestCase):
         self.assertEqual(h.ticket_route_counts(self.ticket([{"Ip":"10.0.0.1:0"}]))["unknown"],1)
         self.assertEqual(h.ticket_route_counts(self.ticket([{"Ip":"127.0.0.1:8"}]*65))["unknown"],1)
     def test_child_receipt_exact_schema_and_types(self):
-        good={"schema":3,"result":"inconclusive","phase":"transfer","reason":"no_reachable_peer_piece_table",
+        good={"schema":4,"result":"inconclusive","phase":"transfer","reason":"no_reachable_peer_piece_table",
               "http_status":400,"peer_bytes_observed":0,"accounting":None,
               "observation":{"scope":"fetch_reply","last_stage":"finding peers","terminal_state":"interrupted","endpoint_initialized":True,
-                  "poll_samples":100,"receiver_parallelism":2,"max_retries":2,"process_before_cleanup":"running","transfer_elapsed_ms":120000}}
+                  "poll_samples":100,"receiver_parallelism":2,"max_retries":2,"process_before_cleanup":"running","transfer_elapsed_ms":120000,
+                  "verified_progress_events":0,"first_verified_progress_ms":None,"last_verified_progress_ms":None,
+                  "verified_peer_bytes_in_timed_polls":0,"time_since_last_verified_progress_ms":None}}
         self.assertEqual(h.validate_child_diagnostic(good,100),good)
         for key,bad in (("phase","raw-address"),("reason","burncloud1_secret"),("http_status",False),
-                        ("peer_bytes_observed",101),("schema",True),("result","pass")):
+                        ("peer_bytes_observed",101),("schema",True),("schema",3),("result","pass")):
             with self.subTest(key=key),self.assertRaises(ValueError):h.validate_child_diagnostic({**good,key:bad},100)
         with self.assertRaises(ValueError):h.validate_child_diagnostic({**good,"url":"secret"},100)
         for key,bad in (("scope","private URL"),("last_stage","burncloud1_secret"),("terminal_state","secret"),("endpoint_initialized",1),
@@ -41,14 +43,21 @@ class HostDiagnostics(unittest.TestCase):
                 h.validate_child_diagnostic({**good,"observation":{**good["observation"],key:bad}},100)
         with self.assertRaises(ValueError):h.validate_child_diagnostic({**good,"observation":{**good["observation"],"raw":"secret"}},100)
     def test_partial_functional_proof_is_bounded_and_never_success(self):
-        good={"schema":3,"result":"inconclusive","phase":"accounting","reason":"insufficient_verified_sources",
+        good={"schema":4,"result":"inconclusive","phase":"accounting","reason":"insufficient_verified_sources",
               "http_status":None,"peer_bytes_observed":100,
               "observation":{"scope":"postcondition","last_stage":"verifying sha256 digest","terminal_state":"success","endpoint_initialized":True,
-                  "poll_samples":20,"receiver_parallelism":2,"max_retries":0,"process_before_cleanup":"running","transfer_elapsed_ms":9100},
+                  "poll_samples":20,"receiver_parallelism":2,"max_retries":0,"process_before_cleanup":"running","transfer_elapsed_ms":9100,
+                  "verified_progress_events":3,"first_verified_progress_ms":500,"last_verified_progress_ms":9000,
+                  "verified_peer_bytes_in_timed_polls":100,"time_since_last_verified_progress_ms":100},
               "accounting":{"weight_verified":True,"peer_bytes":100,"origin_bytes":0,"reused_bytes":0,
                             "positive_source_count":1,"required_source_count":2,"sampled_route_bytes":{"direct":0,"relay":100,"unknown":0},
                             "embedding_dimensions":384,"receive_only_verified":True}}
         self.assertEqual(h.validate_child_diagnostic(good,100),good)
+        for key,bad in (("verified_progress_events",21),("verified_progress_events",True),
+                        ("first_verified_progress_ms",9001),("last_verified_progress_ms",9200),
+                        ("verified_peer_bytes_in_timed_polls",101),("time_since_last_verified_progress_ms",101)):
+            with self.subTest(key=key),self.assertRaises(ValueError):
+                h.validate_child_diagnostic({**good,"observation":{**good["observation"],key:bad}},100)
         for key,bad in (("positive_source_count",2),("peer_bytes",101),("weight_verified",1),
                         ("sampled_route_bytes",{"direct":0,"relay":99,"unknown":0}),
                         ("receive_only_verified",1),("origin_bytes",1),("embedding_dimensions",383)):
