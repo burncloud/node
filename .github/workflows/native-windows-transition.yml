@@ -56,7 +56,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Native Python 3.12 x64 required' }
           $p = Join-Path $env:RUNNER_TEMP 'historical-transition-inputs'
           $out = Join-Path $env:RUNNER_TEMP 'historical-transition-verified.json'
-          $args0 = @('--old-pilot', "$p/17982749669.zip", '--new-runtime', "$p/17989782029.zip", '--new-pilot', "$p/17989192848.zip")
+          $args0 = @('--old-pilot', "$p/17982749669.zip", '--new-runtime', "$p/18026731234.zip", '--new-pilot', "$p/18025499543.zip")
           python scripts/test-native-windows-transition-controls.py @args0
           if ($LASTEXITCODE -ne 0) { throw 'Transition offline controls failed' }
           python scripts/test-native-windows-transition.py @args0 --work-dir $env:RUNNER_TEMP --report $out --verify-only
@@ -93,7 +93,7 @@ jobs:
           if (-not $browser) { throw 'Installed native Chromium browser unavailable' }
           $out=Join-Path $env:RUNNER_TEMP 'historical-transition-native.json'
           $shot=Join-Path $env:RUNNER_TEMP 'historical-transition-rollback.png'
-          & $py scripts/test-native-windows-transition.py --old-pilot "$p/17982749669.zip" --new-runtime "$p/17989782029.zip" --new-pilot "$p/17989192848.zip" --work-dir $env:RUNNER_TEMP --report $out --embed $fixture --browser $browser --screenshot $shot
+          & $py scripts/test-native-windows-transition.py --old-pilot "$p/17982749669.zip" --new-runtime "$p/18026731234.zip" --new-pilot "$p/18025499543.zip" --work-dir $env:RUNNER_TEMP --report $out --embed $fixture --browser $browser --screenshot $shot
           if ($LASTEXITCODE -ne 0) { throw 'Actual historical transition failed' }
       - uses: actions/upload-artifact@v4
         if: github.event_name == 'workflow_dispatch' && inputs.execute_native

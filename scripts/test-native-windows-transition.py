@@ -32,16 +32,16 @@ A = {'artifact_id': 17982749669, 'run_id': '52127100995',
      'outer_bytes': 9735666, 'source_sha': '22e74628e4b9dd318274a6e0bbb6eeffba5ea834',
      'binary_sha256': '9f3709bc8071403f20a43a491703320123468a57dcbd000d18e9b0c13f908a64',
      'pilot_report_sha256': '2c9ecb50a3912310f8dcaa13f106d16ec8246b3420bf76b1c34aa4f25550559f'}
-B = {'artifact_id': 17989192848, 'run_id': '52142046084',
-     'outer_sha256': '5ca0665aece80e95f8b002233d0c57249cf9d2952d303680925b03d45a9764b1',
-     'outer_bytes': 9735667, 'source_sha': '0fccffd3de81a842c541739d8a9ac62fd3cf5d4b',
-     'binary_sha256': 'e920591bae24e325c25a7b7b4c85491bfcae43b796e3e2c3ef0e8560af007c13',
-     'pilot_report_sha256': '3fcf1e02b20965ec806df62255cdc2cf9b5fc630c5b5dcae3ef282deae6cb617'}
-B_RUNTIME = {'artifact_id': 17989782029,
-             'outer_sha256': 'f086b9f2d805e9265fea956a35d37754d55e2b0fc97ff6395b7c4821b5f013f0',
-             'outer_bytes': 9374295,
-             'archive_sha256': '70896ac3dd120afc3c3f85048791e05507989a53dd2ce0b36aad232befc77468',
-             'archive_bytes': 9394419}
+B = {'artifact_id': 18025499543, 'run_id': '52235228241',
+     'outer_sha256': '1734a4a4c02f7f13ace995d320e126ff2a6bd728a30497ec1d45e827165dce6e',
+     'outer_bytes': 9793792, 'source_sha': 'c67f3bedbd4535f5b7e480086435b5ed509b195d',
+     'binary_sha256': '15456f64336d94e8b3a627e4748de645ab52d885726146ae5cc2de0c79419b1d',
+     'pilot_report_sha256': '79ee9417018ed23888791e9d35188701c79becd69a4d5cf8178b9adffe25432b'}
+B_RUNTIME = {'artifact_id': 18026731234,
+             'outer_sha256': '1fe3775bab08e7eb548d66b20a9a168d7a263b85638a0e1342c19b500eacf43d',
+             'outer_bytes': 9427204,
+             'archive_sha256': 'd7f47dd5c377c7da925b79217cc0a8c8a5c25a12e03b3f40864b30b49edddb91',
+             'archive_bytes': 9448572}
 VERSION = '0.3.2'
 ARCHIVE = 'burncloud-node-0.3.2-windows-x86_64-runtime.zip'
 PILOT_PAYLOAD = ('burncloud.exe', 'README.md', 'THIRD-PARTY-NOTICES.txt', 'WINDOWS-THIRD-PARTY-NOTICES.txt')
