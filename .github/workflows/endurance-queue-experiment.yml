@@ -1,0 +1,71 @@
+name: Isolated same-binary endurance queue experiment
+on:
+  push:
+    branches: [experiment/endurance-queue-20261228]
+permissions:
+  contents: read
+jobs:
+  key:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    outputs:
+      runtime: ${{ steps.key.outputs.runtime }}
+    steps:
+      - id: key
+        run: echo 'runtime=5a0c1ef8207c8d198a83007955ea43808cdeb144470cafc68284507551bcff46' >> "$GITHUB_OUTPUT"
+  queued:
+    needs: key
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    strategy:
+      fail-fast: false
+      matrix:
+        lane: [1, 2, 3]
+    concurrency:
+      group: node-queue-experiment-${{ github.run_id }}-${{ needs.key.outputs.runtime }}
+      cancel-in-progress: false
+      queue: max
+    env:
+      LANE: ${{ matrix.lane }}
+    steps:
+      - name: Record interval without compilation
+        run: |
+          set -euo pipefail
+          start=$(date +%s%N)
+          sleep 7
+          finish=$(date +%s%N)
+          printf '%s %s %s\n' "$LANE" "$start" "$finish" > "$RUNNER_TEMP/lane-$LANE.txt"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lane-${{ matrix.lane }}
+          path: ${{ runner.temp }}/lane-${{ matrix.lane }}.txt
+          if-no-files-found: error
+  audit:
+    needs: queued
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: lane-*
+          path: ${{ runner.temp }}/lane-evidence
+          merge-multiple: true
+      - name: Assert no overlap or canceled pending lane
+        run: |
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+          rows=[tuple(map(int,p.read_text().split())) for p in Path(os.environ["RUNNER_TEMP"],"lane-evidence").glob("lane-*.txt")]
+          assert len(rows)==3 and {r[0] for r in rows}=={1,2,3}
+          rows.sort(key=lambda r:r[1])
+          assert all(f-s>=7_000_000_000 for _,s,f in rows)
+          assert all(rows[i][2] <= rows[i+1][1] for i in range(2))
+          report={"scope":"synthetic dedicated concurrency queue, no runtime build","run_id":os.environ["GITHUB_RUN_ID"],"source_sha":os.environ["GITHUB_SHA"],"all_three_passed":True,"no_overlap":True,"intervals":rows}
+          Path(os.environ["RUNNER_TEMP"],"queue-proof.json").write_text(json.dumps(report,indent=2))
+          print(json.dumps(report,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: exact-queue-proof
+          path: ${{ runner.temp }}/queue-proof.json
+          if-no-files-found: error
