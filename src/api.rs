@@ -220,6 +220,11 @@ pub(crate) fn failure(path: &str, e: anyhow::Error) -> Response {
         .is_some_and(|v| v.kind() == std::io::ErrorKind::NotFound)
     {
         StatusCode::NOT_FOUND
+    } else if e
+        .downcast_ref::<crate::store::WorkerWeightInUse>()
+        .is_some()
+    {
+        StatusCode::CONFLICT
     } else if draining || e.to_string().contains("queue unavailable") {
         StatusCode::SERVICE_UNAVAILABLE
     } else if e.downcast_ref::<reqwest::Error>().is_some() {

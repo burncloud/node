@@ -24,6 +24,17 @@ use tokio_util::io::ReaderStream;
 
 mod direct;
 mod download;
+#[cfg(all(windows, feature = "inference"))]
+mod worker_hold;
+
+#[derive(Debug)]
+pub(crate) struct WorkerWeightInUse;
+impl std::fmt::Display for WorkerWeightInUse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("shared model weights are protected; unload the resident model before replacing or removing it")
+    }
+}
+impl std::error::Error for WorkerWeightInUse {}
 
 const DEFAULT_REGISTRY: &str = "https://registry.ollama.ai";
 const MANIFEST: &str = "application/vnd.docker.distribution.manifest.v2+json";
@@ -55,6 +66,8 @@ pub struct Store {
     registry: Option<Registry>,
     parallelism: usize,
     range_jobs: Arc<tokio::sync::Semaphore>,
+    #[cfg(all(windows, feature = "inference"))]
+    worker_holds: worker_hold::Holds,
 }
 
 pub fn normalize(name: &str) -> Result<String> {
@@ -114,6 +127,8 @@ impl Store {
             registry,
             parallelism: download::parallelism()?,
             range_jobs: Arc::new(tokio::sync::Semaphore::new(4)),
+            #[cfg(all(windows, feature = "inference"))]
+            worker_holds: worker_hold::Holds::default(),
         })
     }
 
@@ -122,6 +137,30 @@ impl Store {
             .root
             .join("blobs")
             .join(format!("sha256-{}", digest_hex(digest)?)))
+    }
+
+    #[cfg(all(windows, feature = "inference"))]
+    pub(crate) async fn hold_worker_weight(
+        &self,
+        digest: &str,
+    ) -> Result<(PathBuf, Arc<std::fs::File>)> {
+        let _write = self.writes.lock().await;
+        let path = self.path(digest)?;
+        let (canonical, file) =
+            tokio::task::spawn_blocking(move || worker_hold::open(&path)).await??;
+        self.worker_holds.register(digest, &file)?;
+        Ok((canonical, file))
+    }
+
+    // Caller owns writes when mutating committed paths. On Windows a shared
+    // resident holds read sharing; fail before changing the manifest, not
+    // after an OS sharing violation leaves a partially committed update.
+    pub(crate) fn require_worker_weight_mutable(&self, digest: &str) -> Result<()> {
+        #[cfg(all(windows, feature = "inference"))]
+        self.worker_holds.require_mutable(digest)?;
+        #[cfg(not(all(windows, feature = "inference")))]
+        let _ = digest;
+        Ok(())
     }
 
     pub(crate) fn transfer_lock(&self, digest: &str) -> Result<std::fs::File> {
@@ -225,6 +264,11 @@ impl Store {
             }
             Err(e) => return Err(e),
         };
+        if let Some(previous) = &old
+            && previous != &model.digest
+        {
+            self.require_worker_weight_mutable(previous)?;
+        }
         let tmp = NamedTempFile::new_in(self.root.join("manifests"))?;
         let mut file = File::from_std(tmp.reopen()?);
         file.write_all(&serde_json::to_vec(&model)?).await?;
@@ -252,6 +296,7 @@ impl Store {
     pub async fn remove(&self, name: &str) -> Result<()> {
         let _guard = self.writes.lock().await;
         let model = self.get(name).await?;
+        self.require_worker_weight_mutable(&model.digest)?;
         self.network.unshare(&model.name).await?;
         fs::remove_file(self.manifest(&model.name)).await?;
         self.prune(&model.digest).await
@@ -296,6 +341,7 @@ impl Store {
         let (tmp, digest) = self.stage(body).await?;
         ensure!(digest == expected, "digest mismatch");
         let _guard = self.writes.lock().await;
+        self.require_worker_weight_mutable(&digest)?;
         tmp.persist(path)?;
         Ok(())
     }
@@ -330,6 +376,7 @@ impl Store {
         .context("invalid GGUF model")?;
         let _guard = self.writes.lock().await;
         self.check_destination(&name, false).await?;
+        self.require_worker_weight_mutable(&digest)?;
         tmp.persist(self.path(&digest)?)?;
         self.commit(Model {
             name: name.clone(),

@@ -62,6 +62,7 @@ struct Job {
     start: Instant,
     ticket: Option<Ticket>,
     shared: Option<(u64, bool)>,
+    verified_hold: Option<Arc<std::fs::File>>,
 }
 struct Resident {
     llama: LlamaModel,
@@ -71,6 +72,9 @@ struct Resident {
     expires: Option<Instant>,
     verified_epoch: Option<u64>,
     info: Value,
+    // Field order matters: drop the native LlamaModel before the Windows
+    // no-write/no-delete hold. The Arc is kept only for verified activation.
+    _verified_hold: Option<Arc<std::fs::File>>,
 }
 /// Slots are ordered least-recently used first. Aliases share one weight mapping.
 struct Cache {
@@ -173,6 +177,7 @@ impl Cache {
                     .shared
                     .and_then(|(epoch, ready)| (!ready).then_some(epoch)),
                 info: report(j),
+                _verified_hold: j.verified_hold.clone(),
             }
         };
         self.entries.push(entry);
@@ -293,7 +298,7 @@ impl Engine {
     }
 
     pub fn submit(&self, model: Model, path: PathBuf, body: Value, embed: bool) -> Result<Output> {
-        self.submit_with_consent(model, path, body, embed, None)
+        self.submit_with_consent(model, path, body, embed, None, None)
     }
 
     pub fn submit_shared(
@@ -303,7 +308,7 @@ impl Engine {
         body: Value,
         epoch: u64,
     ) -> Result<Output> {
-        self.submit_with_consent(model, path, body, false, Some((epoch, true)))
+        self.submit_with_consent(model, path, body, false, Some((epoch, true)), None)
     }
 
     pub fn submit_activation(
@@ -312,8 +317,16 @@ impl Engine {
         path: PathBuf,
         body: Value,
         epoch: u64,
+        verified_hold: Option<Arc<std::fs::File>>,
     ) -> Result<Output> {
-        self.submit_with_consent(model, path, body, false, Some((epoch, false)))
+        self.submit_with_consent(
+            model,
+            path,
+            body,
+            false,
+            Some((epoch, false)),
+            verified_hold,
+        )
     }
 
     fn submit_with_consent(
@@ -323,7 +336,15 @@ impl Engine {
         body: Value,
         embed: bool,
         shared: Option<(u64, bool)>,
+        verified_hold: Option<Arc<std::fs::File>>,
     ) -> Result<Output> {
+        #[cfg(windows)]
+        ensure!(
+            verified_hold.is_some() == matches!(shared, Some((_, false))),
+            "Windows Worker activation requires a held verified weight"
+        );
+        #[cfg(not(windows))]
+        ensure!(verified_hold.is_none(), "unexpected Windows weight hold");
         let mut options = Options::parse(&model.parameters, &body["options"])?;
         if model.parameters["num_thread"].is_null() && body["options"]["num_thread"].is_null() {
             if let Ok(val) = crate::config::var("BURNCLOUD_NUM_THREAD") {
@@ -381,6 +402,7 @@ impl Engine {
             start: Instant::now(),
             ticket,
             shared,
+            verified_hold,
         };
         // Serialize changing intake with sending the job; the worker cannot
         // transition its ticket until this lock is released.
