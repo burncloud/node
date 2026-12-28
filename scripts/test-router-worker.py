@@ -92,6 +92,25 @@ def duplicate_auth(worker,key):
         conn.close()
 
 
+def duplicate_model_pin(worker,key):
+    host,port=worker.removeprefix("http://").split(":")
+    conn=http.client.HTTPConnection(host,int(port),timeout=10)
+    body=json.dumps(payload()).encode()
+    try:
+        conn.putrequest("POST", PATH)
+        conn.putheader("Authorization","Bearer "+key)
+        conn.putheader("Content-Type","application/json")
+        conn.putheader("Content-Length",str(len(body)))
+        conn.putheader("X-BurnCloud-Model-SHA256","sha256:"+CHAT_SHA)
+        conn.putheader("X-BurnCloud-Model-SHA256","sha256:"+CHAT_SHA)
+        conn.endheaders(body)
+        response=conn.getresponse()
+        body=json.loads(response.read())
+        return response.status, body
+    finally:
+        conn.close()
+
+
 def rejected_start(server):
     try:
         server.start()
@@ -107,10 +126,16 @@ def rejected_start(server):
 def ready(worker, key, expected=True):
     code, data = send(worker, "/v1/models", key=key)
     require(code == 200 and data.get("ready") is expected, "unexpected authenticated readiness")
+    require(data.get("burncloud_readiness_schema") == 1, "missing Worker readiness schema")
     if expected:
         require(isinstance(data.get("data"), list) and len(data["data"]) == 1
                 and data["data"][0]["id"] == ALIAS, "Router exact alias predicate failed")
-        # Same predicate as e41477268d relay-http/src/lib.rs; not live Router execution.
+        require(data["data"][0].get("burncloud_model_sha256") == "sha256:"+CHAT_SHA,
+                "verified ready artifact digest missing or wrong")
+        # The existing Router predicate reads only the alias. The digest is
+        # for a future pin-aware caller; not live Router execution.
+    else:
+        require(data.get("data") == [], "unready Worker advertised a model or digest")
     return data
 
 
@@ -432,7 +457,9 @@ def main():
                     server.install(WINDOWS_MAINTENANCE_ALIAS,args.maintenance_embed,BASE["EMBED_SHA"])
                     server.checked("/api/copy", {"source":ALIAS,"destination":WINDOWS_BACKUP_ALIAS})
                     server.verify(WINDOWS_BACKUP_ALIAS,CHAT_SHA)
-                require("ready" not in server.checked("/v1/models"),"ordinary catalog changed")
+                local_catalog=server.checked("/v1/models")
+                require("ready" not in local_catalog and "burncloud_readiness_schema" not in local_catalog,
+                        "ordinary catalog changed")
                 server.stop()
                 server.env.update(BURNCLOUD_WORKER_PORT="0",BURNCLOUD_WORKER_MODEL=ALIAS,
                                   BURNCLOUD_WORKER_SHA256="sha256:"+CHAT_SHA,
@@ -530,7 +557,25 @@ def main():
                 for tier in ("priority", "flex", "auto", None, False):
                     require(send(worker,PATH,{**payload(),"service_tier":tier},key=key)[0]==400,
                             "unsupported service tier accepted")
-                tokens=assert_real(send(worker,PATH,{**payload(),"service_tier":"default"},key=key))
+                before=server.checked("/api/admission")["state"]["accepted"]
+                status,err=send(worker,PATH,payload(),key=key,headers={"X-BurnCloud-Model-SHA256":"sha256:"+"0"*64})
+                require(status == 409 and err.get("error",{}).get("code") == "worker_artifact_pin_mismatch",
+                        "wrong artifact pin admitted or not rejected with dedicated conflict code")
+                status,err=send(worker,PATH,payload(),key=key,headers={"X-BurnCloud-Model-SHA256":"sha256:"+CHAT_SHA.upper()})
+                require(status == 400 and err.get("error",{}).get("code") == "worker_artifact_pin_invalid",
+                        "noncanonical artifact pin accepted or incorrectly classified")
+                status,err=duplicate_model_pin(worker,key)
+                require(status == 400 and err.get("error",{}).get("code") == "worker_artifact_pin_invalid",
+                        "duplicate artifact pin accepted or incorrectly classified")
+                require(server.checked("/api/admission")["state"]["accepted"] == before,
+                        "rejected artifact pin changed admitted count")
+                ready(worker,key)
+                tokens=assert_real(send(worker,PATH,{**payload(),"service_tier":"default"},key=key,
+                                        headers={"X-BurnCloud-Model-SHA256":"sha256:"+CHAT_SHA}))
+                report["artifact_pin"]={"schema":1,"verified_ready_digest":"sha256:"+CHAT_SHA,
+                                        "mismatch_http":409,"mismatch_code":"worker_artifact_pin_mismatch",
+                                        "invalid_and_duplicate_http":400,"invalid_code":"worker_artifact_pin_invalid",
+                                        "rejected_admission_delta":0,"matching_pin_inference":True}
                 if native_windows:
                     # Changed synthetic marker or access policy after the
                     # listener started must revoke intake, not merely affect startup.
@@ -705,7 +750,8 @@ def main():
                                       "no management routes","bounded input","Router default tier real JSON/SSE with exact meter details; non-default rejected",
                                       "actual active+queued owner pause/drain/resume","explicit shared consent",
                                       "paused restart stays unavailable","explicit unload revokes, local preload cannot reopen",
-                                      "manifest drift revokes consent; exact byte restoration requires explicit reactivation"])
+                                      "manifest drift revokes consent; exact byte restoration requires explicit reactivation",
+                                      "verified readiness artifact digest and optional exact admission pin; mismatched/malformed/duplicate rejected before admission; matching actual inference"])
                 if os.name=="posix":
                     report["checks"].append("same-size/mtime weight replacement revokes consent; digest restoration requires explicit reactivation")
                     report["checks"].append("owner activation cold-loads the true pinned mapping, not the stale locally preloaded alternate GGUF")

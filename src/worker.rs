@@ -477,11 +477,49 @@ async fn authenticate(State(worker): State<Worker>, req: Request, next: Next) ->
     }
     next.run(req).await
 }
+const MODEL_PIN_HEADER: &str = "x-burncloud-model-sha256";
+
+/// An optional request pin lets a Router bind admission to the exact weight
+/// it saw at readiness time, even if a local alias is reused after restart.
+/// Preserve legacy clients that omit the header; never accept an ambiguous
+/// or noncanonical pin. This is a trusted loopback contract, not attestation.
+fn check_model_pin(headers: &HeaderMap, expected: &str) -> Result<(), StatusCode> {
+    let mut pins = headers.get_all(MODEL_PIN_HEADER).iter();
+    let Some(value) = pins.next() else {
+        return Ok(());
+    };
+    if pins.next().is_some() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let value = value.to_str().map_err(|_| StatusCode::BAD_REQUEST)?;
+    if !value.strip_prefix("sha256:").is_some_and(|hex| {
+        hex.len() == 64
+            && hex
+                .bytes()
+                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+    }) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    if value != expected {
+        return Err(StatusCode::CONFLICT);
+    }
+    Ok(())
+}
+
 async fn models(State(worker): State<Worker>) -> Json<Value> {
-    let ready = worker.current().await.is_ok();
-    Json(
-        json!({"object":"list","ready":ready,"data":if ready{json!([{"id":worker.0.config.model,"object":"model"}])}else{json!([])}}),
-    )
+    let active = worker.current().await.ok();
+    let ready = active.is_some();
+    let data = active.map_or_else(
+        || json!([]),
+        |a| {
+            json!([{
+                "id": a.model.name,
+                "object": "model",
+                "burncloud_model_sha256": a.model.digest
+            }])
+        },
+    );
+    Json(json!({"object":"list","ready":ready,"burncloud_readiness_schema":1,"data":data}))
 }
 fn checked_request(mut b: Value, model: &str, cap: u64) -> Result<Value> {
     let obj = b.as_object().context("expected JSON object")?;
@@ -567,7 +605,27 @@ fn checked_request(mut b: Value, model: &str, cap: u64) -> Result<Value> {
     b["max_tokens"] = json!(n);
     Ok(b)
 }
-async fn chat(State(worker): State<Worker>, raw: Bytes) -> Response {
+async fn chat(State(worker): State<Worker>, headers: HeaderMap, raw: Bytes) -> Response {
+    if let Err(status) = check_model_pin(&headers, &worker.0.config.digest) {
+        let (message, code) = if status == StatusCode::CONFLICT {
+            (
+                "Worker model digest differs from requested artifact pin",
+                "worker_artifact_pin_mismatch",
+            )
+        } else {
+            (
+                "invalid or duplicate Worker model SHA-256 pin",
+                "worker_artifact_pin_invalid",
+            )
+        };
+        // This specific authenticated response precedes any reservation.
+        // A pin-aware Router must not classify unrelated HTTP 409s this way.
+        return (
+            status,
+            Json(json!({"error":{"message":message,"type":"invalid_request_error","code":code}})),
+        )
+            .into_response();
+    }
     let b = match serde_json::from_slice(&raw)
         .ok()
         .and_then(|b| checked_request(b, &worker.0.config.model, worker.0.config.max_tokens).ok())
@@ -601,6 +659,36 @@ pub struct Consent {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn model_pin_is_optional_but_canonical_unique_and_exact_when_present() {
+        let pin = format!("sha256:{}", "a".repeat(64));
+        let mut headers = HeaderMap::new();
+        assert_eq!(check_model_pin(&headers, &pin), Ok(()));
+        headers.insert(MODEL_PIN_HEADER, pin.parse().unwrap());
+        assert_eq!(check_model_pin(&headers, &pin), Ok(()));
+        headers.append(MODEL_PIN_HEADER, pin.parse().unwrap());
+        assert_eq!(
+            check_model_pin(&headers, &pin),
+            Err(StatusCode::BAD_REQUEST)
+        );
+        headers.remove(MODEL_PIN_HEADER);
+        let wrong = format!("sha256:{}", "b".repeat(64));
+        headers.insert(MODEL_PIN_HEADER, wrong.parse().unwrap());
+        assert_eq!(check_model_pin(&headers, &pin), Err(StatusCode::CONFLICT));
+        for malformed in [
+            "sha256:".into(),
+            format!("sha256:{}", "A".repeat(64)),
+            format!("{pin},{pin}"),
+            "a".repeat(64),
+        ] {
+            headers.insert(MODEL_PIN_HEADER, malformed.parse().unwrap());
+            assert_eq!(
+                check_model_pin(&headers, &pin),
+                Err(StatusCode::BAD_REQUEST)
+            );
+        }
+    }
 
     #[cfg(unix)]
     #[tokio::test]
