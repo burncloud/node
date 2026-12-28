@@ -33,7 +33,7 @@ class HostDiagnostics(unittest.TestCase):
                   "verified_peer_bytes_in_timed_polls":0,"time_since_last_verified_progress_ms":None}}
         self.assertEqual(h.validate_child_diagnostic(good,100),good)
         for key,bad in (("phase","raw-address"),("reason","burncloud1_secret"),("http_status",False),
-                        ("peer_bytes_observed",101),("schema",True),("result","pass")):
+                        ("peer_bytes_observed",101),("schema",True),("schema",3),("result","pass")):
             with self.subTest(key=key),self.assertRaises(ValueError):h.validate_child_diagnostic({**good,key:bad},100)
         with self.assertRaises(ValueError):h.validate_child_diagnostic({**good,"url":"secret"},100)
         for key,bad in (("scope","private URL"),("last_stage","burncloud1_secret"),("terminal_state","secret"),("endpoint_initialized",1),

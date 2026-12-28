@@ -14,6 +14,8 @@ import sys
 import tempfile
 import time
 
+from wan_host import validate_child_diagnostic
+
 def digest(path):
     with path.open('rb') as f:return hashlib.file_digest(f,'sha256').hexdigest()
 
@@ -122,8 +124,10 @@ def main():
             assert result.returncode!=0 and not duplicate.exists()
             receipt_text=diagnostic.read_text()
             assert all(t not in (result.stdout+result.stderr+receipt_text) for t in tickets)
-            receipt=json.loads(receipt_text)
-            assert receipt['schema']==3 and receipt['result']=='inconclusive'
+            # Use the same strict schema and bounded timing validation as
+            # the WAN collector, so the integration test cannot drift.
+            receipt=validate_child_diagnostic(json.loads(receipt_text),size)
+            assert receipt['result']=='inconclusive'
             assert receipt['phase']=='accounting' and receipt['reason']=='insufficient_verified_sources'
             accounting=receipt['accounting']
             assert accounting['weight_verified'] is True and accounting['peer_bytes']==size
