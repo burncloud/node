@@ -265,11 +265,83 @@ def verified_resident_activation_probe(server, worker, key, embed, report):
     require(actual > 0 and stale == 0, "Worker activated using stale local mapping")
 
 
+WINDOWS_MAINTENANCE_ALIAS = "guard-embed:latest"
+WINDOWS_BACKUP_ALIAS = "guard-chat-backup:latest"
+
+
+def windows_open_for_write(path):
+    # Python's file.open uses the Windows CRT, which can discard the original
+    # GetLastError (e.g. sharing violation becomes errno EACCES/winerror None).
+    # Ask Win32 directly and retain its exact error. Never write any bytes.
+    import ctypes
+    from ctypes import wintypes
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    create = kernel.CreateFileW
+    create.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
+                       wintypes.LPVOID, wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+    create.restype = wintypes.HANDLE
+    close = kernel.CloseHandle
+    close.argtypes = [wintypes.HANDLE]
+    close.restype = wintypes.BOOL
+    # GENERIC_WRITE, all share modes, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL.
+    # The broad share mask on this attempted handle deliberately excludes
+    # conflicts caused by its own sharing choices, not the resident's hold.
+    handle = create(str(path), 0x40000000, 7, None, 3, 0x80, None)
+    if handle == ctypes.c_void_p(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    # A close failure is a harness failure, not proof that opening was denied.
+    require(close(handle), "Windows test write handle could not be closed")
+
+
+def windows_worker_hold_probe(server, worker, key, report):
+    weight = server.root / "models" / "blobs" / ("sha256-" + CHAT_SHA)
+    alternate = weight.with_suffix(".guard-rename-test")
+    errors = {}
+    def blocked(label, operation):
+        try:
+            operation()
+        except OSError as exc:
+            require(exc.winerror in (5, 32), "unexpected Windows model protection error: " + label)
+            errors[label] = exc.winerror
+        else:
+            if label == "rename" and alternate.exists():
+                os.replace(alternate, weight)
+            raise AssertionError("Windows Worker resident allowed model " + label)
+    blocked("write", lambda: windows_open_for_write(weight))
+    blocked("rename", lambda: os.replace(weight, alternate))
+    blocked("delete", weight.unlink)
+    server.verify(ALIAS, CHAT_SHA)
+    status, error = server.request("/api/create", {"model":ALIAS,"from":WINDOWS_MAINTENANCE_ALIAS,"stream":False})
+    require(status == 409 and "protected" in error.get("error", ""), "guarded catalog update did not return maintenance conflict")
+    server.verify(ALIAS, CHAT_SHA)
+    ready(worker, key)
+    report["windows_weight_hold"] = {"write_rename_delete_errors":errors,"catalog_update_http":status,"original_catalog_preserved":True}
+
+
+def windows_worker_hold_release_probe(server, worker, key, report):
+    weight = server.root / "models" / "blobs" / ("sha256-" + CHAT_SHA)
+    alternate = weight.with_suffix(".guard-release-test")
+    # The preceding owner unload must drop the native resident and its guard.
+    windows_open_for_write(weight)
+    os.replace(weight, alternate)
+    os.replace(alternate, weight)
+    server.verify(ALIAS, CHAT_SHA)
+    # Ordinary owner maintenance works once unloaded; the backup alias retains
+    # the first pinned blob while the original alias is replaced and restored.
+    server.checked("/api/create", {"model":ALIAS,"from":WINDOWS_MAINTENANCE_ALIAS,"stream":False})
+    server.verify(ALIAS, BASE["EMBED_SHA"])
+    server.checked("/api/create", {"model":ALIAS,"from":WINDOWS_BACKUP_ALIAS,"stream":False})
+    server.verify(ALIAS, CHAT_SHA)
+    ready(worker, key, False)
+    report["windows_weight_hold"].update(released_write_rename=True,maintenance_after_unload=True,restored_catalog_ready_false=True)
+
+
 def main():
     cli = argparse.ArgumentParser(description=__doc__)
     for name in ("binary","chat"):
         cli.add_argument("--"+name, type=Path, required=True)
     cli.add_argument("--embed", type=Path, help="pinned alternate valid fixture for Linux resident identity control")
+    cli.add_argument("--maintenance-embed", type=Path, help="pinned alternate valid fixture for Windows guarded catalog maintenance")
     candidates = cli.add_mutually_exclusive_group(required=True)
     candidates.add_argument("--manifest", type=Path)
     candidates.add_argument("--native-windows-pilot", type=Path)
@@ -283,6 +355,9 @@ def main():
     native_windows = args.native_windows_pilot is not None
     if native_windows:
         require(args.embed is None, "Linux alternate-mapping probe cannot run on Windows")
+        require(args.maintenance_embed is not None, "native Windows held-model test requires pinned maintenance fixture")
+        args.maintenance_embed = args.maintenance_embed.resolve(strict=True)
+        require(BASE["file_sha"](args.maintenance_embed) == BASE["EMBED_SHA"], "wrong Windows maintenance fixture digest")
         require(sys.platform == "win32", "native Windows host required")
         identity = json.loads(args.native_windows_pilot.read_text())
         require(identity["result"] == "pass" and identity["os"] == "windows"
@@ -296,6 +371,7 @@ def main():
         binding = {"native_pilot_sha256": BASE["file_sha"](args.native_windows_pilot), "os":"windows"}
     else:
         require(sys.platform == "linux", "Linux artifact requires native Linux host")
+        require(args.maintenance_embed is None, "Windows maintenance probe cannot run on Linux")
         require(args.embed is not None, "Linux verified resident activation requires pinned alternate fixture")
         args.embed = args.embed.resolve(strict=True)
         require(BASE["file_sha"](args.embed) == BASE["EMBED_SHA"], "wrong alternate fixture digest")
@@ -352,6 +428,10 @@ def main():
                 runtime=server.start()
                 require(runtime["gpu_offload_supported"] is False,"CPU-only contract")
                 server.install(ALIAS,args.chat,CHAT_SHA)
+                if native_windows:
+                    server.install(WINDOWS_MAINTENANCE_ALIAS,args.maintenance_embed,BASE["EMBED_SHA"])
+                    server.checked("/api/copy", {"source":ALIAS,"destination":WINDOWS_BACKUP_ALIAS})
+                    server.verify(WINDOWS_BACKUP_ALIAS,CHAT_SHA)
                 require("ready" not in server.checked("/v1/models"),"ordinary catalog changed")
                 server.stop()
                 server.env.update(BURNCLOUD_WORKER_PORT="0",BURNCLOUD_WORKER_MODEL=ALIAS,
@@ -428,6 +508,7 @@ def main():
                 if native_windows:
                     server.checked("/api/worker/consent",{"accepting_shared_work":True})
                     ready(worker,key)
+                    windows_worker_hold_probe(server,worker,key,report)
                 else:
                     verified_resident_activation_probe(server, worker, key, args.embed, report)
                 require(send(worker,"/v1/models")[0] == 401,"missing authentication accepted")
@@ -561,6 +642,8 @@ def main():
                 require(server.checked("/api/worker/consent")["accepting_shared_work"] is False,
                         "explicit local unload failed to revoke shared consent")
                 require(send(worker,PATH,payload(),key=key)[0]==503,"evicted shared model accepted")
+                if native_windows:
+                    windows_worker_hold_release_probe(server,worker,key,report)
                 server.checked("/api/generate",{"model":ALIAS,"keep_alive":"5m","stream":False})
                 ready(worker,key,False)
                 require(send(worker,PATH,payload(),key=key)[0]==503,"local preload re-enabled shared work")
@@ -629,6 +712,7 @@ def main():
                 if native_windows:
                     report["checks"].append("native generated credential; duplicate, broad key/marker/root ACL, marker tamper, hardlink, directory junction, legacy key refused")
                     report["checks"].append("live key ACL and commit drift revoke shared consent; restoring credential does not reopen intake")
+                    report["checks"].append("Windows verified resident blocks model write/rename/delete and catalog replacement before mutation; unload releases guard and owner maintenance works")
             finally:
                 server.stop()
                 if os.name == "posix" and report["passed"]:

@@ -325,6 +325,7 @@ impl Store {
         }
         transfer.file.sync_all().await?;
         let _guard = self.writes.lock().await;
+        self.require_worker_weight_mutable(&layer.digest)?;
         fs::rename(part, path).await?;
         Ok(())
     }

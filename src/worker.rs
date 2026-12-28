@@ -365,7 +365,22 @@ impl Worker {
         let path = self.0.store.path(&m.digest)?;
         let before = stamp(&path).await?;
         ensure!(before.len == m.size, "Worker model size mismatch");
-        let mut file = tokio::fs::File::open(&path).await?;
+        #[cfg(windows)]
+        let (load_path, hold) = {
+            // Acquire the no-write/no-delete handle before hashing. The
+            // native loader reads the canonical path while the same handle
+            // remains alive; the engine retains the hold through residency.
+            let (canonical, file) = self.0.store.hold_worker_weight(&m.digest).await?;
+            (canonical, Some(file))
+        };
+        #[cfg(not(windows))]
+        let (load_path, hold): (std::path::PathBuf, Option<Arc<std::fs::File>>) =
+            (path.clone(), None);
+        let mut file = if let Some(guard) = &hold {
+            tokio::fs::File::from_std(guard.try_clone()?)
+        } else {
+            tokio::fs::File::open(&load_path).await?
+        };
         ensure!(
             metadata_stamp(&file.metadata().await?)? == before,
             "Worker weight changed while opening"
@@ -380,10 +395,11 @@ impl Worker {
         // Real bounded local warm-up, not a fabricated readiness flag.
         let mut out = self.0.engine.submit_activation(
             m.clone(),
-            path.clone(),
+            load_path,
             json!({"messages":[{"role":"user","content":"Say hello."}],
                     "options":{"num_predict":4},"keep_alive":"30m"}),
             epoch,
+            hold,
         )?;
         let done = tokio::time::timeout(Duration::from_secs(120), async {
             while let Some(event) = out.recv().await {

@@ -158,6 +158,7 @@ impl Partial {
         let digest = format!("sha256:{:x}", hash_file(&mut self.data).await?.finalize());
         ensure!(digest == c.digest, "final model SHA-256 mismatch");
         let _guard = store.writes.lock().await;
+        store.require_worker_weight_mutable(&c.digest)?;
         fs::rename(&self.part, &self.final_path).await?;
         drop(self.map);
         let _ = fs::remove_file(&self.map_path).await;
