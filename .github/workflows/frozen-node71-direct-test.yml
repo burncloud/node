@@ -1,0 +1,245 @@
+name: TEST ONLY frozen #71 three-host direct acceptance (no rebuild)
+on:
+  push:
+    branches: [test/frozen-node71-three-host-direct-20261228]
+permissions:
+  contents: read
+  actions: read
+env:
+  SOURCE_SHA: '9fa3b8631ab045066d0e863976976b0c1f511207'
+  SOURCE_RUN: '52266414319'
+  PYTHONDONTWRITEBYTECODE: '1'
+jobs:
+  select:
+    if: github.repository == 'burncloud/node' && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      enabled: ${{ steps.request.outputs.enabled }}
+      mode: ${{ steps.request.outputs.mode }}
+      network_profile: ${{ steps.request.outputs.network_profile }}
+      artifact_id: ${{ steps.original.outputs.artifact_id }}
+      artifact_digest: ${{ steps.original.outputs.artifact_digest }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+          persist-credentials: false
+      - name: Confirm the exact frozen independently verified main candidate
+        id: request
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          test "$(git rev-parse HEAD^{tree})" = 791bbdd03a41f38b7337d4cf087cebf7a8aa852b
+          printf 'enabled=true\nmode=receive-direct\nnetwork_profile=unrestricted\n' >> "$GITHUB_OUTPUT"
+      - name: Offline controls of the unchanged exact source
+        run: |
+          set -euo pipefail
+          python3 scripts/test_wan_ticket.py
+          python3 scripts/test_wan_artifact.py
+          python3 scripts/test_wan_candidate.py
+          python3 scripts/test_wan_report.py
+          python3 scripts/test_wan_receiver.py
+          python3 scripts/test_wan_host_diagnostic.py
+      - name: Verify exact successful Rust main run, artifact ID and digest
+        id: original
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$SOURCE_RUN" > "$RUNNER_TEMP/source-run.json"
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$SOURCE_RUN/artifacts?name=burncloud-node-linux-x86_64&per_page=100" > "$RUNNER_TEMP/artifacts.json"
+          python3 scripts/select-endurance-artifact.py --metadata "$RUNNER_TEMP/artifacts.json" --source-run "$SOURCE_RUN" --source-sha "$SOURCE_SHA" --run-metadata "$RUNNER_TEMP/source-run.json" --repository "$GITHUB_REPOSITORY" > "$RUNNER_TEMP/selection.txt"
+          grep -Fx 'artifact_id=18037712781' "$RUNNER_TEMP/selection.txt"
+          grep -Fx 'artifact_digest=sha256:55299a79280204d36551f7fe07cdc89dcd55bf1b14172b99c302c1439d3d74db' "$RUNNER_TEMP/selection.txt"
+          cat "$RUNNER_TEMP/selection.txt" >> "$GITHUB_OUTPUT"
+  receiver:
+    needs: select
+    if: needs.select.outputs.enabled == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      ARTIFACT_ID: ${{ needs.select.outputs.artifact_id }}
+      ARTIFACT_SHA: ${{ needs.select.outputs.artifact_digest }}
+      MODE: ${{ needs.select.outputs.mode }}
+      NETWORK_PROFILE: ${{ needs.select.outputs.network_profile }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+          path: node-pinned
+          persist-credentials: false
+      - name: Independently fetch original exact CPU candidate and ephemeral recipient
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -m 700 "$RUNNER_TEMP/wan"
+          root="$RUNNER_TEMP/wan"
+          python3 scripts/frozen-wan/retrieve.py --source node-pinned --out "$root/candidate" --context "$root/context.json"
+          python3 node-pinned/scripts/wan_ticket.py recipient --context "$root/context.json" --public "$root/public" --private "$root/receiver-private" --ttl 1200
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wan-recipient-attempt-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/wan/public/recipient.pem
+            ${{ runner.temp }}/wan/public/recipient.json
+          if-no-files-found: error
+          retention-days: 1
+      - name: Receive two exact immutable encrypted capability artifacts
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/wan"
+          python3 scripts/frozen-wan/rendezvous.py --source node-pinned --context "$root/context.json" --kind ticket --slot 1 --out "$root/cipher1" --receipt "$root/cipher1-receipt.json" --timeout 480 &
+          p1=$!
+          python3 scripts/frozen-wan/rendezvous.py --source node-pinned --context "$root/context.json" --kind ticket --slot 2 --out "$root/cipher2" --receipt "$root/cipher2-receipt.json" --timeout 480 &
+          p2=$!
+          set +e
+          wait "$p1"; rc1=$?
+          wait "$p2"; rc2=$?
+          set -e
+          test "$rc1" = 0 && test "$rc2" = 0
+      - name: Actual cold peer-only transfer from two distinct sources; no ticket logged
+        id: receiver_benchmark
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/wan"
+          pkg="$root/candidate/burncloud-node-0.3.2-linux-x86_64"
+          mkdir -m 700 "$root/result"
+          python3 node-pinned/scripts/wan_host.py receive --context "$root/context.json" --binary "$pkg/burncloud" --receiver "$pkg/scripts/benchmark-peer-receiver.py" --public "$root/public" --private "$root/receiver-private" --bundle1 "$root/cipher1" --bundle2 "$root/cipher2" --report "$root/result/receiver-report.json"
+      - uses: actions/upload-artifact@v4
+        if: always() && steps.receiver_benchmark.outcome != 'skipped'
+        with:
+          name: wan-result-attempt-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/wan/result/receiver-report.json
+          if-no-files-found: error
+          retention-days: 7
+      - name: Remove only the ephemeral receiver key
+        if: always()
+        run: rm -f -- "$RUNNER_TEMP/wan/receiver-private/key.pem"
+  source:
+    needs: select
+    if: needs.select.outputs.enabled == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        slot: [1, 2]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      ARTIFACT_ID: ${{ needs.select.outputs.artifact_id }}
+      ARTIFACT_SHA: ${{ needs.select.outputs.artifact_digest }}
+      MODE: ${{ needs.select.outputs.mode }}
+      NETWORK_PROFILE: ${{ needs.select.outputs.network_profile }}
+      SLOT: ${{ matrix.slot }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+          path: node-pinned
+          persist-credentials: false
+      - name: Verify original exact CPU candidate on independent source runner
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -m 700 "$RUNNER_TEMP/wan"
+          root="$RUNNER_TEMP/wan"
+          python3 scripts/frozen-wan/retrieve.py --source node-pinned --out "$root/candidate" --context "$root/context.json"
+      - name: Fetch only the pinned public model fixture and exact recipient artifact
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/wan"
+          pin=797b70c4edf85907fe0a49eb85811256f65fa0f7bf52166b147fd16be2be4662
+          curl -fLsS --retry 2 --max-time 180 "https://registry.ollama.ai/v2/library/all-minilm/blobs/sha256:$pin" -o "$root/fixture.gguf"
+          printf '%s  %s\n' "$pin" "$root/fixture.gguf" | sha256sum -c -
+          python3 scripts/frozen-wan/rendezvous.py --source node-pinned --context "$root/context.json" --kind recipient --out "$root/public" --receipt "$root/recipient-receipt.json" --timeout 480
+      - name: Start only the bounded authorized source on loopback management
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/wan"
+          pkg="$root/candidate/burncloud-node-0.3.2-linux-x86_64"
+          python3 node-pinned/scripts/wan_host.py start --context "$root/context.json" --binary "$pkg/burncloud" --fixture "$root/fixture.gguf" --sender "$pkg/scripts/benchmark-peer-sender.py" --source-dir "$root/source-private"
+          python3 node-pinned/scripts/wan_ticket.py seal --context "$root/context.json" --public "$root/public" --ticket-file "$root/source-private/ticket" --slot "$SLOT" --out "$root/ciphertext"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wan-ticket-${{ matrix.slot }}-attempt-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/wan/ciphertext/ticket.cms
+            ${{ runner.temp }}/wan/ciphertext/transport.json
+          if-no-files-found: error
+          retention-days: 1
+      - name: Wait for exact receiver result, bounded source lifespan
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/wan"
+          python3 scripts/frozen-wan/rendezvous.py --source node-pinned --context "$root/context.json" --kind result --out "$root/receiver-result" --receipt "$root/receiver-result-receipt.json" --timeout 600
+      - name: Always stop only own source and verify grant revocation
+        if: always()
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/wan"
+          if test -f "$root/source-private/process.json"; then
+            mkdir -m 700 "$root/result"
+            python3 node-pinned/scripts/wan_host.py stop --context "$root/context.json" --source-dir "$root/source-private" --slot "$SLOT" --report "$root/result/sender-report.json"
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: wan-source-report-${{ matrix.slot }}-attempt-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/wan/result/sender-report.json
+          if-no-files-found: error
+          retention-days: 7
+  audit:
+    needs: [select, source, receiver]
+    if: needs.select.outputs.enabled == 'true' && needs.source.result == 'success' && needs.receiver.result == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      ARTIFACT_ID: ${{ needs.select.outputs.artifact_id }}
+      ARTIFACT_SHA: ${{ needs.select.outputs.artifact_digest }}
+      MODE: ${{ needs.select.outputs.mode }}
+      NETWORK_PROFILE: ${{ needs.select.outputs.network_profile }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+          path: node-pinned
+          persist-credentials: false
+      - name: Audit exact four-way identities, actual distinct kernels and revoked grants
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -m 700 "$RUNNER_TEMP/wan"
+          root="$RUNNER_TEMP/wan"
+          python3 scripts/frozen-wan/retrieve.py --source node-pinned --out "$root/candidate" --context "$root/context.json"
+          python3 scripts/frozen-wan/rendezvous.py --source node-pinned --context "$root/context.json" --kind source-report --slot 1 --out "$root/source1" --receipt "$root/source1-receipt.json" --timeout 90
+          python3 scripts/frozen-wan/rendezvous.py --source node-pinned --context "$root/context.json" --kind source-report --slot 2 --out "$root/source2" --receipt "$root/source2-receipt.json" --timeout 90
+          python3 scripts/frozen-wan/rendezvous.py --source node-pinned --context "$root/context.json" --kind result --out "$root/receiver" --receipt "$root/receiver-receipt.json" --timeout 90
+          python3 node-pinned/scripts/wan_report.py --context "$root/context.json" --source1 "$root/source1/sender-report.json" --source2 "$root/source2/sender-report.json" --receiver "$root/receiver/receiver-report.json" --report "$root/wan-audit.json"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: burncloud-node-wan-verified-audit
+          path: |
+            ${{ runner.temp }}/wan/wan-audit.json
+            ${{ runner.temp }}/wan/source1-receipt.json
+            ${{ runner.temp }}/wan/source2-receipt.json
+            ${{ runner.temp }}/wan/receiver-receipt.json
+          if-no-files-found: error
+          retention-days: 7
