@@ -993,6 +993,12 @@ $('model').onchange = () => {
    browser storage, URLs, progress messages, console output or chat history. */
 const peerDialog = $('peerManager');
 let peerState, peerTimer, peerRevision=0, peerBusy=false, receiving=null, peerEpoch=0, preferredShare;
+let peerReachability=null;
+function peerFetchError(message,mode) {
+  if (message!=='no reachable peer provided the pinned piece table') return message;
+  const retry=t('未找到可访问的已授权来源。请确认分享端在线，重新获取模型凭证后再试。|No authorized source was reachable. Check that the source is online, obtain fresh tickets, and try again.');
+  return mode==='direct' ? retry+' '+t('当前传输仅允许直连。若所有设备拥有者及网络策略允许，可由双方手动配置受信任的中继，重新获取凭证；中继可能暴露连接元数据。不会自动切换。|This transfer allowed direct connections only. If all device owners and network policies permit it, manually configure a trusted relay on both sides and obtain fresh tickets; relays may expose connection metadata. No automatic switch.') : retry;
+}
 function peerStats(p) {
   return [
     size(p.speed_bps || 0)+'/s',
@@ -1099,6 +1105,7 @@ function peerLists(state) {
   peerActions();
 }
 function renderPeerStatus(state) {
+  peerReachability=state.enabled && typeof state.relay==='boolean' ? (state.relay?'relay':'direct') : null;
   $('peerContent').hidden=!state.enabled;
   for (const button of peerDialog.querySelectorAll('[data-page]')) {
     button.hidden=!!state.receive_only && button.dataset.page!=='receive';
@@ -1169,6 +1176,7 @@ async function peerRefresh() {
     renderPeerStatus(state);
   } catch(e) {
     if (id!==peerRevision) return;
+    peerReachability=null;
     $('peerStatus').textContent=t('无法获取 P2P 状态。|Cannot load P2P status.');
     $('peerContent').hidden=true;
     $('peerTotals').replaceChildren();
@@ -1183,6 +1191,7 @@ async function openPeer(page,model) {
   preferredShare=model;
   peerEpoch++;
   peerState=null;
+  peerReachability=null;
   $('peerContent').hidden=true;
   $('peerStatus').textContent=t('正在读取传输状态…|Checking transfers…');
   $('peerTransfers').replaceChildren();
@@ -1194,6 +1203,7 @@ async function openPeer(page,model) {
   await peerRefresh();
 }
 peerDialog.onclose=()=>{
+  peerReachability=null;
   peerEpoch++;
   peerRevision++;
   clearTimeout(peerTimer);
@@ -1275,6 +1285,7 @@ $('peerForm').onsubmit=async event=>{
   }
   const replace=models.some(m=>[model.toLowerCase(),model.toLowerCase()+':latest'].includes(m.name));
   if (replace && !confirm(t('本地已有同名模型，确认覆盖模型和本地设置？|Replace this local model and its settings?'))) return;
+  const transferMode=peerReachability;
   receiving=new AbortController();
   $('peerActivity').hidden=false;
   $('peerBar').removeAttribute('value');
@@ -1296,7 +1307,7 @@ $('peerForm').onsubmit=async event=>{
     const match=models.find(m=>[model.toLowerCase(),model.toLowerCase()+':latest'].includes(m.name));
     if (match && !working) selectModel(match.name);
   }catch(e){
-    const msg=receiving.signal.aborted ? t('下载已停止，可用同一凭证继续。|Cancelled. Reuse the same tickets to resume.') : e.message;
+    const msg=receiving.signal.aborted ? t('下载已停止，可用同一凭证继续。|Cancelled. Reuse the same tickets to resume.') : peerFetchError(e.message,transferMode);
     if(peerDialog.open) $('peerError').textContent=msg;
     else toast(msg);
   }finally{
