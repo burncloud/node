@@ -14,7 +14,7 @@ permissions:
   contents: read
   actions: read
 jobs:
-  exact-main-candidate:
+  select-key:
     # Only a successful same-repository main push, never a PR/fork artifact.
     if: >-
       (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
@@ -24,11 +24,12 @@ jobs:
       github.event.workflow_run.head_branch == 'main' &&
       github.event.workflow_run.head_repository.full_name == github.repository &&
       github.event.workflow_run.run_attempt == 1)
-    concurrency:
-      group: cpu-main-endurance-${{ github.event.workflow_run.head_sha || github.sha }}
-      cancel-in-progress: false
     runs-on: ubuntu-24.04
-    timeout-minutes: 65
+    timeout-minutes: 8
+    outputs:
+      artifact_id: ${{ steps.original.outputs.artifact_id }}
+      artifact_digest: ${{ steps.original.outputs.artifact_digest }}
+      binary_sha256: ${{ steps.identity.outputs.binary_sha256 }}
     env:
       SOURCE_RUN_ID: ${{ github.event.workflow_run.id || inputs.rust_run_id }}
       SOURCE_SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
@@ -71,6 +72,73 @@ jobs:
           GITHUB_RUN_ID="$SOURCE_RUN_ID" GITHUB_SHA="$SOURCE_SHA" \
             python3 scripts/verify-uploaded-candidate.py --dist "$RUNNER_TEMP/original-candidate" > "$RUNNER_TEMP/endurance-readback.json"
           cat "$RUNNER_TEMP/endurance-readback.json"
+      - name: Bind automatic queue key to verified executable bytes
+        id: identity
+        run: |
+          set -euo pipefail
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json, os, re
+          from pathlib import Path
+          r=json.loads((Path(os.environ["RUNNER_TEMP"])/"endurance-readback.json").read_text())
+          c=r["candidate"]
+          if (r.get("original_three_files_byte_identical") is not True
+              or c.get("source_sha") != os.environ["SOURCE_SHA"]
+              or c.get("ci_run_id") != os.environ["SOURCE_RUN_ID"]
+              or c.get("packaging_tree") != "clean" or c.get("result") != "bytes-verified"
+              or not re.fullmatch(r"[0-9a-f]{64}", c.get("binary_sha256", ""))):
+              raise SystemExit("invalid exact queue identity")
+          print("binary_sha256="+c["binary_sha256"])
+          PY
+  exact-main-candidate:
+    needs: select-key
+    # Automatic candidates with identical verified binary bytes wait for the
+    # preceding run. Its completed artifact must still pass the existing strict
+    # test-contract reuse verifier. Manual dispatch intentionally runs fresh.
+    concurrency:
+      group: cpu-main-endurance-${{ github.event_name == 'workflow_dispatch' && format('manual-{0}', github.run_id) || format('auto-{0}', needs.select-key.outputs.binary_sha256) }}
+      cancel-in-progress: false
+      queue: max
+    runs-on: ubuntu-24.04
+    timeout-minutes: 65
+    env:
+      SOURCE_RUN_ID: ${{ github.event.workflow_run.id || inputs.rust_run_id }}
+      SOURCE_SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
+      EXPECTED_BINARY_SHA: ${{ needs.select-key.outputs.binary_sha256 }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: burncloud-node-linux-x86_64
+          github-token: ${{ github.token }}
+          run-id: ${{ env.SOURCE_RUN_ID }}
+          path: ${{ runner.temp }}/original-candidate
+      - name: Independently re-read original exact-ID ZIP after waiting
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          ARTIFACT_ID: ${{ needs.select-key.outputs.artifact_id }}
+          ARTIFACT_DIGEST: ${{ needs.select-key.outputs.artifact_digest }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          GITHUB_RUN_ID="$SOURCE_RUN_ID" GITHUB_SHA="$SOURCE_SHA" \
+            python3 scripts/verify-uploaded-candidate.py --dist "$RUNNER_TEMP/original-candidate" > "$RUNNER_TEMP/endurance-readback.json"
+          python3 - <<'PY'
+          import json, os, re
+          from pathlib import Path
+          r=json.loads((Path(os.environ["RUNNER_TEMP"])/"endurance-readback.json").read_text())
+          expected=os.environ["EXPECTED_BINARY_SHA"]
+          if (not re.fullmatch(r"[0-9a-f]{64}", expected)
+              or r.get("original_three_files_byte_identical") is not True
+              or r["candidate"].get("binary_sha256") != expected
+              or r["candidate"].get("source_sha") != os.environ["SOURCE_SHA"]
+              or r["candidate"].get("ci_run_id") != os.environ["SOURCE_RUN_ID"]):
+              raise SystemExit("queue identity changed after independent readback")
+          PY
+          cat "$RUNNER_TEMP/endurance-readback.json"
       - name: Reuse recent actual CPU evidence only for identical executable and test contract
         id: reuse
         continue-on-error: true
@@ -82,7 +150,19 @@ jobs:
           if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ] || [ ! -f scripts/reuse-endurance-evidence.py ]; then
             echo "enabled=false" >> "$GITHUB_OUTPUT"
           else
-            python3 scripts/reuse-endurance-evidence.py --readback "$RUNNER_TEMP/endurance-readback.json" --original "$RUNNER_TEMP/original-candidate" --receipt "$RUNNER_TEMP/endurance-reuse.json" >> "$GITHUB_OUTPUT"
+            # The previous job may have just released the queue while its
+            # workflow completion metadata is still finalizing. Retry boundedly;
+            # never treat pending/failed evidence as completed acceptance.
+            for attempt in 1 2 3; do
+              result=$(python3 scripts/reuse-endurance-evidence.py --readback "$RUNNER_TEMP/endurance-readback.json" --original "$RUNNER_TEMP/original-candidate" --receipt "$RUNNER_TEMP/endurance-reuse.json")
+              if [ "$result" = "enabled=true" ]; then
+                echo "$result" >> "$GITHUB_OUTPUT"
+                exit 0
+              fi
+              test "$result" = "enabled=false"
+              if [ "$attempt" != 3 ]; then sleep 5; fi
+            done
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
           fi
       - name: Actual uninterrupted 45-minute inference and recovery
         if: steps.reuse.outputs.enabled != 'true'
