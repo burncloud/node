@@ -10,7 +10,10 @@ use llama_cpp_2::{
     context::params::{LlamaContextParams, LlamaPoolingType},
     llama_backend::LlamaBackend,
     llama_batch::LlamaBatch,
-    model::{LlamaModel, params::LlamaModelParams},
+    model::{
+        LlamaModel,
+        params::{LlamaModelParams, LlamaSplitMode},
+    },
     token::LlamaToken,
 };
 use serde_json::{Value, json};
@@ -105,12 +108,7 @@ impl Cache {
                 self.entries.remove(0);
             }
             self.publish();
-            let layers = if gpu < 0 {
-                if j.gpu_offload_supported { 10000 } else { 0 }
-            } else {
-                gpu as u32
-            };
-            let params = LlamaModelParams::default().with_n_gpu_layers(layers);
+            let params = model_params(gpu, j.gpu_offload_supported)?;
             let llama = LlamaModel::load_from_file(backend, &j.path, &params)
                 .context("cannot load GGUF weights")?;
             Resident {
@@ -394,13 +392,44 @@ fn process(backend: &LlamaBackend, cache: &mut Cache, j: &Job) -> Result<Value> 
     Ok(output)
 }
 
-fn params(o: &Options) -> LlamaContextParams {
-    LlamaContextParams::default()
+/// Zero GPU layers alone is not a CPU-only request on a GPU-capable build:
+/// the pinned llama.cpp still selects GPU devices and may offload host-weight ops.
+/// Preserve the ordinary CPU build defaults and positive/automatic GPU requests.
+fn explicitly_cpu_on_gpu_backend(num_gpu: i32, gpu_offload_supported: bool) -> bool {
+    num_gpu == 0 && gpu_offload_supported
+}
+
+fn model_params(num_gpu: i32, gpu_offload_supported: bool) -> Result<LlamaModelParams> {
+    let layers = if num_gpu < 0 {
+        if gpu_offload_supported { 10000 } else { 0 }
+    } else {
+        num_gpu as u32
+    };
+    let params = LlamaModelParams::default().with_n_gpu_layers(layers);
+    if explicitly_cpu_on_gpu_backend(num_gpu, gpu_offload_supported) {
+        // Empty explicit device list in the pinned binding; also set the
+        // native no-main-GPU sentinel as a second guard against device selection.
+        Ok(params
+            .with_devices(&[])?
+            .with_split_mode(LlamaSplitMode::None)
+            .with_main_gpu(-1))
+    } else {
+        Ok(params)
+    }
+}
+
+fn params(o: &Options, gpu_offload_supported: bool) -> LlamaContextParams {
+    let params = LlamaContextParams::default()
         .with_n_ctx(NonZeroU32::new(o.num_ctx))
         .with_n_threads(o.num_thread)
         .with_n_threads_batch(o.num_thread)
         .with_n_batch(o.num_batch.min(o.num_ctx))
-        .with_n_ubatch(o.num_batch.min(o.num_ctx))
+        .with_n_ubatch(o.num_batch.min(o.num_ctx));
+    if explicitly_cpu_on_gpu_backend(o.num_gpu, gpu_offload_supported) {
+        params.with_offload_kqv(false).with_op_offload(false)
+    } else {
+        params
+    }
 }
 
 fn embed(backend: &LlamaBackend, model: &LlamaModel, j: &Job) -> Result<Value> {
@@ -439,7 +468,7 @@ fn embed(backend: &LlamaBackend, model: &LlamaModel, j: &Job) -> Result<Value> {
         }
         count += tokens.len();
         let n = tokens.len() as u32;
-        let cp = params(&j.options)
+        let cp = params(&j.options, j.gpu_offload_supported)
             .with_n_ctx(NonZeroU32::new(n.max(32)))
             .with_n_batch(n.max(32))
             .with_n_ubatch(n.max(32))
@@ -521,7 +550,7 @@ fn generate(backend: &LlamaBackend, model: &LlamaModel, j: &Job) -> Result<Value
         tokens.drain(keep..keep + remove);
     }
     let mut sampler = o.sampler(model, &b["format"])?;
-    let mut ctx = model.new_context(backend, params(o))?;
+    let mut ctx = model.new_context(backend, params(o, j.gpu_offload_supported))?;
     let step = ctx.n_batch().min(o.num_batch) as usize;
     let mut batch = LlamaBatch::new(step, 1);
     let prompt_begin = Instant::now();
@@ -588,6 +617,104 @@ fn generate(backend: &LlamaBackend, model: &LlamaModel, j: &Job) -> Result<Value
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn previous_zero_layers_alone_kept_gpu_offload_options() {
+        let previous = LlamaModelParams::default().with_n_gpu_layers(0);
+        let context = LlamaContextParams::default();
+        assert_eq!(previous.n_gpu_layers(), 0);
+        assert_eq!(previous.split_mode(), Ok(LlamaSplitMode::Layer));
+        assert_eq!(previous.main_gpu(), 0);
+        assert!(context.offload_kqv());
+        assert!(context.op_offload());
+    }
+
+    #[test]
+    fn explicit_cpu_mode_disables_gpu_device_and_context_offload() -> Result<()> {
+        let o = Options::parse(&Value::Null, &json!({"num_gpu": 0}))?;
+        let model = model_params(o.num_gpu, true)?;
+        assert_eq!(model.n_gpu_layers(), 0);
+        assert_eq!(model.main_gpu(), -1);
+        assert_eq!(model.split_mode(), Ok(LlamaSplitMode::None));
+        let context = params(&o, true);
+        assert!(!context.offload_kqv());
+        assert!(!context.op_offload());
+        Ok(())
+    }
+
+    #[test]
+    fn positive_auto_and_cpu_only_backend_keep_previous_native_defaults() -> Result<()> {
+        let default_model = LlamaModelParams::default();
+        let default_context = LlamaContextParams::default();
+        for (gpu, capable, expected_layers) in [
+            (0, false, 0),
+            (-1, false, 0),
+            (-1, true, 10000),
+            (5, true, 5),
+        ] {
+            let o = Options::parse(&Value::Null, &json!({"num_gpu": gpu}))?;
+            let model = model_params(gpu, capable)?;
+            assert_eq!(model.n_gpu_layers(), expected_layers);
+            assert_eq!(model.main_gpu(), default_model.main_gpu());
+            assert_eq!(model.split_mode(), default_model.split_mode());
+            let context = params(&o, capable);
+            assert_eq!(context.offload_kqv(), default_context.offload_kqv());
+            assert_eq!(context.op_offload(), default_context.op_offload());
+        }
+        Ok(())
+    }
+
+    /// Exercise the exact override branch with real native decoding without
+    /// requiring a GPU in a developer environment. This does not establish
+    /// actual GPU isolation; that separately needs device-side measurements.
+    #[test]
+    #[ignore = "set BURNCLOUD_TEST_CHAT and BURNCLOUD_TEST_EMBED to pinned GGUFs"]
+    fn explicit_cpu_control_override_decodes_real_long_prompts() -> Result<()> {
+        crate::cpu::require_inference_cpu()?;
+        let mut backend = LlamaBackend::init()?;
+        backend.void_logs();
+        let options = Options::parse(
+            &Value::Null,
+            &json!({"num_gpu":0,"num_ctx":256,"num_batch":128,"num_thread":2}),
+        )?;
+        let prompt = "The compute node verifies each model and token. ".repeat(24);
+        for (variable, embedding) in [
+            ("BURNCLOUD_TEST_CHAT", false),
+            ("BURNCLOUD_TEST_EMBED", true),
+        ] {
+            let path = PathBuf::from(std::env::var_os(variable).context(variable)?);
+            // Force the GPU-capable configuration branch even on a CPU build.
+            let model = LlamaModel::load_from_file(&backend, path, &model_params(0, true)?)?;
+            let mut tokens = model.vocab().tokenize(prompt.as_bytes(), true, false);
+            ensure!(
+                tokens.len() >= 64,
+                "control prompt must have at least 64 tokens"
+            );
+            tokens.truncate(96);
+            let mut config = params(&options, true);
+            if embedding {
+                config = config
+                    .with_embeddings(true)
+                    .with_pooling_type(LlamaPoolingType::Mean);
+            }
+            let mut context = model.new_context(&backend, config)?;
+            let mut batch = LlamaBatch::new(tokens.len(), 1);
+            batch.add_sequence(&tokens, 0, embedding)?;
+            context.decode(&mut batch)?;
+            context.synchronize();
+            if embedding {
+                let vector = context.embeddings_seq_ith(0)?;
+                assert_eq!(vector.len(), 384);
+                assert!(vector.iter().all(|v| v.is_finite()));
+                assert!(vector.iter().any(|v| *v != 0.));
+            } else {
+                let logits = context.get_logits();
+                assert_eq!(logits.len(), model.vocab().n_tokens() as usize);
+                assert!(logits.iter().any(|v| v.is_finite()));
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn stop_prefix_crosses_chunks() {
         let stops = vec!["\nEND".to_owned(), "结束".to_owned()];

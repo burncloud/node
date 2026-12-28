@@ -1,0 +1,106 @@
+name: Historical native Windows portable transition (no build)
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/native-windows-transition.yml'
+      - 'scripts/test-native-windows-transition.py'
+      - 'scripts/test-native-windows-transition-controls.py'
+  workflow_dispatch:
+    inputs:
+      execute_native:
+        type: boolean
+        description: 'Run ordinary-user native transition (fails if elevated)'
+        default: false
+        required: true
+permissions:
+  contents: read
+  actions: read
+jobs:
+  historical-transition:
+    runs-on: windows-2025
+    timeout-minutes: 12
+    env:
+      PYTHONDONTWRITEBYTECODE: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Select pinned native test Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          architecture: x64
+      - name: Fetch three frozen original CI artifacts (no rebuild)
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import os, pathlib, runpy
+          assert os.environ['GITHUB_REPOSITORY']=='burncloud/node'
+          m=runpy.run_path('scripts/test-native-windows-transition.py')
+          fetch=runpy.run_path('scripts/verify-uploaded-candidate.py')['fetch_exact']
+          root=pathlib.Path(os.environ['RUNNER_TEMP'])/'historical-transition-inputs'
+          root.mkdir()
+          for pin, run_id, name in [(m['A'],m['A']['run_id'],'burncloud-node-native-windows-cpu-pilot'),(m['B'],m['B']['run_id'],'burncloud-node-native-windows-cpu-pilot'),(m['B_RUNTIME'],m['B']['run_id'],'burncloud-node-native-windows-x86_64-runtime')]:
+              artifact=pin['artifact_id']; dest=root/f'{artifact}.zip'
+              fetch(f'https://api.github.com/repos/burncloud/node/actions/artifacts/{artifact}',os.environ['GITHUB_TOKEN'],str(artifact),run_id,pin['outer_sha256'],dest,artifact_name=name)
+              assert dest.stat().st_size==pin['outer_bytes']
+          PY
+      - name: Exact originals and offline rejection controls on native Windows
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python -c "import struct,sys; assert sys.platform=='win32' and sys.version_info[:2]==(3,12) and struct.calcsize('P')==8"
+          if ($LASTEXITCODE -ne 0) { throw 'Native Python 3.12 x64 required' }
+          $p = Join-Path $env:RUNNER_TEMP 'historical-transition-inputs'
+          $out = Join-Path $env:RUNNER_TEMP 'historical-transition-verified.json'
+          $args0 = @('--old-pilot', "$p/17982749669.zip", '--new-runtime', "$p/17989782029.zip", '--new-pilot', "$p/17989192848.zip")
+          python scripts/test-native-windows-transition-controls.py @args0
+          if ($LASTEXITCODE -ne 0) { throw 'Transition offline controls failed' }
+          python scripts/test-native-windows-transition.py @args0 --work-dir $env:RUNNER_TEMP --report $out --verify-only
+          if ($LASTEXITCODE -ne 0) { throw 'Exact historical artifacts not verified' }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: burncloud-node-windows-transition-verified-only
+          path: ${{ runner.temp }}/historical-transition-verified.json
+          if-no-files-found: error
+          retention-days: 7
+      - name: Actual ordinary-user model preservation and rollback with GUI evidence
+        if: github.event_name == 'workflow_dispatch' && inputs.execute_native
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python -c "import ctypes,sys; sys.exit(1 if ctypes.windll.shell32.IsUserAnAdmin() else 0)"
+          if ($LASTEXITCODE -ne 0) { throw 'Elevated runner token cannot establish ordinary-user acceptance' }
+          $p = Join-Path $env:RUNNER_TEMP 'historical-transition-inputs'
+          $fixture = Join-Path $p 'embed.gguf'
+          curl.exe --fail --location --silent --show-error --max-time 120 'https://registry.ollama.ai/v2/library/all-minilm/blobs/sha256:797b70c4edf85907fe0a49eb85811256f65fa0f7bf52166b147fd16be2be4662' --output $fixture
+          if ($LASTEXITCODE -ne 0 -or (Get-FileHash -LiteralPath $fixture -Algorithm SHA256).Hash.ToLowerInvariant() -ne '797b70c4edf85907fe0a49eb85811256f65fa0f7bf52166b147fd16be2be4662') { throw 'Fixed embedding artifact unavailable or mismatched' }
+          $venv=Join-Path $env:RUNNER_TEMP 'historical-transition-test-venv'
+          python -m venv $venv
+          if ($LASTEXITCODE -ne 0) { throw 'Test-only browser venv failed' }
+          $py=Join-Path $venv 'Scripts/python.exe'
+          & $py -m pip install --disable-pip-version-check --only-binary=:all: --require-hashes -r scripts/requirements-ui-windows-x86_64-py312.txt
+          if ($LASTEXITCODE -ne 0) { throw 'Pinned test-only browser wheels failed' }
+          $browser = @(
+              "$env:ProgramFiles/Google/Chrome/Application/chrome.exe",
+              "${env:ProgramFiles(x86)}/Google/Chrome/Application/chrome.exe",
+              "$env:ProgramFiles/Microsoft/Edge/Application/msedge.exe",
+              "${env:ProgramFiles(x86)}/Microsoft/Edge/Application/msedge.exe"
+          ) | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+          if (-not $browser) { throw 'Installed native Chromium browser unavailable' }
+          $out=Join-Path $env:RUNNER_TEMP 'historical-transition-native.json'
+          $shot=Join-Path $env:RUNNER_TEMP 'historical-transition-rollback.png'
+          & $py scripts/test-native-windows-transition.py --old-pilot "$p/17982749669.zip" --new-runtime "$p/17989782029.zip" --new-pilot "$p/17989192848.zip" --work-dir $env:RUNNER_TEMP --report $out --embed $fixture --browser $browser --screenshot $shot
+          if ($LASTEXITCODE -ne 0) { throw 'Actual historical transition failed' }
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'workflow_dispatch' && inputs.execute_native
+        with:
+          name: burncloud-node-windows-transition-executed
+          path: |
+            ${{ runner.temp }}/historical-transition-native.json
+            ${{ runner.temp }}/historical-transition-rollback.png
+          if-no-files-found: error
+          retention-days: 7
