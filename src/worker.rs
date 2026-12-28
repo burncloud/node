@@ -305,13 +305,6 @@ impl Worker {
         );
         Ok(())
     }
-    fn resident(&self, m: &Model) -> bool {
-        self.0
-            .engine
-            .ps()
-            .iter()
-            .any(|v| v["name"] == m.name && v["digest"] == m.digest.trim_start_matches("sha256:"))
-    }
     async fn current(&self) -> Result<Active> {
         let a = self
             .0
@@ -335,7 +328,10 @@ impl Worker {
                 stamp(&self.0.store.path(&m.digest)?).await? == a.stamp,
                 "Worker weight changed"
             );
-            ensure!(self.resident(&m), "Worker resident model lost");
+            ensure!(
+                self.0.engine.verified_resident(&m, a.epoch),
+                "Worker verified resident model lost"
+            );
             Ok(())
         }
         .await;
@@ -410,7 +406,7 @@ impl Worker {
         ensure!(
             serde_json::to_vec(&current)? == serde_json::to_vec(&m)?
                 && stamp(&path).await? == before
-                && self.resident(&m),
+                && self.0.engine.verified_resident(&m, epoch),
             "Worker model changed during warm-up"
         );
         // Recheck after a potentially long warm-up, before publishing readiness.
