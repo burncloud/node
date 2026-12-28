@@ -77,6 +77,31 @@ def run(browser_path):
             expect(page.locator('#privateIn')).to_have_value('')  # no ticket retained across reopen
             return message
 
+        # Distinguish public infrastructure from owner-configured/unknown
+        # policy. Never read an address or infer privacy from relay=true.
+        def check_relay_notice(relay, policy, english, expected):
+            state.update(relay=relay, relay_policy=policy)
+            if (page.locator('html').get_attribute('lang') == 'en') != english:
+                page.locator('#lang').click()
+            page.locator('#peerMenu').click()
+            page.locator('#peerContent').wait_for(state='visible')
+            notice = page.locator('#peerRelayNotice')
+            expect(page.locator('#peerTotals')).to_contain_text('Local limits' if english else '本机限速')
+            if expected is None:
+                expect(notice).to_be_hidden()
+                expect(notice).to_have_text('')
+            else:
+                expect(notice).to_be_visible()
+                expect(notice).to_contain_text(expected)
+            page.locator('#peerManager .close').click()
+
+        check_relay_notice(True, 'public', True, 'Public development relays: variable rate limits')
+        check_relay_notice(True, 'public', False, '公共开发中继：动态限速')
+        check_relay_notice(True, 'custom', True, 'Owner-configured relays')
+        check_relay_notice(True, None, True, 'Relay policy unknown')
+        check_relay_notice(False, 'public', True, None)
+        state.pop('relay_policy', None)
+
         en = attempt(False, True)
         assert 'No authorized source was reachable.' in en and 'direct connections only' in en
         assert 'If all device owners and network policies permit it' in en and 'No automatic switch.' in en
@@ -93,7 +118,7 @@ def run(browser_path):
         assert TICKET not in page.evaluate('JSON.stringify(localStorage)')
         context.close()
         browser.close()
-    print('PASS 5 controlled browser UI cases; error guidance only, no real network or transfer')
+    print('PASS 10 controlled browser UI cases; relay policy and error guidance only, no real network or transfer')
 
 
 if __name__ == '__main__':
