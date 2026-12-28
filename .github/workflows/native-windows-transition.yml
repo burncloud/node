@@ -56,7 +56,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Native Python 3.12 x64 required' }
           $p = Join-Path $env:RUNNER_TEMP 'historical-transition-inputs'
           $out = Join-Path $env:RUNNER_TEMP 'historical-transition-verified.json'
-          $args0 = @('--old-pilot', "$p/17982749669.zip", '--new-runtime', "$p/17989782029.zip", '--new-pilot', "$p/17989192848.zip")
+          $args0 = @('--old-pilot', "$p/17982749669.zip", '--new-runtime', "$p/18026731234.zip", '--new-pilot', "$p/18025499543.zip")
           python scripts/test-native-windows-transition-controls.py @args0
           if ($LASTEXITCODE -ne 0) { throw 'Transition offline controls failed' }
           python scripts/test-native-windows-transition.py @args0 --work-dir $env:RUNNER_TEMP --report $out --verify-only
@@ -73,17 +73,12 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           python -c "import ctypes,sys; sys.exit(1 if ctypes.windll.shell32.IsUserAnAdmin() else 0)"
-          if ($LASTEXITCODE -ne 0) { throw 'Elevated runner token cannot establish ordinary-user acceptance' }
+          $elevated = $LASTEXITCODE -eq 1
+          if ($LASTEXITCODE -notin @(0,1)) { throw 'Windows token check failed' }
           $p = Join-Path $env:RUNNER_TEMP 'historical-transition-inputs'
           $fixture = Join-Path $p 'embed.gguf'
           curl.exe --fail --location --silent --show-error --max-time 120 'https://registry.ollama.ai/v2/library/all-minilm/blobs/sha256:797b70c4edf85907fe0a49eb85811256f65fa0f7bf52166b147fd16be2be4662' --output $fixture
           if ($LASTEXITCODE -ne 0 -or (Get-FileHash -LiteralPath $fixture -Algorithm SHA256).Hash.ToLowerInvariant() -ne '797b70c4edf85907fe0a49eb85811256f65fa0f7bf52166b147fd16be2be4662') { throw 'Fixed embedding artifact unavailable or mismatched' }
-          $venv=Join-Path $env:RUNNER_TEMP 'historical-transition-test-venv'
-          python -m venv $venv
-          if ($LASTEXITCODE -ne 0) { throw 'Test-only browser venv failed' }
-          $py=Join-Path $venv 'Scripts/python.exe'
-          & $py -m pip install --disable-pip-version-check --only-binary=:all: --require-hashes -r scripts/requirements-ui-windows-x86_64-py312.txt
-          if ($LASTEXITCODE -ne 0) { throw 'Pinned test-only browser wheels failed' }
           $browser = @(
               "$env:ProgramFiles/Google/Chrome/Application/chrome.exe",
               "${env:ProgramFiles(x86)}/Google/Chrome/Application/chrome.exe",
@@ -93,8 +88,18 @@ jobs:
           if (-not $browser) { throw 'Installed native Chromium browser unavailable' }
           $out=Join-Path $env:RUNNER_TEMP 'historical-transition-native.json'
           $shot=Join-Path $env:RUNNER_TEMP 'historical-transition-rollback.png'
-          & $py scripts/test-native-windows-transition.py --old-pilot "$p/17982749669.zip" --new-runtime "$p/17989782029.zip" --new-pilot "$p/17989192848.zip" --work-dir $env:RUNNER_TEMP --report $out --embed $fixture --browser $browser --screenshot $shot
-          if ($LASTEXITCODE -ne 0) { throw 'Actual historical transition failed' }
+          if ($elevated) {
+            & scripts/test-windows-hosted-standard-user-transition.ps1 -InputRoot $p -Fixture $fixture -Browser $browser -Report $out -Screenshot $shot
+          } else {
+            $venv=Join-Path $env:RUNNER_TEMP 'historical-transition-test-venv'
+            python -m venv $venv
+            if ($LASTEXITCODE -ne 0) { throw 'Test-only browser venv failed' }
+            $py=Join-Path $venv 'Scripts/python.exe'
+            & $py -m pip install --disable-pip-version-check --only-binary=:all: --require-hashes -r scripts/requirements-ui-windows-x86_64-py312.txt
+            if ($LASTEXITCODE -ne 0) { throw 'Pinned test-only browser wheels failed' }
+            & $py scripts/test-native-windows-transition.py --old-pilot "$p/17982749669.zip" --new-runtime "$p/18026731234.zip" --new-pilot "$p/18025499543.zip" --work-dir $env:RUNNER_TEMP --report $out --embed $fixture --browser $browser --screenshot $shot
+            if ($LASTEXITCODE -ne 0) { throw 'Actual historical transition failed' }
+          }
       - uses: actions/upload-artifact@v4
         if: github.event_name == 'workflow_dispatch' && inputs.execute_native
         with:
