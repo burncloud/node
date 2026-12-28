@@ -1,0 +1,84 @@
+name: Experimental Windows held-model read guard (no Node build)
+on:
+  push:
+    branches: [experiment/windows-held-model-guard-20261228]
+    paths:
+      - 'experiments/windows-held-model-probe.rs'
+      - '.github/workflows/windows-held-model-probe.yml'
+permissions:
+  contents: read
+  actions: read
+jobs:
+  hold-read-guard:
+    runs-on: windows-2025
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Compile only the dependency-free Rust guard probe
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $suffix = "$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          $inputPath = Join-Path $env:RUNNER_TEMP "burncloud-held-guard-inputs-$suffix"
+          $probePath = Join-Path $env:RUNNER_TEMP "burncloud-held-model-$suffix"
+          "INPUTS=$inputPath" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "PROBE_ROOT=$probePath" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          rustup toolchain install 1.92.0 --profile minimal --component rustfmt
+          if ($LASTEXITCODE -ne 0) { throw 'Pinned Rust install failed' }
+          rustup run 1.92.0 rustfmt --edition 2024 --check experiments/windows-held-model-probe.rs
+          if ($LASTEXITCODE -ne 0) { throw 'fmt failed' }
+          rustup run 1.92.0 rustc --edition 2024 -D warnings experiments/windows-held-model-probe.rs -o "$env:RUNNER_TEMP\held-guard.exe"
+          if ($LASTEXITCODE -ne 0) { throw 'Standalone guard probe compile failed' }
+      - name: Read exact previously verified Windows artifact and pinned valid GGUF
+        shell: pwsh
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Path $env:INPUTS | Out-Null
+          $archive = Join-Path $env:INPUTS 'original.zip'
+          curl.exe --fail --location --silent --show-error --max-time 120 -H "Authorization: Bearer $env:GITHUB_TOKEN" -H 'Accept: application/vnd.github+json' 'https://api.github.com/repos/burncloud/node/actions/artifacts/18018991680/zip' -o $archive
+          if ($LASTEXITCODE -ne 0) { throw 'Original CPU pilot unavailable' }
+          if ((Get-Item -LiteralPath $archive).Length -ne 9760685 -or (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant() -ne 'e6f9dbb51266127987d706c7af8a3ab64c2629abbe47f8fd7db1b316ec905cb1') { throw 'Original artifact pin mismatch' }
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $zip = [System.IO.Compression.ZipFile]::OpenRead($archive)
+          try {
+            $names = @($zip.Entries | ForEach-Object FullName | Sort-Object)
+            $expected = @('burncloud.exe','report.json','README.md','SHA256SUMS','THIRD-PARTY-NOTICES.txt','WINDOWS-THIRD-PARTY-NOTICES.txt') | Sort-Object
+            if (($names -join '|') -ne ($expected -join '|')) { throw 'Unexpected original archive entries' }
+            foreach ($leaf in @('burncloud.exe','report.json')) {
+              $entry = $zip.GetEntry($leaf)
+              $src = $entry.Open()
+              $dst = [System.IO.File]::Open((Join-Path $env:INPUTS $leaf),[System.IO.FileMode]::CreateNew)
+              try { $src.CopyTo($dst) } finally { $dst.Dispose(); $src.Dispose() }
+            }
+          } finally { $zip.Dispose() }
+          $exe = Join-Path $env:INPUTS 'burncloud.exe'
+          $pilot = Join-Path $env:INPUTS 'report.json'
+          if ((Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant() -ne 'fc286789c906c3d492de52ea660e15efa4e2f0828eefbe856ceda6a55204eff1' -or (Get-FileHash -LiteralPath $pilot -Algorithm SHA256).Hash.ToLowerInvariant() -ne 'a842c6cd247d2fa37203617a305b4800aad7483e812aaeee07a1cca45617b3d7') { throw 'Native EXE/report pin mismatch' }
+          $candidate = Get-Content -Raw -LiteralPath $pilot | ConvertFrom-Json
+          if ($candidate.source_sha -ne '7c62769711ce088eec80149451007a98bf97228b' -or $candidate.result -ne 'pass' -or $candidate.os -ne 'windows' -or $candidate.hardware.gpu_offload_supported -ne $false) { throw 'Unexpected native CPU pilot identity' }
+          $fixture=Join-Path $env:INPUTS 'embed.gguf'
+          curl.exe --fail --location --silent --show-error --max-time 120 'https://registry.ollama.ai/v2/library/all-minilm/blobs/sha256:797b70c4edf85907fe0a49eb85811256f65fa0f7bf52166b147fd16be2be4662' -o $fixture
+          if ($LASTEXITCODE -ne 0 -or (Get-FileHash -LiteralPath $fixture -Algorithm SHA256).Hash.ToLowerInvariant() -ne '797b70c4edf85907fe0a49eb85811256f65fa0f7bf52166b147fd16be2be4662') { throw 'Valid pinned fixture unavailable' }
+      - name: Actual process-level NTFS share exclusion and existing native inference
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          & "$env:RUNNER_TEMP\held-guard.exe" --run $env:PROBE_ROOT (Join-Path $env:INPUTS 'burncloud.exe') (Join-Path $env:INPUTS 'embed.gguf')
+          if ($LASTEXITCODE -ne 0) { throw 'Held Windows guard compatibility probe failed' }
+          $guard = Get-Content -Raw -LiteralPath (Join-Path $env:PROBE_ROOT 'guard-result.json') | ConvertFrom-Json
+          $embedding = Get-Content -Raw -LiteralPath (Join-Path $env:PROBE_ROOT 'embedding.json') | ConvertFrom-Json
+          $values = @($embedding.embeddings[0]); if ($values.Count -ne 384) { throw 'Expected 384 real embedding dimensions' }
+          $norm = 0.0; foreach ($v in $values) { $n=[double]$v; if ([double]::IsNaN($n) -or [double]::IsInfinity($n)) { throw 'Nonfinite embedding' }; $norm += $n*$n }
+          if ([Math]::Abs($norm-1.0) -gt 0.001) { throw 'Embedding norm differs' }
+          if ((Get-FileHash -LiteralPath (Join-Path $env:PROBE_ROOT 'weights.gguf') -Algorithm SHA256).Hash.ToLowerInvariant() -ne '797b70c4edf85907fe0a49eb85811256f65fa0f7bf52166b147fd16be2be4662') { throw 'Model bytes changed' }
+          @{result='pass';probe_source=$env:GITHUB_SHA;ci_run=$env:GITHUB_RUN_ID;cpu_pilot_run='52215624985';cpu_pilot_artifact='18018991680';cpu_pilot_source='7c62769711ce088eec80149451007a98bf97228b';cpu_exe_sha256='fc286789c906c3d492de52ea660e15efa4e2f0828eefbe856ceda6a55204eff1';fixture_sha256='797b70c4edf85907fe0a49eb85811256f65fa0f7bf52166b147fd16be2be4662';dims=$values.Count;embedding_norm=$norm;guard=$guard;scope='native Windows runner CPU, isolated file-share and standalone read/inference only; not product Worker residency/drain, physical 3060, privileged adversary, WAN or formal release'} | ConvertTo-Json -Depth 5 | Set-Content -Encoding utf8 (Join-Path $env:PROBE_ROOT 'acceptance.json')
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-held-model-guard-experiment
+          path: ${{ runner.temp }}\burncloud-held-model-${{ github.run_id }}-${{ github.run_attempt }}\acceptance.json
+          if-no-files-found: error
+          retention-days: 7
