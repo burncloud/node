@@ -174,21 +174,54 @@ impl Config {
     }
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Stamp {
     len: u64,
     modified: SystemTime,
+    #[cfg(unix)]
+    identity: (u64, u64, i64, i64, u64),
+    #[cfg(windows)]
+    creation_time: u64,
+    #[cfg(windows)]
+    attributes: u32,
 }
-async fn stamp(path: &Path) -> Result<Stamp> {
-    let m = tokio::fs::symlink_metadata(path).await?;
+fn metadata_stamp(m: &std::fs::Metadata) -> Result<Stamp> {
+    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt;
+    #[cfg(windows)]
+    use std::os::windows::fs::MetadataExt;
     ensure!(
         m.is_file() && !m.file_type().is_symlink(),
         "Worker weight must be a regular file"
     );
+    // A same-size replacement with a restored mtime is not the same inode;
+    // in-place updates also change ctime even if the write time is restored.
+    #[cfg(unix)]
+    ensure!(
+        m.nlink() == 1,
+        "Worker weight must not have another hard link"
+    );
+    // Stable Windows metadata does not expose file index or change time.
+    // Refuse reparse points and retain additional available metadata without
+    // treating it as a cryptographic file identity or write lock.
+    #[cfg(windows)]
+    ensure!(
+        m.file_attributes() & 0x400 == 0,
+        "Worker weight is a reparse point"
+    );
     Ok(Stamp {
         len: m.len(),
         modified: m.modified()?,
+        #[cfg(unix)]
+        identity: (m.dev(), m.ino(), m.ctime(), m.ctime_nsec(), m.nlink()),
+        #[cfg(windows)]
+        creation_time: m.creation_time(),
+        #[cfg(windows)]
+        attributes: m.file_attributes(),
     })
+}
+async fn stamp(path: &Path) -> Result<Stamp> {
+    metadata_stamp(&tokio::fs::symlink_metadata(path).await?)
 }
 
 #[derive(Clone)]
@@ -288,21 +321,34 @@ impl Worker {
             .clone()
             .context("Worker not activated")?;
         let gate = self.0.engine.admission();
-        ensure!(gate.shared_ready(a.epoch), "Worker consent closed");
-        let state = gate.snapshot();
-        ensure!(state.queued < state.queue_capacity, "Worker queue full");
-        let m = self.0.store.get(&self.0.config.model).await?;
         ensure!(
-            serde_json::to_vec(&m)? == serde_json::to_vec(&a.model)?,
-            "Worker manifest changed"
+            gate.shared_available(a.epoch),
+            "Worker consent closed or queue full"
         );
+        let integrity: Result<()> = async {
+            let m = self.0.store.get(&self.0.config.model).await?;
+            ensure!(
+                serde_json::to_vec(&m)? == serde_json::to_vec(&a.model)?,
+                "Worker manifest changed"
+            );
+            ensure!(
+                stamp(&self.0.store.path(&m.digest)?).await? == a.stamp,
+                "Worker weight changed"
+            );
+            ensure!(self.resident(&m), "Worker resident model lost");
+            Ok(())
+        }
+        .await;
+        if let Err(error) = integrity {
+            // Restoring a file or locally loading a model does not restore
+            // consent after observed drift. A new owner activation must hash
+            // and warm the model again. Never revoke a newer activation.
+            gate.revoke_shared_epoch(a.epoch);
+            return Err(error);
+        }
         ensure!(
-            stamp(&self.0.store.path(&m.digest)?).await? == a.stamp,
-            "Worker weight changed"
-        );
-        ensure!(
-            self.resident(&m) && gate.shared_ready(a.epoch),
-            "Worker no longer ready"
+            gate.shared_available(a.epoch),
+            "Worker no longer ready or queue full"
         );
         Ok(a)
     }
@@ -324,9 +370,15 @@ impl Worker {
         let before = stamp(&path).await?;
         ensure!(before.len == m.size, "Worker model size mismatch");
         let mut file = tokio::fs::File::open(&path).await?;
+        ensure!(
+            metadata_stamp(&file.metadata().await?)? == before,
+            "Worker weight changed while opening"
+        );
         let digest = format!("sha256:{:x}", hash_file(&mut file).await?.finalize());
         ensure!(
-            digest == m.digest && stamp(&path).await? == before,
+            digest == m.digest
+                && metadata_stamp(&file.metadata().await?)? == before
+                && stamp(&path).await? == before,
             "Worker model hash changed or invalid"
         );
         // Real bounded local warm-up, not a fabricated readiness flag.
@@ -376,8 +428,9 @@ impl Worker {
     }
     pub async fn owner_status(&self) -> Value {
         let _ = self.verify_key().await;
+        let ready = self.current().await.is_ok();
         json!({"accepting_shared_work":self.0.engine.admission().snapshot().accepting_shared_work,
-               "ready":self.current().await.is_ok(),"model":self.0.config.model,
+               "ready":ready,"model":self.0.config.model,
                "scope":"authenticated loopback Worker only; closed on restart or local owner pause"})
     }
     pub async fn owner_set(&self, accept: bool) -> Response {
@@ -536,6 +589,61 @@ pub struct Consent {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn worker_stamp_rejects_same_size_and_restored_mtime_replacement() -> Result<()> {
+        use std::fs::{File, FileTimes};
+        use std::time::UNIX_EPOCH;
+        let dir = tempfile::tempdir()?;
+        let original = dir.path().join("weight");
+        let replacement = dir.path().join("replacement");
+        let time = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        for (path, bytes) in [(&original, b"abcd"), (&replacement, b"wxyz")] {
+            std::fs::write(path, bytes)?;
+            File::options()
+                .write(true)
+                .open(path)?
+                .set_times(FileTimes::new().set_modified(time))?;
+        }
+        let before = stamp(&original).await?;
+        std::fs::rename(&replacement, &original)?;
+        let after = stamp(&original).await?;
+        // The old length/mtime guard accepted this exact mutation.
+        assert_eq!((before.len, before.modified), (after.len, after.modified));
+        assert_ne!(before, after);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn worker_stamp_rejects_in_place_rewrite_and_hardlink() -> Result<()> {
+        use std::fs::{File, FileTimes};
+        use std::time::UNIX_EPOCH;
+        let dir = tempfile::tempdir()?;
+        let p = dir.path().join("weight");
+        let time = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        std::fs::write(&p, b"abcd")?;
+        File::options()
+            .write(true)
+            .open(&p)?
+            .set_times(FileTimes::new().set_modified(time))?;
+        let before = stamp(&p).await?;
+        // Even on a filesystem with coarse timestamps the change-time epoch
+        // advances, despite restoring the original content length and mtime.
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        std::fs::write(&p, b"wxyz")?;
+        File::options()
+            .write(true)
+            .open(&p)?
+            .set_times(FileTimes::new().set_modified(time))?;
+        let after = stamp(&p).await?;
+        assert_eq!((before.len, before.modified), (after.len, after.modified));
+        assert_ne!(before, after);
+        std::fs::hard_link(&p, dir.path().join("alias"))?;
+        assert!(stamp(&p).await.is_err());
+        Ok(())
+    }
 
     #[test]
     fn worker_auth_requires_one_exact_bearer() {

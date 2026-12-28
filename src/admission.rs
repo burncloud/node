@@ -102,6 +102,18 @@ impl Admission {
         state.clone()
     }
 
+    /// A stale integrity probe must not revoke a newer owner activation.
+    /// An observed failure of the current activation closes shared intake
+    /// without canceling work that was already admitted.
+    pub fn revoke_shared_epoch(&self, epoch: u64) -> bool {
+        let mut state = self.lock();
+        if state.shared_epoch != epoch {
+            return false;
+        }
+        Self::revoke_locked(&mut state);
+        true
+    }
+
     /// Explicit owner activation begins closed. A pause/revocation occurring
     /// while verification or warm-up is running invalidates this epoch.
     pub fn begin_shared_activation(&self) -> Result<u64, Draining> {
@@ -132,9 +144,14 @@ impl Admission {
         Ok(())
     }
 
-    pub fn shared_ready(&self, epoch: u64) -> bool {
+    /// Advisory readiness is a single snapshot of consent and queue capacity;
+    /// a subsequent actual admission still checks under the reservation lock.
+    pub fn shared_available(&self, epoch: u64) -> bool {
         let state = self.lock();
-        state.accepting_new_work && state.accepting_shared_work && state.shared_epoch == epoch
+        state.accepting_new_work
+            && state.accepting_shared_work
+            && state.shared_epoch == epoch
+            && state.queued < state.queue_capacity
     }
 
     pub fn require_shared(&self, state: &mut State, epoch: u64) -> Result<(), SharedClosed> {
@@ -310,6 +327,43 @@ mod tests {
         let renewed = gate.begin_shared_activation().unwrap();
         assert!(gate.finish_shared_activation(renewed));
         assert!(gate.require_shared(&mut gate.lock(), current).is_err());
-        assert!(gate.shared_ready(renewed));
+        assert!(gate.shared_available(renewed));
+    }
+
+    #[test]
+    fn integrity_revocation_is_bound_to_the_exact_activation() {
+        let gate = Admission::new(2);
+        let stale = gate.begin_shared_activation().unwrap();
+        assert!(gate.finish_shared_activation(stale));
+        assert!(gate.revoke_shared_epoch(stale));
+        assert!(!gate.shared_available(stale));
+        let renewed = gate.begin_shared_activation().unwrap();
+        assert!(gate.finish_shared_activation(renewed));
+        assert!(!gate.revoke_shared_epoch(stale));
+        assert!(gate.shared_available(renewed));
+        assert!(gate.revoke_shared_epoch(renewed));
+        assert!(!gate.snapshot().accepting_shared_work);
+        assert!(!gate.finish_shared_activation(renewed));
+    }
+
+    #[test]
+    fn shared_readiness_requires_queue_capacity_and_consent_together() {
+        let gate = Admission::new(1);
+        let epoch = gate.begin_shared_activation().unwrap();
+        assert!(gate.finish_shared_activation(epoch));
+        assert!(gate.shared_available(epoch));
+        let mut ticket = {
+            let mut state = gate.lock();
+            gate.require_shared(&mut state, epoch).unwrap();
+            let t = gate.reserve(&mut state).unwrap();
+            state.accepted += 1;
+            t
+        };
+        assert!(!gate.shared_available(epoch));
+        ticket.start();
+        assert!(gate.shared_available(epoch));
+        gate.revoke_shared();
+        assert!(!gate.shared_available(epoch));
+        ticket.finish(true);
     }
 }

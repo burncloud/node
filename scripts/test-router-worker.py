@@ -8,6 +8,7 @@ at the explicit opt-in listener check, not to fake readiness.
 """
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+import hashlib
 import json
 import http.client
 import os
@@ -15,6 +16,7 @@ from pathlib import Path
 import re
 import runpy
 import secrets
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -513,16 +515,63 @@ def main():
                 ready(worker,key)
                 # Change the configured manifest with same weight; old verified setup
                 # must not silently continue under altered template/parameters.
+                manifest_path=root/'models'/'manifests'/(hashlib.sha256(ALIAS.encode()).hexdigest()+'.json')
+                original=manifest_path.read_bytes()
                 server.checked("/api/create",{"model":ALIAS,"from":ALIAS,
                                               "system":"changed owner configuration","stream":False})
                 ready(worker,key,False)
                 require(send(worker,PATH,payload(),key=key)[0]==503,"changed manifest accepted")
+                require(server.checked("/api/worker/consent")["accepting_shared_work"] is False,
+                        "manifest drift did not revoke consent")
+                # Restore exact bytes in this isolated model store, without an API
+                # regeneration that would change catalog timestamps.
+                restore=manifest_path.with_suffix('.restore')
+                restore.write_bytes(original)
+                os.replace(restore,manifest_path)
+                require(manifest_path.read_bytes()==original,"test manifest restore differed")
+                ready(worker,key,False)
+                require(send(worker,PATH,payload(),key=key)[0]==503,"restored manifest reopened shared intake")
+                server.checked("/api/worker/consent",{"accepting_shared_work":True})
+                ready(worker,key)
+                if os.name=="posix":
+                    # Keep the old inode alive for the mmap; replace the path by
+                    # a same-size altered file with exactly the old mtime.
+                    weight=root/'models'/'blobs'/('sha256-'+CHAT_SHA)
+                    baseline=weight.stat()
+                    altered=weight.with_suffix('.altered-test')
+                    retained=weight.with_suffix('.retained-test')
+                    shutil.copyfile(weight,altered)
+                    with altered.open('r+b') as f:
+                        first=f.read(1);require(bool(first),"empty weight test fixture")
+                        f.seek(0);f.write(bytes([first[0]^1]))
+                    os.utime(altered,ns=(baseline.st_atime_ns,baseline.st_mtime_ns))
+                    os.replace(weight,retained)
+                    try:
+                        os.replace(altered,weight)
+                        changed=weight.stat()
+                        require(changed.st_size==baseline.st_size and changed.st_mtime_ns==baseline.st_mtime_ns,
+                                "same-size/mtime test fixture differs")
+                        require(BASE["file_sha"](weight)!=CHAT_SHA,"test weight not changed")
+                        ready(worker,key,False)
+                        require(send(worker,PATH,payload(),key=key)[0]==503,"same-size/mtime weight replacement accepted")
+                        require(server.checked("/api/worker/consent")["accepting_shared_work"] is False,
+                                "weight replacement did not revoke consent")
+                    finally:
+                        os.replace(retained,weight)
+                    require(BASE["file_sha"](weight)==CHAT_SHA,"test weight restore differed")
+                    ready(worker,key,False)
+                    require(send(worker,PATH,payload(),key=key)[0]==503,"restored weight reopened intake")
+                    server.checked("/api/worker/consent",{"accepting_shared_work":True})
+                    ready(worker,key)
                 require("ready" not in server.checked("/v1/models"),"normal local catalog altered")
                 report.update(passed=True,actual_completed_tokens_subset=tokens,
                               checks=["partial/non-private key config and wrong weight pin refused","separate opt-in listener","exact alias","auth incl duplicate","local-only",
                                       "no management routes","bounded input","Router default tier real JSON/SSE with exact meter details; non-default rejected",
                                       "actual active+queued owner pause/drain/resume","explicit shared consent",
-                                      "paused restart stays unavailable","explicit unload revokes, local preload cannot reopen","manifest drift"])
+                                      "paused restart stays unavailable","explicit unload revokes, local preload cannot reopen",
+                                      "manifest drift revokes consent; exact byte restoration requires explicit reactivation"])
+                if os.name=="posix":
+                    report["checks"].append("same-size/mtime weight replacement revokes consent; digest restoration requires explicit reactivation")
                 if native_windows:
                     report["checks"].append("native generated credential; duplicate, broad key/marker/root ACL, marker tamper, hardlink, directory junction, legacy key refused")
                     report["checks"].append("live key ACL and commit drift revoke shared consent; restoring credential does not reopen intake")
