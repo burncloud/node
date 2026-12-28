@@ -98,8 +98,8 @@ jobs:
           GITHUB_RUN_ID="$SOURCE_RUN_ID" GITHUB_SHA="$SOURCE_SHA" \
             python3 scripts/verify-uploaded-candidate.py --dist "$RUNNER_TEMP/original-candidate" > "$RUNNER_TEMP/endurance-readback.json"
           cat "$RUNNER_TEMP/endurance-readback.json"
-      - name: Actual uninterrupted four-hour inference and recovery
-        timeout-minutes: 255
+      - name: Prepare exact candidate and validate real peer-only interruption recovery
+        timeout-minutes: 12
         run: |
           set -euo pipefail
           orig="$RUNNER_TEMP/original-candidate"
@@ -114,12 +114,22 @@ jobs:
           curl -fLsS --retry 2 --max-time 300 "https://registry.ollama.ai/v2/library/smollm2/blobs/sha256:$chat" -o "$RUNNER_TEMP/chat.gguf"
           curl -fLsS --retry 2 --max-time 300 "https://registry.ollama.ai/v2/library/all-minilm/blobs/sha256:$embed" -o "$RUNNER_TEMP/embed.gguf"
           printf '%s  %s\n%s  %s\n' "$chat" "$RUNNER_TEMP/chat.gguf" "$embed" "$RUNNER_TEMP/embed.gguf" | sha256sum -c
+          python3 scripts/test-real-peer-resume.py --binary "$package/burncloud" --manifest "$orig/release-candidate.json" --source-sha "$SOURCE_SHA" --fixture "$RUNNER_TEMP/embed.gguf" --report "$RUNNER_TEMP/peer-resume-report.json"
+      - name: Actual uninterrupted four-hour inference and recovery
+        timeout-minutes: 255
+        run: |
+          set -euo pipefail
+          orig="$RUNNER_TEMP/original-candidate"
+          set -- "$orig"/burncloud-node-*-linux-x86_64.tar.gz
+          test "$#" = 1
+          package="$RUNNER_TEMP/exact-candidate/$(basename "$1" .tar.gz)"
           python3 "$package/scripts/test-runtime-resilience.py" --binary "$package/burncloud" --manifest "$orig/release-candidate.json" --chat "$RUNNER_TEMP/chat.gguf" --embed "$RUNNER_TEMP/embed.gguf" --seconds 14400 --concurrency 4 --report "$RUNNER_TEMP/endurance-report.json"
       - uses: actions/upload-artifact@v4
         with:
           name: extended-main-candidate-endurance-evidence
           path: |
             ${{ runner.temp }}/endurance-readback.json
+            ${{ runner.temp }}/peer-resume-report.json
             ${{ runner.temp }}/endurance-report.json
           if-no-files-found: error
           retention-days: 7

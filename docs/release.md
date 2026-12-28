@@ -59,6 +59,17 @@ python3 scripts/test-runtime-resilience.py \
 需要固定摘要的两份权重和 Python 3.11+ 标准库，不读取用户模型库或外部服务，报告不覆盖已有文件。30 秒 CI 与 20 分钟实测分别记录；都不是生产 SLA 或独占性能基准，也不是 GPU/WAN 证据。
 
 3. 在授权的实际目标环境使用**同一份**制品执行验收：CPU/GPU（GPU需独立后端包和实际卸载/显存证据）、真实模型部署/推理、安装/跨版本升级回退、真实登录启动与注销策略、跨公网多源/续传/故障/校验/权限撤销及对标。直接与中继采样不能当链路流量。记录每项准确版本、硬件、网络、测试和制品摘要；不将跳过/模拟/同机回环视为对应实机通过。历史 0.2.0 测量数据明确独立。
+在冻结候选或实际 P2P 行为变更时，对已经独立验证及解压的 Linux CPU 制品运行真实 GGUF 的断点恢复验收（不重新编译，不在普通 PR 重复执行）：
+
+```sh
+python3 scripts/test-real-peer-resume.py \
+  --binary ./burncloud --manifest ./release-candidate.json \
+  --source-sha "$APPROVED_MAIN_SHA" --fixture /path/to/all-minilm.gguf \
+  --report ./real-peer-resume-new.json
+```
+
+脚本将同一份固定摘要的 45,949,216 字节真实 GGUF 放入两个隔离的 direct-only 来源，各限速 1 MiB/s。实际接收双方分片后中止 receive-direct 接收进程，保留分片表、故意破坏一个已标记分片，撤销并停止一个来源，重启接收进程并只提供存活来源的授权。要求损坏分片不得计入复用、复用和新 peer 字节严格守恒、零源站字节、最终 SHA/大小校验、实际 384 维向量推理，以及接收身份更新、无持久化授权或身份、禁止再次共享、测试来源清理。报告不覆盖已有文件；显式请求的四小时扩展验收会先运行一次该检查并保存独立报告，再开始连续推理，失败则不浪费四小时。普通 PR 和默认 45 分钟验收不重复此项。这是同机真实数据故障恢复证据，不是跨运营商 WAN、链路丢包、GPU 或生产 SLA 证据，不替代上述实际目标网络验收。
+
 跨版本验证使用独立的 GitHub Actions “Exact candidate transition” 工作流（`.github/workflows/accept-candidate.yml`），只下载两份已确定的 CI 制品，不重新构建。先用上面的 ZIP 检查器独立核对当前候选/旧版本原始 ZIP 和内层 tar 摘要，再在 workflow_dispatch 中输入两者的 run ID、源码 SHA、内 tar SHA 和版本。当前默认值固定在已验证的 0.3.2 main df59b05（run 51744858652，GLIBC 2.34 portable CPU 制品，含 CPU 预检）与旧 0.3.1 fcae089（run 51706781717）；默认值不是“最新版本”。新增或修改工作流时，push/PR 路径触发验证这些固定制品。在明确的 GitHub-hosted Ubuntu 实机中，检查两份压缩包、实际安装旧版、升级新版、重启、回滚旧版，核对实际进程可执行 SHA、原模型元数据与真实向量推理。此为真实 systemd user manager linger 测试，不是普通用户登录/注销或目标生产机验收；新候选的二进制 SHA 若变化，就重新填入已核准的新制品。冻包过期或缺失须明确失败并提供对应的已存档制品，不可忽略。该工作流不会创建标签、Release 或部署生产。
 
 4. 只有实际验收通过且批准正式发布后，才从已验证的 main 版本创建不可变版本标签及正式 GitHub Release，并附**完全相同**的包、SHA-256 和 `release-candidate.json`。不要重新构建一个只同名不同哈希的包替换已测试的字节；回滚保留旧版完整制品和配置兼容说明。当前流程从不自动创建标签或发布 Release。
