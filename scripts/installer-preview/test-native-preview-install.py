@@ -129,4 +129,8 @@ if __name__=='__main__':
     for opt in ('helpers','work','a','b','failed','a-pin','b-pin','failed-pin','embed','browser','report'):
         p.add_argument('--'+opt,type=Path,required=True)
     p.add_argument('--sid',required=True);p.add_argument('--synthetic-user',required=True);p.add_argument('--explicit-disposable-runner',action='store_true')
-    a=p.parse_args();need(not a.report.exists(),'report already exists');test(a)
+    a=p.parse_args()
+    # Fixed fixture-relative CLI arguments are resolved before invoking msiexec.
+    for opt in ('helpers','work','a','b','failed','a_pin','b_pin','failed_pin','embed','browser','report'):
+        setattr(a,opt,getattr(a,opt).resolve())
+    need(not a.report.exists(),'report already exists');test(a)

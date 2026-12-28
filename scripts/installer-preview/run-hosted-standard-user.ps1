@@ -59,16 +59,20 @@ try {
     & $py -m pip install --disable-pip-version-check --only-binary=:all: --require-hashes -r (Join-Path $root 'scripts/requirements-ui-windows-x86_64-py312.txt')
     if ($LASTEXITCODE -ne 0) { throw 'Pinned test-only browser runtime failed' }
     $result = Join-Path $root 'report.json'
-    $args0 = @((Join-Path $root 'scripts/test-native-preview-install.py'),'--helpers',(Join-Path $root 'scripts/test-native-windows-transition.py'),
-        '--work',(Join-Path $root 'work'),'--a',(Join-Path $root 'inputs/A-preview.msi'),'--b',(Join-Path $root 'inputs/B-preview.msi'),
-        '--failed',(Join-Path $root 'inputs/B-preview-intentional-failure.msi'),'--a-pin',(Join-Path $root 'inputs/A-pin.json'),
-        '--b-pin',(Join-Path $root 'inputs/B-pin.json'),'--failed-pin',(Join-Path $root 'inputs/B-failed-pin.json'),
-        '--embed',(Join-Path $root 'inputs/embed.gguf'),'--browser',$Browser,'--report',$result,'--sid',$sid.Value,
+    # Start-Process -Credential uses a logon process API with a 1024-character
+    # limit. Work only inside this owned fixture; use fixed relative paths.
+    $args0 = @('scripts/test-native-preview-install.py','--helpers','scripts/test-native-windows-transition.py',
+        '--work','work','--a','inputs/A-preview.msi','--b','inputs/B-preview.msi',
+        '--failed','inputs/B-preview-intentional-failure.msi','--a-pin','inputs/A-pin.json',
+        '--b-pin','inputs/B-pin.json','--failed-pin','inputs/B-failed-pin.json',
+        '--embed','inputs/embed.gguf','--browser',$Browser,'--report','report.json','--sid',$sid.Value,
         '--synthetic-user',$userName,'--explicit-disposable-runner')
     if ($args0 | Where-Object { $_ -match '["\r\n]' }) { throw 'Unsupported argument' }
     $argsLine = ($args0 | ForEach-Object { '"' + $_ + '"' }) -join ' '
+    if ($argsLine.Length + $py.Length + 4 -ge 1024) { throw 'Scoped Windows logon command exceeds supported length' }
+    Write-Host ('Scoped test launch command length: ' + ($argsLine.Length + $py.Length + 4))
     $credential = [Management.Automation.PSCredential]::new("$env:COMPUTERNAME\$userName",$password)
-    $proc = Start-Process -FilePath $py -ArgumentList $argsLine -WorkingDirectory (Join-Path $root 'work') -Credential $credential -LoadUserProfile -UseNewEnvironment -PassThru -Wait -RedirectStandardOutput (Join-Path $root 'stdout.log') -RedirectStandardError (Join-Path $root 'stderr.log')
+    $proc = Start-Process -FilePath $py -ArgumentList $argsLine -WorkingDirectory $root -Credential $credential -LoadUserProfile -UseNewEnvironment -PassThru -Wait -RedirectStandardOutput (Join-Path $root 'stdout.log') -RedirectStandardError (Join-Path $root 'stderr.log')
     if ($proc.ExitCode -ne 0) {
         Get-Content -LiteralPath (Join-Path $root 'stderr.log') -Tail 20
         throw ('MSI ordinary-user experiment failed with exit ' + $proc.ExitCode)
