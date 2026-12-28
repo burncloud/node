@@ -26,6 +26,7 @@ jobs:
       enabled: ${{ steps.request.outputs.enabled }}
       mode: ${{ steps.request.outputs.mode }}
       network_profile: ${{ steps.request.outputs.network_profile }}
+      owned_relay_config_sha256: ${{ steps.request.outputs.owned_relay_config_sha256 }}
       artifact_id: ${{ steps.original.outputs.artifact_id }}
       artifact_digest: ${{ steps.original.outputs.artifact_digest }}
     steps:
@@ -44,6 +45,14 @@ jobs:
             exit 0
           fi
           python3 scripts/wan_candidate.py authorize --source "$SOURCE_SHA" >> "$GITHUB_OUTPUT"
+      - name: Validate explicitly authorized owned relay configuration (no network)
+        if: steps.request.outputs.owned_relay_config_sha256 != ''
+        env:
+          OWNED_RELAY_SHA: ${{ steps.request.outputs.owned_relay_config_sha256 }}
+          BURNCLOUD_TEST_OWNED_RELAY_CONFIG: ${{ secrets.BURNCLOUD_TEST_OWNED_RELAY_CONFIG }}
+        run: |
+          set -euo pipefail
+          python3 scripts/wan_owned_relay_config.py --sha256 "$OWNED_RELAY_SHA"
       - name: Offline tests of capability, archive selection and exact request
         if: steps.request.outputs.enabled == 'true'
         run: |
@@ -55,6 +64,7 @@ jobs:
           python3 scripts/test_wan_receiver.py
           python3 scripts/test_wan_host_diagnostic.py
           python3 scripts/test_benchmark_owned_relay.py
+          python3 scripts/test_wan_owned_relay_config.py
           python3 scripts/test_wan_relay_proof.py
           python3 scripts/test_wan_relay_scope.py
       - name: Select original successful main CPU artifact
@@ -78,11 +88,20 @@ jobs:
       ARTIFACT_SHA: ${{ needs.select.outputs.artifact_digest }}
       MODE: ${{ needs.select.outputs.mode }}
       NETWORK_PROFILE: ${{ needs.select.outputs.network_profile }}
+      OWNED_RELAY_SHA: ${{ needs.select.outputs.owned_relay_config_sha256 }}
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ env.SOURCE_SHA }}
           persist-credentials: false
+      - name: Materialize exact authorized private relay configuration
+        if: env.OWNED_RELAY_SHA != ''
+        env:
+          BURNCLOUD_TEST_OWNED_RELAY_CONFIG: ${{ secrets.BURNCLOUD_TEST_OWNED_RELAY_CONFIG }}
+        run: |
+          set -euo pipefail
+          mkdir -m 700 "$RUNNER_TEMP/wan-owner"
+          python3 scripts/wan_owned_relay_config.py --sha256 "$OWNED_RELAY_SHA" --output "$RUNNER_TEMP/wan-owner/relay-urls"
       - name: Independently fetch original exact CPU candidate and ephemeral recipient
         env:
           GITHUB_TOKEN: ${{ github.token }}
@@ -90,7 +109,11 @@ jobs:
           set -euo pipefail
           mkdir -m 700 "$RUNNER_TEMP/wan"
           root="$RUNNER_TEMP/wan"
-          python3 scripts/wan_candidate.py retrieve --source "$SOURCE_SHA" --source-run "$SOURCE_RUN" --artifact-id "$ARTIFACT_ID" --zip-sha "${ARTIFACT_SHA#sha256:}" --out "$root/candidate" --context "$root/context.json" --script-root scripts --mode "$MODE" --network-profile "$NETWORK_PROFILE"
+          owned=()
+          if test -n "$OWNED_RELAY_SHA"; then
+            owned=(--owned-relay-sha256 "$OWNED_RELAY_SHA")
+          fi
+          python3 scripts/wan_candidate.py retrieve --source "$SOURCE_SHA" --source-run "$SOURCE_RUN" --artifact-id "$ARTIFACT_ID" --zip-sha "${ARTIFACT_SHA#sha256:}" --out "$root/candidate" --context "$root/context.json" --script-root scripts --mode "$MODE" --network-profile "$NETWORK_PROFILE" "${owned[@]}"
           if test "$NETWORK_PROFILE" = receiver-nonloopback-udp-blocked-v1; then
             python3 scripts/wan_relay_scope.py --context "$root/context.json" --ownership "$root/relay-scope-owner.json" preflight
           fi
@@ -129,7 +152,11 @@ jobs:
           if test "$NETWORK_PROFILE" = receiver-nonloopback-udp-blocked-v1; then
             scope=(--relay-ownership "$root/relay-scope-owner.json")
           fi
-          python3 scripts/wan_host.py receive --context "$root/context.json" --binary "$pkg/burncloud" --receiver "$pkg/scripts/benchmark-peer-receiver.py" --public "$root/public" --private "$root/receiver-private" --bundle1 "$root/cipher1" --bundle2 "$root/cipher2" --report "$root/result/receiver-report.json" "${scope[@]}"
+          owned=()
+          if test -n "$OWNED_RELAY_SHA"; then
+            owned=(--owned-relay-config "$RUNNER_TEMP/wan-owner/relay-urls")
+          fi
+          python3 scripts/wan_host.py receive --context "$root/context.json" --binary "$pkg/burncloud" --receiver "$pkg/scripts/benchmark-peer-receiver.py" --public "$root/public" --private "$root/receiver-private" --bundle1 "$root/cipher1" --bundle2 "$root/cipher2" --report "$root/result/receiver-report.json" "${scope[@]}" "${owned[@]}"
       - uses: actions/upload-artifact@v4
         if: always() && steps.receiver_benchmark.outcome != 'skipped'
         with:
@@ -148,6 +175,9 @@ jobs:
       - name: Remove only the ephemeral receiver key
         if: always()
         run: rm -f -- "$RUNNER_TEMP/wan/receiver-private/key.pem"
+      - name: Remove only the owned relay configuration file
+        if: always() && env.OWNED_RELAY_SHA != ''
+        run: rm -f -- "$RUNNER_TEMP/wan-owner/relay-urls"
   source:
     needs: select
     if: needs.select.outputs.enabled == 'true'
@@ -162,12 +192,21 @@ jobs:
       ARTIFACT_SHA: ${{ needs.select.outputs.artifact_digest }}
       MODE: ${{ needs.select.outputs.mode }}
       NETWORK_PROFILE: ${{ needs.select.outputs.network_profile }}
+      OWNED_RELAY_SHA: ${{ needs.select.outputs.owned_relay_config_sha256 }}
       SLOT: ${{ matrix.slot }}
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ env.SOURCE_SHA }}
           persist-credentials: false
+      - name: Materialize exact authorized private relay configuration
+        if: env.OWNED_RELAY_SHA != ''
+        env:
+          BURNCLOUD_TEST_OWNED_RELAY_CONFIG: ${{ secrets.BURNCLOUD_TEST_OWNED_RELAY_CONFIG }}
+        run: |
+          set -euo pipefail
+          mkdir -m 700 "$RUNNER_TEMP/wan-owner"
+          python3 scripts/wan_owned_relay_config.py --sha256 "$OWNED_RELAY_SHA" --output "$RUNNER_TEMP/wan-owner/relay-urls"
       - name: Verify original exact CPU candidate on independent source runner
         env:
           GITHUB_TOKEN: ${{ github.token }}
@@ -175,7 +214,11 @@ jobs:
           set -euo pipefail
           mkdir -m 700 "$RUNNER_TEMP/wan"
           root="$RUNNER_TEMP/wan"
-          python3 scripts/wan_candidate.py retrieve --source "$SOURCE_SHA" --source-run "$SOURCE_RUN" --artifact-id "$ARTIFACT_ID" --zip-sha "${ARTIFACT_SHA#sha256:}" --out "$root/candidate" --context "$root/context.json" --script-root scripts --mode "$MODE" --network-profile "$NETWORK_PROFILE"
+          owned=()
+          if test -n "$OWNED_RELAY_SHA"; then
+            owned=(--owned-relay-sha256 "$OWNED_RELAY_SHA")
+          fi
+          python3 scripts/wan_candidate.py retrieve --source "$SOURCE_SHA" --source-run "$SOURCE_RUN" --artifact-id "$ARTIFACT_ID" --zip-sha "${ARTIFACT_SHA#sha256:}" --out "$root/candidate" --context "$root/context.json" --script-root scripts --mode "$MODE" --network-profile "$NETWORK_PROFILE" "${owned[@]}"
       - name: Fetch only the pinned public model fixture and exact recipient artifact
         env:
           GITHUB_TOKEN: ${{ github.token }}
@@ -191,7 +234,11 @@ jobs:
           set -euo pipefail
           root="$RUNNER_TEMP/wan"
           pkg="$root/candidate/burncloud-node-0.3.2-linux-x86_64"
-          python3 scripts/wan_host.py start --context "$root/context.json" --binary "$pkg/burncloud" --fixture "$root/fixture.gguf" --sender "$pkg/scripts/benchmark-peer-sender.py" --source-dir "$root/source-private"
+          owned=()
+          if test -n "$OWNED_RELAY_SHA"; then
+            owned=(--owned-relay-config "$RUNNER_TEMP/wan-owner/relay-urls")
+          fi
+          python3 scripts/wan_host.py start --context "$root/context.json" --binary "$pkg/burncloud" --fixture "$root/fixture.gguf" --sender "$pkg/scripts/benchmark-peer-sender.py" --source-dir "$root/source-private" "${owned[@]}"
           python3 scripts/wan_ticket.py seal --context "$root/context.json" --public "$root/public" --ticket-file "$root/source-private/ticket" --slot "$SLOT" --out "$root/ciphertext"
       - uses: actions/upload-artifact@v4
         with:
@@ -224,6 +271,9 @@ jobs:
           path: ${{ runner.temp }}/wan/result/sender-report.json
           if-no-files-found: error
           retention-days: 7
+      - name: Remove only the owned relay configuration file
+        if: always() && env.OWNED_RELAY_SHA != ''
+        run: rm -f -- "$RUNNER_TEMP/wan-owner/relay-urls"
   audit:
     needs: [select, source, receiver]
     if: needs.select.outputs.enabled == 'true' && needs.source.result == 'success' && needs.receiver.result == 'success'
@@ -234,6 +284,7 @@ jobs:
       ARTIFACT_SHA: ${{ needs.select.outputs.artifact_digest }}
       MODE: ${{ needs.select.outputs.mode }}
       NETWORK_PROFILE: ${{ needs.select.outputs.network_profile }}
+      OWNED_RELAY_SHA: ${{ needs.select.outputs.owned_relay_config_sha256 }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -246,7 +297,11 @@ jobs:
           set -euo pipefail
           mkdir -m 700 "$RUNNER_TEMP/wan"
           root="$RUNNER_TEMP/wan"
-          python3 scripts/wan_candidate.py retrieve --source "$SOURCE_SHA" --source-run "$SOURCE_RUN" --artifact-id "$ARTIFACT_ID" --zip-sha "${ARTIFACT_SHA#sha256:}" --out "$root/candidate" --context "$root/context.json" --script-root scripts --mode "$MODE" --network-profile "$NETWORK_PROFILE"
+          owned=()
+          if test -n "$OWNED_RELAY_SHA"; then
+            owned=(--owned-relay-sha256 "$OWNED_RELAY_SHA")
+          fi
+          python3 scripts/wan_candidate.py retrieve --source "$SOURCE_SHA" --source-run "$SOURCE_RUN" --artifact-id "$ARTIFACT_ID" --zip-sha "${ARTIFACT_SHA#sha256:}" --out "$root/candidate" --context "$root/context.json" --script-root scripts --mode "$MODE" --network-profile "$NETWORK_PROFILE" "${owned[@]}"
           python3 scripts/wan_artifact.py --context "$root/context.json" --kind source-report --slot 1 --out "$root/source1" --receipt "$root/source1-receipt.json" --timeout 90 --readback scripts/verify-uploaded-candidate.py
           python3 scripts/wan_artifact.py --context "$root/context.json" --kind source-report --slot 2 --out "$root/source2" --receipt "$root/source2-receipt.json" --timeout 90 --readback scripts/verify-uploaded-candidate.py
           python3 scripts/wan_artifact.py --context "$root/context.json" --kind result --out "$root/receiver" --receipt "$root/receiver-receipt.json" --timeout 90 --readback scripts/verify-uploaded-candidate.py
