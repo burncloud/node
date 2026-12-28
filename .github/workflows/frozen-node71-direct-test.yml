@@ -1,7 +1,7 @@
-name: TEST ONLY frozen #71 three-host direct acceptance (no rebuild)
+name: 'TEST ONLY frozen #71 three-host relay-assisted acceptance (no rebuild)'
 on:
   push:
-    branches: [test/frozen-node71-three-host-direct-20261228]
+    branches: [test/frozen-node71-three-host-relay-assisted-20261228]
 permissions:
   contents: read
   actions: read
@@ -31,7 +31,7 @@ jobs:
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
           test "$(git rev-parse HEAD^{tree})" = 791bbdd03a41f38b7337d4cf087cebf7a8aa852b
-          printf 'enabled=true\nmode=receive-direct\nnetwork_profile=unrestricted\n' >> "$GITHUB_OUTPUT"
+          printf 'enabled=true\nmode=receive-relay\nnetwork_profile=unrestricted\n' >> "$GITHUB_OUTPUT"
       - name: Offline controls of the unchanged exact source
         run: |
           set -euo pipefail

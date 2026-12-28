@@ -10,10 +10,10 @@ OUTER='55299a79280204d36551f7fe07cdc89dcd55bf1b14172b99c302c1439d3d74db'
 SIZE=12432387
 ARCHIVE='8f4e61b8e72daba99d212d3fc911743b90105c97aafc5d56f1605c6fdd024ba2'
 ELF='34f39e0af6696915af4ec7c51365947d1c550c43d3ec889662dcd08f2fef3ede'
-BRANCH='refs/heads/test/frozen-node71-three-host-direct-20261228'
+BRANCH='refs/heads/test/frozen-node71-three-host-relay-assisted-20261228'
 REPO='burncloud/node'
 REPO_ID=1509643078
-MODE='receive-direct'
+MODE='receive-relay'
 def need(ok,msg):
     if not ok:raise ValueError(msg)
 def sha(p):
@@ -43,7 +43,7 @@ def fetch(args):
         raw=Path(td)/'original.zip'
         get(f'https://api.github.com/repos/{REPO}/actions/artifacts/{ARTIFACT}',token,str(ARTIFACT),str(RUN),OUTER,raw)
         context=verify_frozen(raw,source,args.out,args.context,int(os.environ['GITHUB_RUN_ID']),1)
-    print('Frozen verified main source/archive/ELF and exact receive-direct context; no Rust rebuild.')
+    print('Frozen verified main source/archive/ELF and exact unrestricted receive-relay context; no Rust rebuild.')
 if __name__=='__main__':
     p=argparse.ArgumentParser(description=__doc__);p.add_argument('--source',type=Path,required=True);p.add_argument('--out',type=Path,required=True);p.add_argument('--context',type=Path,required=True)
     fetch(p.parse_args())

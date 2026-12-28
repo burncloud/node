@@ -37,7 +37,7 @@ def main():
             try:select(bad,ctx,'ticket',1,head,original)
             except ValueError:cases+=1
             else:raise AssertionError('duplicate or incomplete')
-        for key,val in [('candidate_source','1'*40),('candidate_run',99),('binary_sha256','2'*64),('mode','receive-relay'),('weight_sha256','3'*64),('attempt',2)]:
+        for key,val in [('candidate_source','1'*40),('candidate_run',99),('binary_sha256','2'*64),('mode','receive-direct'),('weight_sha256','3'*64),('attempt',2)]:
             try:select(meta(record),{**ctx,key:val},'ticket',1,head,original)
             except ValueError:cases+=1
             else:raise AssertionError(key)
