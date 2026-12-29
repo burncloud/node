@@ -115,6 +115,12 @@ if ($LASTEXITCODE -ne 0 -or (Get-FileHash all-minilm.gguf -Algorithm SHA256).Has
 Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:11434/v1/embeddings" -ContentType "application/json" -Body '{"model":"burncloud-minilm:latest","input":"BurnCloud local inference test"}'
 ```
 
+The two official starter hashes have separate [third-party model notices](docs/model-notices/README.md).
+New verified imports, direct downloads, and peer-only fetches preserve the
+observed registry license when missing. Inspect installed text with
+`burncloud show burncloud-minilm:latest --license`. The upstream conversion
+and any additional notices still require review before redistribution.
+
 A successful response contains a 384-dimensional vector. Check the actual
 result, not merely the executable's start or hardware detection. The
 candidate must reject incorrect model bytes. A five-minute first-run

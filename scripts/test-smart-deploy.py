@@ -2,6 +2,7 @@
 """Real smart-deploy smoke against an exact extracted CPU candidate, offline."""
 
 import argparse
+import hashlib
 import json
 from pathlib import Path
 import runpy
@@ -64,6 +65,12 @@ def main():
                 else:
                     assert data['real_inference']['generated_tokens'] > 0
                 server.verify(data['model'], digest)
+                license_text = server.checked('/api/show', {'model': data['model']})['license']
+                expected_license = {
+                    'chat-small': '58d1e17ffe5109a7ae296caafcadfdbe6a7d176f0bc4ab01e12a689b0499d8bd',
+                    'embedding-small': 'c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4',
+                }[profile]
+                assert hashlib.sha256(license_text.encode()).hexdigest() == expected_license
                 assert any(m['name'] == data['model'] and m['digest'] == digest
                            for m in server.checked('/api/ps')['models'])
                 print(f'{profile}: pinned real offline CPU inference PASS', flush=True)

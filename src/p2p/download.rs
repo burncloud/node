@@ -428,7 +428,7 @@ impl Network {
             .context("fetch needs a trusted ticket")?
             .content
             .clone();
-        let m = Model {
+        let mut m = Model {
             name: crate::store::normalize(name)?,
             size: c.size,
             digest: c.digest.clone(),
@@ -436,6 +436,7 @@ impl Network {
         };
         store.check_destination(&m.name, replace).await?;
         self.run(store, &m, list, None, &tx).await?;
+        crate::starter_notice::fill_if_empty(&mut m.license, &m.digest, m.size);
         tx.send(json!({"status":"writing manifest"})).await?;
         store.put_checked(m, replace).await?;
         tx.send(json!({"status":"success"})).await?;

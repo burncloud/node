@@ -188,6 +188,8 @@ def test(args, manifest, root, out):
                 # Existing validator conserves bytes and rejects relay samples in direct mode.
                 verified = api(base, '/api/verify', {'model': MODEL})
                 require(verified['verified'] and verified['digest'] == 'sha256:' + EMBED_SHA and verified['size'] == fixture_size, 'actual installed digest mismatch')
+                model_license = api(base, '/api/show', {'model': MODEL})['license']
+                require(hashlib.sha256(model_license.encode()).hexdigest() == 'c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4', 'exact starter registry license missing after peer-only fetch')
                 require(any(m['name'] == MODEL + ':latest' and m['digest'] == EMBED_SHA
                             for m in api(base, '/api/tags')['models']), 'installed model missing')
                 page.locator('#peerTransfers details summary').wait_for(state='visible', timeout=10000)

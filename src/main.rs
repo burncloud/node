@@ -23,6 +23,7 @@ mod pilot;
 mod prompt;
 #[cfg(feature = "inference")]
 mod protocol;
+mod starter_notice;
 mod store;
 mod time_compat;
 #[cfg(feature = "inference")]
