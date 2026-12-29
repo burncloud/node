@@ -50,6 +50,13 @@ struct CacheState {
 }
 type Snapshot = Arc<Mutex<CacheState>>;
 
+#[derive(Clone, Copy)]
+struct SharedJob {
+    epoch: u64,
+    ready: bool,
+    embedding_input_cap: Option<u64>,
+}
+
 struct Job {
     model: Model,
     path: PathBuf,
@@ -61,7 +68,7 @@ struct Job {
     tx: Sender<Event>,
     start: Instant,
     ticket: Option<Ticket>,
-    shared: Option<(u64, bool)>,
+    shared: Option<SharedJob>,
     verified_hold: Option<Arc<std::fs::File>>,
 }
 struct Resident {
@@ -133,7 +140,7 @@ impl Cache {
         // Owner activation verified the current path hash: it must construct
         // a new mapping from that path, never bless a previously mapped local
         // resident merely because the manifest names the same digest.
-        if matches!(j.shared, Some((_, false))) {
+        if matches!(j.shared, Some(SharedJob { ready: false, .. })) {
             self.entries
                 .retain(|r| r.digest != j.model.digest || r.gpu != gpu);
             self.publish();
@@ -141,7 +148,10 @@ impl Cache {
         // An admitted shared request may execute after another queued local
         // job evicted or relabeled the verified model. Never load an unchecked
         // replacement on behalf of that shared request.
-        if let Some((epoch, true)) = j.shared {
+        if let Some(SharedJob {
+            epoch, ready: true, ..
+        }) = j.shared
+        {
             ensure!(
                 self.has_verified_mapping(j, epoch),
                 "{VERIFIED_RESIDENT_LOST}"
@@ -175,7 +185,7 @@ impl Cache {
                 expires: None,
                 verified_epoch: j
                     .shared
-                    .and_then(|(epoch, ready)| (!ready).then_some(epoch)),
+                    .and_then(|shared| (!shared.ready).then_some(shared.epoch)),
                 info: report(j),
                 _verified_hold: j.verified_hold.clone(),
             }
@@ -243,7 +253,9 @@ impl Engine {
                     // eviction ahead of them must not make them reload an
                     // unverified model. Do not revoke for ordinary client
                     // errors or disconnections while the mapping is intact.
-                    let result = if let Some((epoch, true)) = req.shared
+                    let result = if let Some(SharedJob {
+                        epoch, ready: true, ..
+                    }) = req.shared
                         && !cache.has_verified_mapping(&req, epoch)
                     {
                         worker_gate.revoke_shared_epoch(epoch);
@@ -308,7 +320,18 @@ impl Engine {
         body: Value,
         epoch: u64,
     ) -> Result<Output> {
-        self.submit_with_consent(model, path, body, false, Some((epoch, true)), None)
+        self.submit_with_consent(
+            model,
+            path,
+            body,
+            false,
+            Some(SharedJob {
+                epoch,
+                ready: true,
+                embedding_input_cap: None,
+            }),
+            None,
+        )
     }
 
     pub fn submit_activation(
@@ -324,7 +347,57 @@ impl Engine {
             path,
             body,
             false,
-            Some((epoch, false)),
+            Some(SharedJob {
+                epoch,
+                ready: false,
+                embedding_input_cap: None,
+            }),
+            verified_hold,
+        )
+    }
+
+    /// Explicit shared embedding submission; never fall back to local intake.
+    pub fn submit_shared_embedding(
+        &self,
+        model: Model,
+        path: PathBuf,
+        body: Value,
+        epoch: u64,
+        input_cap: u64,
+    ) -> Result<Output> {
+        self.submit_with_consent(
+            model,
+            path,
+            body,
+            true,
+            Some(SharedJob {
+                epoch,
+                ready: true,
+                embedding_input_cap: Some(input_cap),
+            }),
+            None,
+        )
+    }
+
+    pub fn submit_embedding_activation(
+        &self,
+        model: Model,
+        path: PathBuf,
+        body: Value,
+        epoch: u64,
+        input_cap: u64,
+        verified_hold: Option<Arc<std::fs::File>>,
+    ) -> Result<Output> {
+        self.submit_with_consent(
+            model,
+            path,
+            body,
+            true,
+            Some(SharedJob {
+                epoch,
+                ready: false,
+                embedding_input_cap: Some(input_cap),
+            }),
             verified_hold,
         )
     }
@@ -335,16 +408,20 @@ impl Engine {
         path: PathBuf,
         body: Value,
         embed: bool,
-        shared: Option<(u64, bool)>,
+        shared: Option<SharedJob>,
         verified_hold: Option<Arc<std::fs::File>>,
     ) -> Result<Output> {
         #[cfg(windows)]
         ensure!(
-            verified_hold.is_some() == matches!(shared, Some((_, false))),
+            verified_hold.is_some() == matches!(shared, Some(SharedJob { ready: false, .. })),
             "Windows Worker activation requires a held verified weight"
         );
         #[cfg(not(windows))]
         ensure!(verified_hold.is_none(), "unexpected Windows weight hold");
+        ensure!(
+            shared.is_none_or(|s| s.embedding_input_cap.is_some() == embed),
+            "shared embedding requires an explicit trusted input token cap"
+        );
         let mut options = Options::parse(&model.parameters, &body["options"])?;
         if model.parameters["num_thread"].is_null() && body["options"]["num_thread"].is_null() {
             if let Ok(val) = crate::config::var("BURNCLOUD_NUM_THREAD") {
@@ -378,7 +455,7 @@ impl Engine {
         if unload {
             Admission::revoke_locked(&mut state);
         }
-        if let Some((epoch, ready)) = shared {
+        if let Some(SharedJob { epoch, ready, .. }) = shared {
             if ready {
                 self.admission.require_shared(&mut state, epoch)?;
             } else {
@@ -558,9 +635,40 @@ fn embed(backend: &LlamaBackend, model: &LlamaModel, j: &Job) -> Result<Value> {
         Some(3) => LlamaPoolingType::Last,
         _ => LlamaPoolingType::Mean,
     };
+    // Shared embedding has a trusted aggregate cap. Tokenize the entire
+    // bounded request before decoding any item, so a later invalid item
+    // cannot cause partial inference or an inaccurately successful response.
+    let mut checked = if let Some(input_cap) = j.shared.and_then(|s| s.embedding_input_cap) {
+        ensure!(b["truncate"] == false, "shared embedding must not truncate");
+        let mut total = 0u64;
+        let mut all = Vec::with_capacity(inputs.len());
+        for input in &inputs {
+            ensure!(!j.tx.is_closed(), "client disconnected");
+            let tokens = model.vocab().tokenize(input.as_bytes(), true, false);
+            ensure!(
+                !tokens.is_empty() && tokens.len() <= cap as usize,
+                "shared embedding input exceeds context length"
+            );
+            total = total
+                .checked_add(tokens.len() as u64)
+                .context("embedding token overflow")?;
+            ensure!(
+                total <= input_cap,
+                "shared embedding aggregate token cap exceeded"
+            );
+            all.push(tokens);
+        }
+        Some(all.into_iter())
+    } else {
+        None
+    };
     for input in inputs {
         ensure!(!j.tx.is_closed(), "client disconnected");
-        let mut tokens = model.vocab().tokenize(input.as_bytes(), true, false);
+        let mut tokens = if let Some(checked) = &mut checked {
+            checked.next().context("missing checked embedding tokens")?
+        } else {
+            model.vocab().tokenize(input.as_bytes(), true, false)
+        };
         ensure!(!tokens.is_empty(), "empty token sequence");
         if tokens.len() > cap as usize {
             ensure!(b["truncate"] != false, "input exceeds context length");

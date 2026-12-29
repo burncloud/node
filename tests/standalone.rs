@@ -134,3 +134,44 @@ async fn real_inference_needs_no_service_path_or_model_store() -> Result<()> {
     assert!(!home.path().join("unused").exists());
     Ok(())
 }
+
+#[cfg(feature = "inference")]
+#[tokio::test]
+#[ignore = "set BURNCLOUD_TEST_EMBED to the trusted MiniLM GGUF"]
+async fn real_embedding_rejects_unrequested_truncation() -> Result<()> {
+    let (addr, log) = decoy().await?;
+    let home = tempfile::tempdir()?;
+    let file = std::fs::canonicalize(std::env::var("BURNCLOUD_TEST_EMBED")?)?;
+    let long = "world ".repeat(520);
+    let rejected = isolated(home.path(), &addr)
+        .arg("infer")
+        .arg(&file)
+        .args([&long, "--embed", "--json"])
+        .output()
+        .await?;
+    assert!(!rejected.status.success() && rejected.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("input exceeds context length"));
+    for (input, extra, expected) in [
+        ("world world", None, 4),
+        (long.as_str(), Some("--truncate"), 512),
+    ] {
+        let result = isolated(home.path(), &addr)
+            .arg("infer")
+            .arg(&file)
+            .args([input, "--embed", "--json"])
+            .args(extra)
+            .output()
+            .await?;
+        ensure!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let metrics: serde_json::Value = serde_json::from_slice(&result.stdout)?;
+        assert_eq!(metrics["prompt_eval_count"], expected);
+        assert_eq!(metrics["embeddings"][0].as_array().unwrap().len(), 384);
+    }
+    assert!(log.lock().unwrap().is_empty());
+    assert!(!home.path().join("unused").exists());
+    Ok(())
+}

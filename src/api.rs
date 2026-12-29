@@ -484,7 +484,11 @@ async fn dispatch(app: App, path: &str, b: Value) -> Result<Response> {
                 let m = s.get(&name).await?;
                 if matches!(
                     path,
-                    "/api/generate" | "/api/chat" | "/api/embed" | "/api/embeddings"
+                    "/api/generate"
+                        | "/api/chat"
+                        | "/api/embed"
+                        | "/api/embeddings"
+                        | "/v1/embeddings"
                 ) && !b["expected_digest"].is_null()
                     && b["expected_digest"].as_str() != Some(m.digest.as_str())
                 {
