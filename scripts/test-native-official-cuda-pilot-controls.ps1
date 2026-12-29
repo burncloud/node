@@ -8,7 +8,7 @@ $ast=[Management.Automation.Language.Parser]::ParseFile($pilot,[ref]$tokens,[ref
 if ($errors.Count -ne 0) { throw ($errors | Out-String) }
 # Load only the known top-level functions from our own test script; never run
 # its Windows/physical entry point. Substitute read-only synthetic observations.
-$wanted=@('Require','Exact-File','Device','Json-Api','Children','GpuMemory','Model-Placement','Vulkan-Identity')
+$wanted=@('Require','Exact-File','Device','Format-NodeApiFailure','Json-Api','Canonical-ChildPath','Classify-Child','Children','GpuMemory','Model-Placement','Vulkan-Identity','Probe-CudaStartup')
 $defs=@($ast.EndBlock.Statements | Where-Object {$_ -is [Management.Automation.Language.FunctionDefinitionAst] -and $_.Name -in $wanted})
 if ($defs.Count -ne $wanted.Count) { throw 'Pilot control function missing' }
 . ([ScriptBlock]::Create(($defs | ForEach-Object {$_.Extent.Text}) -join "`n"))
@@ -37,6 +37,29 @@ try {
     Expect-Failure { Json-Api '/api/runtime' } 'loopback'
     $script:base='http://127.0.0.1:12345'
     Expect-Failure { Json-Api '/arbitrary' } 'API path'
+
+    # Keep the actual own Node HTTP failure as bounded, redacted evidence.
+    Add-Type -AssemblyName System.Net.Http
+    $script:report=[ordered]@{}
+    $errorJson='{"error":"GPU execution refused: official model loader did not prove requested GPU offload"}'
+    $response=[System.Net.Http.HttpResponseMessage]::new([System.Net.HttpStatusCode]::BadRequest)
+    $response.Content=[System.Net.Http.StringContent]::new($errorJson)
+    $fakeTask=[pscustomobject]@{response=$response}
+    $fakeTask | Add-Member ScriptMethod GetAwaiter { $this }
+    $fakeTask | Add-Member ScriptMethod GetResult { $this.response }
+    $script:http=[pscustomobject]@{task=$fakeTask}
+    $script:http | Add-Member ScriptMethod PostAsync { param($url,$content) $this.task }
+    Expect-Failure { Json-Api '/api/generate' @{model='pilot'} } 'HTTP 400 /api/generate: GPU execution refused'
+    Require ($script:report.http_failure.http_status -eq 400 -and $script:report.http_failure.api_path -eq '/api/generate' -and $script:report.http_failure.error_message -like '*did not prove requested GPU offload') 'HTTP failure detail missing'
+    $passes++
+    $example=(@{error=('failed under C:\Users\private\key.txt; bearer '+('a'*64))} | ConvertTo-Json -Compress)
+    $detail=Format-NodeApiFailure 500 '/api/generate' $example
+    Require ($detail.error_message -notlike '*C:\Users\private*' -and $detail.error_message -notlike ('*'+('a'*64)+'*') -and $detail.error_message -like '*failed under*') 'Private error data was not scrubbed'
+    $passes++
+    Require ((Format-NodeApiFailure 502 '/api/embed' '<not JSON>').error_message -eq 'Node returned no usable JSON error') 'Raw error body leaked'
+    $passes++
+    Require ((Format-NodeApiFailure 503 '/api/embed' ('x'*65537)).error_message -eq 'Node error body exceeded diagnostic limit') 'Unbounded diagnostic body accepted'
+    $passes++
 
     $vk=Vulkan-Identity "Available devices:`n  Vulkan0: Synthetic RTX GPU (12288 MiB, 12000 MiB free)`n" 'Synthetic RTX GPU'
     Require ($vk.device -eq 'Vulkan0' -and $vk.total_mib -eq 12288) 'Vulkan identity parsing failed'
@@ -86,14 +109,28 @@ try {
     $script:counterRows=@([pscustomobject]@{Name='pid_1111_luid_0_phys_0';DedicatedUsage=999999999})
     Expect-Failure { GpuMemory 111 } 'No positive dedicated GPU memory'
     $script:computeRows=@('111, 123')
-    $script:node=[pscustomobject]@{Id=42}
+    $script:node=[pscustomobject]@{Id=42;HasExited=$false;StartTime=[DateTime]::UtcNow}
+    $script:report=[ordered]@{}
     $script:serverExe=Join-Path $root 'llama-server.exe'
-    $script:processRows=@([pscustomobject]@{Name='llama-server.exe';ExecutablePath=$script:serverExe;ProcessId=111})
+    $script:processRows=@([pscustomobject]@{Name='llama-server.exe';ExecutablePath=$script:serverExe;ProcessId=111;CreationDate=$script:node.StartTime})
     Require (@(Children).Count -eq 1 -and @(Children)[0] -eq 111) 'Synthetic child identity failed'
     $passes++
-    $script:processRows=@([pscustomobject]@{Name='llama-server.exe';ExecutablePath=(Join-Path $root 'other/llama-server.exe');ProcessId=111})
-    Expect-Failure { Children } 'not the verified official server'
-    $script:processRows=@([pscustomobject]@{Name='llama-server.exe';ExecutablePath=$script:serverExe;ProcessId=111})
+    $script:processRows=@([pscustomobject]@{Name='llama-server.exe';ExecutablePath=(Join-Path $root 'other/llama-server.exe');ProcessId=111;CreationDate=$script:node.StartTime})
+    Expect-Failure { Children } 'Unexpected external process identity'
+    $script:processRows=@([pscustomobject]@{Name='llama-server.exe';ExecutablePath=$script:serverExe;ProcessId=111;CreationDate=$script:node.StartTime})
+
+    # A system console host never counts as an engine, but an arbitrary
+    # sibling does not get a free pass alongside a verified model.
+    $engineRow=$script:processRows[0]
+    $script:processRows=@($engineRow,[pscustomobject]@{Name='conhost.exe';ExecutablePath=(Join-Path $env:SystemRoot 'System32\conhost.exe');ProcessId=112;CreationDate=$script:node.StartTime})
+    Require (@(Children).Count -eq 1 -and @(Children)[0] -eq 111) 'Console helper counted as model'
+    $passes++
+    $script:processRows=@($engineRow,[pscustomobject]@{Name='unknown.exe';ExecutablePath=(Join-Path $root 'unknown.exe');ProcessId=113;CreationDate=$script:node.StartTime})
+    Expect-Failure { Children } 'unknown.exe pid=113'
+    $script:processRows=@($engineRow,[pscustomobject]@{Name='unknown.exe';ExecutablePath=(Join-Path $root 'unknown.exe');ProcessId=114;CreationDate=$script:node.StartTime.AddSeconds(-20)})
+    Require (@(Children).Count -eq 1 -and @(Children)[0] -eq 111) 'Stale parent reference counted as model'
+    $passes++
+    $script:processRows=@($engineRow)
 
     # Full offload, exact weight, and newly owned PID must ALL hold, in
     # addition to independent positive process GPU memory. No CPU fallback.
@@ -112,6 +149,17 @@ try {
     $script:computeRows=@('111, N/A')
     $script:counterRows=@()
     Expect-Failure { Model-Placement 'pilot' $hash @() } 'No positive dedicated GPU memory'
+    # Exercise diagnostic-only subprocess/ACL/redirect paths with the local
+    # PowerShell executable, which rejects the official llama-server flags.
+    # This checks actual process logging and cleanup, not a GPU or upstream.
+    $script:Backend='cuda13'
+    $script:serverExe=(Get-Process -Id $PID -ErrorAction Stop).Path
+    $probeWork=Join-Path $root 'probe-control'
+    [IO.Directory]::CreateDirectory($probeWork) | Out-Null
+    $probe=Probe-CudaStartup $f $probeWork
+    Require ($probe.started -eq $true -and $probe.alive_after_wait -eq $false -and $probe.logs.Count -eq 2) 'Direct startup diagnostic fixture did not capture actual process exit/logs'
+    Require ((Test-Path -LiteralPath (Join-Path $probeWork 'engine-startup-stdout.log')) -and (Test-Path -LiteralPath (Join-Path $probeWork 'engine-startup-stderr.log')) -and -not (Test-Path -LiteralPath (Join-Path $probeWork 'temporary-probe-api.key'))) 'Diagnostic logfile/key cleanup fixture failed'
+    $passes++
     Write-Output "PASS $passes parser/fixture/synthetic GPU acceptance controls (NOT real GPU)"
 } finally {
     Remove-Item -LiteralPath $root -Recurse -Force

@@ -11,7 +11,8 @@ param(
     [string]$ArchiveDirectory,
     [Parameter(Mandatory=$true)][string]$WorkParent,
     [string]$ExpectedGpuName = 'NVIDIA GeForce RTX 3060',
-    [ValidateSet('cuda13','vulkan')][string]$Backend = 'cuda13'
+    [ValidateSet('cuda13','vulkan')][string]$Backend = 'cuda13',
+    [switch]$StartupDiagnosticOnly
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -25,6 +26,27 @@ function Exact-File([string]$Path, [string]$Pin) {
     Require (-not $item.PSIsContainer -and -not ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) 'Expected a regular, non-reparse file'
     Require ((Get-FileHash -LiteralPath $item.FullName -Algorithm SHA256).Hash.ToLowerInvariant() -ceq $Pin) 'File SHA-256 mismatch'
     $item.FullName
+}
+# Start-Process keeps its redirect writer open on Windows PowerShell 5.1.
+# A reader must explicitly share write access, including while the child writes.
+function Read-StartupLog([string]$Path) {
+    $stream=$null; $reader=$null
+    try {
+        $stream=[IO.File]::Open($Path,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::ReadWrite)
+        $reader=[IO.StreamReader]::new($stream,[Text.Encoding]::UTF8,$true)
+        return $reader.ReadToEnd()
+    } catch {
+        # PowerShell wraps .NET method exceptions. A transient missing file /
+        # sharing violation may be retried by the existing bounded poll only.
+        $cause=$_.Exception
+        while ($null -ne $cause.InnerException) { $cause=$cause.InnerException }
+        if ($cause -is [IO.FileNotFoundException] -or
+            ($cause -is [IO.IOException] -and (($cause.HResult -band 0xffff) -in @(32,33)))) { return '' }
+        throw
+    } finally {
+        if ($null -ne $reader) { $reader.Dispose() }
+        if ($null -ne $stream) { $stream.Dispose() }
+    }
 }
 function Device {
     $out = & $script:smi --query-gpu=index,name,driver_version,compute_cap,memory.total,memory.used --format=csv,noheader,nounits
@@ -80,6 +102,31 @@ function Probe-Vulkan {
         Vulkan-Identity $text $ExpectedGpuName
     } finally { $p.Dispose() }
 }
+# Preserve bounded diagnostics from our own loopback Node. Never store an
+# arbitrary response body, model prompt, private paths, credentials or tickets.
+function Format-NodeApiFailure([int]$Status,[string]$Path,[string]$Json) {
+    $message='Node returned no usable JSON error'
+    if ($Json.Length -le 65536) {
+        try {
+            $data=$Json | ConvertFrom-Json
+            if ($null -ne $data -and $data.PSObject.Properties['error'] -and $data.error -is [string]) {
+                $message=[string]$data.error
+                if ($message.Length -gt 2048) { $message=$message.Substring(0,2048)+' [truncated]' }
+                # Scrub exact local root prefixes, then general absolute
+                # Windows paths, long hex/credential-like strings and controls.
+                foreach ($privatePath in @($env:USERPROFILE,$env:LOCALAPPDATA,$env:TEMP,$env:TMP) | Where-Object { $_ }) {
+                    $message=[regex]::Replace($message,[regex]::Escape($privatePath),'[local-path]','IgnoreCase')
+                }
+                $message=[regex]::Replace($message,'(?i)(?:\\\\\?\\)?[A-Z]:\\[^"''\r\n,;:|]+','[local-path]')
+                $message=[regex]::Replace($message,'(?i)\b(?:bearer|token|api[_ -]?key|secret|password)\s*[:= ]\s*[A-Za-z0-9._~+/=-]+','[credential]')
+                $message=[regex]::Replace($message,'(?i)\b[0-9a-f]{32,}\b','[hex]')
+                $message=[regex]::Replace($message,'[\x00-\x1f\x7f]',' ')
+                if ([string]::IsNullOrWhiteSpace($message)) { $message='Node returned an empty JSON error' }
+            }
+        } catch { $message='Node returned no usable JSON error' }
+    } else { $message='Node error body exceeded diagnostic limit' }
+    [ordered]@{http_status=$Status;api_path=$Path;error_message=$message}
+}
 function Json-Api([string]$Path, [object]$Body=$null) {
     Require ($script:base -match '^http://127\.0\.0\.1:[1-9][0-9]{0,4}$') 'Invalid own loopback service address'
     Require ($Path -match '^/api/[a-z]+$') 'Unexpected pilot API path'
@@ -91,8 +138,12 @@ function Json-Api([string]$Path, [object]$Body=$null) {
             $content=New-Object System.Net.Http.StringContent(($Body | ConvertTo-Json -Compress -Depth 8),[Text.Encoding]::UTF8,'application/json')
             $response=$script:http.PostAsync($script:base+$Path,$content).GetAwaiter().GetResult()
         }
-        Require ([int]$response.StatusCode -eq 200) 'Local Node request did not succeed'
         $json=$response.Content.ReadAsStringAsync().GetAwaiter().GetResult()
+        if ([int]$response.StatusCode -ne 200) {
+            $detail=Format-NodeApiFailure ([int]$response.StatusCode) $Path $json
+            $script:report.http_failure=$detail
+            throw ("Local Node HTTP "+$detail.http_status+" "+$detail.api_path+": "+$detail.error_message)
+        }
         Require ($json.Length -le 2000000) 'Unexpected local Node response size'
         $json | ConvertFrom-Json
     } finally {
@@ -100,14 +151,58 @@ function Json-Api([string]$Path, [object]$Body=$null) {
         if ($null -ne $response) { $response.Dispose() }
     }
 }
-function Children {
-    $rows=@(Get-CimInstance Win32_Process -Filter ("ParentProcessId = "+$script:node.Id) -ErrorAction Stop)
-    foreach ($child in $rows) {
-        Require ($child.Name -ieq 'llama-server.exe' -and $child.ExecutablePath) 'Unexpected external process identity'
-        $actual=[IO.Path]::GetFullPath($child.ExecutablePath)
-        Require ($actual -ieq $script:serverExe) 'Child executable is not the verified official server'
-        [int]$child.ProcessId
+# Classify actual engines separately from Windows console infrastructure and
+# stale parent PID references. Unknown children remain fail-closed.
+function Canonical-ChildPath([string]$Path) {
+    if ([string]::IsNullOrWhiteSpace($Path)) { return '' }
+    if ($Path -match '^\\\\\?\\[A-Za-z]:\\') { $Path=$Path.Substring(4) }
+    if ($Path -notmatch '^[A-Za-z]:\\') { return '' }
+    [IO.Path]::GetFullPath($Path)
+}
+function Classify-Child([object]$Child,[datetime]$ParentStart,[string]$ExpectedEngine,[string]$SystemRoot,[string]$NvidiaTool) {
+    $name=[string]$Child.Name
+    $pidValue=[int]$Child.ProcessId
+    if ($name -notmatch '^[A-Za-z0-9_.-]{1,80}$') { $name='unrecognized' }
+    $kind='unknown'
+    $actual=Canonical-ChildPath ([string]$Child.ExecutablePath)
+    $expected=Canonical-ChildPath $ExpectedEngine
+    $console=Canonical-ChildPath (Join-Path $SystemRoot 'System32\conhost.exe')
+    $nvidia=Canonical-ChildPath $NvidiaTool
+    if ($null -ne $Child.CreationDate -and ([datetime]$Child.CreationDate).ToUniversalTime() -lt $ParentStart.ToUniversalTime().AddSeconds(-2)) {
+        $kind='older-than-node'
+    } elseif ($name -ieq 'llama-server.exe' -and $actual -and $actual -ieq $expected) {
+        $kind='verified-engine-path'
+    } elseif ($name -ieq 'conhost.exe' -and $actual -and $actual -ieq $console) {
+        $kind='windows-console-host'
+    } elseif ($name -ieq 'nvidia-smi.exe' -and $actual -and $actual -ieq $nvidia) {
+        $kind='nvidia-hardware-probe'
     }
+    [ordered]@{process_id=$pidValue;name=$name;classification=$kind;path_available=[bool]$actual}
+}
+function Children {
+    # Only the exact verified official engine counts as a model process.
+    # Retry transient probes/exiting processes for at most three seconds.
+    # Never record command lines or absolute executable paths.
+    $deadline=[DateTime]::UtcNow.AddSeconds(3)
+    do {
+        Require (-not $script:node.HasExited) 'Isolated Node exited during process audit'
+        $rows=@(Get-CimInstance Win32_Process -Filter ("ParentProcessId = "+$script:node.Id) -ErrorAction Stop)
+        Require ($rows.Count -le 32) 'Unexpected number of child processes'
+        $observed=@(foreach ($child in $rows) {
+            Classify-Child $child $script:node.StartTime $script:serverExe $env:SystemRoot $script:smi
+        })
+        $script:report.last_child_observation=@($observed)
+        $unknown=@($observed | Where-Object {$_.classification -in @('unknown','nvidia-hardware-probe')})
+        if ($unknown.Count -eq 0) {
+            foreach ($entry in $observed) {
+                if ($entry.classification -eq 'verified-engine-path') { [int]$entry.process_id }
+            }
+            return
+        }
+        Start-Sleep -Milliseconds 150
+    } while ([DateTime]::UtcNow -lt $deadline)
+    $summary=($unknown | ForEach-Object { "$($_.name) pid=$($_.process_id) class=$($_.classification) path_available=$($_.path_available)" }) -join '; '
+    throw ('Unexpected external process identity: '+$summary)
 }
 function GpuMemory([int]$ProcessId) {
     # WDDM can report N/A in nvidia-smi. Accept only positive PID-specific
@@ -150,6 +245,78 @@ function Model-Placement([string]$Alias,[string]$Pin,[int[]]$Before) {
     Require ($new.Count -eq 1) 'Expected one newly owned official model process'
     $gpu=GpuMemory $new[0]
     [ordered]@{model=$Alias;weight_sha256=$Pin;gpu_layers=[int]$m.engine_gpu_layers;total_layers=[int]$m.engine_total_layers;process_id=$new[0];gpu_memory=$gpu;device=Device}
+}
+# Direct upstream startup diagnostic, not Node/GPU inference acceptance.
+# Only the exact verified local server, fixed verified model, loopback listener,
+# no inference request, no remote download, no changes to existing model store.
+function Probe-CudaStartup([string]$Model,[string]$Work) {
+    Require ($Backend -eq 'cuda13') 'Startup diagnostic currently supports CUDA13 only'
+    $rng=[Security.Cryptography.RandomNumberGenerator]::Create()
+    try { $bytes=New-Object byte[] 32; $rng.GetBytes($bytes) } finally { $rng.Dispose() }
+    $key=([BitConverter]::ToString($bytes)).Replace('-','').ToLowerInvariant()
+    $keyFile=Join-Path $Work 'temporary-probe-api.key'
+    $p=$null; $out=$null; $err=$null
+    $diagnostic=[ordered]@{scope='direct official CUDA startup diagnostic only; not BurnCloud inference acceptance';backend='cuda13';started=$false;alive_after_wait=$false;device_memory=$null;process_gpu_memory=$null}
+    try {
+        [IO.File]::WriteAllText($keyFile,$key+[Environment]::NewLine,(New-Object Text.UTF8Encoding($false)))
+        $acl=Get-Acl -LiteralPath $keyFile
+        $acl.SetAccessRuleProtection($true,$false)
+        $rule=[Security.AccessControl.FileSystemAccessRule]::new([Security.Principal.WindowsIdentity]::GetCurrent().User,[Security.AccessControl.FileSystemRights]::FullControl,[Security.AccessControl.AccessControlType]::Allow)
+        $acl.SetAccessRule($rule); Set-Acl -LiteralPath $keyFile -AclObject $acl
+        foreach ($path in @($Model,$keyFile)) { Require ($path -notmatch '["\r\n]' -and [IO.Path]::IsPathRooted($path)) 'Unsafe diagnostic argument path' }
+        $info=New-Object System.Diagnostics.ProcessStartInfo
+        $info.FileName=$script:serverExe
+        $info.WorkingDirectory=[IO.Path]::GetDirectoryName($script:serverExe)
+        $info.Arguments='--model "'+$Model+'" --host 127.0.0.1 --port 0 --api-key-file "'+$keyFile+'" --n-gpu-layers all --threads 1 --ctx-size 1024 --batch-size 512 --ubatch-size 512 --parallel 1 --no-ui --no-context-shift --alias burncloud-diagnostic --device CUDA0 --fit off --log-colors off --log-verbosity 4 --offline'
+        $info.UseShellExecute=$false
+        $info.CreateNoWindow=$true
+        $info.RedirectStandardInput=$true; $info.RedirectStandardOutput=$true; $info.RedirectStandardError=$true
+        $info.EnvironmentVariables.Clear()
+        $info.EnvironmentVariables['PATH']=$info.WorkingDirectory
+        $info.EnvironmentVariables['SystemRoot']=$env:SystemRoot
+        $info.EnvironmentVariables['WINDIR']=$env:SystemRoot
+        foreach ($name in @('HOME','TMPDIR','TEMP','TMP')) { $info.EnvironmentVariables[$name]=$Work }
+        $p=New-Object System.Diagnostics.Process
+        $p.StartInfo=$info
+        Require ($p.Start()) 'Could not start verified official CUDA diagnostic'
+        $diagnostic.started=$true
+        $p.StandardInput.Close()
+        $diagnostic.process_id=$p.Id
+        $out=$p.StandardOutput.ReadToEndAsync()
+        $err=$p.StandardError.ReadToEndAsync()
+        $null=$p.WaitForExit(20000)
+        $diagnostic.alive_after_wait=(-not $p.HasExited)
+        if ($p.HasExited) { $diagnostic.upstream_exit_code=$p.ExitCode }
+        else {
+            try { $diagnostic.device_memory=Device } catch { $diagnostic.device_memory_error=$_.Exception.GetType().Name }
+            try { $diagnostic.process_gpu_memory=GpuMemory $p.Id } catch { $diagnostic.process_gpu_memory_error=$_.Exception.GetType().Name }
+            $p.Kill(); Require ($p.WaitForExit(5000)) 'Owned official probe cleanup timed out'
+        }
+        $stdout=$out.GetAwaiter().GetResult()
+        $stderr=$err.GetAwaiter().GetResult()
+        # Redact our generated temporary token and paths. Output only bounded
+        # model-loading diagnostics from this owned child; no prompt was sent.
+        $logFiles=@()
+        foreach ($entry in @(@{name='engine-startup-stdout.log';text=$stdout},@{name='engine-startup-stderr.log';text=$stderr})) {
+            $text=[string]$entry.text
+            foreach ($secret in @($key,$keyFile,$Model,$Work,$env:USERPROFILE) | Where-Object {$_}) {
+                $text=[regex]::Replace($text,[regex]::Escape($secret),'[redacted]','IgnoreCase')
+            }
+            if ($text.Length -gt 262144) { $text=$text.Substring(0,262144)+[Environment]::NewLine+'[truncated]' }
+            $dest=Join-Path $Work $entry.name
+            [IO.File]::WriteAllText($dest,$text,(New-Object Text.UTF8Encoding($false)))
+            $logFiles+=@{file=$entry.name;characters=$text.Length}
+        }
+        $diagnostic.logs=$logFiles
+        $diagnostic.offload_lines=@(($stdout+[Environment]::NewLine+$stderr) -split '\r?\n' | Where-Object {$_ -match '(?i)offloaded\s+\d+/\d+\s+layers\s+to\s+GPU'} | ForEach-Object { [regex]::Match($_,'(?i)offloaded\s+\d+/\d+\s+layers\s+to\s+GPU').Value } | Select-Object -First 16)
+    } finally {
+        if ($null -ne $p) {
+            if ($diagnostic.started -and -not $p.HasExited) { $p.Kill(); Require ($p.WaitForExit(5000)) 'Owned official probe cleanup timed out' }
+            $p.Dispose()
+        }
+        if (Test-Path -LiteralPath $keyFile) { Remove-Item -LiteralPath $keyFile -Force }
+    }
+    $diagnostic
 }
 function Install-Model([string]$Name,[string]$File,[string]$Pin) {
     $modelfile=Join-Path $script:work ($Name+'.Modelfile')
@@ -200,6 +367,13 @@ try {
     if ($Backend -eq 'vulkan') {
         $report.engine.physical_device=Probe-Vulkan
     }
+    if ($StartupDiagnosticOnly) {
+        $stage='direct-official-cuda-startup'
+        $report.scope='direct official CUDA startup diagnostic only; not BurnCloud inference acceptance'
+        $report.startup_diagnostic=Probe-CudaStartup $chatFile $work
+        $report.result='diagnostic-only'
+        return
+    }
     $stage='isolated-service'
     $settings=@{
         BURNCLOUD_HOST='127.0.0.1:0';BURNCLOUD_MODELS=(Join-Path $work 'models')
@@ -213,12 +387,12 @@ try {
     }
     $stdout=Join-Path $work 'node-stdout.log'
     $stderr=Join-Path $work 'node-stderr.log'
-    $node=Start-Process -FilePath $exe -ArgumentList 'serve' -WorkingDirectory $work -RedirectStandardOutput $stdout -RedirectStandardError $stderr -PassThru
+    $node=Start-Process -FilePath $exe -ArgumentList 'serve' -WorkingDirectory $work -NoNewWindow -RedirectStandardOutput $stdout -RedirectStandardError $stderr -PassThru
     $deadline=[DateTime]::UtcNow.AddSeconds(45)
     $base=''
     while ([DateTime]::UtcNow -lt $deadline) {
         Require (-not $node.HasExited) 'Isolated Node stopped before readiness'
-        $line=[IO.File]::ReadAllText($stdout)+[IO.File]::ReadAllText($stderr)
+        $line=(Read-StartupLog $stdout)+(Read-StartupLog $stderr)
         if ($line -match 'http://127\.0\.0\.1:[1-9][0-9]{0,4}') { $base=$Matches[0]; break }
         Start-Sleep -Milliseconds 200
     }

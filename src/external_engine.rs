@@ -419,6 +419,51 @@ fn offloaded_layers(line: &[u8]) -> Option<(u32, u32)> {
     let total: u32 = total.parse().ok()?;
     (total > 0 && n <= total).then_some((n, total))
 }
+// Each pipe is drained independently. Even when the official listener is
+// ready, a complete loader log record may still be queued for the reader.
+// Wait only for a real record; a reported partial/zero offload never passes.
+async fn await_gpu_layer_evidence(layers: &AtomicU64, timeout: Duration) -> Option<(u32, u32)> {
+    tokio::time::timeout(timeout, async {
+        loop {
+            let count = layers.load(Ordering::Acquire);
+            if count != 0 {
+                return ((count >> 32) as u32, count as u32);
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .ok()
+}
+
+// In pinned llama.cpp b13799, common/log.cpp maps GGML_LOG_LEVEL_INFO
+// (including llama-model.cpp's offloaded N/N record) to LOG_LEVEL_TRACE = 4.
+// Server INFO = 3 does NOT include loader INFO. Keep explicit full placement
+// and machine-readable, non-colored loader evidence without debug-level logs.
+fn explicit_gpu_startup_args(device: &str) -> [&str; 8] {
+    [
+        "--device",
+        device,
+        "--fit",
+        "off",
+        "--log-colors",
+        "off",
+        "--log-verbosity",
+        "4",
+    ]
+}
+
+fn gpu_layer_evidence_matches(offloaded: Option<(u32, u32)>, gpu_layers: i32) -> bool {
+    offloaded.is_some_and(|(n, total)| {
+        n > 0
+            && (if gpu_layers < 0 {
+                n == total
+            } else {
+                n == (gpu_layers as u32).min(total)
+            })
+    })
+}
+
 async fn drain<R: AsyncRead + Unpin>(mut stream: R, tx: mpsc::Sender<u16>, layers: Arc<AtomicU64>) {
     let mut chunk = [0u8; 4096];
     let mut line = Vec::with_capacity(512);
@@ -617,7 +662,10 @@ impl ExternalProcess {
                 .env("TMP", handle_root.path());
         }
         if let Some(device) = device.filter(|_| use_gpu) {
-            command.args(["--device", device]);
+            // An explicit offload request is not an auto-fit request. The pinned
+            // upstream can otherwise perform a memory-fit dry run and adjust
+            // settings; only the actual model load should provide evidence.
+            command.args(explicit_gpu_startup_args(device));
         } else if device.is_some() {
             command.args(["--device", "none", "--no-kv-offload", "--no-op-offload"]);
         }
@@ -651,24 +699,31 @@ impl ExternalProcess {
             child.try_wait()?.is_none(),
             "official engine exited during readiness"
         );
-        let count = layers.load(Ordering::Acquire);
-        let offloaded = (count != 0).then_some(((count >> 32) as u32, count as u32));
-        if use_gpu {
+        let offloaded = if use_gpu {
+            // The listener and loader evidence can arrive via different
+            // pipes. Do not mistake scheduling order for zero GPU layers.
+            let evidence = await_gpu_layer_evidence(&layers, Duration::from_secs(3)).await;
             ensure!(
-                offloaded.is_some_and(|(n, total)| n > 0
-                    && (if gpu_layers < 0 {
-                        n == total
-                    } else {
-                        n == (gpu_layers as u32).min(total)
-                    })),
-                "GPU execution refused: official model loader did not prove requested GPU offload"
+                child.try_wait()?.is_none(),
+                "official engine exited during GPU evidence collection"
             );
-        } else {
+            let observed = evidence
+                .map(|(n, total)| format!("{n}/{total}"))
+                .unwrap_or_else(|| "missing".into());
             ensure!(
-                offloaded.is_none_or(|(n, _)| n == 0),
+                gpu_layer_evidence_matches(evidence, gpu_layers),
+                "GPU execution refused: official model loader did not prove requested GPU offload (observed {observed}; requested {gpu_layers})"
+            );
+            evidence
+        } else {
+            let count = layers.load(Ordering::Acquire);
+            let evidence = (count != 0).then_some(((count >> 32) as u32, count as u32));
+            ensure!(
+                evidence.is_none_or(|(n, _)| n == 0),
                 "unexpected GPU offload for CPU request"
             );
-        }
+            evidence
+        };
         let base = Url::parse(&format!("http://127.0.0.1:{port}/"))?;
         let client = Client::builder()
             .no_proxy()
@@ -1039,6 +1094,68 @@ mod tests {
         ] {
             assert!(offloaded_layers(bad).is_none());
         }
+    }
+    #[tokio::test]
+    async fn gpu_evidence_waits_for_delayed_loader_pipe_and_fails_closed() {
+        // Physical RTX3060 direct b13799 trace: verbosity 3 emitted server
+        // readiness, but no loader line at all despite real dedicated VRAM.
+        // Keep the actual upstream GGML INFO mapping (= TRACE 4).
+        assert_eq!(
+            explicit_gpu_startup_args("CUDA0"),
+            [
+                "--device",
+                "CUDA0",
+                "--fit",
+                "off",
+                "--log-colors",
+                "off",
+                "--log-verbosity",
+                "4",
+            ]
+        );
+        assert_eq!(
+            offloaded_layers(b"0.00.423.344 I srv  server_run_i: model loaded"),
+            None
+        );
+        assert_eq!(
+            offloaded_layers(b"0.00.200.000 I load_tensors: offloaded 31/31 layers to GPU"),
+            Some((31, 31))
+        );
+        let layers = Arc::new(AtomicU64::new(0));
+        let backing = layers.clone();
+        let (tx, mut rx) = mpsc::channel(4);
+        let (mut listener_writer, listener_reader) = tokio::io::duplex(4096);
+        let (mut loader_writer, loader_reader) = tokio::io::duplex(4096);
+        tokio::spawn(drain(listener_reader, tx.clone(), backing.clone()));
+        tokio::spawn(drain(loader_reader, tx, backing));
+        use tokio::io::AsyncWriteExt;
+        listener_writer
+            .write_all(b"server_on_listening: listening on http://127.0.0.1:4567\n")
+            .await
+            .unwrap();
+        assert_eq!(rx.recv().await, Some(4567));
+        assert_eq!(layers.load(Ordering::Acquire), 0);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            loader_writer
+                .write_all(b"load_tensors: offloaded 31/31 layers to GPU\r\n")
+                .await
+                .unwrap();
+        });
+        let observed = await_gpu_layer_evidence(&layers, Duration::from_secs(1)).await;
+        assert_eq!(observed, Some((31, 31)));
+        assert!(gpu_layer_evidence_matches(observed, -1));
+        assert!(gpu_layer_evidence_matches(observed, 31));
+        assert!(!gpu_layer_evidence_matches(Some((30, 31)), -1));
+        assert!(!gpu_layer_evidence_matches(Some((0, 31)), -1));
+        assert!(!gpu_layer_evidence_matches(None, -1));
+        assert!(gpu_layer_evidence_matches(Some((3, 31)), 3));
+        assert!(!gpu_layer_evidence_matches(Some((2, 31)), 3));
+        let absent = AtomicU64::new(0);
+        assert_eq!(
+            await_gpu_layer_evidence(&absent, Duration::from_millis(30)).await,
+            None
+        );
     }
     #[tokio::test]
     #[ignore = "requires individually verified official b13799 Linux CPU bundle and MiniLM GGUF; no build"]
