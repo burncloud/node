@@ -177,7 +177,20 @@ def test(args, manifest, root, out):
                     page.locator('#peerExpectedSha').fill(bad_hash)
                     page.locator('#peerExpectedBytes').fill(str(bad_size))
                     page.locator('#peerFetch').click()
-                    page.wait_for_function("document.querySelector('#peerError').textContent.includes('No transfer started.')")
+                    # The real Node UI deliberately forbids unsafe-eval under
+                    # CSP; Playwright wait_for_function uses dynamic evaluation.
+                    # Poll the actual rendered text without changing that policy.
+                    limit = time.monotonic() + 10
+                    while time.monotonic() < limit:
+                        message = page.locator('#peerError').text_content().strip()
+                        if message:
+                            require('No transfer started.' in message
+                                    and 'independent SHA-256 or byte count' in message,
+                                    'wrong independent pin rejection message')
+                            break
+                        page.wait_for_timeout(100)
+                    else:
+                        require(False, 'independent pin refusal not shown')
                     page.locator('#peerActivity').wait_for(state='hidden', timeout=10000)
                     cold=api(base, '/api/p2p')
                     require(cold['node_id']=='' and cold['downloaded']==0 and not cold['active']
@@ -263,6 +276,8 @@ def test(args, manifest, root, out):
                             ['empty-form', 'Enter tickets and a local model name.'],
                             ['disabled', 'P2P is disabled'],
                             ['missing-ticket', 'fetch needs a trusted ticket'],
+                            ['independent-pin', 'No transfer started.'],
+                            ['independent-proof', 'Completion proof did not match'],
                             ['network', 'Failed to fetch'],
                             ['origin', 'only same-origin loopback requests are accepted'],
                             ['invalid-ticket', 'invalid ticket'],
