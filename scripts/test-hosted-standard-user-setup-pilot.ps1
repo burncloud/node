@@ -91,7 +91,12 @@ try {
     Copy-Item -LiteralPath $child -Destination $Report
 } finally {
     if ($user) { Remove-LocalUser -SID $user.SID }
+    # Installed engines/model stores deliberately have owner-only ACLs. The
+    # runner administrator must not take ownership or widen them merely to
+    # clean a test. The entire guarded, disposable GitHub-hosted VM is retired
+    # at job exit; retain only this VM-local isolated fixture for teardown.
+    # Never let an administrator cleanup attempt mask an actual child failure.
     if ($root -eq (Join-Path $env:SystemDrive ('BurnCloudSetupPilot-' + $suffix)) -and (Test-Path -LiteralPath $root -PathType Container)) {
-        Remove-Item -LiteralPath $root -Recurse -Force
+        Write-Host 'Isolated test-root teardown delegated to disposable hosted VM; protected contents not opened or modified.'
     }
 }
