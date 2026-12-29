@@ -44,6 +44,9 @@ on:
       - 'scripts/requirements-ui-windows-*.txt'
       - 'scripts/test-runtime-resilience.py'
       - 'scripts/test-router-worker.py'
+      - 'src/p2p/mod.rs'
+      - 'src/p2p/download.rs'
+      - 'tests/peer_transfer.rs'
       - 'scripts/test-worker-embedding-recovery.py'
       - 'scripts/windows-notices.py'
       - 'scripts/test-windows-notices.py'
@@ -168,6 +171,18 @@ jobs:
           # P2P integration test; the native unit, CPU/GUI/Worker gates continue.
           $gpuCatalog = (& $runtimeBinary engine catalog --backend cuda13 | ConvertFrom-Json)
           if ($LASTEXITCODE -ne 0 -or $gpuCatalog.archives.Count -ne 2 -or $gpuCatalog.tag -ne 'b13799') { throw 'native CUDA external archive plan failed' }
+      - name: Regress the physical Windows archive sharing violation before delivery
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo test --locked --release p2p::atomic_state_tests::piece_table_publish_and_replace_closes_all_handles -- --exact
+          if ($LASTEXITCODE -ne 0) { throw 'atomic piece table regression failed' }
+          $fixture = Join-Path $env:RUNNER_TEMP 'llama-b13799-bin-win-vulkan-x64.zip'
+          curl.exe -fLsS --retry 1 --max-time 120 'https://github.com/ggml-org/llama.cpp/releases/download/b13799/llama-b13799-bin-win-vulkan-x64.zip' -o $fixture
+          if ($LASTEXITCODE -ne 0 -or (Get-FileHash -LiteralPath $fixture -Algorithm SHA256).Hash.ToLowerInvariant() -ne 'beb10e8a3fc3319606796edf76b3d0798a97619b5e78a48014bd33037d1eec5b') { throw 'original archive pin mismatch' }
+          $env:BURNCLOUD_TEST_ENGINE_ARCHIVE = $fixture
+          cargo test --locked --release --test peer_transfer engine_archive_native_receiver_publishes_verified_piece_table -- --ignored --exact --nocapture --test-threads=1
+          if ($LASTEXITCODE -ne 0) { throw 'actual native Windows archive download/resume failed' }
       - uses: actions/upload-artifact@v4
         with:
           name: burncloud-node-native-windows-p2p-test-bootstrap

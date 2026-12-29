@@ -159,8 +159,13 @@ impl Partial {
         ensure!(digest == c.digest, "final model SHA-256 mismatch");
         let _guard = store.writes.lock().await;
         store.require_worker_weight_mutable(&c.digest)?;
-        fs::rename(&self.part, &self.final_path).await?;
-        drop(self.map);
+        // Windows rename/delete must not race with a retained Tokio file handle.
+        // into_std waits for pending blocking I/O before the handle is closed.
+        drop(self.data.into_std().await);
+        drop(self.map.into_std().await);
+        fs::rename(&self.part, &self.final_path)
+            .await
+            .context("publish verified P2P content")?;
         let _ = fs::remove_file(&self.map_path).await;
         let _ = fs::remove_file(self.final_path.with_extension("partial")).await;
         Ok(())
@@ -634,7 +639,12 @@ impl Network {
                 tx.send(p.update("using verified local weight")).await?;
                 return Ok(());
             }
-            super::atomic_write(&saved, &index).await?;
+            // A verified table is available. Distinguish local persistence
+            // failure from discovery failure without exposing bearer grants.
+            tx.send(p.update("verified piece table")).await?;
+            super::atomic_write(&saved, &index)
+                .await
+                .context("persist verified P2P piece table locally")?;
             let mut partial = Partial::open(path, &c).await?;
             let job = PieceJob {
                 shared: s,

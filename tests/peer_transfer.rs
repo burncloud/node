@@ -585,6 +585,152 @@ async fn receive_only_accepts_native_test_seed_without_saving_capabilities() -> 
     Ok(())
 }
 
+
+#[cfg(feature = "inference")]
+#[tokio::test]
+#[ignore = "requires the independently pinned original official Windows Vulkan archive"]
+async fn engine_archive_native_receiver_publishes_verified_piece_table() -> Result<()> {
+    receive_native_engine_archive(None).await
+}
+
+#[cfg(feature = "inference")]
+#[tokio::test]
+#[ignore = "requires the original Windows Vulkan archive and an owned loopback relay"]
+async fn engine_archive_native_receiver_relay_only() -> Result<()> {
+    receive_native_engine_archive(Some(owned_test_relay_url()?)).await
+}
+
+#[cfg(feature = "inference")]
+async fn receive_native_engine_archive(relay: Option<iroh::RelayUrl>) -> Result<()> {
+    const NAME: &str = "llama-b13799-bin-win-vulkan-x64.zip";
+    const PIN: &str = "sha256:beb10e8a3fc3319606796edf76b3d0798a97619b5e78a48014bd33037d1eec5b";
+    const SIZE: usize = 31_226_193;
+    let archive = PathBuf::from(
+        std::env::var_os("BURNCLOUD_TEST_ENGINE_ARCHIVE").context("pinned archive path")?,
+    );
+    let data = Bytes::from(tokio::fs::read(archive).await?);
+    ensure!(
+        data.len() == SIZE && digest(&data) == PIN,
+        "wrong official archive"
+    );
+    let (_seed, ticket, cap, mut sessions) = native_seed(data.clone(), relay.clone()).await?;
+    let temp = tempdir()?;
+    let private = temp.path().join("private").join("archive.tickets");
+    let cache = temp.path().join("archive cache");
+    let mut import = Daemon::command()
+        .args([
+            "engine",
+            "peer-source-import",
+            "--backend",
+            "vulkan",
+            "--target-os",
+            "windows",
+            "--output",
+        ])
+        .arg(&private)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    import
+        .stdin
+        .take()
+        .context("ticket import stdin")?
+        .write_all(ticket.as_bytes())
+        .await?;
+    let result = timeout(TIMEOUT, import.wait_with_output()).await??;
+    ensure!(result.status.success(), "native ticket import failed");
+
+    // In direct mode no relay is contacted. For explicit relay acceptance the
+    // test seed has no direct socket and the owner controls the loopback relay.
+    let fetch = || {
+        let mut cmd = Daemon::command();
+        cmd.args([
+            "engine",
+            "peer-fetch",
+            "--backend",
+            "vulkan",
+            "--target-os",
+            "windows",
+            "--ticket-file",
+        ])
+        .arg(&private)
+        .arg("--cache-dir")
+        .arg(&cache)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+        if let Some(url) = &relay {
+            cmd.arg("--relay")
+                .env("BURNCLOUD_P2P_RELAY_URLS", url.to_string());
+        }
+        cmd
+    };
+    // Stop the actual native CLI after at least one verified piece. The same
+    // cache must resume; there must be no exported ZIP before final hash.
+    let mut first = fetch()
+        .env("BURNCLOUD_P2P_DOWNLOAD_BPS", (2 * MIB).to_string())
+        .spawn()?;
+    let map = cache
+        .join("blobs")
+        .join(format!("sha256-{}.swarm.map", &PIN[7..]));
+    let exported = cache.join("archives").join(NAME);
+    let bits = timeout(TIMEOUT, async {
+        loop {
+            ensure!(
+                first.try_wait()?.is_none(),
+                "archive transfer exited before resume test"
+            );
+            if let Ok(map) = std::fs::read(&map) {
+                let count = map.iter().filter(|&&b| b == 1).count();
+                if (1..8).contains(&count) {
+                    return Ok::<_, anyhow::Error>(count);
+                }
+            }
+            sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await??;
+    first.kill().await?;
+    ensure!(!exported.exists(), "interrupted archive was exported");
+    let result = timeout(TIMEOUT, fetch().output()).await??;
+    ensure!(
+        result.status.success(),
+        "native official archive resume failed: {}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let report: Value = serde_json::from_slice(&result.stdout)?;
+    let progress = &report["transfers"][0];
+    assert_eq!(report["verified"], true);
+    assert_eq!(progress["completed"], SIZE);
+    assert_eq!(progress["origin_bytes"], 0);
+    let reused = progress["reused_bytes"].as_u64().context("resume count")?;
+    assert!(reused >= (bits * 4 * MIB) as u64);
+    assert_eq!(
+        progress["peer_bytes"].as_u64().unwrap() + reused,
+        SIZE as u64
+    );
+    let source = &progress["sources"][0];
+    if relay.is_some() {
+        assert_eq!(source["route"], "relay");
+        assert_eq!(source["sampled_route_bytes"]["relay"], source["bytes"]);
+    } else {
+        assert_eq!(source["sampled_route_bytes"]["relay"], 0);
+    }
+    assert_eq!(digest(&std::fs::read(&exported)?), PIN);
+    assert_no_test_capability(&cache, &ticket, &cap)?;
+    sessions.abort_all();
+    let result = timeout(TIMEOUT, fetch().output()).await??;
+    ensure!(
+        result.status.success(),
+        "offline exported archive reuse failed"
+    );
+    let report: Value = serde_json::from_slice(&result.stdout)?;
+    assert_eq!(report["transfers"][0]["reused_bytes"], SIZE);
+    println!("Native official archive verified, {SIZE} bytes, resumed {reused}, zero origin.");
+    Ok(())
+}
+
 #[cfg(feature = "inference")]
 #[tokio::test]
 #[ignore = "requires the existing digest-pinned real embedding GGUF"]
