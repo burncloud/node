@@ -8,7 +8,7 @@ $ast=[Management.Automation.Language.Parser]::ParseFile($pilot,[ref]$tokens,[ref
 if ($errors.Count -ne 0) { throw ($errors | Out-String) }
 # Load only the known top-level functions from our own test script; never run
 # its Windows/physical entry point. Substitute read-only synthetic observations.
-$wanted=@('Require','Exact-File','Device','Json-Api','Children','GpuMemory','Model-Placement','Vulkan-Identity')
+$wanted=@('Require','Exact-File','Device','Json-Api','Canonical-ChildPath','Classify-Child','Children','GpuMemory','Model-Placement','Vulkan-Identity')
 $defs=@($ast.EndBlock.Statements | Where-Object {$_ -is [Management.Automation.Language.FunctionDefinitionAst] -and $_.Name -in $wanted})
 if ($defs.Count -ne $wanted.Count) { throw 'Pilot control function missing' }
 . ([ScriptBlock]::Create(($defs | ForEach-Object {$_.Extent.Text}) -join "`n"))
@@ -86,14 +86,28 @@ try {
     $script:counterRows=@([pscustomobject]@{Name='pid_1111_luid_0_phys_0';DedicatedUsage=999999999})
     Expect-Failure { GpuMemory 111 } 'No positive dedicated GPU memory'
     $script:computeRows=@('111, 123')
-    $script:node=[pscustomobject]@{Id=42}
+    $script:node=[pscustomobject]@{Id=42;HasExited=$false;StartTime=[DateTime]::UtcNow}
+    $script:report=[ordered]@{}
     $script:serverExe=Join-Path $root 'llama-server.exe'
-    $script:processRows=@([pscustomobject]@{Name='llama-server.exe';ExecutablePath=$script:serverExe;ProcessId=111})
+    $script:processRows=@([pscustomobject]@{Name='llama-server.exe';ExecutablePath=$script:serverExe;ProcessId=111;CreationDate=$script:node.StartTime})
     Require (@(Children).Count -eq 1 -and @(Children)[0] -eq 111) 'Synthetic child identity failed'
     $passes++
-    $script:processRows=@([pscustomobject]@{Name='llama-server.exe';ExecutablePath=(Join-Path $root 'other/llama-server.exe');ProcessId=111})
-    Expect-Failure { Children } 'not the verified official server'
-    $script:processRows=@([pscustomobject]@{Name='llama-server.exe';ExecutablePath=$script:serverExe;ProcessId=111})
+    $script:processRows=@([pscustomobject]@{Name='llama-server.exe';ExecutablePath=(Join-Path $root 'other/llama-server.exe');ProcessId=111;CreationDate=$script:node.StartTime})
+    Expect-Failure { Children } 'Unexpected external process identity'
+    $script:processRows=@([pscustomobject]@{Name='llama-server.exe';ExecutablePath=$script:serverExe;ProcessId=111;CreationDate=$script:node.StartTime})
+
+    # A system console host never counts as an engine, but an arbitrary
+    # sibling does not get a free pass alongside a verified model.
+    $engineRow=$script:processRows[0]
+    $script:processRows=@($engineRow,[pscustomobject]@{Name='conhost.exe';ExecutablePath=(Join-Path $env:SystemRoot 'System32\conhost.exe');ProcessId=112;CreationDate=$script:node.StartTime})
+    Require (@(Children).Count -eq 1 -and @(Children)[0] -eq 111) 'Console helper counted as model'
+    $passes++
+    $script:processRows=@($engineRow,[pscustomobject]@{Name='unknown.exe';ExecutablePath=(Join-Path $root 'unknown.exe');ProcessId=113;CreationDate=$script:node.StartTime})
+    Expect-Failure { Children } 'unknown.exe pid=113'
+    $script:processRows=@($engineRow,[pscustomobject]@{Name='unknown.exe';ExecutablePath=(Join-Path $root 'unknown.exe');ProcessId=114;CreationDate=$script:node.StartTime.AddSeconds(-20)})
+    Require (@(Children).Count -eq 1 -and @(Children)[0] -eq 111) 'Stale parent reference counted as model'
+    $passes++
+    $script:processRows=@($engineRow)
 
     # Full offload, exact weight, and newly owned PID must ALL hold, in
     # addition to independent positive process GPU memory. No CPU fallback.
