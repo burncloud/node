@@ -447,7 +447,7 @@ impl QuickDeploy {
             json!({"kind":"text","generated_tokens":result["eval_count"],"real_result":true})
         } else {
             let result = send_json(client.post(url("embed")).json(&json!({
-                "model":profile.model,"expected_digest":digest,"input":"hello world",
+                "model":profile.model,"expected_digest":digest,"input":"hello world","truncate":false,
                 "keep_alive":"5m","options":options
             })))
             .await?;

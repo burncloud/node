@@ -395,6 +395,73 @@ async fn real_models() -> Result<()> {
         .send()
         .await?;
     assert_eq!(invalid.status(), 400);
+    // OpenAI-compatible embeddings reject overlong input by default, and the
+    // explicit weight pin must be enforced before scheduling any work.
+    let verified = s.post("/api/verify", json!({"model":"vector"})).await?;
+    let vector_digest = verified["digest"].as_str().context("verified digest")?;
+    let model_list_before = s.models().await?;
+    let wrong = s
+        .client
+        .post(format!("{}/v1/embeddings", s.url))
+        .json(&json!({"model":"vector","input":"hello","expected_digest":format!("sha256:{}", "0".repeat(64))}))
+        .send().await?;
+    assert_eq!(wrong.status(), 409);
+    assert_eq!(wrong.json::<Value>().await?["code"], "model_changed");
+    assert_eq!(s.models().await?, model_list_before);
+    let long = "world ".repeat(520);
+    for truncate in [Value::Null, json!(false), json!("true")] {
+        let mut body = json!({"model":"vector","input":["world",long],"expected_digest":vector_digest,"options":{"num_ctx":512}});
+        if !truncate.is_null() {
+            body["truncate"] = truncate;
+        }
+        let rejected = s
+            .client
+            .post(format!("{}/v1/embeddings", s.url))
+            .json(&body)
+            .send()
+            .await?;
+        assert_eq!(rejected.status(), 400);
+        let error = rejected.json::<Value>().await?;
+        assert!(error.get("data").is_none() && error.get("usage").is_none());
+    }
+    let accepted = s.post("/v1/embeddings",json!({"model":"vector","input":"world world","expected_digest":vector_digest,"options":{"num_ctx":512}})).await?;
+    assert_eq!(accepted["usage"]["total_tokens"], 4);
+    assert_eq!(accepted["data"][0]["index"], 0);
+    assert_eq!(
+        accepted["data"][0]["embedding"].as_array().unwrap().len(),
+        384
+    );
+    let explicit = s
+        .post(
+            "/v1/embeddings",
+            json!({"model":"vector","input":long,"truncate":true,"options":{"num_ctx":512}}),
+        )
+        .await?;
+    assert_eq!(explicit["usage"]["total_tokens"], 512);
+    let native = s
+        .post(
+            "/api/embed",
+            json!({"model":"vector","input":long,"options":{"num_ctx":512}}),
+        )
+        .await?;
+    assert_eq!(native["prompt_eval_count"], 512);
+    for (verb, opt_in) in [("embed", "--truncate"), ("run", "--truncate-embedding")] {
+        let rejected = Command::new(EXE)
+            .env("BURNCLOUD_HOST", &s.url)
+            .args([verb, "vector", &long])
+            .stdin(Stdio::null())
+            .current_dir(s.root.path())
+            .kill_on_drop(true)
+            .output()
+            .await?;
+        assert!(!rejected.status.success() && rejected.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&rejected.stderr).contains("input exceeds context length"));
+        let short: Value = serde_json::from_str(&s.cli(&[verb, "vector", "world world"]).await?)?;
+        assert_eq!(short.as_array().unwrap().len(), 384);
+        let truncated: Value =
+            serde_json::from_str(&s.cli(&[verb, "vector", opt_in, &long]).await?)?;
+        assert_eq!(truncated.as_array().unwrap().len(), 384);
+    }
     // Windows is a local-only pilot until owner-only ACLs are verified.
     // It must refuse sharing real weights and retain the verified local models.
     if cfg!(windows) {

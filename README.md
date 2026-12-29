@@ -152,6 +152,8 @@ burncloud rm assistant-backup
 burncloud embed all-minilm 'hello world'
 ```
 
+向量输入默认拒绝超出模型上下文的文本，避免静默丢失内容。需要明确截断时使用 `burncloud embed --truncate`、`burncloud run --truncate-embedding` 或 `burncloud infer --embed --truncate`。原生 `/api/embed` 保留兼容默认行为；OpenAI 兼容 `/v1/embeddings` 默认拒绝超长输入，只有明确传入 `truncate: true` 才截断。
+
 交互模式下可用 `/help`、`/show`、`/set system 文本`、`/set parameter temperature 0.2`、`/clear`、`/save 名称`、`/load 名称`、`/bye`。三引号可输入多行。保存会把对话写入派生模型，随后推送该模型会包含这些消息。网页历史存储在当前浏览器的本地存储中，清理站点数据会清空历史。
 
 ### P2P 下载

@@ -160,6 +160,20 @@ def test(args, base, runtime, capture_dir=None):
             assert len(vector) == 384 and all(isinstance(x, (int, float)) and math.isfinite(x) for x in vector)
             passed('browser embedding upload and real 384 dimensions')
             capture(page, 'embedding.png')
+            # all-MiniLM has a 512-token cap. Each "world" is a known
+            # single token, plus CLS/SEP. Do not display a vector for
+            # silently shortened text, or persist a fabricated success.
+            page.locator('#newChat').click()
+            page.locator('#model').select_option('ui-embed:latest')
+            page.locator('#prompt').fill(' '.join(['world'] * 520))
+            page.locator('#send').click()
+            expect(page.locator('#alert')).to_contain_text('Input exceeds context length', timeout=60000)
+            history = page.evaluate("JSON.parse(localStorage.getItem('burncloud.node.history'))")
+            assert not any(m['role'] == 'assistant' for m in history[0]['messages'])
+            page.locator('#prompt').fill('hello world')
+            page.locator('#send').click()
+            expect(page.locator('#thread .answer')).to_contain_text('384 dimensions', timeout=60000)
+            passed('browser rejects overlong embedding without silent truncation and recovers')
 
             page.locator('#peerMenu').click()
             waitflag(page, '#peerManager')

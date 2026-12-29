@@ -147,3 +147,39 @@ python3 deploy/test-user.py target/release/burncloud
 The `Native Windows CPU pilot (no GPU)` workflow builds and tests a native x64 Windows executable on an isolated standard hosted runner. The Windows product path is native EXE + local GGUF + native CPU/CUDA; WSL is not a supported runtime or acceptance substitute, and Docker is not a prerequisite. This pilot is intentionally not a CUDA, installer/service, Windows desktop, cross-ISP, or 24-hour acceptance claim. No persistent self-hosted runner is required on a household computer. The artifact contains the native executable, its SHA-256, the source-bound real CPU pilot report and the base plus additional Windows Cargo notices; the workflow rejects an unverified notice inventory before upload. Only use the matching verified artifact in a dedicated local test directory.
 
 The Windows hardware probe uses a fixed system PowerShell executable and a fixed local read-only CIM memory query (no profiles, user module paths, arbitrary shell arguments or remote queries) and checks only fixed system/driver locations for `nvidia-smi.exe`. Missing or invalid output is unknown. Windows P2P defaults off. Explicit `BURNCLOUD_P2P=receive-direct` permits only direct outbound, per-request trusted-ticket downloads with an ephemeral identity; saved peer sources, fixed listen ports, serving pieces, direct/relay sharing, and inbound peer connections are rejected. The independent Windows Worker pilot requires explicit owner-only credential provisioning and loopback-only authentication; incomplete configuration is rejected, and shared intake remains closed until explicit owner consent. Neither feature authorizes public serving or enrollment. The smart recommendation does not certify physical GPU execution; RTX 3060 SM86 requires a pinned independent native CUDA backend build and actual physical test. No physical GPU runtime acceptance is inherited from compile/link. Do not install WSL or change existing applications, services, drivers, or firewall rules merely to use this pilot.
+
+### Experimental shared embedding Worker (local Linux pilot)
+
+The default Worker remains chat-only and its readiness schema remains 1. An
+embedding Worker requires explicit owner configuration, a verified embedding
+GGUF and a new local activation. It does not start sharing on restart. Set
+the existing Worker port, model alias, weight digest and private key path;
+in addition select `BURNCLOUD_WORKER_MODE=embedding`, a fixed
+`BURNCLOUD_WORKER_EMBED_DIMENSIONS` and an owner-configured canonical
+`BURNCLOUD_WORKER_EMBED_PROFILE_SHA256=sha256:...`. For this mode
+`BURNCLOUD_WORKER_MAX_TOKENS` is a mandatory aggregate input token bound
+(16–4096), not a completion limit. A request can contain at most 96 nonempty
+text inputs, uses float vectors only, cannot select GPU/settings, and rejects
+truncation or nonmatching dimensions. Text is embedded verbatim; the caller
+must apply the correct prefix policy exactly once. The total token count and
+per-input context bounds are verified before decoding any embedding. Inputs
+that fail tokenization validation after queue admission have no successful
+vectors or usage; no partial response or automatic retry is provided.
+
+The authenticated loopback embedding listener exposes only GET /v1/models
+and POST /v1/embeddings, not chat. Readiness schema 2 distinguishes the
+embedding modality and declares the artifact, fixed dimension and configured
+serving profile SHA. Every embedding request must contain exactly one
+X-BurnCloud-Model-SHA256 and X-BurnCloud-Serving-Profile-SHA256 header matching
+the authorized configuration. A serving profile should commit to the exact
+weight, tokenizer, dimensions, context and prefix/pooling/normalization
+policy and serving revision. The configured profile is a trusted local
+identity, not remote hardware or compute attestation. The owner can pause
+and drain through the existing consent endpoint; verified residency, private
+key revocation and restart-closed behavior remain required.
+
+This new modality is a local pilot only. The Router currently has a chat-only
+gateway; it needs its own explicitly scoped embedding route, modality-aware
+readiness, input-only usage/settlement and error/retry verification before
+this can become a shared commercial service. Native Windows or other
+operating system acceptance and physical GPU measurements are separate.

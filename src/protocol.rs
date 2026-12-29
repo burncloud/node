@@ -99,6 +99,34 @@ pub async fn infer_shared(
     infer_with_consent(app, m, "/v1/chat/completions", b, name, Some(epoch)).await
 }
 
+/// Dedicated nonstreaming shared embedding path. It must use the same
+/// owner-consent queue and verified-resident epoch as shared chat.
+pub async fn infer_shared_embedding(
+    app: App,
+    m: Model,
+    b: Value,
+    name: &str,
+    epoch: u64,
+    input_cap: u64,
+) -> Result<Response> {
+    let weights = app.store.path(&m.digest)?;
+    let mut out = app
+        .engine
+        .submit_shared_embedding(m, weights, b, epoch, input_cap)?;
+    match next(&mut out).await? {
+        Event::Done(metrics) => {
+            ensure!(
+                metrics["prompt_eval_count"]
+                    .as_u64()
+                    .is_some_and(|n| n > 0 && n <= input_cap),
+                "invalid shared embedding usage"
+            );
+            Ok(json(embeddings("/v1/embeddings", name, metrics, false)))
+        }
+        _ => bail!("unexpected shared embedding response"),
+    }
+}
+
 async fn infer_with_consent(
     app: App,
     m: Model,
@@ -116,6 +144,17 @@ async fn infer_with_consent(
         "/v1/messages" => Kind::Other(Extra::Messages),
         "/v1/responses" => Kind::Other(Extra::Responses),
         "/api/embed" | "/api/embeddings" | "/v1/embeddings" => {
+            if path == "/v1/embeddings" {
+                // OpenAI-compatible input must not silently lose content.
+                // Keep native compatibility and explicit opt-in truncation.
+                ensure!(
+                    b["truncate"].is_null() || b["truncate"].is_boolean(),
+                    "truncate must be a boolean"
+                );
+                if b["truncate"].is_null() {
+                    b["truncate"] = json!(false);
+                }
+            }
             if path == "/api/embeddings" {
                 b["input"] = b["prompt"].clone();
             }
