@@ -24,6 +24,14 @@ impl Server {
         Self::start_with_peer_state(None).await
     }
     async fn start_with_peer_state(state: Option<&[u8]>) -> Result<Self> {
+        Self::start_configured(state, std::env::var_os("BURNCLOUD_TEST_OFFICIAL_BUNDLE")).await
+    }
+    async fn start_configured(
+        state: Option<&[u8]>,
+        bundle: Option<std::ffi::OsString>,
+    ) -> Result<Self> {
+        #[cfg(not(feature = "inference"))]
+        let _ = &bundle;
         let root = tempfile::tempdir()?;
         if let Some(bytes) = state {
             let peer_dir = root.path().join("models/p2p");
@@ -36,6 +44,11 @@ impl Server {
             if var.starts_with("burncloud_") || var.starts_with("olama_") {
                 cmd.env_remove(key);
             }
+        }
+        #[cfg(feature = "inference")]
+        if let Some(bundle) = bundle {
+            cmd.env("BURNCLOUD_LLAMA_ENGINE_DIR", bundle)
+                .env("BURNCLOUD_LLAMA_BACKEND", "cpu");
         }
         let mut child = cmd
             .arg("serve")
@@ -144,6 +157,24 @@ async fn local_only_windows_never_loads_unverified_legacy_peer_state() -> Result
         std::fs::read(s.root.path().join("models/p2p/state.json"))?,
         fake
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn missing_external_engine_is_an_honest_storage_only_service() -> Result<()> {
+    let s = Server::start_configured(None, None).await?;
+    for route in ["/api/runtime", "/api/tags"] {
+        let value: Value = s
+            .client
+            .get(format!("{}{route}", s.url))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        assert_eq!(value["inference"], false);
+        assert_eq!(value["engine"], Value::Null);
+    }
     Ok(())
 }
 
@@ -561,7 +592,10 @@ async fn diagnostic_report_reads_only_safe_local_service_status() -> Result<()> 
     let service = &report["local_service"];
     assert_eq!(service["status"], "connected");
     assert_eq!(service["same_client_version"], true);
-    assert_eq!(service["inference"], cfg!(feature = "inference"));
+    assert_eq!(
+        service["inference"],
+        cfg!(feature = "inference") && std::env::var_os("BURNCLOUD_TEST_OFFICIAL_BUNDLE").is_some()
+    );
     #[cfg(feature = "inference")]
     {
         assert_eq!(service["admission"]["accepting_new_work"], true);

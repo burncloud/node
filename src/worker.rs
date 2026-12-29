@@ -32,6 +32,17 @@ use tokio::{
     sync::{Mutex, RwLock},
 };
 
+/// Only fixed codes are logged for an owner activation failure. Do not emit
+/// engine logs, model paths, request text, or credentials.
+#[derive(Debug)]
+struct ActivationStage(&'static str);
+impl std::fmt::Display for ActivationStage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+impl std::error::Error for ActivationStage {}
+
 const CHAT: &str = "/v1/chat/completions";
 const EMBEDDINGS: &str = "/v1/embeddings";
 const PROFILE_PIN_HEADER: &str = "x-burncloud-serving-profile-sha256";
@@ -334,6 +345,10 @@ impl Worker {
         let Some(config) = Config::read()? else {
             return Ok(None);
         };
+        ensure!(
+            engine.available(),
+            "Worker requires a verified official external engine"
+        );
         let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, config.port))
             .await
             .context("cannot bind Worker loopback port")?;
@@ -465,107 +480,182 @@ impl Worker {
             .0
             .activation
             .try_lock()
-            .context("Worker activation already running")?;
-        self.verify_key().await?;
-        let epoch = self.0.engine.admission().begin_shared_activation()?;
+            .context(ActivationStage("activation_busy"))?;
+        self.verify_key()
+            .await
+            .context(ActivationStage("credential"))?;
+        let epoch = self
+            .0
+            .engine
+            .admission()
+            .begin_shared_activation()
+            .context(ActivationStage("admission"))?;
         *self.0.active.write().await = None;
-        let m = self.0.store.get(&self.0.config.model).await?;
+        let m = self
+            .0
+            .store
+            .get(&self.0.config.model)
+            .await
+            .context(ActivationStage("model_manifest"))?;
         ensure!(
             m.digest == self.0.config.digest,
-            "Worker model digest differs from authorized pin"
+            ActivationStage("model_pin")
         );
-        let path = self.0.store.path(&m.digest)?;
-        let before = stamp(&path).await?;
-        ensure!(before.len == m.size, "Worker model size mismatch");
+        let path = self
+            .0
+            .store
+            .path(&m.digest)
+            .context(ActivationStage("model_path"))?;
+        let before = stamp(&path)
+            .await
+            .context(ActivationStage("weight_stamp"))?;
+        ensure!(before.len == m.size, ActivationStage("weight_size"));
         #[cfg(windows)]
         let (load_path, hold) = {
             // Acquire the no-write/no-delete handle before hashing. The
             // native loader reads the canonical path while the same handle
             // remains alive; the engine retains the hold through residency.
-            let (canonical, file) = self.0.store.hold_worker_weight(&m.digest).await?;
+            let (canonical, file) = self
+                .0
+                .store
+                .hold_worker_weight(&m.digest)
+                .await
+                .context(ActivationStage("weight_hold"))?;
             (canonical, Some(file))
         };
         #[cfg(not(windows))]
         let (load_path, hold): (std::path::PathBuf, Option<Arc<std::fs::File>>) =
             (path.clone(), None);
         let mut file = if let Some(guard) = &hold {
-            tokio::fs::File::from_std(guard.try_clone()?)
+            tokio::fs::File::from_std(guard.try_clone().context(ActivationStage("weight_clone"))?)
         } else {
-            tokio::fs::File::open(&load_path).await?
+            tokio::fs::File::open(&load_path)
+                .await
+                .context(ActivationStage("weight_open"))?
         };
         ensure!(
-            metadata_stamp(&file.metadata().await?)? == before,
-            "Worker weight changed while opening"
+            metadata_stamp(
+                &file
+                    .metadata()
+                    .await
+                    .context(ActivationStage("weight_metadata"))?
+            )? == before,
+            ActivationStage("weight_open_drift")
         );
-        let digest = format!("sha256:{:x}", hash_file(&mut file).await?.finalize());
+        let digest = format!(
+            "sha256:{:x}",
+            hash_file(&mut file)
+                .await
+                .context(ActivationStage("weight_hash"))?
+                .finalize()
+        );
         ensure!(
             digest == m.digest
-                && metadata_stamp(&file.metadata().await?)? == before
-                && stamp(&path).await? == before,
-            "Worker model hash changed or invalid"
+                && metadata_stamp(
+                    &file
+                        .metadata()
+                        .await
+                        .context(ActivationStage("weight_metadata"))?
+                )? == before
+                && stamp(&path)
+                    .await
+                    .context(ActivationStage("weight_stamp"))?
+                    == before,
+            ActivationStage("weight_hash_drift")
         );
         // Real bounded local warm-up, not a fabricated readiness flag.
         let mut out = match &self.0.config.mode {
-            Mode::Chat => self.0.engine.submit_activation(
-                m.clone(),
-                load_path,
-                json!({"messages":[{"role":"user","content":"Say hello."}],
-                        "options":{"num_predict":4},"keep_alive":"30m"}),
-                epoch,
-                hold,
-            )?,
+            Mode::Chat => self
+                .0
+                .engine
+                .submit_activation(
+                    m.clone(),
+                    load_path,
+                    json!({"messages":[{"role":"user","content":"Say hello."}],
+                        "options":{"num_predict":4,"temperature":0,"seed":0},"keep_alive":"30m"}),
+                    epoch,
+                    hold,
+                )
+                .context(ActivationStage("activation_submit"))?,
             Mode::Embedding { dimensions, .. } => {
                 ensure!(
                     crate::prompt::embedding_only(&m),
-                    "embedding Worker needs an embedding-only model"
+                    ActivationStage("modality")
                 );
                 self.0.engine.submit_embedding_activation(
                     m.clone(), load_path,
                     json!({"input":"search_query: hello world","dimensions":dimensions,"truncate":false,"keep_alive":"30m"}),
                     epoch, self.0.config.max_tokens, hold,
-                )?
+                ).context(ActivationStage("activation_submit"))?
             }
         };
         let done = tokio::time::timeout(Duration::from_secs(120), async {
             while let Some(event) = out.recv().await {
                 match event {
                     Event::Done(v) => return Ok(v),
-                    Event::Error(_) => bail!("Worker warm-up failed"),
+                    Event::Error(message) => {
+                        // Only fixed categories based on locally generated errors.
+                        let category =
+                            if message.contains("official completion token accounting mismatch") {
+                                "warmup_token_accounting"
+                            } else if message.contains("official engine exited") {
+                                "warmup_engine_exit"
+                            } else if message.contains("official engine request failed") {
+                                "warmup_engine_http"
+                            } else if message.contains("official engine readiness timeout") {
+                                "warmup_engine_timeout"
+                            } else if message.contains("official engine authentication") {
+                                "warmup_engine_auth"
+                            } else {
+                                "warmup_engine_other"
+                            };
+                        bail!(ActivationStage(category))
+                    }
                     Event::Text(_) => {}
                 }
             }
-            bail!("Worker warm-up interrupted")
+            bail!(ActivationStage("warmup_interrupted"))
         })
         .await
-        .context("Worker warm-up timed out")??;
+        .context(ActivationStage("warmup_timeout"))??;
         ensure!(
             done["prompt_eval_count"].as_u64().unwrap_or(0) > 0,
-            "Worker warm-up missing usage"
+            ActivationStage("warmup_prompt_usage")
         );
         match &self.0.config.mode {
             Mode::Chat => ensure!(
                 done["eval_count"].as_u64().unwrap_or(0) > 0,
-                "Worker warm-up did not generate"
+                ActivationStage("warmup_no_generated_tokens")
             ),
             Mode::Embedding { dimensions, .. } => {
                 let vectors = done["embeddings"]
                     .as_array()
-                    .context("Worker warm-up did not embed")?;
+                    .context(ActivationStage("warmup_embedding_missing"))?;
                 ensure!(
                     vectors.len() == 1 && verified_vector(&vectors[0], *dimensions),
-                    "Worker warm-up invalid embedding"
+                    ActivationStage("warmup_embedding_invalid")
                 );
             }
         }
-        let current = self.0.store.get(&m.name).await?;
+        let current = self
+            .0
+            .store
+            .get(&m.name)
+            .await
+            .context(ActivationStage("model_recheck"))?;
         ensure!(
             serde_json::to_vec(&current)? == serde_json::to_vec(&m)?
-                && stamp(&path).await? == before
+                && stamp(&path)
+                    .await
+                    .context(ActivationStage("weight_stamp"))?
+                    == before
                 && self.0.engine.verified_resident(&m, epoch),
-            "Worker model changed during warm-up"
+            ActivationStage("model_recheck_drift")
         );
         // Recheck after a potentially long warm-up, before publishing readiness.
-        self.verify_key().await?;
+        self.verify_key()
+            .await
+            .context(ActivationStage("credential"))?;
         *self.0.active.write().await = Some(Active {
             model: m,
             stamp: before,
@@ -573,7 +663,7 @@ impl Worker {
         });
         ensure!(
             self.0.engine.admission().finish_shared_activation(epoch),
-            "Worker consent revoked during activation"
+            ActivationStage("consent_revoked")
         );
         Ok(())
     }
@@ -600,7 +690,11 @@ impl Worker {
     }
     pub async fn owner_set(&self, accept: bool) -> Response {
         if accept {
-            if self.activate().await.is_err() {
+            if let Err(error) = self.activate().await {
+                let stage = error
+                    .downcast_ref::<ActivationStage>()
+                    .map_or("unknown", |stage| stage.0);
+                eprintln!("worker_activation_failed stage={stage}");
                 return unavailable();
             }
         } else {

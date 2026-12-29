@@ -11,6 +11,7 @@ import argparse
 import benchmark_owned_relay as owned_relay
 import base64
 import math
+import os
 import stat
 import hashlib
 import http.client
@@ -381,6 +382,8 @@ def run(args,p,diag):
         env = {"HOME": str(root), "PATH": str(root), "BURNCLOUD_MODELS": str(root / "models"),
                "BURNCLOUD_REGISTRY": "off", "BURNCLOUD_HOST": "127.0.0.1:0", "BURNCLOUD_P2P": args.mode,
                "BURNCLOUD_P2P_PARALLELISM": str(args.parallelism)}
+        if os.environ.get("BURNCLOUD_TEST_OFFICIAL_BUNDLE"):
+            env.update(BURNCLOUD_LLAMA_ENGINE_DIR=os.environ["BURNCLOUD_TEST_OFFICIAL_BUNDLE"], BURNCLOUD_LLAMA_BACKEND="cpu")
         owned_relay.configured_env(env, config)
         with subprocess.Popen([str(binary), "serve"], stderr=subprocess.PIPE,
                               stdout=subprocess.DEVNULL, env=env, text=True) as proc:

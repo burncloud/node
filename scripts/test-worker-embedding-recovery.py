@@ -242,6 +242,7 @@ def main():
             after_limit=accepted(s)
             require(after_limit==before+1,'aggregate cap did not exercise actual admission')
             report['aggregate_cap_http']=status
+            ready(w,key,True)
             before=after_limit
             _,raw=expect(w,PATH,key,200,body(),pins())
             report['normal_input_tokens']=actual_vectors(raw,2)

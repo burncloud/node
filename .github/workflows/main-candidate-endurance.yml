@@ -164,7 +164,17 @@ jobs:
             done
             echo "enabled=false" >> "$GITHUB_OUTPUT"
           fi
+      - name: Provision pinned official external CPU engine for new-route candidates
+        if: steps.reuse.outputs.enabled != 'true'
+        run: |
+          if [ -f scripts/provision-official-engine.py ]; then
+            python3 scripts/provision-official-engine.py --destination "$RUNNER_TEMP/llama-official"
+            echo "BURNCLOUD_TEST_OFFICIAL_BUNDLE=$RUNNER_TEMP/llama-official" >> "$GITHUB_ENV"
+            echo "BURNCLOUD_LLAMA_ENGINE_DIR=$RUNNER_TEMP/llama-official" >> "$GITHUB_ENV"
+            echo "BURNCLOUD_LLAMA_BACKEND=cpu" >> "$GITHUB_ENV"
+          fi
       - name: Actual uninterrupted 45-minute inference and recovery
+        id: actual
         if: steps.reuse.outputs.enabled != 'true'
         timeout-minutes: 58
         run: |
@@ -181,7 +191,15 @@ jobs:
           curl -fLsS --retry 2 --max-time 300 "https://registry.ollama.ai/v2/library/smollm2/blobs/sha256:$chat" -o "$RUNNER_TEMP/chat.gguf"
           curl -fLsS --retry 2 --max-time 300 "https://registry.ollama.ai/v2/library/all-minilm/blobs/sha256:$embed" -o "$RUNNER_TEMP/embed.gguf"
           printf '%s  %s\n%s  %s\n' "$chat" "$RUNNER_TEMP/chat.gguf" "$embed" "$RUNNER_TEMP/embed.gguf" | sha256sum -c
-          python3 "$package/scripts/test-runtime-resilience.py" --binary "$package/burncloud" --manifest "$orig/release-candidate.json" --chat "$RUNNER_TEMP/chat.gguf" --embed "$RUNNER_TEMP/embed.gguf" --seconds 2700 --concurrency 4 --report "$RUNNER_TEMP/endurance-report.json"
+          continuity=()
+          if [ -f scripts/provision-official-engine.py ]; then
+            continuity=(--continuity-journal "$RUNNER_TEMP/external-engine-continuity.ndjson")
+          fi
+          python3 "$package/scripts/test-runtime-resilience.py" --binary "$package/burncloud" --manifest "$orig/release-candidate.json" --chat "$RUNNER_TEMP/chat.gguf" --embed "$RUNNER_TEMP/embed.gguf" --seconds 2700 --concurrency 4 --report "$RUNNER_TEMP/endurance-report.json" "${continuity[@]}"
+          if [ -f "$RUNNER_TEMP/external-engine-continuity.ndjson" ]; then
+            python3 scripts/verify-continuity-journal.py --seconds 2700 --journal "$RUNNER_TEMP/external-engine-continuity.ndjson" --report "$RUNNER_TEMP/endurance-report.json" --trusted-manifest "$orig/release-candidate.json"
+            echo "engine_continuity=true" >> "$GITHUB_OUTPUT"
+          fi
       - uses: actions/upload-artifact@v4
         if: steps.reuse.outputs.enabled != 'true'
         with:
@@ -200,3 +218,10 @@ jobs:
             ${{ runner.temp }}/endurance-reuse.json
           if-no-files-found: error
           retention-days: 7
+
+      - uses: actions/upload-artifact@v4
+        if: success() && steps.actual.outputs.engine_continuity == 'true'
+        with:
+          name: official-external-engine-continuity
+          path: ${{ runner.temp }}/external-engine-continuity.ndjson
+          if-no-files-found: error

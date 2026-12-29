@@ -1,7 +1,6 @@
 //! Render Ollama's Go-template fields first, then use GGUF chat templates for bare imports.
 use crate::store::Model;
 use anyhow::{Context, Result, bail, ensure};
-use llama_cpp_2::model::{LlamaChatMessage, LlamaModel};
 use serde_json::{Value, json};
 use std::fmt::Write;
 
@@ -135,16 +134,25 @@ fn from_template(template: &str, system: &str, msgs: &[Value], b: &Value) -> Res
     Ok(buf.0)
 }
 
-pub fn build(model: &LlamaModel, m: &Model, b: &Value) -> Result<String> {
+pub(crate) enum ExternalPrompt {
+    Text(String),
+    Messages(Value),
+}
+
+/// The external official server owns GGUF chat-template evaluation. Explicit
+/// Modelfile templates and raw prompts remain Rust-side text preparation.
+pub(crate) fn build_external(m: &Model, b: &Value) -> Result<ExternalPrompt> {
     if b["raw"] == true {
         ensure!(
             b["suffix"].is_null() && b["template"].is_null() && b["system"].is_null(),
             "raw cannot be combined with suffix, template or system"
         );
-        return Ok(b["prompt"]
-            .as_str()
-            .context("raw requires a string prompt")?
-            .to_owned());
+        return Ok(ExternalPrompt::Text(
+            b["prompt"]
+                .as_str()
+                .context("raw requires a string prompt")?
+                .to_owned(),
+        ));
     }
     let (system, mut msgs) = conversation(m, b)?;
     let tpl = b["template"].as_str().unwrap_or(&m.template);
@@ -152,41 +160,18 @@ pub fn build(model: &LlamaModel, m: &Model, b: &Value) -> Result<String> {
         ensure!(tpl.contains(".Suffix"), "model lacks a suffix template");
     }
     if !tpl.is_empty() {
-        return from_template(tpl, &system, &msgs, b).context("rendering Modelfile TEMPLATE");
+        return Ok(ExternalPrompt::Text(
+            from_template(tpl, &system, &msgs, b).context("rendering Modelfile TEMPLATE")?,
+        ));
     }
     if !system.is_empty() {
         msgs.insert(0, json!({"Role":"system","Content":system}));
     }
-    if let Ok(tpl) = model.chat_template(None) {
-        let chat = msgs
-            .iter()
-            .map(|msg| {
-                LlamaChatMessage::new(
-                    msg["Role"].as_str().unwrap_or_default().into(),
-                    msg["Content"].as_str().unwrap_or_default().into(),
-                )
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        return Ok(model.apply_chat_template(
-            &tpl,
-            &chat,
-            msgs.last().is_none_or(|x| x["Role"] != "assistant"),
-        )?);
-    }
-    if msgs.len() == 1 && msgs[0]["Role"] == "user" {
-        return Ok(msgs[0]["Content"].as_str().unwrap_or_default().into());
-    }
-    let mut out = String::new();
-    for msg in msgs {
-        writeln!(
-            out,
-            "{}: {}",
-            msg["Role"].as_str().unwrap_or_default(),
-            msg["Content"].as_str().unwrap_or_default()
-        )?;
-    }
-    out.push_str("assistant: ");
-    Ok(out)
+    Ok(ExternalPrompt::Messages(Value::Array(
+        msgs.into_iter()
+            .map(|m| json!({"role":m["Role"],"content":m["Content"]}))
+            .collect(),
+    )))
 }
 
 #[cfg(test)]

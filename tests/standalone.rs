@@ -33,6 +33,11 @@ fn isolated(root: &Path, addr: &str) -> Command {
             .env("WINDIR", &system_root)
             .env("USERPROFILE", root);
     }
+    #[cfg(feature = "inference")]
+    if let Some(bundle) = std::env::var_os("BURNCLOUD_TEST_OFFICIAL_BUNDLE") {
+        cmd.env("BURNCLOUD_LLAMA_ENGINE_DIR", bundle)
+            .env("BURNCLOUD_LLAMA_BACKEND", "cpu");
+    }
     cmd
 }
 

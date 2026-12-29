@@ -4,7 +4,7 @@
 
 BurnCloud Node 是独立的 Rust 本地模型运行时。它实现 Ollama 常用命令和部分 HTTP 接口，可以直接从单文件 GGUF 生成文本和向量。无需安装、启动或调用 Ollama。
 
-Rust 负责下载、模型库、校验、模板、推理队列、模型驻留与卸载、命令行和 HTTP 服务。计算层通过 `llama-cpp-2` 在进程内调用 C/C++ 的 llama.cpp。网页使用内嵌的 HTML、CSS 和 JavaScript。程序运行无需 Node.js 或 Python。软件包不含权重。
+Rust 负责下载、模型库、校验、模板、推理队列、模型驻留与卸载、命令行和 HTTP 服务。计算层由独立的官方 llama.cpp 预编译 `llama-server` 子进程提供，BurnCloud 不编译或链接 llama.cpp / CUDA。网页使用内嵌的 HTML、CSS 和 JavaScript。程序运行无需 Node.js 或 Python。软件包不含权重。
 
 ### 从 0.3.1 升级到 0.3.2 候选版
 
@@ -20,11 +20,22 @@ Rust 负责下载、模型库、校验、模板、推理队列、模型驻留与
 
 ## 1. 开始使用
 
-下列命令在解压后的 Linux x86_64 程序目录执行。从源码构建时可在 `target/release` 目录执行。发行的优化版 Linux x86_64 推理包要求 CPU 和操作系统支持 SSE4.2、AVX、AVX2、FMA、F16C、BMI2。可先运行 `./burncloud check-cpu` 无模型、无网络检查，安装和回退在切换服务前也执行检查；推理入口会在调用原生库之前检查，不满足时明确退出而非崩溃；单纯显示版本号不代表支持推理。只有下载的轻量无推理构建不受这一推理要求限制。使用前还请核对 `ldd ./burncloud` 及目标 CPU。较旧 CPU 的通用推理包尚未发布。
+下列命令在解压后的 Linux x86_64 程序目录执行。当前迁移候选固定官方 [llama.cpp b13799](https://github.com/ggml-org/llama.cpp/releases/tag/b13799)（上游预发行版，不代表 BurnCloud 正式版本）。从对应平台官方资产独立取得包、校验 SHA-256 后解压到一个新的独立目录。Node 在启动时核对全部文件及链接；不会从 PATH 寻找不受信任的可执行文件，也不会自动退回 CPU。当前仅 Linux x64 CPU 已实测；Windows x64 CPU/CUDA 13.5 的官方包已校验，仍须原生实机验收，不使用 WSL。
+
+在源码检出目录可使用仅供测试/安装辅助的 Python 脚本（运行 Node 不依赖 Python）：
+
+```sh
+python3 scripts/provision-official-engine.py --destination "$HOME/llama-b13799-cpu"
+export BURNCLOUD_LLAMA_ENGINE_DIR="$HOME/llama-b13799-cpu"
+export BURNCLOUD_LLAMA_BACKEND=cpu
+./burncloud check-cpu
+```
+
+Windows 在 PowerShell 将 `BURNCLOUD_LLAMA_ENGINE_DIR` 设为已验证的绝对目录；`BURNCLOUD_LLAMA_BACKEND` 为 `cpu` 或 `cuda13`。CUDA 对应官方 CUDA 13.5 包与同版本官方运行库 ZIP 合并到同一新目录。完整资产及 SHA-256 见 [引擎清单](engines/llama-b13799.json)。没有配置引擎时只保留模型管理和传输能力；`check-cpu` 检查 Rust 控制面而非官方引擎的实机兼容性。
 
 ### 直接推理
 
-用可信的 GGUF 路径替换示例文件名。此模式不启动服务，不访问仓库和 P2P，也不把文件复制到模型库。可加 `--sha256` 指定从可信渠道取得的摘要。
+用可信的 GGUF 路径替换示例文件名。此模式无需预先启动 BurnCloud 服务；它会自行启动和清理仅回环可达的官方引擎进程。不访问仓库和 P2P，也不把文件复制到模型库。可加 `--sha256` 指定从可信渠道取得的摘要。
 
 ```sh
 ./burncloud infer ./chat.gguf "What is the capital of France?" --num-predict 32
@@ -133,11 +144,11 @@ burncloud pilot verify --ledger ./synthetic-test.ndjson --expected-root <已独�
 
 ## 2. 从源码构建
 
-需要 Rust 1.92 或更新版本、CMake、C/C++ 编译器和 libclang。首次构建会编译原生推理引擎。以下示例适用于已安装 rustup 的 Debian 或 Ubuntu 系统。
+需要 Rust 1.92 或更新版本及 Rust 依赖所需的系统工具链。只构建 Rust 控制面，不编译原生 llama.cpp 或 CUDA。以下示例适用于已安装 rustup 的 Debian 或 Ubuntu 系统。
 
 ```sh
 sudo apt-get update
-sudo apt-get install -y build-essential cmake clang libclang-dev
+sudo apt-get install -y build-essential
 rustup toolchain install 1.92.0 --profile minimal --component rustfmt,clippy
 rustup override set 1.92.0
 cargo build --locked --release
@@ -146,9 +157,9 @@ cargo build --locked --release
 
 第二个终端在项目根目录执行 `export PATH="$PWD/target/release:$PATH"`，即可使用下面的 `burncloud` 命令。也可通过 `cargo install --locked --path .` 安装到 Cargo 的二进制目录。
 
-默认构建适用于 Linux CPU。发行候选的 x86_64 CPU 构建在固定的 Ubuntu 22.04 用户空间容器中进行，CI 检查准确 ELF 所需的 GLIBC ≤ 2.35、GLIBCXX ≤ 3.4.29 和 CXXABI ≤ 1.3.13，并直接运行解压后的同一二进制在仅有运行库的干净 Ubuntu 22.04 容器（禁网）执行真实文字与向量，再在 Ubuntu 24.04 GitHub-hosted VM 做真实 systemd、浏览器及运行恢复验收。这些检查不等于 Ubuntu 22.04 自身的实机 systemd、其他发行版、老 CPU 指令集或 GPU 认证；请核对目标机的 ABI、CPU 和部署环境。/api/runtime 中 gpu_offload_supported 表示启动时引擎报告的后端能力，不等于 GPU 实测通过或实际显存占用。显式 options.num_gpu > 0 而引擎不支持 GPU offload 时，推理或预加载必须返回明确错误，不会静默降为 CPU。num_gpu=0 明确使用 CPU；在支持 GPU 的构建中同时排除模型 GPU 设备、关闭 KQV 和算子卸载，而不只是把 GPU 层数设为零。这个请求不等于测得同一进程的 GPU 初始化开销或实际显存为零；实机 CPU/GPU 对照仍以设备、PID 和物理遥测为准。默认 -1 自动选择可用后端。CUDA 构建、工具链及实机验收由独立后端仓库维护，普通 Node PR 不重复编译 CUDA。此仓库仍可按环境选择 `--features metal`、`--features vulkan` 或 `--features rocm`，需要匹配的编译工具链和驱动；这些后端未实测。GPU 版本必须与选定的 Node 源码提交精确绑定，不能把 CPU 制品当作 GPU 制品。构建时内存不足可设置 `CMAKE_BUILD_PARALLEL_LEVEL=2` 和 `CARGO_BUILD_JOBS=2`。
+普通构建不区分 CPU/CUDA 原生编译特性。由独立版本固定的官方引擎包选择实际计算后端。节点 ELF 的 ABI 与动态库仍单独检查。 `/api/runtime` 中 `gpu_offload_supported` 表示已校验 CUDA 包且官方引擎枚举出 CUDA0，不表示 GPU 推理通过；显式 GPU 请求必须在实际模型加载日志中证明 GPU 层卸载，否则报错，不回退 CPU。正式验收另须核对同一 Node 和官方引擎资产摘要、原生设备、PID、显存、利用率、吞吐和稳定性。保留旧 node-cuda 仓库及制品供历史追溯，不再触发旧 CUDA 编译。详见 [迁移说明](docs/external-engine-migration.md)。
 
-只部署存储和传输节点时，可用 `cargo build --release --locked --no-default-features` 跳过 llama.cpp。该程序支持导入、拉取、分享和接收，无法生成文本或向量。两个构建方式输出同名可执行文件，需并存时请指定不同的 `--target-dir`。
+只部署存储和传输节点时，可用 `cargo build --release --locked --no-default-features` 去掉推理进程管理能力。该程序支持导入、拉取、分享和接收，无法生成文本或向量。两个构建方式输出同名可执行文件，需并存时请指定不同的 `--target-dir`。
 
 ## 3. 操作示例
 
@@ -288,7 +299,7 @@ python3 scripts/check_sdks.py
 
 主分支每个成功的 Rust 构建均启动一次独立 45 分钟 CPU 耐久验收：读取该次构建的原始制品并验证摘要，再从同一解压二进制执行四路并发真实文本和向量推理、过载保护、重启恢复及权重复核。需更长测试时，在主分支正常合并新增或轮换 `ci/extended-endurance-request.json` 的唯一 request_id 后，该精确主分支 SHA 的首次成功 Rust 构建会触发一次 4 小时连续推理；未变更或曾用过的 request_id、普通提交及 Rust 重跑不会触发长测。也可以在 GitHub Actions 的 `Extended main candidate endurance (4 hours CPU)` 中指定当前 main 精确 SHA 的成功 Rust run ID，明确手动触发一次。不同版本或中断的测试记录不可拼接成一次连续测试；4 小时通过不等于 24 小时、物理 GPU、公网 P2P 或生产 SLA 验收。
 
-参见 [本地验证记录](docs/verification.md)。兼容性参照 [Ollama CLI](https://docs.ollama.com/cli)、[HTTP API](https://docs.ollama.com/api/introduction)、[Modelfile](https://docs.ollama.com/modelfile)。推理依赖 [llama-cpp-rs](https://github.com/utilityai/llama-cpp-rs) 和 [llama.cpp](https://github.com/ggml-org/llama.cpp)。
+参见 [本地验证记录](docs/verification.md)。兼容性参照 [Ollama CLI](https://docs.ollama.com/cli)、[HTTP API](https://docs.ollama.com/api/introduction)、[Modelfile](https://docs.ollama.com/modelfile)。推理使用独立官方引擎 [llama.cpp](https://github.com/ggml-org/llama.cpp)。
 
 ### 实验性 Router 本机 Worker 合同（非公网共享网络）
 

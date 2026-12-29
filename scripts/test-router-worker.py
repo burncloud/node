@@ -246,9 +246,13 @@ def queue_drain_probe(server, worker, key, report):
     raise AssertionError("actual active+queued and inflight owner pause not observed after three bounded real pairs")
 
 def verified_mapping_count(server, path_stat):
-    # Linux acceptance only, read only our isolated child and match actual
-    # device/inode, not the model's advertised manifest digest or pathname.
-    maps = Path(f"/proc/{server.proc.pid}/maps").read_text().splitlines()
+    # Linux acceptance only; read only owned control-plane and verified
+    # official engine processes. Match the actual inode, never an advertised
+    # manifest digest or path. External weights live in llama-server, not Node.
+    pids = [server.proc.pid, *server.engine_processes()]
+    if server.external_engine is not None:
+        require(len(pids)>1, "no verified official engine process observed")
+    maps = [line for pid in pids for line in Path(f"/proc/{pid}/maps").read_text().splitlines()]
     dev = (os.major(path_stat.st_dev), os.minor(path_stat.st_dev))
     return sum(1 for line in maps if len(parts := line.split()) >= 5
                and parts[4].isdigit() and int(parts[4]) == path_stat.st_ino
@@ -765,7 +769,13 @@ def main():
                     report["checks"].append("live POSIX key mode/content/deletion/hardlink/symlink revoke consent; restoration does not reopen")
                 # Never record the key or raw environment/config in evidence.
                 for log in root.glob("server-*.log"):
-                    require(key not in log.read_text(errors="replace"),"key leaked to runtime log")
+                    content=log.read_text(errors="replace")
+                    require(key not in content,"key leaked to runtime log")
+                    if not report["passed"]:
+                        # Only allowlisted diagnostic categories; no raw logs or paths.
+                        for code in re.findall(r"(?m)^worker_activation_failed stage=([a-z_]+)$",content):
+                            report.setdefault("activation_failure_stages",[]).append(code)
+                            print("Worker activation failure stage:",code)
     except Exception as exc:
         # Error classes and controlled assertion texts only; no secret or raw payload.
         report["failure"] = type(exc).__name__ + ": " + (str(exc) if isinstance(exc,AssertionError) else "test error")

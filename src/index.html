@@ -316,6 +316,7 @@ dialog footer{margin-top:20px}
 </main>
 <dialog id="manager">
  <header class="row between"><h2 data-t="管理模型|Manage models"></h2><button class="square close" data-icon="close" data-label="关闭|Close"></button></header>
+ <p id="engineStatus" role="status" class="muted"></p>
  <div id="ownerPanel">
   <h3 data-t="节点接单控制|Node intake control"></h3>
   <p id="ownerState" role="status" aria-live="polite" data-t="尚未检测|Not checked"></p>
@@ -535,7 +536,7 @@ function write(key, value) {
 let english = read('english',false), dark = read('dark',matchMedia('(prefers-color-scheme: dark)').matches);
 let historyList = read('history',[]), settings = read('settings',{}), selected = read('model','');
 let current = null, models = [], running = [], connected = null, working = null, pulling = null;
-let toastTimer, refreshId = 0, deploying = false, inference = true, registry = true;
+let toastTimer, refreshId = 0, deploying = false, inference = true, registry = true, externalEngine = null;
 const t = pair => pair.split('|')[english ? 1 : 0];
 function toast(text) {
   $('toast').textContent = text;
@@ -642,6 +643,7 @@ async function refresh() {
     if (id !== refreshId) return;
     models = all.models || [];
     inference = all.inference !== false;
+    externalEngine = all.engine || null;
     registry = all.registry !== false;
     $('pullForm').hidden = $('registryOnly').parentElement.hidden = !registry;
     $('warmOption').hidden = !inference || !registry;
@@ -658,6 +660,9 @@ async function refresh() {
 }
 function renderModels() {
   $('statusText').textContent = t(connected === null ? '正在连接…|Connecting…' : connected ? '本地服务已连接|Local server connected' : '本地服务未连接|Local server offline');
+  $('engineStatus').textContent = connected !== true ? '' : externalEngine?.bundle_verified === true
+    ? t('官方外部推理引擎已校验|Official external engine verified')+' · '+externalEngine.tag+' · '+externalEngine.backend
+    : t('未配置官方外部引擎，仅可管理模型与传输|Official external engine not configured; model management and transfer only');
   $('lamp').className = connected === null ? '' : connected ? 'online' : 'offline';
   $('modelCount').textContent = models.length || '';
   const select = $('model');

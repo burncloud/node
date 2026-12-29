@@ -2,6 +2,7 @@
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import runpy
@@ -34,6 +35,8 @@ class Daemon:
         self.env={"HOME":str(home),"PATH":str(home),"BURNCLOUD_MODELS":str(self.models),
                   "BURNCLOUD_REGISTRY":"off","BURNCLOUD_P2P":mode,
                   "BURNCLOUD_P2P_PARALLELISM":"2","BURNCLOUD_HOST":"127.0.0.1:0"}
+        if os.environ.get("BURNCLOUD_TEST_OFFICIAL_BUNDLE"):
+            self.env.update(BURNCLOUD_LLAMA_ENGINE_DIR=os.environ["BURNCLOUD_TEST_OFFICIAL_BUNDLE"], BURNCLOUD_LLAMA_BACKEND="cpu")
         if cap:self.env["BURNCLOUD_P2P_UPLOAD_BPS"]=str(cap)
         log=home/"server.log"
         with log.open("wb") as f:

@@ -107,6 +107,15 @@ def validate_actual(prior_readback, prior_report, current_readback):
             and old["version"] == current["version"]
             and prior_report["fixtures"] == {"chat_sha256": CHAT, "embed_sha256": EMBED},
             "runtime bytes, fixtures or actual report differ")
+    engine = prior_report.get("external_engine")
+    if engine is not None:
+        require(engine == {"kind":"official-llama.cpp","tag":"b13799","backend":"cpu","bundle_verified":True,
+                           "gpu_device_enumerated":False,
+                           "executable_sha256":"0f0dbec11687586f01f563437fb8f47766de3f138a0588487ad66457377d59d5",
+                           "archive_sha256":"67be1aafc8f12ec0015e8b0d2a4021e7676229bf6056ed2087d7f29d1c484e7e"}
+                and prior_report["soak"].get("external_engine") == engine
+                and isinstance(prior_report["soak"].get("continuity"), dict),
+                "external engine or actual process continuity proof missing")
     host = prior_report["host"]
     require(host["system"] == "Linux" and host["machine"] == "x86_64"
             and integer(host["logical_cpus"], 1), "wrong prior CPU platform")

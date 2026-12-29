@@ -6,6 +6,7 @@ import re
 from pathlib import Path
 
 HANDOFF = "Fetch exact same-run full and runtime-only artifacts by ID and SHA"
+OFFICIAL_ENGINE = "Provision exact official external Linux CPU engine (no native compilation)"
 GROUP_TEST = "Run assigned actual clean runtime test group (same extracted ELF)"
 NEEDED = {
     "core": {HANDOFF, "Prepare pinned clean runtime container",
@@ -20,8 +21,9 @@ PRODUCER = {
     "Prepare pinned Jammy build and clean runtime containers",
     "Require exact clean checkout after optional cache steps",
     "Run bash scripts/run-portable-build.sh cargo build --locked --release --timings",
-    "Record bounded native CPU build timing",
-    "Verify actual native CPU baseline in release CMake cache",
+    "Record bounded Rust control-plane build timing",
+    "Require no embedded llama.cpp or native GPU dependency",
+    OFFICIAL_ENGINE,
     "Run bash scripts/run-portable-build.sh cargo clippy --locked --release --all-targets -- -D warnings",
     "Run bash scripts/run-portable-build.sh cargo test --locked --release -- --test-threads=1",
     "Run bash scripts/run-portable-build.sh cargo doc --locked --release --no-deps",
@@ -36,7 +38,7 @@ PRODUCER = {
     "Verify exact just-uploaded ZIP and original three files (bounded readback)",
     "Verify exact just-uploaded runtime-only ZIP",
 }
-EXPECTED = {"linux-cpu-candidate": PRODUCER, **{f"linux-pr-acceptance ({key})": value for key,value in NEEDED.items()}}
+EXPECTED = {"linux-cpu-candidate": PRODUCER, **{f"linux-pr-acceptance ({key})": value | {OFFICIAL_ENGINE} for key,value in NEEDED.items()}}
 
 
 def require(ok, message):

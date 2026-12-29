@@ -102,6 +102,12 @@ jobs:
           set -euo pipefail
           mkdir -m 700 "$RUNNER_TEMP/wan-owner"
           python3 scripts/wan_owned_relay_config.py --sha256 "$OWNED_RELAY_SHA" --output "$RUNNER_TEMP/wan-owner/relay-urls"
+      - name: Provision exact official CPU engine for the receiver if required
+        run: |
+          if [ -f scripts/provision-official-engine.py ]; then
+            python3 scripts/provision-official-engine.py --destination "$RUNNER_TEMP/llama-official"
+            echo "BURNCLOUD_TEST_OFFICIAL_BUNDLE=$RUNNER_TEMP/llama-official" >> "$GITHUB_ENV"
+          fi
       - name: Independently fetch original exact CPU candidate and ephemeral recipient
         env:
           GITHUB_TOKEN: ${{ github.token }}

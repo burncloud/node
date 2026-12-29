@@ -14,6 +14,8 @@ mod diagnostics;
 mod direct;
 #[cfg(feature = "inference")]
 mod engine;
+#[cfg(feature = "inference")]
+mod external_engine;
 mod hardware;
 mod modelfile;
 mod options;
@@ -55,8 +57,6 @@ fn base_url() -> String {
 }
 
 async fn serve() -> Result<()> {
-    #[cfg(feature = "inference")]
-    cpu::require_inference_cpu()?;
     #[cfg(not(feature = "inference"))]
     ensure!(
         !["PORT", "MODEL", "SHA256", "KEY_FILE", "MAX_TOKENS"]
@@ -108,6 +108,8 @@ async fn serve() -> Result<()> {
     #[cfg(feature = "inference")]
     let engine = engine::Engine::new()?;
     #[cfg(feature = "inference")]
+    let engine_shutdown = engine.clone();
+    #[cfg(feature = "inference")]
     let worker = worker::Worker::bind(store.clone(), engine.clone()).await?;
     let app = api::router(
         store,
@@ -131,10 +133,10 @@ async fn serve() -> Result<()> {
         let mut worker_rx = local_rx.clone();
         let mut local_rx = local_rx;
         let signal = tokio::spawn(async move {
-            let _ = tokio::signal::ctrl_c().await;
+            shutdown_signal().await;
             let _ = shutdown.send(true);
         });
-        tokio::try_join!(
+        let result = tokio::try_join!(
             async move {
                 axum::serve(listener, app)
                     .with_graceful_shutdown(async move {
@@ -149,19 +151,46 @@ async fn serve() -> Result<()> {
                     })
                     .await
             }
-        )?;
+        );
         signal.abort();
+        engine_shutdown.shutdown().await?;
+        result?;
         return Ok(());
     }
-    axum::serve(listener, app)
+    let result = axum::serve(listener, app)
         .with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
+            shutdown_signal().await;
         })
-        .await?;
+        .await;
+    #[cfg(feature = "inference")]
+    engine_shutdown.shutdown().await?;
+    result?;
     Ok(())
+}
+
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        if let Ok(mut terminate) = signal(SignalKind::terminate()) {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {},
+                _ = terminate.recv() => {},
+            }
+            return;
+        }
+    }
+    let _ = tokio::signal::ctrl_c().await;
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    #[cfg(all(target_os = "linux", feature = "inference"))]
+    {
+        let mut args = std::env::args_os().skip(1);
+        if args.next().is_some_and(|a| a == "__external-engine-child") {
+            return external_engine::exec_child(args);
+        }
+    }
     cli::run().await
 }

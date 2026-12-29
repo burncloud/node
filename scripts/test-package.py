@@ -38,6 +38,20 @@ def test_cpu_dependency_boundary():
             pass
         else:
             raise AssertionError("accepted synthetic invalid CPU dependency metadata")
+    ceiling = runpy.run_path(str(Path(__file__).with_name("verify-cpu-abi.py")))["ceiling"]
+    assert ceiling("Name: GLIBC_2.34", "GLIBCXX", "3.4.29", required=False) is None
+    assert ceiling("Name: GLIBC_2.34", "CXXABI", "1.3.13", required=False) is None
+    assert ceiling("Name: GLIBCXX_3.4.29", "GLIBCXX", "3.4.29", required=False) == "3.4.29"
+    for text, family, cap, required in [("", "GLIBC", "2.35", True),
+                                          ("", "GLIBCXX", "3.4.29", True),
+                                          ("Name: GLIBCXX_3.4.30", "GLIBCXX", "3.4.29", False),
+                                          ("Name: CXXABI_1.3.14", "CXXABI", "1.3.13", False)]:
+        try:
+            ceiling(text, family, cap, required=required)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("accepted invalid synthetic ABI version info")
     print("synthetic CPU dependency allowlist negatives: PASS")
 
 

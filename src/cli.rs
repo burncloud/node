@@ -239,7 +239,7 @@ pub async fn run() -> Result<()> {
         #[cfg(feature = "inference")]
         crate::cpu::require_inference_cpu()?;
         println!(
-            "CPU preflight passed (inference={})",
+            "Rust control-plane CPU check passed (inference feature={}); external engine compatibility is verified separately",
             cfg!(feature = "inference")
         );
         return Ok(());

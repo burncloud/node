@@ -96,6 +96,8 @@ def test(args, manifest, root, out):
         env = {'HOME': str(root), 'PATH': str(root), 'BURNCLOUD_MODELS': str(root / 'receiver-models'),
                'BURNCLOUD_REGISTRY': 'off', 'BURNCLOUD_HOST': '127.0.0.1:0', 'BURNCLOUD_P2P': 'direct',
                'BURNCLOUD_P2P_PORT': '0', 'BURNCLOUD_NUM_THREAD': '1', 'TOKIO_WORKER_THREADS': '2'}
+        if os.environ.get('BURNCLOUD_TEST_OFFICIAL_BUNDLE'):
+            env.update(BURNCLOUD_LLAMA_ENGINE_DIR=os.environ['BURNCLOUD_TEST_OFFICIAL_BUNDLE'], BURNCLOUD_LLAMA_BACKEND='cpu')
         with receiver_log.open('wb') as log:
             receiver = subprocess.Popen([str(args.binary), 'serve'], env=env,
                                         stdin=subprocess.DEVNULL, stdout=log, stderr=log)
