@@ -8,16 +8,22 @@ mode=${1:?}
 export LC_ALL=C DEBIAN_FRONTEND=noninteractive
 packages=(libstdc++6 libgcc-s1 ca-certificates build-essential cmake clang libclang-dev pkg-config git)
 apt-get update
-validate() {
-    # Parse the package metadata only after seed acquisition or warm external
-    # manifest hash verification. Match exact package/version/architecture,
-    # size and SHA256 in signed distribution metadata; reject missing/ambiguity.
-    local f=$1 p v arch digest size matched
-    p=$(dpkg-deb -f "$f" Package);v=$(dpkg-deb -f "$f" Version);arch=$(dpkg-deb -f "$f" Architecture)
-    [[ "$p" =~ ^[a-z0-9][a-z0-9+.-]*$ && "$v" =~ ^[A-Za-z0-9.+:~_-]+$ && "$arch" =~ ^(amd64|all)$ ]]
-    digest=$(sha256sum "$f" | cut -d' ' -f1);size=$(stat -c %s "$f")
-    matched=$(apt-cache show "$p=$v" | awk -v pkg="$p" -v ver="$v" -v arch="$arch" '
-        BEGIN { RS=""; FS="\n" }
+validate_all() {
+    # One apt-cache process parses signed indexes. Each expected archive is
+    # independently matched by package/version/arch plus exact SHA/size;
+    # ambiguous or missing signed records still fail rather than being ignored.
+    local scratch f p v arch digest size matched
+    local -a queries=()
+    scratch=$(mktemp -d)
+    for f in "$@"; do
+        p=$(dpkg-deb -f "$f" Package);v=$(dpkg-deb -f "$f" Version);arch=$(dpkg-deb -f "$f" Architecture)
+        [[ "$p" =~ ^[a-z0-9][a-z0-9+.-]*$ && "$v" =~ ^[A-Za-z0-9.+:~_-]+$ && "$arch" =~ ^(amd64|all)$ ]]
+        digest=$(sha256sum "$f" | cut -d' ' -f1);size=$(stat -c %s "$f")
+        printf '%s\t%s\t%s\t%s\t%s\n' "$p" "$v" "$arch" "$digest" "$size" >> "$scratch/expected"
+        queries+=("$p=$v")
+    done
+    apt-cache show "${queries[@]}" | awk '
+        BEGIN { RS=""; FS="\n"; OFS="\t" }
         { p=v=a=h=s=""; for(i=1;i<=NF;i++){
           if ($i ~ /^Package: /) p=substr($i,10)
           if ($i ~ /^Version: /) v=substr($i,10)
@@ -25,9 +31,14 @@ validate() {
           if ($i ~ /^SHA256: /) h=substr($i,9)
           if ($i ~ /^Size: /) s=substr($i,7)
         }
-        if(p==pkg && v==ver && a==arch && h!="" && s!="") print h" "s
-        }' | sort -u)
-    [[ "$matched" == "$digest $size" ]] || { echo "Signed index exact archive mismatch: $p $v $arch" >&2; exit 1; }
+        if(p!="" && v!="" && a!="" && h!="" && s!="") print p,v,a,h,s
+        }' | sort -u > "$scratch/signed"
+    while IFS=$'\t' read -r p v arch digest size; do
+        matched=$(awk -F '\t' -v p="$p" -v v="$v" -v a="$arch" '$1==p && $2==v && $3==a {print $4" "$5}' "$scratch/signed")
+        [[ "$matched" == "$digest $size" ]] || { echo "Signed index exact archive mismatch: $p $v $arch" >&2; exit 1; }
+    done < "$scratch/expected"
+    echo "Batch verified signed metadata for $(wc -l < "$scratch/expected") exact archives"
+    rm -rf -- "$scratch"
 }
 if [[ "$mode" == seed ]]; then
     # Docker image cleaning hooks target its default apt archive directory,
@@ -38,7 +49,7 @@ if [[ "$mode" == seed ]]; then
     shopt -s nullglob
     files=(/archives/*.deb)
     [[ "${#files[@]}" -gt 30 && "${#files[@]}" -lt 300 ]]
-    for f in "${files[@]}"; do validate "$f"; done
+    validate_all "${files[@]}"
     # Remove only apt's lock and empty partial directory in this owned mount.
     rm -f /archives/lock
     rmdir /archives/partial
@@ -46,7 +57,7 @@ else
     shopt -s nullglob
     files=(/archives/*.deb)
     [[ "${#files[@]}" -gt 30 && "${#files[@]}" -lt 300 ]]
-    for f in "${files[@]}"; do validate "$f"; done
+    validate_all "${files[@]}"
     cp -- "${files[@]}" /var/cache/apt/archives/
     # A later missing package must fail; do not let a fallback network
     # package download pollute the warm timing.
