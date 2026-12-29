@@ -20,7 +20,7 @@ owned processes and explicit GPU-request rejection on CPU have been observed.
 Windows native CPU and CUDA 13.5 plus runtime archives and all members have
 matched official hash pins; Linux x64 CUDA 13.5 and matching runtime have also been downloaded and verified and installed by the Rust installer. Native Windows CPU inference has passed real hosted tests; physical GPU inference remains unverified. Other platforms are metadata only.
 
-The Rust CLI supports `engine catalog`, `engine install --backend cpu|cuda13`, and `engine verify`; local official archives are supported via `--archive-dir`. The default versioned installation is discovered without Python, and an already verified install is reused without downloading or overwriting. GPU selection is explicit, not silent fallback.
+The Rust CLI supports `engine catalog`, `engine install --backend cpu|cuda13`, `engine verify`, and `engine serve --backend cpu|cuda13` for explicit single-process install/reuse and local launch; local official archives are supported via `--archive-dir`. The default versioned installation is discovered without Python, and an already verified install is reused without downloading or overwriting. GPU selection is explicit, not silent fallback.
 
 ## Migration gate
 

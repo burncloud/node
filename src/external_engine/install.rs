@@ -134,6 +134,18 @@ pub(crate) enum EngineCommand {
         #[arg(long)]
         archive_dir: Option<PathBuf>,
     },
+    /// Install or reuse an exact engine, then serve locally in this process
+    Serve {
+        /// Explicitly choose the official CPU or CUDA 13.5 backend; never fall back
+        #[arg(long, value_enum)]
+        backend: Backend,
+        /// Optional absolute directory. Honors an existing explicit engine configuration.
+        #[arg(long)]
+        directory: Option<PathBuf>,
+        /// Verify local original archives; never download when this is supplied.
+        #[arg(long)]
+        archive_dir: Option<PathBuf>,
+    },
     /// Verify a selected already installed directory without launching a model
     Verify {
         #[arg(long, value_enum, default_value = "cpu")]
@@ -159,23 +171,34 @@ impl EngineCommand {
                 archive_dir,
             } => {
                 let dest = destination(directory, backend)?;
-                let selection = Selection::current(backend)?;
-                let already_verified = match fs::symlink_metadata(&dest) {
-                    Ok(_) => {
-                        VerifiedBundle::verify(&dest, selection.record.clone(), backend.is_cuda())?;
-                        true
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
-                    Err(e) => return Err(e.into()),
-                };
-                if !already_verified {
-                    install(selection, backend, &dest, archive_dir.as_deref()).await?;
-                }
+                let (_, already_verified) =
+                    ensure_installed(backend, &dest, archive_dir.as_deref()).await?;
                 println!(
                     "{}",
                     json!({"engine":"official-llama.cpp","tag":"b13799","backend":backend.label(),
                     "directory":dest,"verified":true,"already_verified":already_verified,"scope":"package identity only; no inference or GPU acceptance"})
                 );
+            }
+            Self::Serve {
+                backend,
+                directory,
+                archive_dir,
+            } => {
+                let dest = serve_destination(directory, backend)?;
+                let (bundle, already_verified) =
+                    ensure_installed(backend, &dest, archive_dir.as_deref()).await?;
+                eprintln!(
+                    "Official {} engine b13799 verified ({})",
+                    backend.label(),
+                    if already_verified {
+                        "reused"
+                    } else {
+                        "installed"
+                    }
+                );
+                // The configured CUDA bundle must independently enumerate
+                // CUDA0 before Engine starts; failure is not a CPU fallback.
+                return crate::serve_with_engine(Some(bundle)).await;
             }
             Self::Verify { backend, directory } => {
                 let dest = destination(directory, backend)?;
@@ -208,6 +231,66 @@ fn destination(directory: Option<PathBuf>, backend: Backend) -> Result<PathBuf> 
         "engine destination must be an absolute non-root directory"
     );
     Ok(path)
+}
+
+// Normalize the choice before any downloads. An explicit owner configuration
+// (including "off") must not be silently overridden by the convenience command.
+fn serve_destination(directory: Option<PathBuf>, backend: Backend) -> Result<PathBuf> {
+    let configured = crate::config::var_os("BURNCLOUD_LLAMA_ENGINE_DIR");
+    let configured_backend = crate::config::var_os("BURNCLOUD_LLAMA_BACKEND")
+        .map(|_| configured_backend())
+        .transpose()?;
+    resolve_serve_destination(directory, backend, configured, configured_backend)
+}
+
+fn resolve_serve_destination(
+    directory: Option<PathBuf>,
+    backend: Backend,
+    configured: Option<std::ffi::OsString>,
+    configured_backend: Option<Backend>,
+) -> Result<PathBuf> {
+    ensure!(
+        configured_backend.is_none_or(|b| b == backend),
+        "explicit configured backend differs; choose it or deliberately unset the configuration"
+    );
+    if let Some(root) = configured {
+        ensure!(
+            root != "off",
+            "external engine explicitly disabled by owner configuration"
+        );
+        let root = PathBuf::from(root);
+        ensure!(
+            directory.as_ref().is_none_or(|path| path == &root),
+            "explicit configured engine directory differs; choose it or deliberately unset the configuration"
+        );
+        return destination(Some(root), backend);
+    }
+    destination(directory, backend)
+}
+
+/// Verify an existing install once. For a fresh atomic installation, verify
+/// the final directory too, binding the returned handle to the actual path.
+async fn ensure_installed(
+    backend: Backend,
+    dest: &Path,
+    archive_dir: Option<&Path>,
+) -> Result<(VerifiedBundle, bool)> {
+    let selection = Selection::current(backend)?;
+    let record = selection.record.clone();
+    match fs::symlink_metadata(dest) {
+        Ok(_) => Ok((
+            VerifiedBundle::verify(dest, record, backend.is_cuda())?,
+            true,
+        )),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            install(selection, backend, dest, archive_dir).await?;
+            Ok((
+                VerifiedBundle::verify(dest, record, backend.is_cuda())?,
+                false,
+            ))
+        }
+        Err(e) => Err(e.into()),
+    }
 }
 
 // Make only missing directories along the chosen path, never follow an
@@ -607,6 +690,31 @@ mod tests {
         ] {
             assert!(!official_host(&Url::parse(url)?));
         }
+        Ok(())
+    }
+    #[test]
+    fn combined_service_respects_explicit_owner_configuration() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("selected");
+        let other = temp.path().join("other");
+        let config = Some(root.clone().into_os_string());
+        assert_eq!(
+            resolve_serve_destination(None, Backend::Cpu, config.clone(), Some(Backend::Cpu))?,
+            root
+        );
+        assert_eq!(
+            resolve_serve_destination(Some(root.clone()), Backend::Cpu, config.clone(), None)?,
+            root
+        );
+        assert!(
+            resolve_serve_destination(Some(other), Backend::Cpu, config.clone(), None).is_err()
+        );
+        assert!(
+            resolve_serve_destination(None, Backend::Cuda13, config.clone(), Some(Backend::Cpu))
+                .is_err()
+        );
+        assert!(resolve_serve_destination(None, Backend::Cpu, Some("off".into()), None).is_err());
+        assert!(!root.exists(), "read-only selection mutated local paths");
         Ok(())
     }
     #[tokio::test]

@@ -80,6 +80,8 @@ $env:BURNCLOUD_P2P = "off"
 .\burncloud.exe serve
 ```
 
+One command to install or reuse the verified engine and open the local service: `burncloud engine serve --backend cpu`. Explicitly choose `cuda13` for CUDA (requires real CUDA0 enumeration; no silent CPU fallback), or add `--archive-dir <original-official-archives>` for entirely offline installation. The command respects any explicitly configured engine directory/backend and refuses conflicts or the owner’s `off` setting.
+
 The CPU pilot should not be used as a CUDA or physical GPU test. For an authorized offline installation, use `burncloud engine install --backend cuda13 --archive-dir <directory-of-original-official-archives>` (Windows/Linux x64), then explicitly select `BURNCLOUD_LLAMA_BACKEND=cuda13`. Do not use a different mirror or silently fall back.
 
 ### Run a model
