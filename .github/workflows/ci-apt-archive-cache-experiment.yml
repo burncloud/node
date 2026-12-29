@@ -1,4 +1,4 @@
-name: Verified apt archive BuildKit cache export experiment
+name: Exact archive BuildKit cache export probe (no apt install)
 on:
   push:
     branches: ['test/ci-apt-archive-cache-20261229']
@@ -31,14 +31,14 @@ jobs:
           key: burncloud-apt-archive-exp-52484447684-1
           path: ${{ runner.temp }}/apt-archive-exp/archives/
           fail-on-cache-miss: true
-      - name: Build only portable compiler image from verified cached archives
+      - name: Verify cache mount export without rebuilding apt or Rust
         env:
           EXACT_CACHE_HIT: ${{ steps.cache.outputs.cache-hit }}
         run: bash scripts/experiment-apt-archive-cache.sh warm "$RUNNER_TEMP/apt-archive-exp"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: burncloud-signed-apt-archive-export-evidence
+          name: burncloud-exact-apt-cache-export-probe-evidence
           path: ${{ runner.temp }}/apt-archive-exp/evidence/
           if-no-files-found: error
           retention-days: 7
