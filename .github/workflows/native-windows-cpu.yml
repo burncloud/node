@@ -40,6 +40,7 @@ on:
       - 'scripts/requirements-ui-windows-*.txt'
       - 'scripts/test-runtime-resilience.py'
       - 'scripts/test-router-worker.py'
+      - 'scripts/test-worker-embedding-recovery.py'
       - 'scripts/windows-notices.py'
       - 'scripts/test-windows-notices.py'
       - 'scripts/windows-runtime-package.py'
@@ -209,17 +210,23 @@ jobs:
           if ($LASTEXITCODE -ne 0 -or (Get-FileHash target/release/burncloud.exe -Algorithm SHA256).Hash.ToLowerInvariant() -ne $sha) { throw 'Exact native Worker binary unavailable' }
           python scripts/test-router-worker.py --binary $binary --chat "$env:RUNNER_TEMP/burncloud-chat.gguf" --maintenance-embed "$env:RUNNER_TEMP/burncloud-embed.gguf" --native-windows-pilot (Join-Path $ev 'report.json') --source-sha $source --sha256 $sha --run-id $env:GITHUB_RUN_ID --report "$env:RUNNER_TEMP/native-windows-worker.json"
           if ($LASTEXITCODE -ne 0) { throw 'Native Windows Worker contract failed' }
+          python scripts/test-worker-embedding-recovery.py --binary $binary --embed "$env:RUNNER_TEMP/burncloud-embed.gguf" --native-windows-pilot (Join-Path $ev 'report.json') --source-sha $source --sha256 $sha --run-id $env:GITHUB_RUN_ID --report "$env:RUNNER_TEMP/native-windows-worker-embedding.json"
+          if ($LASTEXITCODE -ne 0) { throw 'Native Windows embedding/recovery Worker contract failed' }
       - uses: actions/upload-artifact@v4
         if: failure()
         with:
           name: burncloud-node-native-windows-worker-failure-diagnostic
-          path: ${{ runner.temp }}/native-windows-worker.json
+          path: |
+            ${{ runner.temp }}/native-windows-worker.json
+            ${{ runner.temp }}/native-windows-worker-embedding.json
           if-no-files-found: warn
           retention-days: 7
       - uses: actions/upload-artifact@v4
         with:
           name: burncloud-node-native-windows-worker-evidence
-          path: ${{ runner.temp }}/native-windows-worker.json
+          path: |
+            ${{ runner.temp }}/native-windows-worker.json
+            ${{ runner.temp }}/native-windows-worker-embedding.json
           if-no-files-found: error
           retention-days: 7
       - uses: actions/upload-artifact@v4

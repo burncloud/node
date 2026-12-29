@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Real Linux loopback shared embedding and volatile recovery contract.
+"""Real native Linux or Windows loopback shared embedding and volatile recovery contract.
 
 Only an exact verified CPU candidate and fixed public embedding fixture, fresh
 owner store and synthetic credential. Not actual Router, WAN, GPU, durable
@@ -15,6 +15,7 @@ from pathlib import Path
 import re
 import runpy
 import secrets
+import subprocess
 import sys
 import tempfile
 import time
@@ -135,29 +136,62 @@ def fetch_recovered(worker,key,attempt,seconds=20):
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('--binary',type=Path,required=True)
-    p.add_argument('--manifest',type=Path,required=True)
+    identity=p.add_mutually_exclusive_group(required=True)
+    identity.add_argument('--manifest',type=Path)
+    identity.add_argument('--native-windows-pilot',type=Path)
+    p.add_argument('--source-sha')
+    p.add_argument('--sha256')
+    p.add_argument('--run-id')
     p.add_argument('--embed',type=Path,required=True)
     p.add_argument('--report',type=Path,required=True)
     a=p.parse_args()
-    require(sys.platform=='linux','actual Linux CPU-only pilot required')
+    native=a.native_windows_pilot is not None
+    require(sys.platform==('win32' if native else 'linux'),'native CPU-only pilot required')
     require(not a.report.exists(),'report already exists')
     exe=a.binary.resolve(strict=True);fixture=a.embed.resolve(strict=True)
-    m=json.loads(a.manifest.read_text())
-    require(m.get('packaging_tree')=='clean' and re.fullmatch('[0-9a-f]{40}',m['source_sha'])
-            and re.fullmatch('[0-9a-f]{64}',m['archive_sha256'])
+    if native:
+        m=json.loads(a.native_windows_pilot.read_text())
+        require(m['result']=='pass' and m['os']=='windows' and m['source_sha']==a.source_sha
+                and m['binary_sha256']==a.sha256 and m['weights_verified'] is True
+                and m['cpu_placement'] is True and m['explicit_gpu_rejected'] is True,
+                'invalid exact native Windows CPU pilot identity')
+        m['ci_run_id']=a.run_id
+        extra={'native_pilot_sha256':BASE['file_sha'](a.native_windows_pilot),'os':'windows'}
+    else:
+        require(a.source_sha is None and a.sha256 is None and a.run_id is None,
+                'unexpected native identity flags')
+        m=json.loads(a.manifest.read_text())
+        require(m.get('packaging_tree')=='clean' and re.fullmatch('[0-9a-f]{64}',m['archive_sha256']),
+                'invalid clean Linux candidate archive identity')
+        extra={'archive_sha256':m['archive_sha256']}
+    require(re.fullmatch('[0-9a-f]{40}',m['source_sha'])
+            and re.fullmatch('[0-9a-f]{64}',m['binary_sha256'])
             and re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+',m['version'])
             and isinstance(m['ci_run_id'],str) and m['ci_run_id'].isdecimal()
             and BASE['file_sha'](exe)==m['binary_sha256'] and BASE['file_sha'](fixture)==PIN,
             'exact candidate or public fixture mismatch')
-    report={k:m[k] for k in ('source_sha','binary_sha256','archive_sha256','ci_run_id','version')}
-    report.update(passed=False,scope='actual same-host Linux CPU shared embedding and volatile recovery; not Router, WAN, GPU, durable idempotency or production',
+    report={k:m[k] for k in ('source_sha','binary_sha256','ci_run_id','version')}
+    report.update(extra)
+    report.update(passed=False,scope='actual same-host '+('native Windows' if native else 'Linux')+' CPU shared embedding and volatile recovery; not Router, WAN, GPU, durable idempotency or production',
                   weight_sha256=PIN,serving_profile_sha256=PROFILE,checks=[])
     checks=report['checks']
     with tempfile.TemporaryDirectory(prefix='burncloud-worker-embed-') as d:
         root=Path(d);s=BASE['Server'](exe,root,4)
-        key=secrets.token_hex(32);key_file=root/'synthetic-worker.key'
-        fd=os.open(key_file,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
-        with os.fdopen(fd,'w') as f:f.write(key+'\n')
+        if native:
+            key_dir=root/'worker-key-fixture'
+            cmd=[str(exe),'worker-key-init','--directory',str(key_dir)]
+            result=subprocess.run(cmd,env=s.env,cwd=root,stdin=subprocess.DEVNULL,capture_output=True,timeout=20)
+            require(result.returncode==0,'native private Worker key initialization refused')
+            key_file=key_dir/'worker.key'
+            key_bytes=key_file.read_bytes()
+            require(re.fullmatch(b'[0-9a-f]{64}\n',key_bytes) is not None
+                    and (key_dir/'worker.key.commit').stat().st_size==40,'invalid private fixture credential')
+            key=key_bytes[:-1].decode('ascii')
+            require(key.encode() not in result.stdout+result.stderr,'native provisioning leaked synthetic key')
+        else:
+            key=secrets.token_hex(32);key_file=root/'synthetic-worker.key'
+            fd=os.open(key_file,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
+            with os.fdopen(fd,'w') as f:f.write(key+'\n')
         try:
             runtime=s.start()
             require(runtime['gpu_offload_supported'] is False,'CPU-only candidate required')
@@ -171,6 +205,18 @@ def main():
             expect(w,CAP,key,404,headers=pins())
             expect(w,RECOVER,key,404,headers=pins(attempt_headers(secrets.token_hex(32))))
             s.checked('/api/worker/consent',{'accepting_shared_work':True});ready(w,key,True)
+            if native:
+                # No writes: test opening the exact synthetic GGUF for write
+                # while the native embedding Worker holds verified residency.
+                weight=root/'models'/'blobs'/('sha256-'+PIN)
+                try:
+                    WORKER['windows_open_for_write'](weight)
+                except OSError as exc:
+                    require(exc.winerror in (5,32),'unexpected native resident protection error')
+                    report['native_weight_write_denied']=exc.winerror
+                else:
+                    raise AssertionError('native embedding resident allowed a write handle')
+                s.verify(ALIAS,PIN)
             before=accepted(s)
             expect(w,PATH,None,401,body(),pins())
             pin_error(w,key,400,'worker_artifact_pin_required',[('X-BurnCloud-Serving-Profile-SHA256',PROFILE)])
@@ -238,16 +284,34 @@ def main():
             before=accepted(s)
             expect(w,PATH,key,503,body(),pins())
             require(fetch_recovered(w,key,lost)==recovered and accepted(s)==before,'pause did not drain already retained response without admitting work')
-            key_file.chmod(0o644)
-            expect(w,RECOVER,key,401,headers=pins(attempt_headers(lost)))
-            key_file.chmod(0o600)
+            if native:
+                # Exact temporary key file only. Grant and remove *synthetic*
+                # Everyone read access to prove live native ACL revocation.
+                change=subprocess.run(['icacls.exe',str(key_file),'/grant','*S-1-1-0:R'],capture_output=True,timeout=20)
+                require(change.returncode==0,'cannot prepare native broad synthetic ACL')
+                try:
+                    expect(w,RECOVER,key,401,headers=pins(attempt_headers(lost)))
+                finally:
+                    restore=subprocess.run(['icacls.exe',str(key_file),'/remove:g','*S-1-1-0'],capture_output=True,timeout=20)
+                    require(restore.returncode==0,'cannot restore native synthetic ACL')
+            else:
+                key_file.chmod(0o644)
+                try:
+                    expect(w,RECOVER,key,401,headers=pins(attempt_headers(lost)))
+                finally:
+                    key_file.chmod(0o600)
             expect(w,RECOVER,key,404,headers=pins(attempt_headers(lost)))
             ready(w,key,False)
             checks.append('owner pause closes new work; previous response fetch only; credential revocation clears cache and consent, restore cannot reopen')
             s.checked('/api/worker/consent',{'accepting_shared_work':True})
             last=secrets.token_hex(32)
             expect(w,PATH,key,200,body(),pins(attempt_headers(last)))
-            s.stop();s.start();w=WORKER['locate_worker'](s);ready(w,key,False)
+            s.stop()
+            if native:
+                # The old process is gone; no stale write denial remains.
+                WORKER['windows_open_for_write'](root/'models'/'blobs'/('sha256-'+PIN))
+                report['native_weight_write_released_on_process_stop']=True
+            s.start();w=WORKER['locate_worker'](s);ready(w,key,False)
             expect(w,RECOVER,key,404,headers=pins(attempt_headers(last)))
             require(accepted(s)==0,'restart replay admitted work')
             checks.append('process restart clears volatile result and owner consent without inference')
