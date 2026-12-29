@@ -32,6 +32,8 @@ mod verification;
 mod worker;
 #[cfg(all(windows, feature = "inference"))]
 mod worker_key_windows;
+#[cfg(feature = "inference")]
+mod worker_recovery;
 
 use anyhow::{Context, Result, ensure};
 
