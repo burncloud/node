@@ -1,0 +1,145 @@
+# BurnCloud Node — try the local AI runtime
+
+[简体中文](README.md) · [P2P details (Chinese)](docs/p2p.md) · [Candidate acceptance (Chinese)](docs/release.md)
+
+BurnCloud Node is an independent open-source Rust runtime for local GGUF
+models, with an embedded browser interface, verified model imports,
+owner-controlled inference admission and permissioned multi-source model
+transfer. It does not require an Ollama service. The inference engine uses
+llama.cpp in-process through a Rust binding; the portable runtime does not
+require Python, Node.js, Docker or WSL.
+
+**Current status: 0.3.2 CPU candidate, not an approved production release.**
+Linux x86_64 and a native Windows x64 CPU pilot are tested. Physical GPU
+inference, public-network/NAT performance, a signed Windows installer,
+long-duration production acceptance and commercial shared-compute settlement
+are still separate gates. The project is looking for design partners who
+can test a real local AI workflow and report what prevents them from using it.
+
+## A short first-run test for Linux and native Windows
+
+Use a verified, exact CPU candidate from a trusted maintainer. There is no
+approved public release download yet; GitHub Actions artifacts are
+short-lived test outputs and may require access. Check the independent
+archive digest and extracted file checksums before running a candidate. An
+unsigned test package is not publisher authentication. Do not disable OS
+security or change the firewall to install or use it. If you cannot verify
+the package's provenance, stop.
+
+Use a new model directory so that no existing BurnCloud or legacy model
+store is modified. Run as a regular user. Do not enter production API keys
+or upload private documents for this pilot.
+
+### Linux x86_64 (CPU)
+
+After extracting the verified runtime tarball, open a terminal in the
+extracted folder. The optimized candidate needs SSE4.2, AVX/AVX2, FMA, F16C,
+BMI2 and compatible Linux system libraries; the preflight reports
+unsupported CPU capabilities without starting a model.
+
+```sh
+sha256sum -c SHA256SUMS || exit 1
+./burncloud --version || exit 1
+./burncloud check-cpu || exit 1
+./burncloud hardware --json
+export BURNCLOUD_MODELS="$(mktemp -d "$HOME/burncloud-pilot.XXXXXXXX")"
+export BURNCLOUD_HOST=127.0.0.1:11434
+export BURNCLOUD_REGISTRY=off BURNCLOUD_P2P=off
+./burncloud serve
+```
+
+If the default port is already occupied, choose a different unused loopback
+port and use the same value in both terminals and the browser. Do not stop
+someone else's service.
+
+### Windows x64 (native CPU, no WSL)
+
+After extracting the verified portable ZIP, open PowerShell in the folder.
+Compare its independent expected SHA-256 before extraction, and check
+`SHA256SUMS` in the extracted directory. Compare the executable hash with the
+independent expected binary SHA-256 from the trusted candidate receipt. The test does not require
+administrator rights, a driver install or any firewall change.
+
+```powershell
+(Get-FileHash -LiteralPath .\burncloud.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+# Compare with the trusted expected EXE digest before running further commands.
+.\burncloud.exe --version
+if ($LASTEXITCODE -ne 0) { throw "Version check failed" }
+.\burncloud.exe check-cpu
+if ($LASTEXITCODE -ne 0) { throw "CPU preflight failed" }
+.\burncloud.exe hardware --json
+$env:BURNCLOUD_MODELS = Join-Path $HOME ("burncloud-pilot-" + [guid]::NewGuid().ToString("N"))
+New-Item -ItemType Directory -Path $env:BURNCLOUD_MODELS | Out-Null
+$env:BURNCLOUD_HOST = "127.0.0.1:11434"
+$env:BURNCLOUD_REGISTRY = "off"
+$env:BURNCLOUD_P2P = "off"
+.\burncloud.exe serve
+```
+
+The CPU pilot should not be used as a CUDA or physical GPU test.
+
+### Run a model
+
+Open [http://127.0.0.1:11434/ui](http://127.0.0.1:11434/ui) (or the
+chosen loopback port). Choose the English interface. Import a trusted GGUF,
+verify its digest, and preload it; try a synthetic prompt. Start with the
+fixed English embedding model, all-MiniLM-L6-v2 (45,949,216 bytes).
+This is a starter model, not a claim of multilingual retrieval quality.
+
+Alternatively obtain the exact public fixture in a **second** terminal
+from its Registry V2 endpoint. The registry supplies model weights; no
+Ollama runtime is needed. This explicit download is the only network step
+in this offline inference example.
+
+Linux, in the extracted executable directory:
+
+```sh
+export BURNCLOUD_HOST=127.0.0.1:11434
+curl -fL --retry 1 \
+  https://registry.ollama.ai/v2/library/all-minilm/blobs/sha256:797b70c4edf85907fe0a49eb85811256f65fa0f7bf52166b147fd16be2be4662 \
+  -o all-minilm.gguf || exit 1
+printf '%s  all-minilm.gguf\n' 797b70c4edf85907fe0a49eb85811256f65fa0f7bf52166b147fd16be2be4662 | sha256sum -c || exit 1
+./burncloud quick-deploy embedding-small --file ./all-minilm.gguf --compute cpu --json
+curl -fsS -H 'Content-Type: application/json' \
+  -d '{"model":"burncloud-minilm:latest","input":"BurnCloud local inference test"}' \
+  http://127.0.0.1:11434/v1/embeddings
+```
+
+Windows, in the extracted executable folder:
+
+```powershell
+$env:BURNCLOUD_HOST = "127.0.0.1:11434"
+curl.exe -fL --retry 1 "https://registry.ollama.ai/v2/library/all-minilm/blobs/sha256:797b70c4edf85907fe0a49eb85811256f65fa0f7bf52166b147fd16be2be4662" -o all-minilm.gguf
+if ($LASTEXITCODE -ne 0 -or (Get-FileHash all-minilm.gguf -Algorithm SHA256).Hash.ToLowerInvariant() -ne "797b70c4edf85907fe0a49eb85811256f65fa0f7bf52166b147fd16be2be4662") { throw "Model download or checksum failed" }
+.\burncloud.exe quick-deploy embedding-small --file .\all-minilm.gguf --compute cpu --json
+Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:11434/v1/embeddings" -ContentType "application/json" -Body '{"model":"burncloud-minilm:latest","input":"BurnCloud local inference test"}'
+```
+
+A successful response contains a 384-dimensional vector. Check the actual
+result, not merely the executable's start or hardware detection. The
+candidate must reject incorrect model bytes. A five-minute first-run
+experience is a product goal, not a guaranteed download or runtime SLA.
+
+Stop the server with Ctrl+C when finished. Model data stays in the
+explicitly selected directory; removing the portable executable does not
+erase that data. Keep any weights you intend to reuse.
+
+## What we would like to learn from early testers
+
+- Could you start an isolated local candidate without changing your existing
+  software or security settings?
+- How long did download, first verified model load and first real inference
+  take? Which OS, CPU/GPU model and RAM/VRAM do you use?
+- Does the interface let you identify the model digest, resource status and
+  actual inference result? What is missing for your real workflow?
+- For an embedding workflow, can you retrieve the expected documents without
+  silent truncation? For shared compute, what explicit owner controls and
+  metering evidence would you need?
+
+Submit sanitized feedback as an [issue](https://github.com/burncloud/node/issues).
+Include the exact version, package digest, platform, the steps that failed
+and synthetic input where useful. Never post access tokens, peer tickets,
+customer data, private prompts, private machine addresses or credentials.
+Do not publish your local service port or share your GPU unless you
+explicitly choose to do so. The current shared Worker is an authenticated
+same-host candidate, not a production public compute market.
