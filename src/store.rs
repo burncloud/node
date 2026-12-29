@@ -132,6 +132,22 @@ impl Store {
         })
     }
 
+    /// Separate official engine archive cache. Never inspect owner model
+    /// manifests, registry credentials, saved peer state, or share authority.
+    #[cfg(feature = "inference")]
+    pub(crate) fn new_engine_cache(root: PathBuf, relay: bool, receiving: bool) -> Result<Self> {
+        Ok(Self {
+            network: crate::p2p::Network::new_engine(root.clone(), relay, receiving)?,
+            root,
+            writes: Arc::default(),
+            registry: None,
+            parallelism: 1,
+            range_jobs: Arc::new(tokio::sync::Semaphore::new(1)),
+            #[cfg(windows)]
+            worker_holds: worker_hold::Holds::default(),
+        })
+    }
+
     pub fn path(&self, digest: &str) -> Result<PathBuf> {
         Ok(self
             .root

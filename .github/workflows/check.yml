@@ -208,6 +208,25 @@ jobs:
           else
             bash deploy/test-user-systemd.sh "$1"
           fi
+      - name: Actual original official Vulkan archive P2P resume (no GPU, no CUDA compilation)
+        if: github.event_name != 'pull_request'
+        timeout-minutes: 4
+        run: |
+          set -euo pipefail
+          fixture_dir="$RUNNER_TEMP/official-peer-archive"
+          mkdir -m 700 "$fixture_dir"
+          file="$fixture_dir/llama-b13799-bin-win-vulkan-x64.zip"
+          curl -fLsS --retry 1 --max-time 90 https://github.com/ggml-org/llama.cpp/releases/download/b13799/llama-b13799-bin-win-vulkan-x64.zip -o "$file"
+          printf '%s  %s\n' 'beb10e8a3fc3319606796edf76b3d0798a97619b5e78a48014bd33037d1eec5b' "$file" | sha256sum -c -
+          python3 scripts/test-engine-peer-archives.py --binary target/release/burncloud --archive "$file" --manifest dist/release-candidate.json --report "$RUNNER_TEMP/official-engine-peer-evidence.json"
+      - name: Publish exact original archive P2P evidence
+        if: github.event_name != 'pull_request'
+        uses: actions/upload-artifact@v4
+        with:
+          name: burncloud-node-engine-peer-evidence
+          path: ${{ runner.temp }}/official-engine-peer-evidence.json
+          if-no-files-found: error
+          retention-days: 7
       - name: Real loopback peer benchmark and isolated source lifecycle
         if: github.event_name != 'pull_request'
         timeout-minutes: 7
@@ -279,6 +298,7 @@ jobs:
             ${{ runner.temp }}/burncloud-node-ui-evidence/chat.png
             ${{ runner.temp }}/burncloud-node-ui-evidence/embedding.png
             ${{ runner.temp }}/burncloud-node-ui-evidence/mobile-emulated.png
+            ${{ runner.temp }}/burncloud-node-ui-evidence/engine-plan.png
             ${{ runner.temp }}/burncloud-node-ui-evidence/ui-evidence.json
           if-no-files-found: error
           retention-days: 7
@@ -483,6 +503,25 @@ jobs:
           else
             bash deploy/test-user-systemd.sh "$1"
           fi
+      - name: Actual original official Vulkan archive P2P resume (no GPU, no CUDA compilation)
+        if: matrix.group == 'peer-systemd'
+        timeout-minutes: 4
+        run: |
+          set -euo pipefail
+          fixture_dir="$RUNNER_TEMP/official-peer-archive"
+          mkdir -m 700 "$fixture_dir"
+          file="$fixture_dir/llama-b13799-bin-win-vulkan-x64.zip"
+          curl -fLsS --retry 1 --max-time 90 https://github.com/ggml-org/llama.cpp/releases/download/b13799/llama-b13799-bin-win-vulkan-x64.zip -o "$file"
+          printf '%s  %s\n' 'beb10e8a3fc3319606796edf76b3d0798a97619b5e78a48014bd33037d1eec5b' "$file" | sha256sum -c -
+          python3 scripts/test-engine-peer-archives.py --binary target/release/burncloud --archive "$file" --manifest dist/release-candidate.json --report "$RUNNER_TEMP/official-engine-peer-evidence.json"
+      - name: Publish exact original archive P2P evidence
+        if: matrix.group == 'peer-systemd'
+        uses: actions/upload-artifact@v4
+        with:
+          name: burncloud-node-engine-peer-evidence
+          path: ${{ runner.temp }}/official-engine-peer-evidence.json
+          if-no-files-found: error
+          retention-days: 7
       - name: Real loopback peer benchmark and isolated source lifecycle
         if: matrix.group == 'peer-systemd'
         timeout-minutes: 7
@@ -509,6 +548,7 @@ jobs:
             ${{ runner.temp }}/burncloud-node-ui-evidence/chat.png
             ${{ runner.temp }}/burncloud-node-ui-evidence/embedding.png
             ${{ runner.temp }}/burncloud-node-ui-evidence/mobile-emulated.png
+            ${{ runner.temp }}/burncloud-node-ui-evidence/engine-plan.png
             ${{ runner.temp }}/burncloud-node-ui-evidence/ui-evidence.json
           if-no-files-found: error
           retention-days: 7

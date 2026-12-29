@@ -127,6 +127,22 @@ class RuntimePackageControls(unittest.TestCase):
         with self.assertRaises(ValueError):
             m["build"](self.root/"new.zip",self.root/"new.sha256",self.inputs,*self.identity)
 
+    def test_staged_copy_of_cargo_hardlink_is_independent_and_identical(self):
+        import shutil
+        linked = self.root / "cargo-deps.exe"
+        os.link(self.inputs["burncloud.exe"], linked)
+        self.assertGreater(os.lstat(self.inputs["burncloud.exe"]).st_nlink, 1)
+        staged = self.root / "stage"
+        staged.mkdir()
+        binary = staged / "burncloud.exe"
+        shutil.copyfile(self.inputs["burncloud.exe"], binary)
+        self.assertEqual(os.lstat(binary).st_nlink, 1)
+        self.assertEqual(m["digest"](binary.read_bytes()), self.pin)
+        inputs = dict(self.inputs, **{"burncloud.exe": binary})
+        result = m["build"](self.root/"staged.zip", self.root/"staged.zip.sha256", inputs, *self.identity)
+        self.assertEqual(result, self.sha)
+        self.assertEqual(m["verify"](self.root/"staged.zip", result, *self.identity)["result"], "verified")
+
     def test_bind_only_exact_successful_extracted_cpu_pilot(self):
         v=m["verify"](self.archive,self.sha,*self.identity,extract=self.root/"extracted")
         p={"result":"pass","source_sha":self.identity[0],"version":"0.3.2","binary_sha256":self.pin,"os":"windows",

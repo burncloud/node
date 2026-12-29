@@ -197,7 +197,9 @@ async fn diagnostic_status(State(app): State<App>) -> Json<Value> {
     let (gpu, inference, admission) = (
         app.engine.supports_gpu_offload(),
         app.engine.available(),
-        Some(admission_json(app.engine.admission().snapshot())),
+        app.engine
+            .available()
+            .then(|| admission_json(app.engine.admission().snapshot())),
     );
     #[cfg(not(feature = "inference"))]
     let (gpu, inference, admission) = {

@@ -918,6 +918,8 @@ function showEnginePlan(plan) {
     state.textContent=t('引擎方案格式异常，拒绝显示命令。|Invalid engine plan; commands withheld.');return;
   }
   state.textContent=t('只读方案 · 不下载、不启动引擎 · GPU 仍需实际验证。|Read-only plan; no download or launch. GPU still requires actual validation.')+
+    (plan.peer_source_configured===true?' '+t('已配置 P2P 官方包来源；不自动回退下载。|P2P official archive source configured; no automatic fallback.'):
+    ' '+t('尚未配置 P2P 官方包来源，可使用明确授权的种子票据。|No P2P official archive source configured; use authorized seed tickets.'))+
     (plan.owner_locked?' '+t('遵循所有者配置。|Owner configuration respected.'):'')+
     ' '+t('运行复制的启动命令前，请先退出当前 Node。|Stop the current Node before running a copied launch command.');
   for(const choice of plan.choices) {

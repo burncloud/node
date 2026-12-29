@@ -150,6 +150,7 @@ struct Shared {
     relay: bool,
     relay_mode: iroh::RelayMode,
     receive_only: bool,
+    isolated_engine: bool,
     sources: Option<PathBuf>,
     parallelism: usize,
     stats: Stats,
@@ -340,6 +341,21 @@ impl Network {
     pub fn new(root: PathBuf) -> Result<Self> {
         let mode = crate::config::var("BURNCLOUD_P2P")
             .unwrap_or_else(|_| if cfg!(windows) { "off" } else { "direct" }.into());
+        Self::with_mode(root, mode, false)
+    }
+
+    #[cfg(feature = "inference")]
+    pub(crate) fn new_engine(root: PathBuf, relay: bool, receiving: bool) -> Result<Self> {
+        let mode = match (relay, receiving) {
+            (false, true) => "receive-direct",
+            (true, true) => "receive-relay",
+            (false, false) => "direct",
+            (true, false) => "relay",
+        };
+        Self::with_mode(root, mode.into(), true)
+    }
+
+    fn with_mode(root: PathBuf, mode: String, isolated_engine: bool) -> Result<Self> {
         ensure!(
             matches!(
                 mode.as_str(),
@@ -361,15 +377,24 @@ impl Network {
             }
         };
         let relay_mode = crate::transport::configured_relay_mode(relay, configured.as_deref())?;
-        let sources = crate::config::var_os("BURNCLOUD_P2P_SOURCES").map(Into::into);
+        let sources = if isolated_engine {
+            None
+        } else {
+            crate::config::var_os("BURNCLOUD_P2P_SOURCES").map(Into::into)
+        };
         ensure!(
             !receive_only
+                || isolated_engine
                 || (sources.is_none() && crate::config::var_os("BURNCLOUD_P2P_PORT").is_none()),
             "receiver-only P2P requires explicit per-request tickets and ephemeral ports"
         );
         // Never read legacy private state in receive-only mode (any OS), nor
         // in default Windows local-only mode. Only explicit request tickets.
-        let cfg = initial_config(&root, cfg!(windows) || receive_only)?;
+        let cfg = if isolated_engine {
+            Config::default()
+        } else {
+            initial_config(&root, cfg!(windows) || receive_only)?
+        };
         let rate = |name| -> Result<Limits> {
             let n = number(name, 0, 0, 1 << 40)?;
             ensure!(
@@ -386,6 +411,7 @@ impl Network {
             relay,
             relay_mode,
             receive_only,
+            isolated_engine,
             sources,
             parallelism: number("BURNCLOUD_P2P_PARALLELISM", 6, 1, 16)? as usize,
             stats: Stats::default(),
@@ -409,7 +435,13 @@ impl Network {
                 }
                 let root = s.root.join("p2p");
                 tokio::fs::create_dir_all(&root).await?;
-                Node::bind(&root, s.relay_mode.clone(), self.service.clone()).await
+                Node::bind(
+                    &root,
+                    s.relay_mode.clone(),
+                    self.service.clone(),
+                    s.isolated_engine,
+                )
+                .await
             })
             .await
     }
@@ -480,6 +512,110 @@ impl Network {
             .await
     }
 
+    /// A process-owned engine seed is intentionally ephemeral. Only the
+    /// caller's already verified official archive is in the isolated blob
+    /// store. Never publish a GGUF manifest or persist an engine capability.
+    #[cfg(feature = "inference")]
+    pub(crate) async fn share_engine_archive(
+        &self,
+        store: &Store,
+        digest: &str,
+        size: u64,
+    ) -> Result<String> {
+        let s = &self.service.0;
+        s.require()?;
+        ensure!(!s.receive_only, "engine receiver cannot seed");
+        let _permit = s
+            .indexing
+            .try_acquire()
+            .context("another archive is being indexed")?;
+        let mut file = File::open(store.path(digest)?).await?;
+        ensure!(
+            file.metadata().await?.len() == size,
+            "archive size mismatch"
+        );
+        let mut table = Vec::new();
+        let mut hasher = Sha256::new();
+        let mut buffer = vec![0; PIECE as usize];
+        for i in 0..size.div_ceil(PIECE) {
+            let n = piece_len(size, i as u32)?;
+            file.read_exact(&mut buffer[..n]).await?;
+            hasher.update(&buffer[..n]);
+            table.extend_from_slice(&Sha256::digest(&buffer[..n]));
+        }
+        ensure!(
+            format!("sha256:{:x}", hasher.finalize()) == digest,
+            "cannot seed corrupt official archive"
+        );
+        let content = Content {
+            digest: digest.to_owned(),
+            size,
+            index: hash(&table),
+        };
+        content.check()?;
+        atomic_write(&s.index(&content)?, &table).await?;
+        let mut key = [0u8; 32];
+        getrandom::fill(&mut key)
+            .map_err(|_| anyhow::anyhow!("could not create a private engine ticket"))?;
+        let node = self.node().await?;
+        let grant = Grant {
+            content: content.clone(),
+            cap: hex::encode(key),
+            sent: Arc::default(),
+        };
+        {
+            let mut cfg = s.config.write().unwrap();
+            ensure!(cfg.shares.len() < MAX_REGISTERED, "too many archive grants");
+            cfg.shares.insert(digest.to_owned(), grant.clone());
+        }
+        Ticket {
+            addr: node.address(),
+            cap: grant.cap,
+            content,
+        }
+        .encode()
+    }
+
+    /// Validate every explicit supplied ticket against the selected official
+    /// archive identities before ANY network connection. Mixed release or
+    /// arbitrary executable pins never become a download request.
+    #[cfg(feature = "inference")]
+    pub(crate) fn engine_ticket_groups(
+        links: &[String],
+        pins: &[(String, u64)],
+    ) -> Result<Vec<Value>> {
+        ensure!(
+            !pins.is_empty() && links.len() <= pins.len() * MAX_PEERS,
+            "too many or no official archive pins"
+        );
+        let mut groups = vec![Vec::<String>::new(); pins.len()];
+        let mut tables = vec![None::<Content>; pins.len()];
+        for link in links {
+            let ticket = Ticket::decode(link)?;
+            let idx = pins
+                .iter()
+                .position(|(digest, size)| {
+                    ticket.content.digest == *digest && ticket.content.size == *size
+                })
+                .context("peer ticket does not match any selected official archive")?;
+            ensure!(
+                tables[idx].as_ref().is_none_or(|c| c == &ticket.content),
+                "inconsistent official archive piece tables"
+            );
+            tables[idx] = Some(ticket.content);
+            ensure!(
+                groups[idx].len() < MAX_PEERS,
+                "too many peer tickets for archive"
+            );
+            groups[idx].push(link.clone());
+        }
+        ensure!(
+            groups.iter().all(|group| !group.is_empty()),
+            "each selected official archive needs a trusted peer ticket"
+        );
+        Ok(groups.into_iter().map(|g| json!(g)).collect())
+    }
+
     pub async fn share(&self, store: &Store, name: &str) -> Result<Value> {
         let s = &self.service.0;
         s.require()?;
@@ -542,6 +678,54 @@ impl Network {
             content,
         };
         Ok(json!({"ticket":t.encode()?,"model":m.name,"digest":m.digest,"size":m.size}))
+    }
+}
+
+#[cfg(all(test, feature = "inference"))]
+mod engine_ticket_tests {
+    use super::*;
+    fn ticket(digest: &str, size: u64, index: &str) -> Result<String> {
+        let addr = iroh::EndpointAddr::new(iroh::SecretKey::generate().public())
+            .with_ip_addr("127.0.0.1:12345".parse()?);
+        Ticket {
+            addr,
+            cap: "d".repeat(64),
+            content: Content {
+                digest: digest.into(),
+                size,
+                index: index.into(),
+            },
+        }
+        .encode()
+    }
+    #[test]
+    fn engine_catalog_requires_all_pinned_archives_and_one_table_each() -> Result<()> {
+        let one = format!("sha256:{}", "a".repeat(64));
+        let two = format!("sha256:{}", "b".repeat(64));
+        let index = format!("sha256:{}", "c".repeat(64));
+        let other = format!("sha256:{}", "e".repeat(64));
+        let pins = vec![(one.clone(), 32), (two.clone(), 64)];
+        let first = ticket(&one, 32, &index)?;
+        let second = ticket(&two, 64, &index)?;
+        let groups = Network::engine_ticket_groups(&[first.clone(), second.clone()], &pins)?;
+        assert_eq!(groups.len(), 2);
+        assert!(Network::engine_ticket_groups(std::slice::from_ref(&first), &pins).is_err());
+        assert!(
+            Network::engine_ticket_groups(&[first.clone(), ticket(&two, 65, &index)?], &pins)
+                .is_err()
+        );
+        assert!(
+            Network::engine_ticket_groups(
+                &[first.clone(), second.clone(), ticket(&one, 32, &other)?],
+                &pins
+            )
+            .is_err()
+        );
+        assert!(
+            Network::engine_ticket_groups(&[first, second, ticket(&other, 32, &index)?], &pins)
+                .is_err()
+        );
+        Ok(())
     }
 }
 

@@ -1,8 +1,9 @@
 //! Install only immutable official packages. No compilation, remote commands,
 //! shell extraction, implicit update, unverified executable or silent fallback.
+mod peer;
 use super::{Asset, BundleRecord, CATALOG, Catalog, Entry, VerifiedBundle, leaf};
 use anyhow::{Context, Result, ensure};
-use clap::{Subcommand, ValueEnum};
+use clap::{Args, Subcommand, ValueEnum};
 use futures_util::StreamExt;
 use reqwest::{Client, Url};
 use serde_json::json;
@@ -217,7 +218,10 @@ pub(crate) fn ui_plan(
     hardware: &crate::hardware::Hardware,
     running: Option<&str>,
 ) -> Result<serde_json::Value> {
-    ui_plan_for(hardware, plan_owner()?, running)
+    let mut plan = ui_plan_for(hardware, plan_owner()?, running)?;
+    let configured = crate::config::var_os("BURNCLOUD_ENGINE_PEER_SOURCE_FILE").is_some();
+    plan["peer_source_configured"] = json!(configured);
+    Ok(plan)
 }
 
 fn ui_plan_for(
@@ -269,6 +273,147 @@ fn ui_plan_for(
     }))
 }
 
+/// Explicit local owner-approved capability catalog. If the owner configures
+/// a source file, normal Install/Serve uses peer transport on a first install;
+/// unavailable or mismatched peers fail closed, never fall back to HTTP.
+#[derive(Args, Default)]
+pub(crate) struct PeerOptions {
+    #[arg(long, conflicts_with = "archive_dir")]
+    peer_ticket_file: Option<PathBuf>,
+    #[arg(long)]
+    peer_cache_dir: Option<PathBuf>,
+    #[arg(long)]
+    peer_relay: bool,
+}
+
+struct PeerSource {
+    ticket_file: PathBuf,
+    cache_dir: PathBuf,
+    relay: bool,
+}
+
+fn resolve_peer_source(
+    args: PeerOptions,
+    archive_dir: Option<&Path>,
+    backend: Backend,
+    configured_file: Option<std::ffi::OsString>,
+    configured_cache: Option<std::ffi::OsString>,
+    configured_relay: Option<std::ffi::OsString>,
+) -> Result<Option<PeerSource>> {
+    // Explicit offline archive selection must remain offline regardless of
+    // an existing fleet source file. Conflicting explicit peer arguments
+    // cannot silently change the selected acquisition method.
+    if archive_dir.is_some() {
+        ensure!(
+            args.peer_ticket_file.is_none() && args.peer_cache_dir.is_none() && !args.peer_relay,
+            "offline archive directory conflicts with explicit peer settings"
+        );
+        return Ok(None);
+    }
+    let owner_file = configured_file.map(PathBuf::from);
+    let owner_cache = configured_cache.map(PathBuf::from);
+    if let (Some(cli), Some(owner)) = (&args.peer_ticket_file, &owner_file) {
+        ensure!(
+            cli == owner,
+            "peer ticket file conflicts with owner configuration"
+        );
+    }
+    if let (Some(cli), Some(owner)) = (&args.peer_cache_dir, &owner_cache) {
+        ensure!(
+            cli == owner,
+            "peer cache directory conflicts with owner configuration"
+        );
+    }
+    let Some(ticket_file) = args.peer_ticket_file.or(owner_file) else {
+        ensure!(
+            args.peer_cache_dir.is_none()
+                && !args.peer_relay
+                && owner_cache.is_none()
+                && configured_relay.is_none(),
+            "peer options require an explicit or owner-configured peer ticket file"
+        );
+        return Ok(None);
+    };
+    ensure!(
+        ticket_file.is_absolute() && ticket_file.file_name().is_some(),
+        "engine peer ticket file must be an absolute file path"
+    );
+    let relay = match configured_relay.as_deref().and_then(|v| v.to_str()) {
+        Some("direct") => {
+            ensure!(
+                !args.peer_relay,
+                "relay conflicts with owner direct-only engine peer policy"
+            );
+            false
+        }
+        Some("relay") => true,
+        None if configured_relay.is_none() => args.peer_relay,
+        _ => anyhow::bail!("BURNCLOUD_ENGINE_PEER_POLICY must be direct or relay"),
+    };
+    let cache_dir = match args.peer_cache_dir.or(owner_cache) {
+        Some(path) => path,
+        None => std::env::home_dir()
+            .context("specify an absolute --peer-cache-dir")?
+            .join(".burncloud")
+            .join("engine-p2p")
+            .join("b13799")
+            .join(format!(
+                "{}-{}-{}",
+                std::env::consts::OS,
+                std::env::consts::ARCH,
+                backend.label()
+            )),
+    };
+    ensure!(
+        cache_dir.is_absolute() && cache_dir.file_name().is_some(),
+        "engine peer cache must be an absolute non-root directory"
+    );
+    Ok(Some(PeerSource {
+        ticket_file,
+        cache_dir,
+        relay,
+    }))
+}
+
+async fn ensure_installed_from_selected_source(
+    backend: Backend,
+    dest: &Path,
+    archive_dir: Option<&Path>,
+    args: PeerOptions,
+) -> Result<(VerifiedBundle, bool)> {
+    let source = resolve_peer_source(
+        args,
+        archive_dir,
+        backend,
+        crate::config::var_os("BURNCLOUD_ENGINE_PEER_SOURCE_FILE"),
+        crate::config::var_os("BURNCLOUD_ENGINE_PEER_CACHE_DIR"),
+        crate::config::var_os("BURNCLOUD_ENGINE_PEER_POLICY"),
+    )?;
+    if let Some(peer_source) = source {
+        let selection = Selection::current(backend)?;
+        match fs::symlink_metadata(dest) {
+            Ok(_) => {
+                return Ok((
+                    VerifiedBundle::verify(dest, selection.record, backend)?,
+                    true,
+                ));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+        let receipt = peer::receive(
+            &selection,
+            &peer_source.ticket_file,
+            &peer_source.cache_dir,
+            peer_source.relay,
+        )
+        .await?;
+        eprintln!("Original official P2P archive(s) verified; installing offline.");
+        return ensure_installed(backend, dest, Some(&receipt.archives)).await;
+    }
+    ensure_installed(backend, dest, archive_dir).await
+}
+
 #[derive(Subcommand)]
 pub(crate) enum EngineCommand {
     /// Inspect local hardware and show a pinned official package plan (no download or launch)
@@ -288,6 +433,8 @@ pub(crate) enum EngineCommand {
         /// Verify local original official archives instead of accessing the network.
         #[arg(long)]
         archive_dir: Option<PathBuf>,
+        #[command(flatten)]
+        peer: PeerOptions,
     },
     /// Install or reuse an exact engine, then serve locally in this process
     Serve {
@@ -300,6 +447,59 @@ pub(crate) enum EngineCommand {
         /// Verify local original archives; never download when this is supplied.
         #[arg(long)]
         archive_dir: Option<PathBuf>,
+        #[command(flatten)]
+        peer: PeerOptions,
+    },
+    /// Explicit owner-operated ephemeral seeder for original pinned official archives.
+    PeerSeed {
+        #[arg(long, value_enum)]
+        backend: Backend,
+        #[arg(long, value_enum)]
+        target_os: peer::TargetOs,
+        #[arg(long)]
+        archive_dir: PathBuf,
+        /// Optional real local directory holding an ephemeral seed copy.
+        #[arg(long)]
+        work_dir: Option<PathBuf>,
+        /// Permit the explicitly configured relay policy; default direct only.
+        #[arg(long)]
+        relay: bool,
+    },
+    /// Import approved peer tickets from stdin into a new owner-only file, without networking.
+    PeerSourceImport {
+        #[arg(long, value_enum)]
+        backend: Backend,
+        #[arg(long, value_enum)]
+        target_os: Option<peer::TargetOs>,
+        /// New absolute file in an owner-private directory.
+        #[arg(long)]
+        output: PathBuf,
+    },
+    /// Receive exact pinned original official archives by P2P; never execute them.
+    PeerFetch {
+        #[arg(long, value_enum)]
+        backend: Backend,
+        #[arg(long, value_enum)]
+        target_os: Option<peer::TargetOs>,
+        #[arg(long)]
+        ticket_file: PathBuf,
+        #[arg(long)]
+        cache_dir: PathBuf,
+        #[arg(long)]
+        relay: bool,
+    },
+    /// Receive and verify exact archives over P2P, then install them offline.
+    PeerInstall {
+        #[arg(long, value_enum)]
+        backend: Backend,
+        #[arg(long)]
+        ticket_file: PathBuf,
+        #[arg(long)]
+        cache_dir: PathBuf,
+        #[arg(long)]
+        directory: Option<PathBuf>,
+        #[arg(long)]
+        relay: bool,
     },
     /// Verify a selected already installed directory without launching a model
     Verify {
@@ -331,10 +531,16 @@ impl EngineCommand {
                 backend,
                 directory,
                 archive_dir,
+                peer,
             } => {
                 let dest = destination(directory, backend)?;
-                let (_, already_verified) =
-                    ensure_installed(backend, &dest, archive_dir.as_deref()).await?;
+                let (_, already_verified) = ensure_installed_from_selected_source(
+                    backend,
+                    &dest,
+                    archive_dir.as_deref(),
+                    peer,
+                )
+                .await?;
                 println!(
                     "{}",
                     json!({"engine":"official-llama.cpp","tag":"b13799","backend":backend.label(),
@@ -345,10 +551,16 @@ impl EngineCommand {
                 backend,
                 directory,
                 archive_dir,
+                peer,
             } => {
                 let dest = serve_destination(directory, backend)?;
-                let (bundle, already_verified) =
-                    ensure_installed(backend, &dest, archive_dir.as_deref()).await?;
+                let (bundle, already_verified) = ensure_installed_from_selected_source(
+                    backend,
+                    &dest,
+                    archive_dir.as_deref(),
+                    peer,
+                )
+                .await?;
                 eprintln!(
                     "Official {} engine b13799 verified ({})",
                     backend.label(),
@@ -361,6 +573,75 @@ impl EngineCommand {
                 // The configured GPU bundle must independently enumerate its selected
                 // device before Engine starts; failure is not a CPU fallback.
                 return crate::serve_with_engine(Some(bundle)).await;
+            }
+            Self::PeerSeed {
+                backend,
+                target_os,
+                archive_dir,
+                work_dir,
+                relay,
+            } => {
+                peer::seed(
+                    Selection::for_platform(target_os.label(), "x86_64", backend)?,
+                    &archive_dir,
+                    work_dir.as_deref(),
+                    relay,
+                )
+                .await?;
+            }
+            Self::PeerSourceImport {
+                backend,
+                target_os,
+                output,
+            } => {
+                let os = target_os.map_or(std::env::consts::OS, peer::TargetOs::label);
+                let selection = Selection::for_platform(os, "x86_64", backend)?;
+                let count = peer::import_ticket_file(&selection, &output, std::io::stdin().lock())?;
+                println!(
+                    "{}",
+                    json!({"imported":true,"ticket_count":count,
+                    "scope":"owner-private approved source grants only; no network or inference"})
+                );
+            }
+            Self::PeerFetch {
+                backend,
+                target_os,
+                ticket_file,
+                cache_dir,
+                relay,
+            } => {
+                let os = target_os.map_or(std::env::consts::OS, peer::TargetOs::label);
+                let selection = Selection::for_platform(os, "x86_64", backend)?;
+                let receipt = peer::receive(&selection, &ticket_file, &cache_dir, relay).await?;
+                println!(
+                    "{}",
+                    json!({"verified":true,"archive_dir":receipt.archives,"transfers":receipt.transfers,"source":"p2p","scope":"archive identity only; no installation or GPU execution"})
+                );
+            }
+            Self::PeerInstall {
+                backend,
+                ticket_file,
+                cache_dir,
+                directory,
+                relay,
+            } => {
+                let dest = destination(directory, backend)?;
+                let selection = Selection::current(backend)?;
+                match fs::symlink_metadata(&dest) {
+                    Ok(_) => {
+                        VerifiedBundle::verify(&dest, selection.record.clone(), backend)?;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        let archives =
+                            peer::receive(&selection, &ticket_file, &cache_dir, relay).await?;
+                        ensure_installed(backend, &dest, Some(&archives.archives)).await?;
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+                println!(
+                    "{}",
+                    json!({"verified":true,"directory":dest,"backend":backend.label(),"source":"verified cache or explicit p2p","scope":"package identity only; no GPU execution"})
+                );
             }
             Self::Verify { backend, directory } => {
                 let dest = destination(directory, backend)?;
@@ -1071,6 +1352,83 @@ mod tests {
             "unsupported"
         );
         assert!(ui_plan_for(&h, PlanOwner::Auto, Some("unknown")).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn peer_source_config_is_explicit_and_never_overrides_owner_policy() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let file = temp.path().join("tickets.txt");
+        let cache = temp.path().join("cache");
+        let selected = resolve_peer_source(
+            PeerOptions::default(),
+            None,
+            Backend::Cpu,
+            Some(file.clone().into_os_string()),
+            Some(cache.clone().into_os_string()),
+            Some("direct".into()),
+        )?
+        .unwrap();
+        assert_eq!(selected.ticket_file, file);
+        assert_eq!(selected.cache_dir, cache);
+        assert!(!selected.relay);
+        assert!(
+            resolve_peer_source(
+                PeerOptions {
+                    peer_relay: true,
+                    ..Default::default()
+                },
+                None,
+                Backend::Cpu,
+                Some(file.clone().into_os_string()),
+                Some(cache.clone().into_os_string()),
+                Some("direct".into())
+            )
+            .is_err()
+        );
+        assert!(
+            resolve_peer_source(
+                PeerOptions {
+                    peer_ticket_file: Some(temp.path().join("other")),
+                    ..Default::default()
+                },
+                None,
+                Backend::Cpu,
+                Some(file.clone().into_os_string()),
+                None,
+                None
+            )
+            .is_err()
+        );
+        assert!(
+            resolve_peer_source(
+                PeerOptions::default(),
+                Some(temp.path()),
+                Backend::Cpu,
+                Some(file.clone().into_os_string()),
+                Some(cache.clone().into_os_string()),
+                Some("relay".into())
+            )?
+            .is_none()
+        );
+        assert!(
+            resolve_peer_source(PeerOptions::default(), None, Backend::Cpu, None, None, None)?
+                .is_none()
+        );
+        assert!(
+            resolve_peer_source(
+                PeerOptions {
+                    peer_cache_dir: Some(cache),
+                    ..Default::default()
+                },
+                None,
+                Backend::Cpu,
+                None,
+                None,
+                None
+            )
+            .is_err()
+        );
         Ok(())
     }
 
