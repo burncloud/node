@@ -674,6 +674,7 @@ async fn receive_native_engine_archive(relay: Option<iroh::RelayUrl>) -> Result<
         .join("blobs")
         .join(format!("sha256-{}.swarm.map", &PIN[7..]));
     let exported = cache.join("archives").join(NAME);
+    let saved = map.with_extension("hashes");
     let bits = timeout(TIMEOUT, async {
         loop {
             if let Some(status) = first.try_wait()? {
@@ -682,7 +683,9 @@ async fn receive_native_engine_archive(relay: Option<iroh::RelayUrl>) -> Result<
                 if let Some(mut pipe) = first.stderr.take() {
                     pipe.read_to_string(&mut stderr).await?;
                 }
-                let safe = stderr.replace(&ticket, "[ticket]").replace(&cap, "[capability]");
+                let safe = stderr
+                    .replace(&ticket, "[ticket]")
+                    .replace(&cap, "[capability]");
                 anyhow::bail!("archive transfer exited with {status} before resume: {safe}");
             }
             if let Ok(map) = std::fs::read(&map) {
@@ -697,6 +700,10 @@ async fn receive_native_engine_archive(relay: Option<iroh::RelayUrl>) -> Result<
     .await??;
     first.kill().await?;
     ensure!(!exported.exists(), "interrupted archive was exported");
+    ensure!(
+        !saved.exists(),
+        "isolated archive left an unnecessary saved table"
+    );
     let result = timeout(TIMEOUT, fetch().output()).await??;
     ensure!(
         result.status.success(),

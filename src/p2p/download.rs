@@ -642,9 +642,15 @@ impl Network {
             // A verified table is available. Distinguish local persistence
             // failure from discovery failure without exposing bearer grants.
             tx.send(p.update("verified piece table")).await?;
-            super::atomic_write(&saved, &index)
-                .await
-                .context("persist verified P2P piece table locally")?;
+            // Only model transfers can fall back to a registry using a saved
+            // table. Engine archives always require a live authenticated
+            // pinned peer table on every attempt, so saving it is unnecessary.
+            // Resume still rehashes every marked piece against the new table.
+            if !s.isolated_engine {
+                super::atomic_write(&saved, &index)
+                    .await
+                    .context("persist verified P2P piece table locally")?;
+            }
             let mut partial = Partial::open(path, &c).await?;
             let job = PieceJob {
                 shared: s,

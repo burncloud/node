@@ -159,8 +159,12 @@ fn copy_exact(a: &super::Asset, from: &Path, to: &Path) -> Result<()> {
     let mut temp = tempfile::NamedTempFile::new_in(parent)?;
     std::io::copy(&mut input, &mut temp)?;
     temp.as_file().sync_all()?;
-    verified_archive(temp.path(), a)?;
-    temp.persist_noclobber(to)?;
+    drop(verified_archive(temp.path(), a)?);
+    // Close all file handles before the no-clobber publication; Windows may
+    // reject a rename while even a temporary-file writer is still open.
+    temp.into_temp_path()
+        .persist_noclobber(to)
+        .context("publish verified original engine archive")?;
     Ok(())
 }
 
