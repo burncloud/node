@@ -141,6 +141,27 @@ def test(args, base, runtime, capture_dir=None):
             passed('language and theme persistence')
 
             page.locator('#manage').click()
+            expect(page.locator('[data-engine-backend="cpu"]')).to_be_visible(timeout=15000)
+            expect(page.locator('#enginePlanState')).to_contain_text('no download or launch')
+            expect(page.locator('[data-engine-backend="cpu"]')).to_contain_text('Current verified external engine')
+            expect(page.locator('[data-engine-backend="cpu"] button')).to_have_count(0)
+            page.locator('[data-engine-backend="cpu"] summary').click()
+            expect(page.locator('[data-engine-backend="cpu"] code')).to_be_visible()
+            passed('official engine package plan read-only; current CPU identity and SHA visible')
+            page.locator('#enginePlan').scroll_into_view_if_needed()
+            capture(page, 'engine-plan.png')
+            invalid_plan = api(base, '/api/recommendations')
+            invalid_plan['official_engine_plan']['choices'][0]['archives'][0]['sha256'] = 'not-a-pin'
+            plan_url = base + '/api/recommendations'
+            page.route(plan_url, lambda route: route.fulfill(json=invalid_plan))
+            page.locator('#smartRefresh').click()
+            expect(page.locator('#enginePlanState')).to_contain_text('commands withheld')
+            expect(page.locator('#enginePlanRows button')).to_have_count(0)
+            page.unroute(plan_url)
+            page.locator('#smartRefresh').click()
+            expect(page.locator('[data-engine-backend="cpu"]')).to_contain_text('Current verified external engine')
+            passed('invalid engine plan fails closed and actual local plan recovers')
+
             choose_model(args.embed, 'ui-embed', EMBED_SHA)
             page.locator('#startImport').click()
             waitflag(page, '#importDialog', False)
@@ -275,7 +296,7 @@ def main():
                         capture_dir.mkdir()
                         report = test(args, base, runtime, capture_dir)
                         assert {item['file'] for item in report['screenshots']} == {
-                            'chat.png', 'embedding.png', 'mobile-emulated.png'}
+                            'chat.png', 'embedding.png', 'mobile-emulated.png', 'engine-plan.png'}
                         assert report['binary_sha256'] == manifest['binary_sha256']
                         report['candidate'] = {key: manifest[key] for key in (
                             'source_sha', 'ci_run_id', 'version', 'archive_sha256', 'binary_sha256')}

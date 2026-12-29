@@ -14,7 +14,7 @@ import tempfile
 
 CHAT_SHA = 'f535f83ec568d040f88ddc04a199fa6da90923bbb41d4dcaed02caa924d6ef57'
 EMBED_SHA = '797b70c4edf85907fe0a49eb85811256f65fa0f7bf52166b147fd16be2be4662'
-CAPTURES = {'chat.png': (1280, 800), 'embedding.png': (1280, 800),
+CAPTURES = {'chat.png': (1280, 800), 'embedding.png': (1280, 800), 'engine-plan.png': (1280, 800),
             'mobile-emulated.png': (390, 844), 'receive-only.png': (1280, 800),
             'receive-relay-idle.png': (1280, 800)}
 
