@@ -21,13 +21,25 @@ pub(crate) enum Backend {
     Cpu,
     #[value(name = "cuda13")]
     Cuda13,
+    Vulkan,
 }
 impl Backend {
     pub(super) fn is_cuda(self) -> bool {
         self == Self::Cuda13
     }
-    fn label(self) -> &'static str {
-        if self.is_cuda() { "cuda13" } else { "cpu" }
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Cpu => "cpu",
+            Self::Cuda13 => "cuda13",
+            Self::Vulkan => "vulkan",
+        }
+    }
+    pub(super) fn device(self) -> Option<&'static str> {
+        match self {
+            Self::Cpu => None,
+            Self::Cuda13 => Some("CUDA0"),
+            Self::Vulkan => Some("Vulkan0"),
+        }
     }
 }
 pub(super) fn configured_backend() -> Result<Backend> {
@@ -38,7 +50,8 @@ pub(super) fn configured_backend() -> Result<Backend> {
         None if crate::config::var_os("BURNCLOUD_LLAMA_BACKEND").is_none() => Ok(Backend::Cpu),
         Some("cpu") => Ok(Backend::Cpu),
         Some("cuda13") => Ok(Backend::Cuda13),
-        _ => anyhow::bail!("unsupported BURNCLOUD_LLAMA_BACKEND; choose cpu or cuda13"),
+        Some("vulkan") => Ok(Backend::Vulkan),
+        _ => anyhow::bail!("unsupported BURNCLOUD_LLAMA_BACKEND; choose cpu, cuda13 or vulkan"),
     }
 }
 
@@ -87,6 +100,10 @@ impl Selection {
                     "llama-b13799-bin-win-cuda-13.5-x64.zip",
                     "cudart-llama-bin-win-cuda-13.5-x64.zip",
                 ],
+            ),
+            ("windows", "x86_64", Backend::Vulkan) => (
+                catalog.windows_x64_vulkan_verified_bundle,
+                &["llama-b13799-bin-win-vulkan-x64.zip"],
             ),
             _ => anyhow::bail!("no pinned official bundle for this OS, architecture and backend"),
         };
@@ -158,9 +175,13 @@ fn hardware_plan(
 ) -> Result<serde_json::Value> {
     let supported = hardware.architecture == "x86_64" && matches!(hardware.os, "linux" | "windows");
     let gpu_candidate = supported && crate::hardware::single_cuda_candidate(hardware);
+    let vulkan_supported = supported && hardware.os == "windows";
     let (backend, reason) = match (supported, owner, gpu_candidate) {
         (_, PlanOwner::Disabled, _) => (None, "owner_disabled"),
         (false, _, _) => (None, "no_pinned_official_bundle_for_platform"),
+        (true, PlanOwner::Explicit(Backend::Vulkan), _) if !vulkan_supported => {
+            (None, "no_pinned_official_bundle_for_platform")
+        }
         (true, PlanOwner::Explicit(backend), _) => (Some(backend), "owner_selected"),
         (true, PlanOwner::Auto, true) => (
             Some(Backend::Cuda13),
@@ -178,11 +199,12 @@ fn hardware_plan(
     Ok(json!({
         "engine":"official-llama.cpp","tag":"b13799","os":hardware.os,"architecture":hardware.architecture,
         "candidate_backend":backend.map(Backend::label),"reason":reason,
-        "pinned_backends":if supported { vec!["cpu","cuda13"] } else { Vec::new() },
+        "pinned_backends":if vulkan_supported { vec!["cpu","cuda13","vulkan"] } else if supported { vec!["cpu","cuda13"] } else { Vec::new() },
         "gpu_observation":hardware.gpu_observation,"gpu_count":hardware.gpus.len(),
         "gpu_visibility_filtered":hardware.gpu_visibility_filtered,"single_cuda_candidate_observed":gpu_candidate,
         "cuda13_conservative_driver_branch":crate::hardware::CUDA13_5_PLANNING_DRIVER_BRANCH,
         "requires_actual_cuda_probe":backend.is_some_and(Backend::is_cuda),
+        "requires_actual_vulkan_probe":backend == Some(Backend::Vulkan),
         "archives":archives,"archive_bytes":archive_bytes,
         "scope":"read-only package planning, not installation, driver compatibility, GPU execution or model capacity proof; no automatic download or fallback"
     }))
@@ -210,7 +232,7 @@ pub(crate) enum EngineCommand {
     },
     /// Install or reuse an exact engine, then serve locally in this process
     Serve {
-        /// Explicitly choose the official CPU or CUDA 13.5 backend; never fall back
+        /// Explicitly choose an official CPU, CUDA 13.5 or Windows Vulkan backend; never fall back
         #[arg(long, value_enum)]
         backend: Backend,
         /// Optional absolute directory. Honors an existing explicit engine configuration.
@@ -277,17 +299,13 @@ impl EngineCommand {
                         "installed"
                     }
                 );
-                // The configured CUDA bundle must independently enumerate
-                // CUDA0 before Engine starts; failure is not a CPU fallback.
+                // The configured GPU bundle must independently enumerate its selected
+                // device before Engine starts; failure is not a CPU fallback.
                 return crate::serve_with_engine(Some(bundle)).await;
             }
             Self::Verify { backend, directory } => {
                 let dest = destination(directory, backend)?;
-                VerifiedBundle::verify(
-                    &dest,
-                    Selection::current(backend)?.record,
-                    backend.is_cuda(),
-                )?;
+                VerifiedBundle::verify(&dest, Selection::current(backend)?.record, backend)?;
                 println!(
                     "{}",
                     json!({"engine":"official-llama.cpp","tag":"b13799","backend":backend.label(),
@@ -359,16 +377,10 @@ async fn ensure_installed(
     let selection = Selection::current(backend)?;
     let record = selection.record.clone();
     match fs::symlink_metadata(dest) {
-        Ok(_) => Ok((
-            VerifiedBundle::verify(dest, record, backend.is_cuda())?,
-            true,
-        )),
+        Ok(_) => Ok((VerifiedBundle::verify(dest, record, backend)?, true)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             install(selection, backend, dest, archive_dir).await?;
-            Ok((
-                VerifiedBundle::verify(dest, record, backend.is_cuda())?,
-                false,
-            ))
+            Ok((VerifiedBundle::verify(dest, record, backend)?, false))
         }
         Err(e) => Err(e.into()),
     }
@@ -728,7 +740,7 @@ async fn install(
         seen.len() == selection.record.entries.len(),
         "official archive layout incomplete"
     );
-    VerifiedBundle::verify(&stage, selection.record, backend.is_cuda())?;
+    VerifiedBundle::verify(&stage, selection.record, backend)?;
     must_not_exist(dest)?;
     #[cfg(target_os = "linux")]
     rustix::fs::renameat_with(
@@ -913,6 +925,67 @@ mod tests {
     }
 
     #[test]
+    fn vulkan_is_explicit_windows_only_and_requires_probe() -> Result<()> {
+        let mut h = observed_hardware("windows", "x86_64");
+        let plan = hardware_plan(&h, PlanOwner::Explicit(Backend::Vulkan))?;
+        assert_eq!(plan["candidate_backend"], "vulkan");
+        assert_eq!(plan["requires_actual_vulkan_probe"], true);
+        assert_eq!(plan["requires_actual_cuda_probe"], false);
+        assert_eq!(plan["archive_bytes"], 31_226_193_u64);
+        assert_eq!(
+            plan["archives"][0]["sha256"],
+            "beb10e8a3fc3319606796edf76b3d0798a97619b5e78a48014bd33037d1eec5b"
+        );
+        assert_eq!(
+            Selection::for_platform("windows", "x86_64", Backend::Vulkan)?
+                .record
+                .entries
+                .len(),
+            53
+        );
+        assert_eq!(
+            hardware_plan(&h, PlanOwner::Auto)?["candidate_backend"],
+            "cuda13"
+        );
+        h.gpus.clear();
+        assert_eq!(
+            hardware_plan(&h, PlanOwner::Auto)?["candidate_backend"],
+            "cpu"
+        );
+        h.os = "linux";
+        let no = hardware_plan(&h, PlanOwner::Explicit(Backend::Vulkan))?;
+        assert!(no["candidate_backend"].is_null());
+        assert!(no["archives"].as_array().unwrap().is_empty());
+        assert!(Selection::for_platform("linux", "x86_64", Backend::Vulkan).is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires pinned original Windows Vulkan archive; verifies ZIP bytes only"]
+    async fn windows_vulkan_official_zip_installs_and_detects_tampering() -> Result<()> {
+        let archive = PathBuf::from(
+            std::env::var_os("BURNCLOUD_TEST_VULKAN_ARCHIVE_DIR")
+                .context("supply original archive dir")?,
+        );
+        let root = tempfile::tempdir_in(&archive)?;
+        let dest = root.path().join("vulkan");
+        let selection = || Selection::for_platform("windows", "x86_64", Backend::Vulkan);
+        install(selection()?, Backend::Vulkan, &dest, Some(&archive)).await?;
+        VerifiedBundle::verify(&dest, selection()?.record, Backend::Vulkan)?;
+        assert!(
+            VerifiedBundle::verify(
+                &dest,
+                Selection::for_platform("windows", "x86_64", Backend::Cpu)?.record,
+                Backend::Cpu
+            )
+            .is_err()
+        );
+        fs::write(dest.join("ggml-vulkan.dll"), b"altered")?;
+        assert!(VerifiedBundle::verify(&dest, selection()?.record, Backend::Vulkan).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn combined_service_respects_explicit_owner_configuration() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let root = temp.path().join("selected");
@@ -954,7 +1027,11 @@ mod tests {
             Some(&archive),
         )
         .await?;
-        VerifiedBundle::verify(&dest, Selection::current(Backend::Cpu)?.record, false)?;
+        VerifiedBundle::verify(
+            &dest,
+            Selection::current(Backend::Cpu)?.record,
+            Backend::Cpu,
+        )?;
         assert!(
             install(
                 Selection::current(Backend::Cpu)?,
@@ -996,7 +1073,11 @@ mod tests {
             Some(&archive),
         )
         .await?;
-        VerifiedBundle::verify(&dest, Selection::current(Backend::Cuda13)?.record, true)?;
+        VerifiedBundle::verify(
+            &dest,
+            Selection::current(Backend::Cuda13)?.record,
+            Backend::Cuda13,
+        )?;
         Ok(())
     }
     #[tokio::test]
@@ -1019,7 +1100,7 @@ mod tests {
             VerifiedBundle::verify(
                 &dest,
                 Selection::for_platform("windows", "x86_64", backend)?.record,
-                backend.is_cuda(),
+                backend,
             )?;
         }
         Ok(())

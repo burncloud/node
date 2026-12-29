@@ -35,11 +35,11 @@ export BURNCLOUD_LLAMA_BACKEND=cpu
 
 `burncloud engine plan` 仅观察本机硬件，输出与系统和架构对应的固定官方包、总下载字节数及摘要。仅在单张已观察、未过滤且保守支持的 NVIDIA 卡、驱动分支 R620 或更新时建议 CUDA 13.5 包候选。R620 是依据 [NVIDIA 13.5 发布说明](https://docs.nvidia.com/cuda/cuda-toolkit-release-notes/index.html#cuda-driver) 采用的保守规划门槛，并不表示旧驱动必然不能运行；非明确 GPU 候选显示 CPU 计划，已指定后端或明确关闭时尊重拥有者设置。它不下载、不启动引擎、不保证驱动兼容或 GPU 推理；CUDA 仍须安装后实际枚举设备。尚未固定并完整校验官方包的平台明确返回不支持。
 
-**一条命令安装或复用官方 CPU 引擎并启动本机 UI：** `burncloud engine serve --backend cpu`（Windows 使用 `.\burncloud.exe`）。可以显式选择 `cuda13`，或附加 `--archive-dir <本地原始官方包目录>` 完全离线启动。已有明确引擎路径/后端设置时遵循原设置；冲突或显式关停时拒绝启动。直接选择 CUDA 必须真实枚举 CUDA0，否则失败，不静默走 CPU。
+**一条命令安装或复用官方 CPU 引擎并启动本机 UI：** `burncloud engine serve --backend cpu`（Windows 使用 `.\burncloud.exe`）。可以显式选择 `cuda13`，或附加 `--archive-dir <本地原始官方包目录>` 完全离线启动。已有明确引擎路径/后端设置时遵循原设置；冲突或显式关停时拒绝启动。直接选择 CUDA 必须真实枚举 CUDA0，否则失败，不静默走 CPU。Windows x64 可显式选择小型官方 `vulkan` 单包（31,226,193 字节）；需真实枚举单个无歧义的 Vulkan0，且实测 GPU 层卸载，未完成物理 GPU 验收。不会自动切换到 Vulkan。
 
 如有防火墙，使用经授权的传输方式取得原始官方包，执行 `burncloud engine install --backend cuda13 --archive-dir <本地目录>` 离线校验安装；不会自动访问其他镜像或覆盖现有目录。默认安装路径为 `~/.burncloud/engines/b13799/<系统>-<架构>-<后端>`。默认只选择 CPU，CUDA 需显式设置后端；`BURNCLOUD_LLAMA_ENGINE_DIR=off` 可明确关闭推理。
 
-Windows 在 PowerShell 将 `BURNCLOUD_LLAMA_ENGINE_DIR` 设为已验证的绝对目录；`BURNCLOUD_LLAMA_BACKEND` 为 `cpu` 或 `cuda13`。CUDA 对应官方 CUDA 13.5 包与同版本官方运行库 ZIP 合并到同一新目录。完整资产及 SHA-256 见 [引擎清单](engines/llama-b13799.json)。没有配置引擎时只保留模型管理和传输能力；`check-cpu` 检查 Rust 控制面而非官方引擎的实机兼容性。
+Windows 在 PowerShell 将 `BURNCLOUD_LLAMA_ENGINE_DIR` 设为已验证的绝对目录；`BURNCLOUD_LLAMA_BACKEND` 为 `cpu`、`cuda13` 或 Windows x64 的 `vulkan`。CUDA 对应官方 CUDA 13.5 包与同版本官方运行库 ZIP 合并到同一新目录。完整资产及 SHA-256 见 [引擎清单](engines/llama-b13799.json)。没有配置引擎时只保留模型管理和传输能力；`check-cpu` 检查 Rust 控制面而非官方引擎的实机兼容性。
 
 ### 直接推理
 
@@ -165,7 +165,7 @@ cargo build --locked --release
 
 第二个终端在项目根目录执行 `export PATH="$PWD/target/release:$PATH"`，即可使用下面的 `burncloud` 命令。也可通过 `cargo install --locked --path .` 安装到 Cargo 的二进制目录。
 
-普通构建不区分 CPU/CUDA 原生编译特性。由独立版本固定的官方引擎包选择实际计算后端。节点 ELF 的 ABI 与动态库仍单独检查。 `/api/runtime` 中 `gpu_offload_supported` 表示已校验 CUDA 包且官方引擎枚举出 CUDA0，不表示 GPU 推理通过；显式 GPU 请求必须在实际模型加载日志中证明 GPU 层卸载，否则报错，不回退 CPU。正式验收另须核对同一 Node 和官方引擎资产摘要、原生设备、PID、显存、利用率、吞吐和稳定性。保留旧 node-cuda 仓库及制品供历史追溯，不再触发旧 CUDA 编译。详见 [迁移说明](docs/external-engine-migration.md)。
+普通构建不区分 CPU/CUDA 原生编译特性。由独立版本固定的官方引擎包选择实际计算后端。节点 ELF 的 ABI 与动态库仍单独检查。 `/api/runtime` 中 `gpu_offload_supported` 表示已校验 GPU 包且官方引擎枚举出对应 CUDA0 或单一 Vulkan0，不表示 GPU 推理通过；显式 GPU 请求必须在实际模型加载日志中证明 GPU 层卸载，否则报错，不回退 CPU。正式验收另须核对同一 Node 和官方引擎资产摘要、原生设备、PID、显存、利用率、吞吐和稳定性。保留旧 node-cuda 仓库及制品供历史追溯，不再触发旧 CUDA 编译。详见 [迁移说明](docs/external-engine-migration.md)。
 
 只部署存储和传输节点时，可用 `cargo build --release --locked --no-default-features` 去掉推理进程管理能力。该程序支持导入、拉取、分享和接收，无法生成文本或向量。两个构建方式输出同名可执行文件，需并存时请指定不同的 `--target-dir`。
 

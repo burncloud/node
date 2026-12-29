@@ -52,7 +52,7 @@ def observe_engine_plan(binary, root, env, actual_os):
                               stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20, check=True)
         value = json.loads(proc.stdout)
         assert value['engine']=='official-llama.cpp' and value['tag']=='b13799' and value['os']==actual_os
-        assert value['architecture']=='x86_64' and value['pinned_backends']==['cpu','cuda13']
+        assert value['architecture']=='x86_64' and value['pinned_backends']==(['cpu','cuda13','vulkan'] if actual_os=='windows' else ['cpu','cuda13'])
         assert value['archive_bytes']==sum(a['bytes'] for a in value['archives'])
         assert all(re.fullmatch('[0-9a-f]{64}', a['sha256']) and a['url'].startswith('https://github.com/ggml-org/llama.cpp/releases/download/b13799/') for a in value['archives'])
         assert not list(home.iterdir()), 'read-only package plan wrote into empty home'
@@ -61,10 +61,16 @@ def observe_engine_plan(binary, root, env, actual_os):
     auto = plan({})
     cpu = plan({'BURNCLOUD_LLAMA_ENGINE_DIR':str(home/'owner-choice')})
     cuda = plan({'BURNCLOUD_LLAMA_BACKEND':'cuda13'})
+    vulkan = plan({'BURNCLOUD_LLAMA_BACKEND':'vulkan'})
     off = plan({'BURNCLOUD_LLAMA_ENGINE_DIR':'off'})
     assert auto['candidate_backend']==('cuda13' if auto['single_cuda_candidate_observed'] else 'cpu')
     assert cpu['candidate_backend']=='cpu' and cpu['reason']=='owner_selected' and len(cpu['archives'])==1
     assert cuda['candidate_backend']=='cuda13' and cuda['requires_actual_cuda_probe'] is True and len(cuda['archives'])==2
+    if actual_os=='windows':
+        assert vulkan['candidate_backend']=='vulkan' and vulkan['requires_actual_vulkan_probe'] is True
+        assert vulkan['archive_bytes']==31226193 and len(vulkan['archives'])==1
+    else:
+        assert vulkan['candidate_backend'] is None and not vulkan['archives']
     assert off['candidate_backend'] is None and off['reason']=='owner_disabled' and not off['archives']
     for changes, message in (
         ({'BURNCLOUD_LLAMA_BACKEND':'unknown'}, 'unsupported BURNCLOUD_LLAMA_BACKEND'),
@@ -75,8 +81,43 @@ def observe_engine_plan(binary, root, env, actual_os):
         assert rejected.returncode != 0 and message in rejected.stderr and not rejected.stdout
     assert not list(home.iterdir())
     return {'auto_candidate':auto['candidate_backend'],'explicit_cpu':True,'explicit_cuda_requires_probe':True,
-            'owner_disable':True,'empty_home_unchanged':True,'owner_path_not_exposed':True,
+            'explicit_vulkan_platform_guard':True,'owner_disable':True,'empty_home_unchanged':True,'owner_path_not_exposed':True,
             'invalid_owner_config_refused':True}
+
+def observe_windows_vulkan_package(binary, root, env):
+    """Actual original package install and refusal on the CPU-only pilot.
+    This is neither physical GPU acceptance nor a substitute for CUDA."""
+    clean = {k:v for k,v in env.items()
+             if not k.upper().startswith(('BURNCLOUD_LLAMA_', 'OLAMA_LLAMA_', 'OLLAMA_LLAMA_', 'GGML_VK_', 'VK_'))}
+    dest = root / 'Verified Vulkan Engine'
+    def cli(args, changes=None, timeout=90):
+        return subprocess.run([str(binary), *args], env={**clean, **(changes or {})},
+                              cwd=root, stdin=subprocess.DEVNULL,
+                              capture_output=True, text=True, timeout=timeout)
+    installed = cli(['engine','install','--backend','vulkan','--directory',str(dest)])
+    assert installed.returncode==0, installed.stderr
+    receipt = json.loads(installed.stdout)
+    assert receipt['backend']=='vulkan' and receipt['tag']=='b13799' and receipt['verified'] and not receipt['already_verified']
+    assert len(list(dest.iterdir()))==53 and (dest/'ggml-vulkan.dll').is_file()
+    reused = cli(['engine','install','--backend','vulkan','--directory',str(dest),'--archive-dir',str(root/'missing-archives')])
+    assert reused.returncode==0 and json.loads(reused.stdout)['already_verified'] is True
+    command = ['engine','serve','--backend','vulkan','--directory',str(dest)]
+    blocked = cli(command, {'GGML_VK_VISIBLE_DEVICES':'0'}, timeout=30)
+    assert blocked.returncode!=0 and 'external Vulkan device or driver selection overrides are not supported' in blocked.stderr
+    # This is the existing CPU-only Windows hosted candidate, never the GPU
+    # acceptance job. An unexpected GPU or available service must fail this
+    # negative control, not be reported as actual physical GPU evidence.
+    refused = cli(command, timeout=30)
+    assert refused.returncode!=0, 'CPU-only host unexpectedly accepted Vulkan GPU service'
+    assert ('official GPU device enumeration' in refused.stderr
+            or 'enumerate official GPU devices' in refused.stderr
+            or 'unambiguous Vulkan0' in refused.stderr), refused.stderr
+    wrong = cli(['engine','verify','--backend','cpu','--directory',str(dest)])
+    assert wrong.returncode!=0
+    return {'official_archive_verified':True,'member_count':53,'exact_reuse_without_download':True,
+            'visibility_override_refused':True,'gpu_service_refused_on_cpu_host':True,
+            'cpu_bundle_substitution_refused':True,'physical_gpu_acceptance':False}
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -99,6 +140,8 @@ def main():
     with tempfile.TemporaryDirectory(prefix='burncloud-native-cpu-') as root:
         server = base['Server'](args.binary, Path(root), 8)
         engine_plan_controls = observe_engine_plan(args.binary, Path(root), server.env, actual_os)
+        if actual_os == "windows":
+            engine_plan_controls["vulkan_package_controls"] = observe_windows_vulkan_package(args.binary, Path(root), server.env)
         try:
             runtime = server.start()
             assert runtime['inference'] is True and runtime['gpu_offload_supported'] is False

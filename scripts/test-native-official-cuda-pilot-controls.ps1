@@ -8,7 +8,7 @@ $ast=[Management.Automation.Language.Parser]::ParseFile($pilot,[ref]$tokens,[ref
 if ($errors.Count -ne 0) { throw ($errors | Out-String) }
 # Load only the known top-level functions from our own test script; never run
 # its Windows/physical entry point. Substitute read-only synthetic observations.
-$wanted=@('Require','Exact-File','Device','Json-Api','Children','GpuMemory','Model-Placement')
+$wanted=@('Require','Exact-File','Device','Json-Api','Children','GpuMemory','Model-Placement','Vulkan-Identity')
 $defs=@($ast.EndBlock.Statements | Where-Object {$_ -is [Management.Automation.Language.FunctionDefinitionAst] -and $_.Name -in $wanted})
 if ($defs.Count -ne $wanted.Count) { throw 'Pilot control function missing' }
 . ([ScriptBlock]::Create(($defs | ForEach-Object {$_.Extent.Text}) -join "`n"))
@@ -37,6 +37,13 @@ try {
     Expect-Failure { Json-Api '/api/runtime' } 'loopback'
     $script:base='http://127.0.0.1:12345'
     Expect-Failure { Json-Api '/arbitrary' } 'API path'
+
+    $vk=Vulkan-Identity "Available devices:`n  Vulkan0: Synthetic RTX GPU (12288 MiB, 12000 MiB free)`n" 'Synthetic RTX GPU'
+    Require ($vk.device -eq 'Vulkan0' -and $vk.total_mib -eq 12288) 'Vulkan identity parsing failed'
+    $passes++
+    Expect-Failure { Vulkan-Identity "Available devices:`n  Vulkan0: Other GPU (12288 MiB, 12000 MiB free)`n" 'Synthetic RTX GPU' } 'expected physical GPU'
+    Expect-Failure { Vulkan-Identity "Available devices:`n  Vulkan0: Synthetic RTX GPU (12288 MiB, 12000 MiB free)`n  Vulkan1: Other GPU (8192 MiB, 100 MiB free)`n" 'Synthetic RTX GPU' } 'ambiguous'
+    Expect-Failure { Vulkan-Identity "Available devices:`n  Vulkan0: Synthetic RTX GPU (12288 MiB, 13000 MiB free)`n" 'Synthetic RTX GPU' } 'Invalid Vulkan device memory'
 
     # Device identity and memory observation must not accept ambiguous devices.
     $script:ExpectedGpuName='Synthetic RTX GPU'
