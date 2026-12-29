@@ -134,6 +134,9 @@ dialog{color:inherit;background:var(--bg);border:1px solid var(--line);border-ra
 dialog::backdrop{background:#0005}
 dialog header{margin-bottom:20px}
 dialog footer{margin-top:20px}
+#supportPanel{margin:16px 0;padding:12px 0;border-top:1px solid var(--line)}
+#supportReport{display:block;width:100%;min-height:140px;max-height:240px;margin:10px 0;resize:vertical;font:12px/1.5 monospace;white-space:pre;overflow:auto}
+#supportResult .row{flex-wrap:wrap;gap:8px}
 #settings label{display:block;margin-top:16px;font-weight:500}
 #settings label>input,#settings label>textarea,#settings label>select{display:block;width:100%;margin-top:7px;font-weight:400}
 #settings textarea{resize:vertical;min-height:76px}
@@ -331,6 +334,19 @@ dialog footer{margin-top:20px}
   <div id="smartRows"></div>
   <div class="row between"><p id="smartStatus" role="status" aria-live="polite"></p>
    <button id="smartCancel" hidden data-t="取消|Cancel"></button></div>
+ </div>
+ <div id="supportPanel">
+  <div class="row between"><h3 data-t="本机诊断|Local diagnostics"></h3>
+   <button id="supportGenerate" type="button" data-t="生成报告|Generate report"></button></div>
+  <p class="muted" data-t="只读本机状态，不自动上传；分享前请检查。|Read-only local status. No upload; review before sharing."></p>
+  <div id="supportResult" hidden>
+   <p id="supportState" role="status" aria-live="polite"></p>
+   <textarea id="supportReport" readonly rows="7" spellcheck="false" data-label="本机诊断 JSON|Local diagnostic JSON"></textarea>
+   <div class="row">
+    <button id="supportCopy" type="button" disabled data-icon="copy"><span data-t="复制报告|Copy report"></span></button>
+    <button id="supportClear" type="button" data-t="清除|Clear"></button>
+   </div>
+  </div>
  </div>
  <div id="managerPull"></div>
  <div class="row between" id="modelsTitle">
@@ -961,6 +977,78 @@ async function deployStarter(pin) {
 }
 $('smartRefresh').onclick=refreshSmart;
 $('smartCancel').onclick=()=>smartController?.abort();
+// Only render/copy the deliberately limited report schema. Unknown versions,
+// unexpected properties and non-typed values fail closed instead of leaking
+// raw API bodies or possible secrets into a support message.
+function supportKeys(v,keys) {
+ return v!==null&&typeof v==='object'&&!Array.isArray(v)&&Object.keys(v).length===keys.length&&keys.every(k=>Object.hasOwn(v,k));
+}
+const supportNumber=v=>Number.isSafeInteger(v)&&v>=0;
+const supportOptionalNumber=v=>v===null||supportNumber(v);
+const supportBool=v=>typeof v==='boolean';
+function validSupportReport(r) {
+ if(!supportKeys(r,['schema','product','client_version','scope','hardware','local_service'])
+  ||r.schema!==1||r.product!=='BurnCloud Node'||typeof r.client_version!=='string'||!/^\d{1,6}\.\d{1,6}\.\d{1,6}$/.test(r.client_version)
+  ||r.scope!=='read-only local support data; no upload; observed hardware is not proof of GPU inference')return false;
+ const h=r.hardware;
+ if(!supportKeys(h,['os','architecture','logical_cpus','inference_build','cpu_preflight','declared_cuda_targets','memory_total_bytes','memory_available_bytes','cgroup_headroom_bytes','gpu_observation','gpu_visibility_filtered','gpus'])
+  ||!['linux','windows','macos','freebsd','openbsd','netbsd','dragonfly','android','ios'].includes(h.os)
+  ||!['x86_64','aarch64','x86','arm','riscv64','powerpc64','s390x'].includes(h.architecture)
+  ||!['logical_cpus','memory_total_bytes','memory_available_bytes','cgroup_headroom_bytes'].every(k=>supportOptionalNumber(h[k]))
+  ||!supportBool(h.inference_build)||!supportBool(h.gpu_visibility_filtered)||!(h.cpu_preflight===null||supportBool(h.cpu_preflight))
+  ||!(h.declared_cuda_targets===null||(Array.isArray(h.declared_cuda_targets)&&h.declared_cuda_targets.length<=5&&h.declared_cuda_targets.every(v=>['8.6','8.9','10.0','10.3','12.0'].includes(v))))
+  ||!['nvidia-smi-observed','nvidia-smi-probe-busy','nvidia-smi-unavailable','nvidia-smi-unavailable-or-invalid'].includes(h.gpu_observation)
+  ||!Array.isArray(h.gpus)||h.gpus.length>128)return false;
+ for(const g of h.gpus) {
+  if(!supportKeys(g,['total_memory_bytes','free_memory_bytes','compute_capability'])||!supportNumber(g.total_memory_bytes)||!supportNumber(g.free_memory_bytes))return false;
+  const c=g.compute_capability;
+  if(c!==null&&!(Array.isArray(c)&&c.length===2&&c.every(supportNumber)&&c[0]>0&&c[0]<100&&c[1]<10))return false;
+ }
+ const q=r.local_service;
+ if(!supportKeys(q,['status','same_client_version','inference','gpu_offload_supported','admission'])
+  ||q.status!=='connected'||q.same_client_version!==true||!supportBool(q.inference)||!supportBool(q.gpu_offload_supported))return false;
+ const a=q.admission;
+ return a===null||(supportKeys(a,['accepting_new_work','active','queued','queue_capacity','completed','failed'])
+   &&supportBool(a.accepting_new_work)&&['active','queued','queue_capacity','completed','failed'].every(k=>supportNumber(a[k])));
+}
+let supportController=null;
+function clearSupport() {
+ supportController?.abort();
+ supportController=null;
+ $('supportGenerate').disabled=false;
+ $('supportCopy').disabled=true;
+ $('supportReport').value='';
+ $('supportState').textContent='';
+ $('supportResult').hidden=true;
+}
+$('supportClear').onclick=clearSupport;
+$('supportGenerate').onclick=async()=>{
+ clearSupport();
+ const controller=new AbortController();supportController=controller;
+ $('supportGenerate').disabled=true;
+ $('supportResult').hidden=false;
+ $('supportState').textContent=t('正在读取本机状态…|Reading local status…');
+ try {
+  const report=await (await api('diagnostics',undefined,undefined,controller.signal)).json();
+  if(supportController!==controller)return;
+  if(!validSupportReport(report))throw new Error('invalid support schema');
+  $('supportReport').value=JSON.stringify(report,null,2);
+  $('supportCopy').disabled=false;
+  $('supportState').textContent=t('报告已生成，分享前请检查。|Report ready. Review before sharing.');
+ } catch {
+  if(supportController!==controller)return;
+  $('supportState').textContent=t('诊断不可用，未生成报告。|Diagnostics unavailable; no report generated.');
+  $('supportReport').value='';
+  $('supportCopy').disabled=true;
+ } finally {
+  if(supportController===controller){supportController=null;$('supportGenerate').disabled=false;}
+ }
+};
+$('supportCopy').onclick=async()=>{
+ if($('supportCopy').disabled||!$('supportReport').value)return;
+ try {await navigator.clipboard.writeText($('supportReport').value);toast(t('已复制本机报告。|Local report copied.'));}
+ catch {toast(t('无法访问剪贴板，请手动复制。|Clipboard unavailable. Select and copy the text.'));}
+};
 function manager() {
   if (narrow.matches) sidebar(false);
   $('managementError').textContent = '';
@@ -971,6 +1059,7 @@ function manager() {
   startOwner();
 }
 $('manager').onclose = () => {
+  clearSupport();
   stopOwner();
   $('introPull').append($('pullPanel'));
   layout();

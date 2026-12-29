@@ -14,6 +14,55 @@ base = runpy.run_path(str(Path(__file__).with_name("test-runtime-resilience.py")
 owner_test = runpy.run_path(str(Path(__file__).with_name("test-owner-admission.py")))
 
 
+def support_route(route, base_url, state):
+    if route.request.url != base_url + "/api/diagnostics":
+        return False
+    state["requests"].append(route.request.method)
+    if state.get("bad"):
+        forged = {**state["good"], "unexpected_private_value": "synthetic-secret"}
+        route.fulfill(status=200, content_type="application/json", body=json.dumps(forged))
+    else:
+        route.continue_()
+    return True
+
+
+def check_support_ui(ctx, page, server, state):
+    """An explicit actual local GET, review/copy/clear and fail-closed schema."""
+    assert state["requests"] == []
+    expect(page.locator("#supportResult")).to_be_hidden()
+    ctx.grant_permissions(["clipboard-read", "clipboard-write"], origin=server.base)
+    page.locator("#supportGenerate").click()
+    expect(page.locator("#supportCopy")).to_be_enabled(timeout=15000)
+    raw = page.locator("#supportReport").input_value()
+    report = json.loads(raw)
+    state["good"] = report
+    assert report["schema"] == 1 and report["product"] == "BurnCloud Node"
+    assert report["local_service"]["status"] == "connected"
+    assert report["local_service"]["inference"] is True
+    assert report["local_service"]["gpu_offload_supported"] is False
+    assert report["local_service"]["admission"]["active"] == 0
+    assert "resilience-chat" not in raw and "127.0.0.1" not in raw
+    assert state["requests"] == ["GET"]
+    page.locator("#supportCopy").click()
+    page.wait_for_function("(expected) => navigator.clipboard.readText().then(value => value === expected)", arg=raw, timeout=15000)
+    page.locator("#manager .close").click()
+    expect(page.locator("#supportResult")).to_be_hidden()
+    expect(page.locator("#supportReport")).to_have_value("")
+    page.locator("#manage").click()
+    expect(page.locator("#supportResult")).to_be_hidden()
+    assert state["requests"] == ["GET"]
+    state["bad"] = True
+    page.locator("#supportGenerate").click()
+    expect(page.locator("#supportState")).to_contain_text("Diagnostics unavailable", timeout=15000)
+    expect(page.locator("#supportCopy")).to_be_disabled()
+    assert page.locator("#supportReport").input_value() == ""
+    assert "synthetic-secret" not in page.locator("#supportState").inner_text()
+    assert state["requests"] == ["GET", "GET"]
+    page.locator("#supportClear").click()
+    expect(page.locator("#supportResult")).to_be_hidden()
+    state["bad"] = False
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for key in ("binary", "manifest", "browser", "chat", "embed", "evidence-dir"):
@@ -36,11 +85,14 @@ def main():
                                           locale="en-US", color_scheme="light")
                 external, errors, posts = [], [], []
                 inject_invalid = True
+                support = {"requests": [], "bad": False, "good": None}
 
                 def route(r):
                     if not r.request.url.startswith(server.base + "/"):
                         external.append(True)
                         r.abort()
+                        return
+                    if support_route(r, server.base, support):
                         return
                     if r.request.url == server.base + "/api/admission":
                         if r.request.method == "POST":
@@ -67,6 +119,8 @@ def main():
                 inject_invalid = False
                 expect(page.locator("#ownerPause")).to_be_enabled(timeout=15000)
                 expect(page.locator("#ownerState")).to_contain_text("Accepting new work")
+                check_support_ui(ctx, page, server, support)
+                expect(page.locator("#ownerPause")).to_be_enabled(timeout=15000)
                 native = base["native_payload"]
                 long = native(512)
                 long["prompt"] = "List the integers from 1 to 500, separated by commas. Start with 1, 2, 3,"
@@ -111,6 +165,8 @@ def main():
                             "new valid inference refused and old tasks completed",
                             "browser resume and real inference",
                             "exact two POST actions; no external requests or JS errors",
+                            "explicit local diagnostic GET and actual clipboard copy; no automatic request or raw sensitive fields",
+                            "closing report discards text; unknown schema rejected without revealing unexpected value",
                         ],
                         "scope": "actual local Chromium and same-host CPU intake; not GPU memory release, WAN, or customer workloads",
                     }

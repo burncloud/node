@@ -578,5 +578,33 @@ async fn diagnostic_report_reads_only_safe_local_service_status() -> Result<()> 
             .exists()
     );
     assert!(!String::from_utf8_lossy(&result.stdout).contains(&server.url));
+
+    // The browser endpoint returns the same limited schema, and permits
+    // only a read-only same-origin loopback request.
+    let response = server
+        .client
+        .get(format!("{}/api/diagnostics", server.url))
+        .send()
+        .await?
+        .error_for_status()?;
+    let browser: Value = response.json().await?;
+    assert_eq!(browser["schema"], 1);
+    assert_eq!(browser["local_service"], *service);
+    assert!(browser["hardware"].get("gpus").is_some());
+    assert!(!browser.to_string().contains(&server.url));
+    let refused = server
+        .client
+        .get(format!("{}/api/diagnostics", server.url))
+        .header("Origin", "https://invalid.example")
+        .send()
+        .await?;
+    assert_eq!(refused.status(), reqwest::StatusCode::FORBIDDEN);
+    let unsupported = server
+        .client
+        .post(format!("{}/api/diagnostics", server.url))
+        .json(&json!({"collect":"private"}))
+        .send()
+        .await?;
+    assert!(!unsupported.status().is_success());
     Ok(())
 }

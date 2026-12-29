@@ -74,6 +74,10 @@ burncloud quick-deploy embedding-small --file ./all-minilm.gguf --compute cpu --
 
 ### 本机诊断报告
 
+在网页「管理模型 → 本机诊断 → 生成报告」可以预览本机 JSON，
+只在用户明确点击复制时写入剪贴板；打开模型管理页不会自动生成，
+关闭管理页会清除预览。
+
 `burncloud diagnose`（Windows: `.\burncloud.exe diagnose`）仅在本机生成
 精简 JSON；默认不访问服务或网络。已有本机 Node 时，可显式添加
 `--local-service`，仅通过回环地址读取运行时和推理队列计数。
