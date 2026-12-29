@@ -3,8 +3,7 @@
 This is **test-only packaging**, not an installer offered to customers or a formal
 release. It does not rebuild Node, CUDA, or the native Windows GGUF backend.
 
-The no-build workflow uses two exact previously verified native Windows CPU
-portable artifacts. Both are semantic version 0.3.2, with different immutable
+The no-build workflow uses the exact previously verified #104 and #106 native Windows portable artifacts. Their CPU-pilot receipts are verified; the #106 bytes also completed the separate physical CUDA pilot. The installer test itself is CPU-only and does not assert GPU placement. Both are semantic version 0.3.2, with different immutable
 binary digests. The build tool verifies original ZIPs, the runtime/pilot
 receipt, exact PE and payload bytes, and a pinned freely redistributable NSIS
 compiler. It builds native x64 GUI setup programs with an `asInvoker` manifest.
@@ -21,10 +20,10 @@ package files; it never recursively deletes other directories or models.
 A failed staging directory is left inspectable rather than indiscriminately
 deleted. Hostile same-user path races require separate hardening before release.
 
-The intended test covers first install, model import and true CPU embedding,
+The intended test covers first install, offline first-run provisioning via the installed Node of the separately pinned official b13799 Windows CPU engine archive (not embedded in Setup), model import and true CPU embedding,
 side-by-side historical candidate install, CPU inference with preserved model
 files, removal of the newer candidate, manual rollback to the earlier one,
-and deletion of only package-owned files. A same-candidate overwrite, arbitrary
+and deletion of only package-owned files; the official external engine and model files must retain the same bytes across the manual transition. A same-candidate overwrite, arbitrary
 destination override and tampered payload are rejected. The native controls also
 require rejection of preexisting root/candidate directory junctions during both
 installation and uninstallation, without touching the target or metadata.

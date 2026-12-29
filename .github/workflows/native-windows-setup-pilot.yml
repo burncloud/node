@@ -96,7 +96,10 @@ jobs:
           $fixture = Join-Path $env:RUNNER_TEMP 'setup-pilot-embed.gguf'
           curl.exe --fail --location --silent --show-error --max-time 120 'https://registry.ollama.ai/v2/library/all-minilm/blobs/sha256:797b70c4edf85907fe0a49eb85811256f65fa0f7bf52166b147fd16be2be4662' --output $fixture
           if ($LASTEXITCODE -ne 0 -or (Get-FileHash -LiteralPath $fixture -Algorithm SHA256).Hash.ToLowerInvariant() -ne '797b70c4edf85907fe0a49eb85811256f65fa0f7bf52166b147fd16be2be4662') { throw 'Exact GGUF fixture missing' }
-          & scripts/test-hosted-standard-user-setup-pilot.ps1 -Builds (Join-Path $env:RUNNER_TEMP 'setup-pilot-builds') -Fixture $fixture -Report (Join-Path $env:RUNNER_TEMP 'setup-native-report.json')
+          $official = Join-Path $env:RUNNER_TEMP 'llama-b13799-bin-win-cpu-x64.zip'
+          curl.exe --fail --location --silent --show-error --max-time 120 'https://github.com/ggml-org/llama.cpp/releases/download/b13799/llama-b13799-bin-win-cpu-x64.zip' --output $official
+          if ($LASTEXITCODE -ne 0 -or (Get-FileHash -LiteralPath $official -Algorithm SHA256).Hash.ToLowerInvariant() -ne '39fec3843d82ad1c0ee7adbcadd5e784af62a380630e02a61325ba42fe9a13f5') { throw 'Exact official engine archive missing' }
+          & scripts/test-hosted-standard-user-setup-pilot.ps1 -Builds (Join-Path $env:RUNNER_TEMP 'setup-pilot-builds') -Fixture $fixture -EngineArchive $official -Report (Join-Path $env:RUNNER_TEMP 'setup-native-report.json')
       - uses: actions/upload-artifact@v4
         with:
           name: burncloud-historical-native-setup-pilot-evidence

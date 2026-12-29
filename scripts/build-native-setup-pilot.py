@@ -29,7 +29,28 @@ C_RUNTIME = {'artifact_id': 18119208426,
              'outer_bytes': 9465325,
              'archive_sha256': 'aa61c59eb83cbc092a04681764959becfa7d2e11eeb898aabe1ff0fabe639c0c',
              'archive_bytes': 9485301}
-CANDIDATES = ((OLD['B'], OLD['B_RUNTIME']), (C, C_RUNTIME))
+# Preserve the historical experiment pins; current pilot uses the exact
+# original #104 and #106 Windows runtime bytes, independently CPU-pilot bound.
+HISTORICAL_CANDIDATES = ((OLD['B'], OLD['B_RUNTIME']), (C, C_RUNTIME))
+D = {'artifact_id': 18175135688, 'run_id': '52589434880',
+     'outer_sha256': '676f195977a1bac5a5af251f7b5fd82cb4e2462d19bc34f020716d578eb28246',
+     'outer_bytes': 8451792, 'source_sha': '6d4ca555e7d83c177d8e71cd4d19d20cb54ac99a',
+     'binary_sha256': 'eb09a7df97cb026fef76c28ad52e3bf2c2a1db2ff030c2b65a58a139bf93b40a',
+     'pilot_report_sha256': '70f669e84a28203e0c85c5961bda3ce8a734f1bfcd2b27e79bfea5b1f44ad2e9'}
+D_RUNTIME = {'artifact_id': 18175201355,
+             'outer_sha256': 'cf31a048cb87fb7c1b968cdc7f9a2774482d2534d2682113d7984417319c7439',
+             'outer_bytes': 8128315, 'archive_sha256': '7920988208c68daac8034d5f27d718fccb349d48faf79a8225937f5ebd938a8d',
+             'archive_bytes': 8141824}
+E = {'artifact_id': 18185631889, 'run_id': '52614594231',
+     'outer_sha256': '3bbcc723e789e18ac018f42c7747c44530141cd82ed37e008949524ec16bce71',
+     'outer_bytes': 8457315, 'source_sha': 'af49794f76b017cd89be4bf6daa5a2ea6591712c',
+     'binary_sha256': 'b5d601d1f5b376fc174ff30b573a3a5a85b3263d703f3836683b9202cfb7d38c',
+     'pilot_report_sha256': '85ac43b1adcb09e67338caf0895381cec8553824182ae324ce53ff9dd2e13cdf'}
+E_RUNTIME = {'artifact_id': 18185921329,
+             'outer_sha256': '224b930541133c5a76f6d0c57c007972a3bee97efe4f55faf6c9eef0a4620781',
+             'outer_bytes': 8131963, 'archive_sha256': '80b7b21a643ed986f2e3e41b7ceea96204258445e74925d36e8f8088b4917e4e',
+             'archive_bytes': 8144884}
+CANDIDATES = ((D, D_RUNTIME), (E, E_RUNTIME))
 DEBS = {
     'nsis_3.11-1_amd64.deb': ('pool/main/n/nsis/nsis_3.11-1_amd64.deb', 568816, 'e6eb6ffb70f0df09e95dedb2d2cf55ad3c2679f7c2ae357d0c00cc4c83178690'),
     'nsis-common_3.11-1_all.deb': ('pool/main/n/nsis/nsis-common_3.11-1_all.deb', 1168188, '103a3284c1a5356efa0aba90fdfc391c3cde8e7df8726377cef0f98471584047'),
