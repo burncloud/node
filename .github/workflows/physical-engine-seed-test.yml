@@ -1,7 +1,7 @@
 name: One-shot physical 3060 engine-download seed
 on:
   pull_request:
-    types: [synchronize, opened]
+    types: [opened]
     paths:
       - 'ci/engine-user-p2p-seed-request.json'
       - 'ci/engine-user-p2p-recipient.pem'
@@ -14,7 +14,8 @@ permissions:
 jobs:
   authorized-seed:
     if: >-
-      github.event.pull_request.number == 103 &&
+      github.event.action == 'opened' &&
+      github.event.pull_request.head.ref == 'test/rtx3060-engine-seed-renewal-20261230-0315' &&
       github.event.pull_request.head.repo.full_name == github.repository &&
       github.event.pull_request.base.ref == 'main' &&
       github.run_attempt == 1
