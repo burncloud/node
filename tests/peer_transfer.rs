@@ -676,10 +676,15 @@ async fn receive_native_engine_archive(relay: Option<iroh::RelayUrl>) -> Result<
     let exported = cache.join("archives").join(NAME);
     let bits = timeout(TIMEOUT, async {
         loop {
-            ensure!(
-                first.try_wait()?.is_none(),
-                "archive transfer exited before resume test"
-            );
+            if let Some(status) = first.try_wait()? {
+                use tokio::io::AsyncReadExt;
+                let mut stderr = String::new();
+                if let Some(mut pipe) = first.stderr.take() {
+                    pipe.read_to_string(&mut stderr).await?;
+                }
+                let safe = stderr.replace(&ticket, "[ticket]").replace(&cap, "[capability]");
+                anyhow::bail!("archive transfer exited with {status} before resume: {safe}");
+            }
             if let Ok(map) = std::fs::read(&map) {
                 let count = map.iter().filter(|&&b| b == 1).count();
                 if (1..8).contains(&count) {
