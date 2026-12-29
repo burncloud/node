@@ -585,7 +585,6 @@ async fn receive_only_accepts_native_test_seed_without_saving_capabilities() -> 
     Ok(())
 }
 
-
 #[cfg(feature = "inference")]
 #[tokio::test]
 #[ignore = "requires the independently pinned original official Windows Vulkan archive"]
