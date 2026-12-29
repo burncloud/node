@@ -1,4 +1,4 @@
-name: Official external engine native Windows setup pilot (no rebuild)
+name: Official external engine native Windows setup and rollback (no rebuild)
 on:
   pull_request:
     paths:
@@ -87,7 +87,7 @@ jobs:
         with:
           name: burncloud-external-unsigned-native-setup-pilot
           path: ${{ runner.temp }}/setup-pilot-builds
-      - name: Native Windows CPU fixture and ordinary-user setup/first launch/reuse
+      - name: Native Windows CPU fixture and ordinary-user side-by-side setup/rollback
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'

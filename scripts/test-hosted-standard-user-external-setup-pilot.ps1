@@ -1,5 +1,5 @@
 # Test-only orchestration on a disposable official hosted VM.
-# The actual installer, Node executable and external first launch/reuse run as a separate
+# The actual installer, Node executable and external same-version rollback run as a separate
 # standard Windows user, never the elevated runner setup token.
 param(
     [Parameter(Mandatory=$true)][string]$Builds,
@@ -58,7 +58,7 @@ try {
     foreach ($name in @('test-external-windows-setup-pilot.py','test-native-setup-pilot.py','test-runtime-resilience.py')) {
         Copy-Item -LiteralPath (Join-Path $scriptRoot $name) -Destination (Join-Path $root 'scripts')
     }
-    foreach ($name in @('setup-build-report.json','burncloud-external-setup-pilot-a5307b0c00ec.exe')) {
+    foreach ($name in @('setup-build-report.json','burncloud-external-setup-pilot-05e8fb145832.exe','burncloud-external-setup-pilot-a5307b0c00ec.exe')) {
         Copy-Item -LiteralPath (Join-Path $Builds $name) -Destination (Join-Path $root 'builds')
     }
     Copy-Item -LiteralPath $Fixture -Destination (Join-Path $root 'inputs/embed.gguf')
@@ -82,11 +82,17 @@ try {
         throw ('External setup pilot failed as standard user, exit ' + $proc.ExitCode)
     }
     $r = Get-Content -LiteralPath $child -Raw | ConvertFrom-Json
-    if ($r.result -ne 'unsigned-external-engine-native-standard-user-setup-pass' -or $r.actual_ordinary_user_sid -ne $sid.Value -or
+    if ($r.result -ne 'unsigned-external-engine-native-standard-user-rollback-pass' -or $r.actual_ordinary_user_sid -ne $sid.Value -or
         -not $r.separate_official_engine -or -not $r.same_model_engine_bytes -or -not $r.tampered_setup_refused -or
         -not $r.override_refused -or -not $r.duplicate_refused -or -not $r.root_junction_refused -or
         -not $r.candidate_junction_refused -or -not $r.uninstall_root_candidate_junctions_refused -or
-        -not $r.per_user_uninstalled -or -not $r.user_file_preserved -or $r.actual_inference.Count -ne 2 -or
+        -not $r.previous_engine_installed_offline -or -not $r.new_shortcut_reused -or -not $r.old_rollback_reused -or
+        -not $r.same_semver -or -not $r.side_by_side_isolated -or
+        -not $r.per_user_uninstalled -or -not $r.user_file_preserved -or $r.actual_inference.Count -ne 3 -or
+        $r.setup_sha256.Count -ne 2 -or $r.uninstaller_sha256.Count -ne 2 -or
+        $r.actual_inference[0].binary_sha256 -ne '05e8fb14583215067e4d2ed667b0af29d5ad65e4974fe0bb8bb049d6c8c128c1' -or
+        $r.actual_inference[1].binary_sha256 -ne 'a5307b0c00ecd1d8fae3bc1c7d551a47fd0bce82be291ef0055750d156fac13c' -or
+        $r.actual_inference[2].binary_sha256 -ne '05e8fb14583215067e4d2ed667b0af29d5ad65e4974fe0bb8bb049d6c8c128c1' -or
         @($r.actual_inference | Where-Object { $_.dimensions -ne 384 -or $_.input_tokens -le 0 -or
             $_.engine.kind -ne 'official-llama.cpp' -or $_.engine.tag -ne 'b13799' -or $_.engine.backend -ne 'cpu' -or
             -not $_.engine.bundle_verified -or $_.engine.gpu_device_enumerated }).Count -ne 0) {
