@@ -43,6 +43,23 @@ class GateTests(unittest.TestCase):
             if status is None:d["jobs"][2]["steps"].pop()
             else:d["jobs"][2]["steps"][0]["conclusion"]=status
             with self.subTest(status=status),self.assertRaises(ValueError):self.verify(d)
+    def test_official_engine_required_for_producer_and_each_cell(self):
+        for i, candidate in enumerate(self.data["jobs"]):
+            for result in ("skipped", "failure", "missing"):
+                d=copy.deepcopy(self.data)
+                steps=d["jobs"][i]["steps"]
+                target=next(s for s in steps if s["name"]==g["OFFICIAL_ENGINE"])
+                if result=="missing":steps.remove(target)
+                else:target["conclusion"]=result
+                with self.subTest(job=candidate["name"],result=result),self.assertRaises(ValueError):
+                    self.verify(d)
+    def test_legacy_native_steps_cannot_substitute_external_engine_proof(self):
+        d=copy.deepcopy(self.data)
+        d["jobs"][0]["steps"]=[s for s in d["jobs"][0]["steps"]
+            if s["name"] not in {g["OFFICIAL_ENGINE"],"Require no embedded llama.cpp or native GPU dependency"}]
+        for label in ("Verify actual native CPU baseline in release CMake cache","Record bounded native CPU build timing"):
+            d["jobs"][0]["steps"].append({"name":label,"status":"completed","conclusion":"success"})
+        with self.assertRaises(ValueError):self.verify(d)
     def test_explicit_frozen_transition_required(self):
         with self.assertRaises(ValueError):self.verify(transition=True)
         self.data["jobs"][-1]["steps"].append({"name":"Download frozen previous candidate for 0.3.2 transition","status":"completed","conclusion":"success"})
