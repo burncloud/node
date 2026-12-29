@@ -1,4 +1,4 @@
-name: Signed apt archive cache builder image experiment (reuse exact cache)
+name: Verified apt archive BuildKit cache export experiment
 on:
   push:
     branches: ['test/ci-apt-archive-cache-20261229']
@@ -38,7 +38,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: burncloud-signed-apt-archive-builder-evidence
+          name: burncloud-signed-apt-archive-export-evidence
           path: ${{ runner.temp }}/apt-archive-exp/evidence/
           if-no-files-found: error
           retention-days: 7

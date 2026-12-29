@@ -64,17 +64,27 @@ PY
     cp -a "$root/archives" "$context/archives"
     cp -- "$script" "$context/probe.sh"
     python3 - deploy/portable-build/Dockerfile "$context/Dockerfile" <<'PY'
-import pathlib,sys
+import pathlib,sys,os
 src,dst=map(pathlib.Path,sys.argv[1:]);s=src.read_text()
 start=s.index('FROM runtime AS builder')
 end=s.index('COPY --from=rust-toolchain',start)
 old=s[start:end]
 assert old.count('RUN apt-get update')==1 and 'build-essential cmake clang libclang-dev pkg-config git' in old
-b='FROM ubuntu:22.04@sha256:9040fa528ca1bf83869d9572c53fa2047335e980ac5606774b369d3363d97591 AS builder\nRUN --mount=type=bind,source=archives,target=/archives,readonly --mount=type=bind,source=probe.sh,target=/probe.sh,readonly mkdir -p /evidence && /bin/bash /probe.sh warm && rm -rf /evidence /var/lib/apt/lists/* /var/cache/apt/archives/*.deb\n'
-dst.write_text(s[:start]+b+s[end:])
+base='ubuntu:22.04@sha256:9040fa528ca1bf83869d9572c53fa2047335e980ac5606774b369d3363d97591'
+run=os.environ['GITHUB_RUN_ID'];assert run.isdecimal()
+cache='burncloud-apt-export-exp-'+run
+mount='--mount=type=cache,id='+cache+',target=/export-archives,sharing=locked'
+b='FROM '+base+' AS builder\nRUN --mount=type=bind,source=archives,target=/archives,readonly --mount=type=bind,source=probe.sh,target=/probe.sh,readonly '+mount+' mkdir -p /evidence && /bin/bash /probe.sh warm && cp /archives/*.deb /archives/verified-manifest.json /export-archives/ && rm -rf /evidence /var/lib/apt/lists/* /var/cache/apt/archives/*.deb\n'
+export='\nFROM '+base+' AS collect-apt-cache\nRUN '+mount+' mkdir /out && cp /export-archives/*.deb /export-archives/verified-manifest.json /out/\nFROM scratch AS apt-cache-export\nCOPY --from=collect-apt-cache /out/ /\n'
+dst.write_text(s[:start]+b+s[end:]+export)
 PY
     docker build --no-cache --progress=plain --platform linux/amd64 --target builder --tag burncloud-builder-cache-ab:local "$context"
     end=$(clock_ns)
+    # Export only the verified archive transport from the shared BuildKit
+    # cache mount after the actual builder image completed, no package download.
+    export_start=$(clock_ns)
+    docker build --no-cache --progress=plain --platform linux/amd64 --target apt-cache-export --output "type=local,dest=$root/exported" "$context"
+    export_end=$(clock_ns)
     container=(docker run --rm --pull never --network none --platform linux/amd64 burncloud-builder-cache-ab:local)
     "${container[@]}" dpkg-query -W '-f=${Package}\t${Version}\t${Architecture}\n' | LC_ALL=C sort > "$root/evidence/packages.txt"
     "${container[@]}" sh -ec '
@@ -91,12 +101,20 @@ PY
       pkg-config --version
       sha256sum "$(command -v rustc)" "$(command -v cargo)" "$(command -v rustfmt)" "$(command -v clippy-driver)" "$(command -v gcc)" "$(command -v g++)" "$(command -v clang)" "$(command -v cmake)"
     ' > "$root/evidence/tools.txt"
-    python3 - "$root" "$start" "$restore_end" "$end" <<'PY'
-import hashlib,json,os,pathlib,sys
-root=pathlib.Path(sys.argv[1]);start,restore,end=map(int,sys.argv[2:])
+    python3 - "$root" "$start" "$restore_end" "$end" "$export_start" "$export_end" <<'PY'
+import hashlib,json,os,pathlib,sys,stat
+root=pathlib.Path(sys.argv[1]);start,restore,end,exstart,exend=map(int,sys.argv[2:])
 d=(root/'evidence/packages.txt').read_bytes()
 sha=hashlib.sha256(d).hexdigest()
-r={'result':'verified-warm-builder-image','scope':'hosted warm exact cache restore, fresh signed index, actual portable builder image only; no product build or ABI assertion','workflow_sha':os.environ['GITHUB_SHA'],'run_id':os.environ['GITHUB_RUN_ID'],'cache_bytes':int(os.environ['CACHE_BYTES']),'manifest_sha256':os.environ['EXPECTED_MANIFEST_SHA'],'cold_download_only_ms':int(os.environ['COLD_MS']),'warm_restore_and_hash_ms':(restore-start)/1e6,'warm_total_with_builder_image_ms':(end-start)/1e6,'package_count':len(d.splitlines()),'packages_sha256':sha,'matches_prior_baseline_package_set':sha=='56de35d7667544f06be96b79c7e0bcc7ec94daa9c168cee8085894e4ef8cf167','tools_sha256':hashlib.sha256((root/'evidence/tools.txt').read_bytes()).hexdigest()}
+original=root/'archives';exported=root/'exported'
+names={x.name for x in original.iterdir()}
+assert {x.name for x in exported.iterdir()}==names
+for name in names:
+    a=original/name;b=exported/name
+    st=b.lstat()
+    assert stat.S_ISREG(st.st_mode) and st.st_size==a.stat().st_size
+    assert hashlib.file_digest(a.open('rb'),'sha256').hexdigest()==hashlib.file_digest(b.open('rb'),'sha256').hexdigest()
+r={'result':'verified-warm-builder-image-and-cache-export','export_ms':(exend-exstart)/1e6,'exported_files':len(names),'exported_manifest_sha256':hashlib.sha256((exported/'verified-manifest.json').read_bytes()).hexdigest(),'scope':'hosted warm exact cache restore, fresh signed index, actual portable builder image only; no product build or ABI assertion','workflow_sha':os.environ['GITHUB_SHA'],'run_id':os.environ['GITHUB_RUN_ID'],'cache_bytes':int(os.environ['CACHE_BYTES']),'manifest_sha256':os.environ['EXPECTED_MANIFEST_SHA'],'cold_download_only_ms':int(os.environ['COLD_MS']),'warm_restore_and_hash_ms':(restore-start)/1e6,'warm_total_with_builder_image_ms':(end-start)/1e6,'package_count':len(d.splitlines()),'packages_sha256':sha,'matches_prior_baseline_package_set':sha=='56de35d7667544f06be96b79c7e0bcc7ec94daa9c168cee8085894e4ef8cf167','tools_sha256':hashlib.sha256((root/'evidence/tools.txt').read_bytes()).hexdigest()}
 (root/'evidence/report.json').write_text(json.dumps(r,indent=2)+'\n')
 print(json.dumps(r,indent=2))
 assert r['matches_prior_baseline_package_set'] and r['tools_sha256']=='43153b51e4e74f9f096aa4718cab3026690633b01477cd6cfebc3358b1126c4e'
