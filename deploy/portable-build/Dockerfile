@@ -8,7 +8,7 @@ RUN rustup component add --toolchain 1.92.0 rustfmt clippy && \
 
 FROM ubuntu:22.04@sha256:9040fa528ca1bf83869d9572c53fa2047335e980ac5606774b369d3363d97591 AS runtime
 RUN apt-get update && \
-    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends libstdc++6 libgcc-s1 ca-certificates && \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends libstdc++6 libgcc-s1 libgomp1 libssl3 zlib1g libzstd1 ca-certificates && \
     rm -rf /var/lib/apt/lists/*
 
 FROM runtime AS builder

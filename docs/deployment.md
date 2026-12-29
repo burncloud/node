@@ -141,7 +141,7 @@ python3 deploy/test-user.py target/release/burncloud
 
 ## 推理 CPU 预检
 
-迁移后的 `burncloud check-cpu` 仅检查 Rust 控制面；官方 llama.cpp 引擎是独立包，必须另行设置 `BURNCLOUD_LLAMA_ENGINE_DIR`（绝对目录）与 `BURNCLOUD_LLAMA_BACKEND=cpu`，用户服务可写入受保护的 EnvironmentFile。Node 在启动和每次新模型载入前验证官方包，实际兼容性仍须运行真实模型。旧内嵌版本的 ISA 验收仅作为历史记录。
+官方 Linux CPU 引擎另需系统运行库（Ubuntu 22.04: libstdc++6、libgcc-s1、libgomp1、libssl3、zlib1g、libzstd1），这些不是链接进 Node 的库。迁移后的 `burncloud check-cpu` 仅检查 Rust 控制面；官方 llama.cpp 引擎是独立包，必须另行设置 `BURNCLOUD_LLAMA_ENGINE_DIR`（绝对目录）与 `BURNCLOUD_LLAMA_BACKEND=cpu`，用户服务可写入受保护的 EnvironmentFile。Node 在启动和每次新模型载入前验证官方包，实际兼容性仍须运行真实模型。旧内嵌版本的 ISA 验收仅作为历史记录。
 # Native Windows CPU pilot (experimental, not a production installer)
 
 The `Native Windows CPU pilot (no GPU)` workflow builds and tests a native x64 Windows executable on an isolated standard hosted runner. The Windows product path is native EXE + local GGUF + native CPU/CUDA; WSL is not a supported runtime or acceptance substitute, and Docker is not a prerequisite. This pilot is intentionally not a CUDA, installer/service, Windows desktop, cross-ISP, or 24-hour acceptance claim. No persistent self-hosted runner is required on a household computer. The artifact contains the native executable, its SHA-256, the source-bound real CPU pilot report and the base plus additional Windows Cargo notices; the workflow rejects an unverified notice inventory before upload. Only use the matching verified artifact in a dedicated local test directory.

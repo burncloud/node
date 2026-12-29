@@ -105,6 +105,8 @@ def main():
               'weights_verified':True, 'cpu_placement':True, 'explicit_gpu_rejected':True,
               'ui_http':True, 'disabled_share_refused':True, 'windows_sharing_refused':actual_os=='windows',
               'scope':'native isolated CPU pilot; no GPU inference, installer, WAN, 24-hour or production claim'}
+    if server.external_engine is not None:
+        result['external_engine'] = server.external_engine
     if memory_reference is not None:
         result['windows_memory_reference'] = memory_reference
         # Preserve existing report field, but describe the actual negative cases.

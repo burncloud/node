@@ -95,9 +95,17 @@ class Server:
                             and engine.get('bundle_verified') is True
                             and engine.get('gpu_device_enumerated') is False,
                             'external engine identity mismatch')
-                    self.external_engine = {**engine, 'executable_sha256': '0f0dbec11687586f01f563437fb8f47766de3f138a0588487ad66457377d59d5',
-                                            'archive_sha256': '67be1aafc8f12ec0015e8b0d2a4021e7676229bf6056ed2087d7f29d1c484e7e'}
-                    require(file_sha(Path(self.env['BURNCLOUD_LLAMA_ENGINE_DIR']) / 'llama-server') == self.external_engine['executable_sha256'],
+                    if os.name == 'nt':
+                        executable = 'llama-server.exe'
+                        executable_sha = '3505b00b7efecec68f0141e8e0714ee5ed2343e57d59edd15c69028454c958d6'
+                        archive_sha = '39fec3843d82ad1c0ee7adbcadd5e784af62a380630e02a61325ba42fe9a13f5'
+                    else:
+                        executable = 'llama-server'
+                        executable_sha = '0f0dbec11687586f01f563437fb8f47766de3f138a0588487ad66457377d59d5'
+                        archive_sha = '67be1aafc8f12ec0015e8b0d2a4021e7676229bf6056ed2087d7f29d1c484e7e'
+                    self.external_engine = {**engine, 'executable_sha256': executable_sha,
+                                            'archive_sha256': archive_sha}
+                    require(file_sha(Path(self.env['BURNCLOUD_LLAMA_ENGINE_DIR']) / executable) == executable_sha,
                             'official executable hash differs')
                 return runtime
             time.sleep(.1)

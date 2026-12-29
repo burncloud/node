@@ -42,6 +42,10 @@ image=burncloud-node-runtime:jammy
 binary="/candidate/$(basename "$runtime" .tar.gz)/burncloud"
 docker_run=(docker run --rm --pull never --network none --platform linux/amd64 --user "$(id -u):$(id -g)" --mount "type=bind,source=$temporary,target=/candidate,readonly" --mount "type=bind,source=${BURNCLOUD_TEST_OFFICIAL_BUNDLE:?},target=/official-engine,readonly" --env BURNCLOUD_LLAMA_ENGINE_DIR=/official-engine --env BURNCLOUD_LLAMA_BACKEND=cpu --env HOME=/tmp "$image")
 "${docker_run[@]}" /bin/sh -ec '! command -v python && ! command -v python3'
+# The external official binary has separate system runtime dependencies.
+# Fail closed on exact loader requirements before making inference requests.
+"${docker_run[@]}" /bin/sh -ec 'for f in /official-engine/llama-server /official-engine/libggml-cpu-x64.so; do ldd "$f" | tee /tmp/official-loader.txt; ! grep -q "not found" /tmp/official-loader.txt; done'
+"${docker_run[@]}" /official-engine/llama-server --version
 "${docker_run[@]}" "$binary" --version
 "${docker_run[@]}" "$binary" infer /candidate/chat.gguf "What is the capital of France?" --num-predict 12 --sha256 "$chat_pin" --json > "$temporary/jammy-text.json"
 "${docker_run[@]}" "$binary" infer /candidate/embed.gguf "hello world" --embed --sha256 "$embed_pin" --json > "$temporary/jammy-embed.json"
