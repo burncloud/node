@@ -4,6 +4,8 @@ on:
     paths:
       - 'scripts/test-native-official-cuda-pilot.ps1'
       - 'scripts/test-native-official-cuda-pilot-controls.ps1'
+      - 'scripts/test-native-pinned-model-p2p.ps1'
+      - 'scripts/test-native-pinned-model-p2p-controls.ps1'
       - '.github/workflows/native-gpu-pilot-controls.yml'
   workflow_dispatch:
 permissions:
@@ -23,7 +25,9 @@ jobs:
         shell: powershell
         run: |
           & scripts/test-native-official-cuda-pilot-controls.ps1
+          & scripts/test-native-pinned-model-p2p-controls.ps1
       - name: Native PowerShell 7 parser and synthetic fail-closed controls
         shell: pwsh
         run: |
           & scripts/test-native-official-cuda-pilot-controls.ps1
+          & scripts/test-native-pinned-model-p2p-controls.ps1
