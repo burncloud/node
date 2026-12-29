@@ -211,6 +211,28 @@ fn hardware_plan(
     }))
 }
 
+fn registered_root(home: &Path, backend: Backend) -> PathBuf {
+    home.join(".burncloud")
+        .join("engine-sources")
+        .join("b13799")
+        .join(format!(
+            "{}-{}-{}",
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+            backend.label()
+        ))
+}
+
+fn registered_for(backend: Backend) -> Result<Option<peer::RegisteredSource>> {
+    let Some(home) = std::env::home_dir() else {
+        return Ok(None);
+    };
+    peer::registered_source(
+        &Selection::current(backend)?,
+        &registered_root(&home, backend),
+    )
+}
+
 /// The browser uses the same immutable catalog and hardware estimate as the
 /// CLI. Only read-only plan metadata is returned; no owner path, execution,
 /// download, model compatibility or actual GPU proof.
@@ -219,8 +241,26 @@ pub(crate) fn ui_plan(
     running: Option<&str>,
 ) -> Result<serde_json::Value> {
     let mut plan = ui_plan_for(hardware, plan_owner()?, running)?;
-    let configured = crate::config::var_os("BURNCLOUD_ENGINE_PEER_SOURCE_FILE").is_some();
-    plan["peer_source_configured"] = json!(configured);
+    let explicit = crate::config::var_os("BURNCLOUD_ENGINE_PEER_SOURCE_FILE").is_some();
+    let backend = match plan["candidate_backend"].as_str() {
+        Some("cpu") => Some(Backend::Cpu),
+        Some("cuda13") => Some(Backend::Cuda13),
+        Some("vulkan") => Some(Backend::Vulkan),
+        _ => None,
+    };
+    let registered = if explicit
+        || hardware.os != std::env::consts::OS
+        || hardware.architecture != std::env::consts::ARCH
+    {
+        Ok(None)
+    } else if let Some(backend) = backend {
+        registered_for(backend)
+    } else {
+        Ok(None)
+    };
+    plan["peer_source_configured"] =
+        json!(explicit || registered.as_ref().is_ok_and(Option::is_some));
+    plan["peer_source_registry_invalid"] = json!(registered.is_err());
     Ok(plan)
 }
 
@@ -381,11 +421,28 @@ async fn ensure_installed_from_selected_source(
     archive_dir: Option<&Path>,
     args: PeerOptions,
 ) -> Result<(VerifiedBundle, bool, serde_json::Value)> {
+    let configured = crate::config::var_os("BURNCLOUD_ENGINE_PEER_SOURCE_FILE");
+    // Existing verified installs and explicit offline imports require no
+    // source discovery. Explicit owner and CLI paths preserve precedence.
+    let fresh = match fs::symlink_metadata(dest) {
+        Ok(_) => false,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+        Err(e) => return Err(e.into()),
+    };
+    let registered = if fresh
+        && archive_dir.is_none()
+        && configured.is_none()
+        && args.peer_ticket_file.is_none()
+    {
+        registered_for(backend)?
+    } else {
+        None
+    };
     let source = resolve_peer_source(
         args,
         archive_dir,
         backend,
-        crate::config::var_os("BURNCLOUD_ENGINE_PEER_SOURCE_FILE"),
+        configured.or_else(|| registered.as_ref().map(|r| r.path.clone().into_os_string())),
         crate::config::var_os("BURNCLOUD_ENGINE_PEER_CACHE_DIR"),
         crate::config::var_os("BURNCLOUD_ENGINE_PEER_POLICY"),
     )?;
@@ -402,19 +459,31 @@ async fn ensure_installed_from_selected_source(
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(e.into()),
         }
-        let receipt = peer::receive(
-            &selection,
-            &peer_source.ticket_file,
-            &peer_source.cache_dir,
-            peer_source.relay,
-        )
-        .await?;
+        let (receipt, generation) = if let Some(registered) = registered {
+            let receipt = peer::receive_links(
+                &selection,
+                registered.links,
+                &peer_source.cache_dir,
+                peer_source.relay,
+            )
+            .await?;
+            (receipt, Some(registered.generation))
+        } else {
+            let receipt = peer::receive(
+                &selection,
+                &peer_source.ticket_file,
+                &peer_source.cache_dir,
+                peer_source.relay,
+            )
+            .await?;
+            (receipt, None)
+        };
         eprintln!("Original official P2P archive(s) verified; installing offline.");
         let (bundle, reused) = ensure_installed(backend, dest, Some(&receipt.archives))?;
         return Ok((
             bundle,
             reused,
-            json!({"source":"p2p","transfers":receipt.transfers}),
+            json!({"source":"p2p","registered_generation":generation,"transfers":receipt.transfers}),
         ));
     }
     let (bundle, reused) = ensure_installed(backend, dest, archive_dir)?;
@@ -492,6 +561,16 @@ pub(crate) enum EngineCommand {
         /// New absolute file in an owner-private directory.
         #[arg(long)]
         output: PathBuf,
+    },
+    /// Register a new immutable owner-private source generation for this host/backend.
+    PeerSourceRegister {
+        #[arg(long, value_enum)]
+        backend: Backend,
+    },
+    /// Inspect the current local registered source generation without network access.
+    PeerSourceStatus {
+        #[arg(long, value_enum)]
+        backend: Backend,
     },
     /// Receive exact pinned original official archives by P2P; never execute them.
     PeerFetch {
@@ -627,6 +706,29 @@ impl EngineCommand {
                     "scope":"owner-private approved source grants only; no network or inference"})
                 );
             }
+            Self::PeerSourceRegister { backend } => {
+                let home = std::env::home_dir().context("owner home directory unavailable")?;
+                let (generation, count) = peer::register_source(
+                    &Selection::current(backend)?,
+                    &registered_root(&home, backend),
+                    std::io::stdin().lock(),
+                )?;
+                println!(
+                    "{}",
+                    json!({"registered":true,"generation":generation,"ticket_count":count,
+                        "backend":backend.label(),"scope":"approved private source, no network"})
+                );
+            }
+            Self::PeerSourceStatus { backend } => {
+                let source = registered_for(backend)?;
+                println!(
+                    "{}",
+                    json!({"registered":source.is_some(),"generation":source.as_ref().map(|r|r.generation),
+                        "ticket_count":source.as_ref().map_or(0,|r|r.links.len()),"backend":backend.label(),
+                        "explicit_file_configured":crate::config::var_os("BURNCLOUD_ENGINE_PEER_SOURCE_FILE").is_some(),
+                        "scope":"local registration only; seed reachability not tested"})
+                );
+            }
             Self::PeerFetch {
                 backend,
                 target_os,
@@ -746,7 +848,7 @@ fn ensure_installed(
         Ok(_) => Ok((VerifiedBundle::verify(dest, record, backend)?, true)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             let archive_dir = archive_dir.context(
-                "P2P source required for a fresh official engine; configure --peer-ticket-file or BURNCLOUD_ENGINE_PEER_SOURCE_FILE (or explicitly supply already verified --archive-dir)",
+                "P2P source required for a fresh official engine; use engine peer-source-register, configure --peer-ticket-file or BURNCLOUD_ENGINE_PEER_SOURCE_FILE (or explicitly supply already verified --archive-dir)",
             )?;
             install(selection, backend, dest, archive_dir)?;
             Ok((VerifiedBundle::verify(dest, record, backend)?, false))
