@@ -442,6 +442,33 @@ impl Network {
         tx.send(json!({"status":"success"})).await?;
         Ok(())
     }
+    /// Pinned executable archive transfer, without registering a model.
+    /// Only the official catalog supplies digest and size; tickets never
+    /// become the final authority on executable bytes.
+    #[cfg(feature = "inference")]
+    pub(crate) async fn fetch_engine_archive(
+        &self,
+        store: &Store,
+        expected_digest: &str,
+        expected_size: u64,
+        name: &str,
+        links: &Value,
+        tx: &Sender<Value>,
+    ) -> Result<()> {
+        let list = tickets(links)?;
+        ensure!(!list.is_empty() && list.iter().all(|t| t.content.digest==expected_digest && t.content.size==expected_size),
+            "peer ticket does not match selected official archive");
+        // Model struct is only the existing progress label. No model catalog
+        // or GGUF validation/manifest is touched on this path.
+        let label = Model {
+            name: name.to_owned(),
+            size: expected_size,
+            digest: expected_digest.to_owned(),
+            ..Model::default()
+        };
+        self.run(store, &label, list, None, tx).await
+    }
+
     /// Explicit tickets must refer to the registry content. Stored contacts
     /// never override a requested model name or an origin's declared digest.
     pub async fn hybrid(

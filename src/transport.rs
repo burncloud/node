@@ -202,11 +202,20 @@ impl Drop for State {
 pub struct Node(Arc<State>);
 
 impl Node {
-    pub async fn bind(root: &Path, relay_mode: RelayMode, service: Service) -> Result<Self> {
+    pub async fn bind(
+        root: &Path,
+        relay_mode: RelayMode,
+        service: Service,
+        ephemeral: bool,
+    ) -> Result<Self> {
         let allowed_relays = relay_mode.relay_map();
         let relay = !allowed_relays.is_empty();
         fs::create_dir_all(root)?;
-        let (port_v4, port_v6) = listen_ports(root)?;
+        let (port_v4, port_v6) = if ephemeral {
+            (0, 0)
+        } else {
+            listen_ports(root)?
+        };
         let config = QuicTransportConfig::builder()
             .max_concurrent_bidi_streams((PER_CONNECTION as u32).into())
             .max_concurrent_uni_streams(0u32.into())

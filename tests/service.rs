@@ -262,6 +262,20 @@ async fn missing_external_engine_is_an_honest_storage_only_service() -> Result<(
         assert_eq!(value["inference"], false);
         assert_eq!(value["engine"], Value::Null);
     }
+    // A small client without its external engine must not advertise inference
+    // admission in either local diagnostics interface.
+    let cli: Value = serde_json::from_str(&s.cli(&["diagnose", "--local-service"]).await?)?;
+    let browser: Value = s
+        .client
+        .get(format!("{}/api/diagnostics", s.url))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(cli["local_service"], browser["local_service"]);
+    assert_eq!(browser["local_service"]["inference"], false);
+    assert!(browser["local_service"]["admission"].is_null());
     Ok(())
 }
 
@@ -683,14 +697,13 @@ async fn diagnostic_report_reads_only_safe_local_service_status() -> Result<()> 
         service["inference"],
         cfg!(feature = "inference") && std::env::var_os("BURNCLOUD_TEST_OFFICIAL_BUNDLE").is_some()
     );
-    #[cfg(feature = "inference")]
-    {
+    if service["inference"] == true {
         assert_eq!(service["admission"]["accepting_new_work"], true);
         assert_eq!(service["admission"]["active"], 0);
         assert_eq!(service["admission"]["queued"], 0);
+    } else {
+        assert!(service["admission"].is_null());
     }
-    #[cfg(not(feature = "inference"))]
-    assert!(service["admission"].is_null());
     assert!(
         !server
             .root
