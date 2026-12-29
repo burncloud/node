@@ -436,6 +436,23 @@ async fn await_gpu_layer_evidence(layers: &AtomicU64, timeout: Duration) -> Opti
     .ok()
 }
 
+// In pinned llama.cpp b13799, common/log.cpp maps GGML_LOG_LEVEL_INFO
+// (including llama-model.cpp's offloaded N/N record) to LOG_LEVEL_TRACE = 4.
+// Server INFO = 3 does NOT include loader INFO. Keep explicit full placement
+// and machine-readable, non-colored loader evidence without debug-level logs.
+fn explicit_gpu_startup_args(device: &str) -> [&str; 8] {
+    [
+        "--device",
+        device,
+        "--fit",
+        "off",
+        "--log-colors",
+        "off",
+        "--log-verbosity",
+        "4",
+    ]
+}
+
 fn gpu_layer_evidence_matches(offloaded: Option<(u32, u32)>, gpu_layers: i32) -> bool {
     offloaded.is_some_and(|(n, total)| {
         n > 0
@@ -648,16 +665,7 @@ impl ExternalProcess {
             // An explicit offload request is not an auto-fit request. The pinned
             // upstream can otherwise perform a memory-fit dry run and adjust
             // settings; only the actual model load should provide evidence.
-            command.args([
-                "--device",
-                device,
-                "--fit",
-                "off",
-                "--log-colors",
-                "off",
-                "--log-verbosity",
-                "3",
-            ]);
+            command.args(explicit_gpu_startup_args(device));
         } else if device.is_some() {
             command.args(["--device", "none", "--no-kv-offload", "--no-op-offload"]);
         }
@@ -1089,6 +1097,30 @@ mod tests {
     }
     #[tokio::test]
     async fn gpu_evidence_waits_for_delayed_loader_pipe_and_fails_closed() {
+        // Physical RTX3060 direct b13799 trace: verbosity 3 emitted server
+        // readiness, but no loader line at all despite real dedicated VRAM.
+        // Keep the actual upstream GGML INFO mapping (= TRACE 4).
+        assert_eq!(
+            explicit_gpu_startup_args("CUDA0"),
+            [
+                "--device",
+                "CUDA0",
+                "--fit",
+                "off",
+                "--log-colors",
+                "off",
+                "--log-verbosity",
+                "4",
+            ]
+        );
+        assert_eq!(
+            offloaded_layers(b"0.00.423.344 I srv  server_run_i: model loaded"),
+            None
+        );
+        assert_eq!(
+            offloaded_layers(b"0.00.200.000 I load_tensors: offloaded 31/31 layers to GPU"),
+            Some((31, 31))
+        );
         let layers = Arc::new(AtomicU64::new(0));
         let backing = layers.clone();
         let (tx, mut rx) = mpsc::channel(4);

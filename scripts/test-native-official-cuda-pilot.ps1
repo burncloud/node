@@ -267,7 +267,7 @@ function Probe-CudaStartup([string]$Model,[string]$Work) {
         $info=New-Object System.Diagnostics.ProcessStartInfo
         $info.FileName=$script:serverExe
         $info.WorkingDirectory=[IO.Path]::GetDirectoryName($script:serverExe)
-        $info.Arguments='--model "'+$Model+'" --host 127.0.0.1 --port 0 --api-key-file "'+$keyFile+'" --n-gpu-layers all --threads 1 --ctx-size 1024 --batch-size 512 --ubatch-size 512 --parallel 1 --no-ui --no-context-shift --alias burncloud-diagnostic --device CUDA0 --fit off --log-colors off --log-verbosity 3 --offline'
+        $info.Arguments='--model "'+$Model+'" --host 127.0.0.1 --port 0 --api-key-file "'+$keyFile+'" --n-gpu-layers all --threads 1 --ctx-size 1024 --batch-size 512 --ubatch-size 512 --parallel 1 --no-ui --no-context-shift --alias burncloud-diagnostic --device CUDA0 --fit off --log-colors off --log-verbosity 4 --offline'
         $info.UseShellExecute=$false
         $info.CreateNoWindow=$true
         $info.RedirectStandardInput=$true; $info.RedirectStandardOutput=$true; $info.RedirectStandardError=$true
