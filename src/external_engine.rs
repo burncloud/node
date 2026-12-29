@@ -350,8 +350,28 @@ async fn drain<R: AsyncRead + Unpin>(mut stream: R, tx: mpsc::Sender<u16>, layer
     }
 }
 
+#[cfg(windows)]
+fn windows_credential(
+    parent: &Path,
+    key: &str,
+) -> Result<(cigar_windows_ipc::PrivateStorageDirectory, PathBuf)> {
+    use std::io::Write;
+    let root = cigar_windows_ipc::PrivateStorageDirectory::open(&parent.join("private"), true)
+        .context("external engine requires a protected current-owner local NTFS directory")?;
+    root.verify()?;
+    // The credential API requires the exact canonical parent.
+    let key_file = root.path().join("engine.key");
+    let mut file = cigar_windows_ipc::create_owner_only_credential_file(&key_file)?;
+    writeln!(file, "{key}")?;
+    file.sync_all()?;
+    Ok((root, key_file))
+}
+
 pub(crate) struct ExternalProcess {
     child: Child,
+    // Release pinned Windows directory handles before TempDir removes it.
+    #[cfg(windows)]
+    _private_key_root: cigar_windows_ipc::PrivateStorageDirectory,
     handle_root: tempfile::TempDir,
     base: Url,
     key: String,
@@ -414,7 +434,7 @@ impl ExternalProcess {
         #[cfg(not(windows))]
         let key_file = handle_root.path().join("engine.key");
         #[cfg(windows)]
-        let key_file = handle_root.path().join("private").join("engine.key");
+        let (private_key_root, key_file) = windows_credential(handle_root.path(), &key)?;
         #[cfg(not(windows))]
         let opts = {
             let mut opts = std::fs::OpenOptions::new();
@@ -426,21 +446,10 @@ impl ExternalProcess {
             }
             opts
         };
+        #[cfg(not(windows))]
         use std::io::Write;
         #[cfg(not(windows))]
         writeln!(opts.open(&key_file)?, "{key}")?;
-        #[cfg(windows)]
-        {
-            let root = cigar_windows_ipc::PrivateStorageDirectory::open(
-                &handle_root.path().join("private"),
-                true,
-            )
-            .context("external engine requires a protected current-owner local NTFS directory")?;
-            root.verify()?;
-            let mut file = cigar_windows_ipc::create_owner_only_credential_file(&key_file)?;
-            writeln!(file, "{key}")?;
-            file.sync_all()?;
-        }
         let alias = format!("burncloud-{}", hex::encode(&random[..12]));
         #[cfg(all(target_os = "linux", not(test)))]
         let mut command = {
@@ -564,6 +573,8 @@ impl ExternalProcess {
             .build()?;
         let mut this = Self {
             child,
+            #[cfg(windows)]
+            _private_key_root: private_key_root,
             handle_root,
             base,
             key,
@@ -870,6 +881,26 @@ pub(crate) fn exec_child(mut args: impl Iterator<Item = std::ffi::OsString>) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(windows)]
+    #[test]
+    fn windows_key_uses_canonical_protected_parent() -> Result<()> {
+        use std::io::Read;
+        let temp = tempfile::tempdir()?;
+        let original = temp.path().to_owned();
+        let key = "a".repeat(64);
+        let (root, path) = windows_credential(temp.path(), &key)?;
+        assert_eq!(path.parent(), Some(root.path()));
+        root.verify()?;
+        let mut credential = cigar_windows_ipc::open_owner_only_credential_file(&path)?;
+        let mut observed = String::new();
+        credential.read_to_string(&mut observed)?;
+        assert_eq!(observed, format!("{key}\n"));
+        drop(credential);
+        drop(root);
+        drop(temp);
+        assert!(!original.exists(), "credential folder was not cleaned");
+        Ok(())
+    }
     #[test]
     fn port_parser_is_loopback_and_nonzero() {
         assert_eq!(

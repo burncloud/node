@@ -139,6 +139,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'native build failed' }
           cargo clippy --locked --release --all-targets -- -D warnings
           if ($LASTEXITCODE -ne 0) { throw 'full clippy failed' }
+          cargo test --locked --release external_engine::tests::windows_key_uses_canonical_protected_parent -- --exact
+          if ($LASTEXITCODE -ne 0) { throw 'external engine credential lifecycle failed' }
           cargo test --locked --release --test service --test standalone -- --test-threads=1
           if ($LASTEXITCODE -ne 0) { throw 'full local API/CLI tests failed' }
           cargo test --locked --release --test peer_transfer receive_only_accepts_native_test_seed_without_saving_capabilities -- --test-threads=1

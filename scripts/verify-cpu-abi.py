@@ -43,10 +43,12 @@ def dotted(value):
     return '.'.join(map(str, value))
 
 
-def ceiling(text, family, maximum):
+def ceiling(text, family, maximum, *, required=True):
     values = versions(text, family)
     if not values:
-        raise ValueError(f'missing {family} version requirements')
+        if required:
+            raise ValueError(f'missing {family} version requirements')
+        return None
     if values[-1] > tuple(map(int, maximum.split('.'))):
         raise ValueError(f'{family}_{dotted(values[-1])} exceeds baseline {family}_{maximum}')
     return dotted(values[-1])
@@ -90,8 +92,8 @@ def main():
     if re.search(r'\((?:RELR|RELRSZ|RELRENT)\)', dynamic):
         raise ValueError('DT_RELR needs a newer loader than Jammy')
     result = {'binary_sha256': sha, 'glibc_max_required': ceiling(symbols, 'GLIBC', a.max_glibc),
-              'glibcxx_max_required': ceiling(symbols, 'GLIBCXX', a.max_glibcxx),
-              'cxxabi_max_required': ceiling(symbols, 'CXXABI', a.max_cxxabi),
+              'glibcxx_max_required': ceiling(symbols, 'GLIBCXX', a.max_glibcxx, required='libstdc++.so.6' in dependencies),
+              'cxxabi_max_required': ceiling(symbols, 'CXXABI', a.max_cxxabi, required='libstdc++.so.6' in dependencies),
               'glibc_ceiling': a.max_glibc, 'glibcxx_ceiling': a.max_glibcxx,
               'cxxabi_ceiling': a.max_cxxabi,
               'needed': dependencies, 'result': 'abi-ceilings-pass',
