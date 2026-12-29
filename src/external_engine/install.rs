@@ -465,6 +465,16 @@ pub(crate) enum EngineCommand {
         #[arg(long)]
         relay: bool,
     },
+    /// Import approved peer tickets from stdin into a new owner-only file, without networking.
+    PeerSourceImport {
+        #[arg(long, value_enum)]
+        backend: Backend,
+        #[arg(long, value_enum)]
+        target_os: Option<peer::TargetOs>,
+        /// New absolute file in an owner-private directory.
+        #[arg(long)]
+        output: PathBuf,
+    },
     /// Receive exact pinned original official archives by P2P; never execute them.
     PeerFetch {
         #[arg(long, value_enum)]
@@ -578,6 +588,20 @@ impl EngineCommand {
                     relay,
                 )
                 .await?;
+            }
+            Self::PeerSourceImport {
+                backend,
+                target_os,
+                output,
+            } => {
+                let os = target_os.map_or(std::env::consts::OS, peer::TargetOs::label);
+                let selection = Selection::for_platform(os, "x86_64", backend)?;
+                let count = peer::import_ticket_file(&selection, &output, std::io::stdin().lock())?;
+                println!(
+                    "{}",
+                    json!({"imported":true,"ticket_count":count,
+                    "scope":"owner-private approved source grants only; no network or inference"})
+                );
             }
             Self::PeerFetch {
                 backend,

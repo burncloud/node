@@ -1,0 +1,63 @@
+name: One-shot physical 3060 engine-download seed
+on:
+  pull_request:
+    types: [synchronize, opened]
+    paths:
+      - 'ci/engine-user-p2p-seed-request.json'
+      - 'ci/engine-user-p2p-recipient.pem'
+      - '.github/workflows/physical-engine-seed-test.yml'
+      - 'scripts/physical-engine-seed-test.py'
+      - 'scripts/test-physical-engine-seed-test.py'
+permissions:
+  contents: read
+  actions: read
+jobs:
+  authorized-seed:
+    if: >-
+      github.event.pull_request.number == 103 &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.base.ref == 'main' &&
+      github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 135
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Check deliberate newly committed one-shot physical test marker
+        id: request
+        env:
+          EXPECTED_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
+          if git diff --quiet HEAD^ HEAD -- ci/engine-user-p2p-seed-request.json; then
+            echo 'enabled=false' >> "$GITHUB_OUTPUT"
+          else
+            echo 'enabled=true' >> "$GITHUB_OUTPUT"
+          fi
+      - name: Verify source artifact and two official original archives
+        if: steps.request.outputs.enabled == 'true'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 scripts/test-physical-engine-seed-test.py
+          python3 scripts/physical-engine-seed-test.py prepare
+      - name: Start only the bounded physical P2P acceptance seed and encrypt grants
+        if: steps.request.outputs.enabled == 'true'
+        run: python3 scripts/physical-engine-seed-test.py start
+      - uses: actions/upload-artifact@v4
+        if: steps.request.outputs.enabled == 'true'
+        with:
+          name: physical-3060-encrypted-engine-seed
+          path: |
+            ${{ runner.temp }}/physical-engine-seed/delivery/tickets.cms
+            ${{ runner.temp }}/physical-engine-seed/delivery/receipt.json
+          if-no-files-found: error
+          retention-days: 1
+      - name: Hold the actual test seed for the physical download only
+        if: steps.request.outputs.enabled == 'true'
+        run: python3 scripts/physical-engine-seed-test.py hold

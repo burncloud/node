@@ -39,22 +39,33 @@ fn absolute(path: &Path) -> Result<()> {
 }
 
 struct PrivateDir {
+    path: PathBuf,
     #[cfg(windows)]
     _checked: cigar_windows_ipc::PrivateStorageDirectory,
 }
 fn private_dir(path: &Path) -> Result<PrivateDir> {
     absolute(path)?;
     let parent = path.parent().context("cache parent missing")?;
-    prepare_parent(parent)?;
     #[cfg(windows)]
     {
+        // The credential API requires the exact canonical protected parent,
+        // not the original drive-letter spelling. Its verified handle also
+        // rejects reparse-point ancestry; do not loosen ACLs to make it pass.
+        if !parent.try_exists()? {
+            prepare_parent(parent)?;
+        }
         let exists = path.try_exists()?;
         let checked = cigar_windows_ipc::PrivateStorageDirectory::open(path, !exists)?;
         checked.verify()?;
-        Ok(PrivateDir { _checked: checked })
+        let path = checked.path().to_path_buf();
+        Ok(PrivateDir {
+            path,
+            _checked: checked,
+        })
     }
     #[cfg(unix)]
     {
+        prepare_parent(parent)?;
         use std::os::unix::fs::{DirBuilderExt, MetadataExt};
         match fs::symlink_metadata(path) {
             Ok(m) => check_directory(&m)?,
@@ -69,7 +80,9 @@ fn private_dir(path: &Path) -> Result<PrivateDir> {
             m.uid() == rustix::process::getuid().as_raw() && m.mode() & 0o077 == 0,
             "engine archive cache must be owner-private"
         );
-        Ok(PrivateDir {})
+        Ok(PrivateDir {
+            path: path.to_path_buf(),
+        })
     }
 }
 
@@ -162,6 +175,7 @@ struct Cache {
 impl Cache {
     fn open(root: &Path, selection: &Selection, relay: bool) -> Result<Self> {
         let guard = private_dir(root)?;
+        let root = guard.path.as_path();
         let lock = mutable_file(&root.join("engine-p2p.lock"))?;
         lock.try_lock().context("engine archive cache is in use")?;
         let marker_path = root.join("engine-p2p.json");
@@ -190,6 +204,8 @@ impl Cache {
         let archives = root.join("archives");
         let blobs_guard = private_dir(&blobs)?;
         let archives_guard = private_dir(&archives)?;
+        let blobs = blobs_guard.path.clone();
+        let archives = archives_guard.path.clone();
         for entry in fs::read_dir(root)? {
             let n = entry?.file_name();
             ensure!(
@@ -253,8 +269,14 @@ fn read_tickets(path: &Path) -> Result<Vec<String>> {
     // Capabilities are bearer grants. Read the exact protected open handle;
     // do not accept an inherited public ACL or a broadly readable Unix file.
     #[cfg(windows)]
-    let file = cigar_windows_ipc::open_owner_only_credential_file(path)
-        .context("engine ticket needs a protected current-owner local file")?;
+    let file = {
+        let parent = path.parent().context("ticket parent missing")?;
+        let leaf = path.file_name().context("ticket name missing")?;
+        let checked = cigar_windows_ipc::PrivateStorageDirectory::open(parent, false)?;
+        checked.verify()?;
+        cigar_windows_ipc::open_owner_only_credential_file(&checked.path().join(leaf))
+            .context("engine ticket needs a protected current-owner local file")?
+    };
     #[cfg(unix)]
     let file = {
         use std::os::unix::fs::MetadataExt;
@@ -276,8 +298,12 @@ fn read_tickets(path: &Path) -> Result<Vec<String>> {
         );
         f
     };
+    parse_tickets(file)
+}
+
+fn parse_tickets(input: impl Read) -> Result<Vec<String>> {
     let mut bytes = String::new();
-    file.take(1024 * 1024 + 1).read_to_string(&mut bytes)?;
+    input.take(1024 * 1024 + 1).read_to_string(&mut bytes)?;
     ensure!(bytes.len() <= 1024 * 1024, "engine ticket file too large");
     Ok(bytes
         .lines()
@@ -285,6 +311,50 @@ fn read_tickets(path: &Path) -> Result<Vec<String>> {
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
         .collect())
+}
+
+/// Import through stdin, never a command-line bearer secret. Validate all
+/// selected official pins before creating any file or opening a connection.
+pub(super) fn import_ticket_file(
+    selection: &Selection,
+    dest: &Path,
+    input: impl Read,
+) -> Result<usize> {
+    absolute(dest)?;
+    let tickets = parse_tickets(input)?;
+    let pins: Vec<_> = selection.assets.iter().map(pin).collect();
+    crate::p2p::Network::engine_ticket_groups(&tickets, &pins)?;
+    let parent = dest.parent().context("ticket destination parent missing")?;
+    let guard = private_dir(parent)?;
+    let dest = guard
+        .path
+        .join(dest.file_name().context("ticket name missing")?);
+    // New-file-only semantics: never replace an existing owner grant.
+    #[cfg(windows)]
+    let mut file = cigar_windows_ipc::create_owner_only_credential_file(&dest)?;
+    #[cfg(unix)]
+    let mut file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&dest)?
+    };
+    let result = (|| -> Result<()> {
+        for ticket in &tickets {
+            writeln!(file, "{ticket}")?;
+        }
+        file.sync_all()?;
+        Ok(())
+    })();
+    drop(file);
+    if result.is_err() {
+        // Only remove the new file this invocation created.
+        let _ = fs::remove_file(&dest);
+    }
+    result?;
+    Ok(tickets.len())
 }
 
 pub(super) async fn seed(
@@ -358,13 +428,13 @@ pub(super) async fn receive(
         if exported.try_exists()? {
             verified_archive(&exported, a)?;
             eprintln!("Reusing verified original {}", a.name);
-            transfers.push(json!({"archive":a.name,"origin_bytes":0,"peer_bytes":0,"reused_bytes":size,"source":"verified-export"}));
+            transfers.push(json!({"archive":a.name,"digest":digest,"total":size,"completed":size,"origin_bytes":0,"peer_bytes":0,"reused_bytes":size,"speed_bps":0,"elapsed_ms":0,"status":"success","source":"verified-export"}));
             continue;
         }
         let path = cache.store.path(&digest)?;
         if path.try_exists()? && verified_archive(&path, a).is_ok() {
             copy_exact(a, &path, &exported)?;
-            transfers.push(json!({"archive":a.name,"origin_bytes":0,"peer_bytes":0,"reused_bytes":size,"source":"verified-cache"}));
+            transfers.push(json!({"archive":a.name,"digest":digest,"total":size,"completed":size,"origin_bytes":0,"peer_bytes":0,"reused_bytes":size,"speed_bps":0,"elapsed_ms":0,"status":"success","source":"verified-cache"}));
             continue;
         }
         // These are the only in-place mutable files used by the generic piece
@@ -382,16 +452,35 @@ pub(super) async fn receive(
             &tx,
         );
         let drain = async {
+            let mut last_report = None::<std::time::Instant>;
+            let mut last_status = String::new();
             while let Some(progress) = rx.recv().await {
-                // Never print private ticket or peer address. Existing progress
-                // includes amounts and status; errors are returned separately.
-                if let Some(status) = progress["status"].as_str()
-                    && matches!(
-                        status,
-                        "finding peers" | "verifying sha256 digest" | "checking saved pieces"
-                    )
-                {
-                    eprintln!("{}: {}", a.name, status);
+                // Stderr is only progress, stdout is the terminal JSON receipt.
+                // Do not print secret capabilities, endpoint addresses or IDs.
+                if let Some(status) = progress["status"].as_str() {
+                    let now = std::time::Instant::now();
+                    if last_status != status
+                        || last_report.is_none_or(|time| {
+                            now.duration_since(time) >= std::time::Duration::from_secs(1)
+                        })
+                    {
+                        let count = progress["completed"].as_u64().unwrap_or(0);
+                        let reused = progress["reused_bytes"].as_u64().unwrap_or(0);
+                        let peers = progress["peers"].as_u64().unwrap_or(0);
+                        let speed = progress["speed_bps"].as_u64().unwrap_or(0);
+                        eprintln!(
+                            "{}: {} | {}/{} bytes | reused={} | peers={} | {:.2} MiB/s",
+                            a.name,
+                            status,
+                            count,
+                            size,
+                            reused,
+                            peers,
+                            speed as f64 / 1048576.0
+                        );
+                        last_status = status.to_owned();
+                        last_report = Some(now);
+                    }
                 }
             }
         };
@@ -448,11 +537,40 @@ mod tests {
     }
 
     #[test]
+    fn import_tickets_requires_exact_pins_and_never_overwrites() -> Result<()> {
+        use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+        let root = tempfile::tempdir()?;
+        let output = root.path().join("private").join("ticket");
+        let sel = Selection::for_platform("windows", "x86_64", super::super::Backend::Vulkan)?;
+        let a = &sel.assets[0];
+        let addr = iroh::EndpointAddr::new(iroh::SecretKey::generate().public())
+            .with_ip_addr("127.0.0.1:12345".parse()?);
+        let raw = json!({"addr":addr,"cap":"d".repeat(64),"content":{
+            "digest":format!("sha256:{}",a.sha256),"size":a.bytes,
+            "index":format!("sha256:{}","e".repeat(64))
+        }});
+        let ticket = format!(
+            "burncloud1_{}",
+            URL_SAFE_NO_PAD.encode(serde_json::to_vec(&raw)?)
+        );
+        assert!(import_ticket_file(&sel, &output, b"nope".as_slice()).is_err());
+        assert!(!output.parent().unwrap().exists());
+        let cuda = Selection::for_platform("windows", "x86_64", super::super::Backend::Cuda13)?;
+        assert!(import_ticket_file(&cuda, &output, ticket.as_bytes()).is_err());
+        assert!(!output.parent().unwrap().exists());
+        assert_eq!(import_ticket_file(&sel, &output, ticket.as_bytes())?, 1);
+        assert_eq!(read_tickets(&output)?, vec![ticket.clone()]);
+        assert!(import_ticket_file(&sel, &output, ticket.as_bytes()).is_err());
+        assert_eq!(read_tickets(&output)?, vec![ticket]);
+        Ok(())
+    }
+
+    #[test]
     fn engine_ticket_file_requires_protected_owner_access() -> Result<()> {
         let parent = tempfile::tempdir()?;
         let root = parent.path().join("private-tickets");
-        let _guard = private_dir(&root)?;
-        let path = root.join("ticket");
+        let guard = private_dir(&root)?;
+        let path = guard.path.join("ticket");
         #[cfg(windows)]
         let mut f = cigar_windows_ipc::create_owner_only_credential_file(&path)?;
         #[cfg(unix)]
