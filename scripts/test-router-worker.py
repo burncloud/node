@@ -769,7 +769,13 @@ def main():
                     report["checks"].append("live POSIX key mode/content/deletion/hardlink/symlink revoke consent; restoration does not reopen")
                 # Never record the key or raw environment/config in evidence.
                 for log in root.glob("server-*.log"):
-                    require(key not in log.read_text(errors="replace"),"key leaked to runtime log")
+                    content=log.read_text(errors="replace")
+                    require(key not in content,"key leaked to runtime log")
+                    if not report["passed"]:
+                        # Only allowlisted diagnostic categories; no raw logs or paths.
+                        for code in re.findall(r"(?m)^worker_activation_failed stage=([a-z_]+)$",content):
+                            report.setdefault("activation_failure_stages",[]).append(code)
+                            print("Worker activation failure stage:",code)
     except Exception as exc:
         # Error classes and controlled assertion texts only; no secret or raw payload.
         report["failure"] = type(exc).__name__ + ": " + (str(exc) if isinstance(exc,AssertionError) else "test error")

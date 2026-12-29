@@ -28,6 +28,17 @@ pub enum Event {
 pub type Output = Receiver<Event>;
 /// Internal terminal marker translated into a retryable shared-unavailable response.
 pub(crate) const VERIFIED_RESIDENT_LOST: &str = "verified shared model mapping no longer resident";
+/// Local validation rejected input before decode. The verified child and
+/// shared consent are unaffected; the request itself still fails.
+#[derive(Debug)]
+struct InputRejected(&'static str);
+impl std::fmt::Display for InputRejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+impl std::error::Error for InputRejected {}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct VerifiedResidency {
     name: String,
@@ -337,8 +348,13 @@ impl Engine {
                         Err(anyhow::anyhow!(VERIFIED_RESIDENT_LOST))
                     } else {
                         let result = process(&runtime, bundle.as_ref(), &mut cache, &req);
-                        cache.finish(&runtime, &req, result.is_ok());
+                        let input_rejected = result
+                            .as_ref()
+                            .err()
+                            .is_some_and(|err| err.is::<InputRejected>());
+                        cache.finish(&runtime, &req, result.is_ok() || input_rejected);
                         if result.is_err()
+                            && !input_rejected
                             && let Some(shared) = req.shared
                         {
                             worker_gate.revoke_shared_epoch(shared.epoch);
@@ -727,7 +743,10 @@ async fn embed(engine: &mut ExternalProcess, j: &Job) -> Result<Value> {
         let mut tokens = engine.tokenize(input, true, false).await?;
         ensure!(!tokens.is_empty(), "empty token sequence");
         if tokens.len() > cap {
-            ensure!(b["truncate"] != false, "input exceeds context length");
+            ensure!(
+                b["truncate"] != false,
+                InputRejected("input exceeds context length")
+            );
             tokens.truncate(cap);
         }
         count = count
@@ -735,7 +754,7 @@ async fn embed(engine: &mut ExternalProcess, j: &Job) -> Result<Value> {
             .context("embedding token overflow")?;
         ensure!(
             shared_cap.is_none_or(|limit| count <= limit),
-            "shared embedding aggregate token cap exceeded"
+            InputRejected("shared embedding aggregate token cap exceeded")
         );
         sequences.push(tokens);
     }
