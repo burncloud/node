@@ -78,6 +78,7 @@ python3 "$temporary/$(basename "$1" .tar.gz)/scripts/verify-continuity-journal.p
 python3 scripts/test-smart-deploy.py --binary "$candidate" --manifest dist/release-candidate.json --chat "$temporary/chat.gguf" --embed "$temporary/embed.gguf"
 python3 scripts/test-owner-admission.py --binary "$candidate" --manifest dist/release-candidate.json --chat "$temporary/chat.gguf" --embed "$temporary/embed.gguf"
 python3 scripts/test-router-worker.py --binary "$candidate" --manifest dist/release-candidate.json --chat "$temporary/chat.gguf" --embed "$temporary/embed.gguf" --report "$RUNNER_TEMP/burncloud-node-worker-contract.json"
+python3 scripts/test-worker-embedding-recovery.py --binary "$candidate" --manifest dist/release-candidate.json --embed "$temporary/embed.gguf" --report "$RUNNER_TEMP/burncloud-node-worker-embedding-recovery.json"
 python3 scripts/test-rust-pilot.py --binary "$candidate" --pilot-binary "$candidate" --manifest dist/release-candidate.json --chat "$temporary/chat.gguf" --embed "$temporary/embed.gguf" --authorized-nonproduction --require-same-binary --evidence-dir "$RUNNER_TEMP/burncloud-rust-pilot-evidence"
 fi
 if [[ "$group" == all || "$group" == browser ]]; then
