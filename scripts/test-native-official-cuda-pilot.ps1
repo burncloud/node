@@ -121,14 +121,58 @@ function Json-Api([string]$Path, [object]$Body=$null) {
         if ($null -ne $response) { $response.Dispose() }
     }
 }
-function Children {
-    $rows=@(Get-CimInstance Win32_Process -Filter ("ParentProcessId = "+$script:node.Id) -ErrorAction Stop)
-    foreach ($child in $rows) {
-        Require ($child.Name -ieq 'llama-server.exe' -and $child.ExecutablePath) 'Unexpected external process identity'
-        $actual=[IO.Path]::GetFullPath($child.ExecutablePath)
-        Require ($actual -ieq $script:serverExe) 'Child executable is not the verified official server'
-        [int]$child.ProcessId
+# Classify actual engines separately from Windows console infrastructure and
+# stale parent PID references. Unknown children remain fail-closed.
+function Canonical-ChildPath([string]$Path) {
+    if ([string]::IsNullOrWhiteSpace($Path)) { return '' }
+    if ($Path -match '^\\\\\?\\[A-Za-z]:\\') { $Path=$Path.Substring(4) }
+    if ($Path -notmatch '^[A-Za-z]:\\') { return '' }
+    [IO.Path]::GetFullPath($Path)
+}
+function Classify-Child([object]$Child,[datetime]$ParentStart,[string]$ExpectedEngine,[string]$SystemRoot,[string]$NvidiaTool) {
+    $name=[string]$Child.Name
+    $pidValue=[int]$Child.ProcessId
+    if ($name -notmatch '^[A-Za-z0-9_.-]{1,80}$') { $name='unrecognized' }
+    $kind='unknown'
+    $actual=Canonical-ChildPath ([string]$Child.ExecutablePath)
+    $expected=Canonical-ChildPath $ExpectedEngine
+    $console=Canonical-ChildPath (Join-Path $SystemRoot 'System32\conhost.exe')
+    $nvidia=Canonical-ChildPath $NvidiaTool
+    if ($null -ne $Child.CreationDate -and ([datetime]$Child.CreationDate).ToUniversalTime() -lt $ParentStart.ToUniversalTime().AddSeconds(-2)) {
+        $kind='older-than-node'
+    } elseif ($name -ieq 'llama-server.exe' -and $actual -and $actual -ieq $expected) {
+        $kind='verified-engine-path'
+    } elseif ($name -ieq 'conhost.exe' -and $actual -and $actual -ieq $console) {
+        $kind='windows-console-host'
+    } elseif ($name -ieq 'nvidia-smi.exe' -and $actual -and $actual -ieq $nvidia) {
+        $kind='nvidia-hardware-probe'
     }
+    [ordered]@{process_id=$pidValue;name=$name;classification=$kind;path_available=[bool]$actual}
+}
+function Children {
+    # Only the exact verified official engine counts as a model process.
+    # Retry transient probes/exiting processes for at most three seconds.
+    # Never record command lines or absolute executable paths.
+    $deadline=[DateTime]::UtcNow.AddSeconds(3)
+    do {
+        Require (-not $script:node.HasExited) 'Isolated Node exited during process audit'
+        $rows=@(Get-CimInstance Win32_Process -Filter ("ParentProcessId = "+$script:node.Id) -ErrorAction Stop)
+        Require ($rows.Count -le 32) 'Unexpected number of child processes'
+        $observed=@(foreach ($child in $rows) {
+            Classify-Child $child $script:node.StartTime $script:serverExe $env:SystemRoot $script:smi
+        })
+        $script:report.last_child_observation=@($observed)
+        $unknown=@($observed | Where-Object {$_.classification -in @('unknown','nvidia-hardware-probe')})
+        if ($unknown.Count -eq 0) {
+            foreach ($entry in $observed) {
+                if ($entry.classification -eq 'verified-engine-path') { [int]$entry.process_id }
+            }
+            return
+        }
+        Start-Sleep -Milliseconds 150
+    } while ([DateTime]::UtcNow -lt $deadline)
+    $summary=($unknown | ForEach-Object { "$($_.name) pid=$($_.process_id) class=$($_.classification) path_available=$($_.path_available)" }) -join '; '
+    throw ('Unexpected external process identity: '+$summary)
 }
 function GpuMemory([int]$ProcessId) {
     # WDDM can report N/A in nvidia-smi. Accept only positive PID-specific
@@ -234,7 +278,7 @@ try {
     }
     $stdout=Join-Path $work 'node-stdout.log'
     $stderr=Join-Path $work 'node-stderr.log'
-    $node=Start-Process -FilePath $exe -ArgumentList 'serve' -WorkingDirectory $work -RedirectStandardOutput $stdout -RedirectStandardError $stderr -PassThru
+    $node=Start-Process -FilePath $exe -ArgumentList 'serve' -WorkingDirectory $work -NoNewWindow -RedirectStandardOutput $stdout -RedirectStandardError $stderr -PassThru
     $deadline=[DateTime]::UtcNow.AddSeconds(45)
     $base=''
     while ([DateTime]::UtcNow -lt $deadline) {
