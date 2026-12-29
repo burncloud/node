@@ -1,4 +1,4 @@
-name: Exact archive BuildKit cache export probe (no apt install)
+name: Exact archive fresh signed metadata probe (no package parsing)
 on:
   push:
     branches: ['test/ci-apt-archive-cache-20261229']
@@ -31,14 +31,14 @@ jobs:
           key: burncloud-apt-archive-exp-52484447684-1
           path: ${{ runner.temp }}/apt-archive-exp/archives/
           fail-on-cache-miss: true
-      - name: Verify cache mount export without rebuilding apt or Rust
+      - name: Verify all archive hashes against fresh signed metadata
         env:
           EXACT_CACHE_HIT: ${{ steps.cache.outputs.cache-hit }}
         run: bash scripts/experiment-apt-archive-cache.sh warm "$RUNNER_TEMP/apt-archive-exp"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: burncloud-exact-apt-cache-export-probe-evidence
+          name: burncloud-exact-apt-cache-signed-probe-evidence
           path: ${{ runner.temp }}/apt-archive-exp/evidence/
           if-no-files-found: error
           retention-days: 7

@@ -56,42 +56,19 @@ print('All restored public distro archives match exact seed manifest before pars
 PY
     start=$(cat "$root/start")
     restore_end=$(clock_ns)
-    # The previous hosted build verified actual installed packages but its
-    # second --no-cache build reset the cache mount. Reproduce only export,
-    # with the already independently verified exact archive bytes; skip apt,
-    # Rust toolchain and Node rebuilding. A fresh run-specific mount prevents
-    # a stale layer hit from falsely passing.
-    context="$root/context";mkdir -m 700 "$context"
-    cp -a "$root/archives" "$context/archives"
-    python3 - "$context/Dockerfile" <<'PY'
-import pathlib,sys,os
-run=os.environ['GITHUB_RUN_ID'];assert run.isdecimal()
-base='ubuntu:22.04@sha256:9040fa528ca1bf83869d9572c53fa2047335e980ac5606774b369d3363d97591'
-mount='--mount=type=cache,id=burncloud-apt-export-probe-'+run+',target=/export-archives,sharing=locked'
-text='FROM '+base+' AS seed\nRUN --mount=type=bind,source=archives,target=/archives,readonly '+mount+' cp /archives/*.deb /archives/verified-manifest.json /export-archives/\n'
-text+='FROM '+base+' AS collect\nRUN '+mount+' mkdir /out && cp /export-archives/*.deb /export-archives/verified-manifest.json /out/\nFROM scratch AS apt-cache-export\nCOPY --from=collect /out/ /\n'
-pathlib.Path(sys.argv[1]).write_text(text)
-PY
-    seed_start=$(clock_ns)
-    docker build --no-cache --progress=plain --platform linux/amd64 --target seed --tag burncloud-apt-export-probe:local "$context"
-    seed_end=$(clock_ns)
-    # Critical: do not use --no-cache for collector. This unique RUN is
-    # new, so there cannot be an old collector image; it must read the mount.
-    docker build --progress=plain --platform linux/amd64 --target apt-cache-export --output "type=local,dest=$root/exported" "$context"
-    export_end=$(clock_ns)
-    python3 - "$root" "$start" "$restore_end" "$seed_start" "$seed_end" "$export_end" <<'PY'
-import hashlib,json,os,pathlib,sys,stat
-root=pathlib.Path(sys.argv[1]);start,restore,seed,seed_end,exend=map(int,sys.argv[2:])
-original=root/'archives';exported=root/'exported'
-names={x.name for x in original.iterdir()}
-assert {x.name for x in exported.iterdir()}==names
-for name in names:
-    a=original/name;b=exported/name
-    st=b.lstat()
-    assert stat.S_ISREG(st.st_mode) and st.st_size==a.stat().st_size
-    assert hashlib.file_digest(a.open('rb'),'sha256').hexdigest()==hashlib.file_digest(b.open('rb'),'sha256').hexdigest()
-r={'result':'verified-exact-cache-mount-export','scope':'owned synthetic reuse of exact previously verified public apt archives; no apt install, product build or ABI claim','workflow_sha':os.environ['GITHUB_SHA'],'run_id':os.environ['GITHUB_RUN_ID'],'cache_bytes':int(os.environ['CACHE_BYTES']),'manifest_sha256':os.environ['EXPECTED_MANIFEST_SHA'],'warm_restore_and_hash_ms':(restore-start)/1e6,'seed_ms':(seed_end-seed)/1e6,'export_ms':(exend-seed_end)/1e6,'exported_files':len(names),'exported_manifest_sha256':hashlib.sha256((exported/'verified-manifest.json').read_bytes()).hexdigest()}
-assert r['exported_manifest_sha256']==r['manifest_sha256']
+    signed_script="$(pwd)/scripts/ci-apt-install-signed.sh"
+    bash scripts/test-ci-apt-install-signed.sh
+    signed_start=$(clock_ns)
+    docker run --rm --pull never --platform linux/amd64 \
+      --mount "type=bind,source=$root/archives,target=/archives,readonly" \
+      --mount "type=bind,source=$signed_script,target=/verify.sh,readonly" \
+      "$image" /bin/bash -ec 'apt-get -o APT::Update::Error-Mode=any update && /bin/bash /verify.sh verify /archives' | tee "$root/signed.log"
+    signed_end=$(clock_ns)
+    grep -Fx "Fresh signed metadata exactly matched 95 archives (184624642 bytes)" "$root/signed.log"
+    python3 - "$root" "$start" "$restore_end" "$signed_start" "$signed_end" <<'PY'
+import json,os,pathlib,sys
+root=pathlib.Path(sys.argv[1]);start,restore,sstart,send=map(int,sys.argv[2:])
+r={'result':'fresh-signed-index-matched-all-archives-before-parsing','scope':'exact previously verified public Ubuntu archives; native signed index lookup, no package parser, apt install, product build or ABI claim','workflow_sha':os.environ['GITHUB_SHA'],'run_id':os.environ['GITHUB_RUN_ID'],'cache_bytes':int(os.environ['CACHE_BYTES']),'manifest_sha256':os.environ['EXPECTED_MANIFEST_SHA'],'warm_restore_and_hash_ms':(restore-start)/1e6,'fresh_index_and_exact_verification_ms':(send-sstart)/1e6,'matched_archives':95}
 (root/'evidence/report.json').write_text(json.dumps(r,indent=2)+'\n')
 print(json.dumps(r,indent=2))
 PY
