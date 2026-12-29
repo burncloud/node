@@ -28,4 +28,12 @@ reject "$root/out-link" --archive "$root/link"
 ln -s "$root/existing" "$root/out-link-target"
 reject "$root/out-link-target" --archive "$root/altered"
 [[ "$(cat "$root/existing/keep")" == sentinel ]]
-echo 'Seven fail-closed QEMU provisioning controls passed'
+reject "$root/out-cache-missing" --cached-executable "$root/missing"
+reject "$root/out-cache-small" --cached-executable "$root/small"
+truncate -s 3751320 "$root/bad-elf"
+reject "$root/out-cache-digest" --cached-executable "$root/bad-elf"
+grep -q 'FAILED' "$root/failure.log"
+ln -s "$root/bad-elf" "$root/cached-link"
+reject "$root/out-cache-link" --cached-executable "$root/cached-link"
+for path in "$root"/out-cache-{missing,small,digest,link}; do [[ ! -e "$path" ]]; done
+echo 'Eleven fail-closed QEMU provisioning controls passed'

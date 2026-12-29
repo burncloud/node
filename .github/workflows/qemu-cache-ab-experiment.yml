@@ -1,0 +1,111 @@
+name: Exact QEMU cache cross-runner experiment (no rebuild)
+on:
+  push:
+    branches: ['test/qemu-cache-ab-20261229']
+permissions:
+  contents: read
+  actions: read
+env:
+  QEMU_CACHE_KEY: burncloud-qemu-cache-exp-${{ github.run_id }}-${{ github.run_attempt }}-0e377037141d7fa7da4d4ca86ce3417db6f79d75035784f613126885cd00fe12
+jobs:
+  seed-exact-emulator:
+    if: github.repository == 'burncloud/node' && github.ref == 'refs/heads/test/qemu-cache-ab-20261229'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      cold_ms: ${{ steps.provision.outputs.cold_ms }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Cold exact official package and cache only verified executable
+        id: provision
+        run: |
+          set -euo pipefail
+          start=$(python3 -c 'import time;print(time.monotonic_ns())')
+          bash scripts/install-ci-qemu.sh "$RUNNER_TEMP/burncloud-ci-qemu-cache"
+          end=$(python3 -c 'import time;print(time.monotonic_ns())')
+          echo "cold_ms=$(((end-start)/1000000))" >> "$GITHUB_OUTPUT"
+          sha256sum -c <<<"0e377037141d7fa7da4d4ca86ce3417db6f79d75035784f613126885cd00fe12  $RUNNER_TEMP/burncloud-ci-qemu-cache/qemu-x86_64-static"
+      - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          key: ${{ env.QEMU_CACHE_KEY }}
+          path: ${{ runner.temp }}/burncloud-ci-qemu-cache/qemu-x86_64-static
+  consume-and-actual-isa:
+    needs: seed-exact-emulator
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    env:
+      PYTHONDONTWRITEBYTECODE: '1'
+      COLD_MS: ${{ needs.seed-exact-emulator.outputs.cold_ms }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Fetch and verify fixed exact historical CPU original
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir "$RUNNER_TEMP/qemu-cache-ab"
+          python3 - <<'PY'
+          import os,pathlib,runpy
+          root=pathlib.Path(os.environ['RUNNER_TEMP'])/'qemu-cache-ab'
+          fetch=runpy.run_path('scripts/verify-uploaded-candidate.py')['fetch_exact']
+          fetch('https://api.github.com/repos/burncloud/node/actions/artifacts/18125290874',os.environ['GH_TOKEN'],'18125290874','52473347884','1275ef1014a2567a811d7948ce375929513632d55ad6c893a89d8aed215f69d1',root/'original.zip',artifact_name='burncloud-node-linux-x86_64')
+          assert (root/'original.zip').stat().st_size==12486796
+          PY
+          python3 scripts/verify-release-candidate.py --artifact-zip "$RUNNER_TEMP/qemu-cache-ab/original.zip" --artifact-sha256 1275ef1014a2567a811d7948ce375929513632d55ad6c893a89d8aed215f69d1 --source-sha ff74f18c185c5548f843def5e5fd60bcb60ec5fa --version 0.3.2 --archive-sha256 c7ad04c931598c06435a32a59e1cc809e127b49bd11584d5e0da8bf87587503f --run-id 52473347884
+          cd "$RUNNER_TEMP/qemu-cache-ab"
+          unzip -q original.zip
+          tar -xzf burncloud-node-0.3.2-linux-x86_64.tar.gz
+          sha256sum -c <<<"63f5b38f41e35d5a721b1ff3e5fc1ccb7a99bc2618001bc0b0a5c3a6c0d33a01  burncloud-node-0.3.2-linux-x86_64/burncloud"
+          curl -fLsS --max-time 120 https://registry.ollama.ai/v2/library/all-minilm/blobs/sha256:797b70c4edf85907fe0a49eb85811256f65fa0f7bf52166b147fd16be2be4662 -o embed.gguf
+          sha256sum -c <<<"797b70c4edf85907fe0a49eb85811256f65fa0f7bf52166b147fd16be2be4662  embed.gguf"
+          mkdir evidence
+      - name: Start cache-restore timing
+        run: |
+          test ! -e "$RUNNER_TEMP/burncloud-ci-qemu-cache"
+          python3 -c 'import time;print(time.monotonic_ns())' > "$RUNNER_TEMP/qemu-cache-ab/start"
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        id: cache
+        with:
+          key: ${{ env.QEMU_CACHE_KEY }}
+          path: ${{ runner.temp }}/burncloud-ci-qemu-cache/qemu-x86_64-static
+          fail-on-cache-miss: true
+      - name: Verify and privately stage exact restored ELF, measure full hit
+        env:
+          EXACT_CACHE_HIT: ${{ steps.cache.outputs.cache-hit }}
+        run: |
+          set -euo pipefail
+          test "$EXACT_CACHE_HIT" = true
+          root="$RUNNER_TEMP/qemu-cache-ab"
+          bash scripts/install-ci-qemu.sh "$RUNNER_TEMP/cache-verified-bin" --cached-executable "$RUNNER_TEMP/burncloud-ci-qemu-cache/qemu-x86_64-static"
+          end=$(python3 -c 'import time;print(time.monotonic_ns())')
+          start=$(cat "$root/start")
+          echo "$(((end-start)/1000000))" > "$root/evidence/warm_ms"
+          echo "$COLD_MS" > "$root/evidence/cold_ms"
+      - name: Actual unchanged ISA suite with exact cache-restored executable
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/qemu-cache-ab"
+          candidate="$PWD/burncloud-node-0.3.2-linux-x86_64"
+          python3 "$candidate/scripts/test-cpu-isa.py" --qemu "$RUNNER_TEMP/cache-verified-bin/qemu-x86_64-static" --binary "$candidate/burncloud" --embed "$PWD/embed.gguf" | tee evidence/isa.log
+          python3 - <<'PY'
+          import hashlib,json,os,pathlib
+          root=pathlib.Path('evidence')
+          cold=int((root/'cold_ms').read_text()); warm=int((root/'warm_ms').read_text())
+          assert cold>0 and warm>0
+          data=(root/'isa.log').read_bytes()
+          assert len(data.splitlines())==9 and all(b'PASS' in line for line in data.splitlines()) and b'384 finite embedding dimensions PASS' in data
+          r={'result':'pass','scope':'two separate hosted Ubuntu runners; cold direct package vs full cache restore and exact verification; historical CPU candidate, no rebuild or physical GPU','workflow_commit':os.environ['GITHUB_SHA'],'run_id':os.environ['GITHUB_RUN_ID'],'qemu_sha256':'0e377037141d7fa7da4d4ca86ce3417db6f79d75035784f613126885cd00fe12','candidate_sha256':'63f5b38f41e35d5a721b1ff3e5fc1ccb7a99bc2618001bc0b0a5c3a6c0d33a01','cold_ms':cold,'warm_ms':warm,'setup_reduction_pct':100*(1-warm/cold),'isa_log_sha256':hashlib.sha256(data).hexdigest()}
+          (root/'report.json').write_text(json.dumps(r,indent=2)+'\n')
+          print(json.dumps(r,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: burncloud-qemu-exact-cache-cross-runner-evidence
+          path: ${{ runner.temp }}/qemu-cache-ab/evidence/
+          if-no-files-found: error
+          retention-days: 7
