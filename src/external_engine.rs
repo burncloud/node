@@ -33,6 +33,7 @@ struct Catalog {
     linux_x64_cuda13_verified_bundle: BundleRecord,
     windows_x64_cpu_verified_bundle: BundleRecord,
     windows_x64_cuda13_verified_bundle: BundleRecord,
+    windows_x64_vulkan_verified_bundle: BundleRecord,
 }
 #[derive(Clone, Deserialize)]
 struct Asset {
@@ -66,7 +67,7 @@ fn leaf(name: &str) -> bool {
 pub(crate) struct VerifiedBundle {
     root: PathBuf,
     executable: PathBuf,
-    cuda: bool,
+    backend: install::Backend,
     record: BundleRecord,
 }
 impl VerifiedBundle {
@@ -96,7 +97,7 @@ impl VerifiedBundle {
         };
         let backend = install::configured_backend()?;
         let selection = install::Selection::current(backend)?;
-        Self::verify(&root, selection.record, backend.is_cuda()).map(Some)
+        Self::verify(&root, selection.record, backend).map(Some)
     }
 
     #[cfg(test)]
@@ -108,12 +109,12 @@ impl VerifiedBundle {
         Self::verify(
             root,
             serde_json::from_str::<Catalog>(CATALOG)?.linux_x64_cpu_verified_bundle,
-            false,
+            install::Backend::Cpu,
         )
     }
 
     /// Verify all exact bytes and relative symlinks, not just the main binary.
-    fn verify(root: &Path, record: BundleRecord, cuda: bool) -> Result<Self> {
+    fn verify(root: &Path, record: BundleRecord, backend: install::Backend) -> Result<Self> {
         ensure!(
             root.is_absolute() && root.is_dir() && !root.is_symlink(),
             "expected an absolute real engine directory"
@@ -202,36 +203,50 @@ impl VerifiedBundle {
         Ok(Self {
             root,
             executable,
-            cuda,
+            backend,
             record,
         })
     }
     fn reverify(&self) -> Result<()> {
-        Self::verify(&self.root, self.record.clone(), self.cuda).map(|_| ())
+        Self::verify(&self.root, self.record.clone(), self.backend).map(|_| ())
     }
     pub(crate) fn prepare_process(&self) -> Result<()> {
         #[cfg(windows)]
         contain_windows_process()?;
-        if self.cuda {
+        if self.backend.is_cuda() {
             ensure!(
                 std::env::var_os("CUDA_VISIBLE_DEVICES").is_none()
                     && std::env::var_os("NVIDIA_VISIBLE_DEVICES").is_none_or(|v| v == "all"),
                 "external CUDA device selection with visibility filters is not supported"
             );
         }
+        if self.backend == install::Backend::Vulkan {
+            ensure!(
+                std::env::var_os("GGML_VK_VISIBLE_DEVICES").is_none()
+                    && std::env::var_os("VK_ICD_FILENAMES").is_none()
+                    && std::env::var_os("VK_DRIVER_FILES").is_none()
+                    && std::env::var_os("VK_ADD_DRIVER_FILES").is_none()
+                    && std::env::var_os("VK_LOADER_DRIVERS_SELECT").is_none()
+                    && std::env::var_os("VK_LOADER_DRIVERS_DISABLE").is_none(),
+                "external Vulkan device or driver selection overrides are not supported"
+            );
+        }
         Ok(())
     }
 
-    pub(crate) fn is_cuda(&self) -> bool {
-        self.cuda
+    pub(crate) fn backend_label(&self) -> &'static str {
+        self.backend.label()
+    }
+    fn gpu_device(&self) -> Option<&'static str> {
+        self.backend.device()
     }
 
-    /// A configured CUDA package is not sufficient: independently enumerate
-    /// a real upstream CUDA device before accepting GPU work.
-    pub(crate) fn probe_cuda(&self) -> Result<bool> {
-        if !self.cuda {
+    /// A configured GPU package is not sufficient: independently enumerate
+    /// the selected upstream device before accepting GPU work.
+    pub(crate) fn probe_gpu(&self) -> Result<bool> {
+        let Some(device) = self.gpu_device() else {
             return Ok(false);
-        }
+        };
         let mut c = std::process::Command::new(&self.executable);
         c.current_dir(&self.root)
             .env_clear()
@@ -245,7 +260,7 @@ impl VerifiedBundle {
             let root = std::env::var_os("SystemRoot").context("Windows SystemRoot missing")?;
             c.env("SystemRoot", &root).env("WINDIR", &root);
         }
-        let mut child = c.spawn().context("enumerate official CUDA devices")?;
+        let mut child = c.spawn().context("enumerate official GPU devices")?;
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             if child.try_wait()?.is_some() {
@@ -254,14 +269,14 @@ impl VerifiedBundle {
             if Instant::now() >= deadline {
                 let _ = child.kill();
                 let _ = child.wait();
-                anyhow::bail!("official CUDA device enumeration timed out");
+                anyhow::bail!("official GPU device enumeration timed out");
             }
             std::thread::sleep(Duration::from_millis(50));
         }
         let out = child.wait_with_output()?;
         ensure!(
             out.status.success(),
-            "official CUDA device enumeration failed"
+            "official GPU device enumeration failed"
         );
         ensure!(
             out.stdout.len() + out.stderr.len() <= 64 * 1024,
@@ -272,11 +287,83 @@ impl VerifiedBundle {
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
         );
+        let enumerated = if self.backend == install::Backend::Vulkan {
+            vulkan_device_enumerated(&String::from_utf8_lossy(&out.stdout))
+        } else {
+            text.lines().any(|line| line.trim().starts_with("CUDA0:"))
+        };
         ensure!(
-            text.lines().any(|line| line.trim().starts_with("CUDA0:")),
-            "official CUDA package did not enumerate CUDA0; no CPU fallback"
+            enumerated,
+            "official GPU package did not enumerate an unambiguous {device}; no CPU fallback"
         );
         Ok(true)
+    }
+}
+
+/// b13799 prints the device list to stdout, not arbitrary diagnostics.
+/// Its Vulkan backend excludes CPU devices by default. Reject software names,
+/// missing memory or multi-device ambiguity instead of guessing a device.
+fn vulkan_device_enumerated(stdout: &str) -> bool {
+    let Some((_, list)) = stdout
+        .split_once("Available devices:\n")
+        .or_else(|| stdout.split_once("Available devices:\r\n"))
+    else {
+        return false;
+    };
+    let mut rows = list.lines().map(str::trim).filter(|row| !row.is_empty());
+    let Some(row) = rows.next() else { return false };
+    if rows.next().is_some() {
+        return false;
+    }
+    let Some(desc) = row.strip_prefix("Vulkan0: ") else {
+        return false;
+    };
+    let Some((name, mem)) = desc.rsplit_once(" (") else {
+        return false;
+    };
+    let Some((total, free)) = mem
+        .strip_suffix(" MiB free)")
+        .and_then(|m| m.split_once(" MiB, "))
+    else {
+        return false;
+    };
+    let (Ok(total), Ok(free)) = (total.parse::<u64>(), free.parse::<u64>()) else {
+        return false;
+    };
+    let lower = name.to_ascii_lowercase();
+    total > 0
+        && free > 0
+        && free <= total
+        && !name.is_empty()
+        && ![
+            "llvmpipe",
+            "lavapipe",
+            "swiftshader",
+            "software",
+            "basic render",
+            "warp",
+        ]
+        .iter()
+        .any(|software| lower.contains(software))
+}
+
+#[cfg(test)]
+#[test]
+fn vulkan_probe_rejects_software_ambiguity_and_malformed_output() {
+    let good =
+        "Available devices:\r\n  Vulkan0: NVIDIA GeForce RTX 3060 (12288 MiB, 11000 MiB free)\r\n";
+    assert!(vulkan_device_enumerated(good));
+    for bad in [
+        "Vulkan0: RTX 3060 (12288 MiB, 12000 MiB free)",
+        "Available devices:\n  (none)\n",
+        "Available devices:\n  CUDA0: RTX 3060 (12288 MiB, 11000 MiB free)\n",
+        "Available devices:\n  Vulkan0: llvmpipe (4096 MiB, 4096 MiB free)\n",
+        "Available devices:\n  Vulkan0: Microsoft Basic Render Driver (4096 MiB, 4096 MiB free)\n",
+        "Available devices:\n  Vulkan0: AMD GPU (0 MiB, 0 MiB free)\n",
+        "Available devices:\n  Vulkan0: AMD GPU (8192 MiB, 8193 MiB free)\n",
+        "Available devices:\n  Vulkan0: AMD GPU (8192 MiB, 100 MiB free)\n  Vulkan1: Intel GPU (8192 MiB, 100 MiB free)\n",
+    ] {
+        assert!(!vulkan_device_enumerated(bad), "{bad}");
     }
 }
 
@@ -432,9 +519,10 @@ impl ExternalProcess {
             "invalid external model settings"
         );
         bundle.reverify()?;
-        let use_gpu = bundle.is_cuda() && gpu_layers != 0;
+        let device = bundle.gpu_device();
+        let use_gpu = device.is_some() && gpu_layers != 0;
         ensure!(
-            bundle.is_cuda() || gpu_layers <= 0,
+            device.is_some() || gpu_layers <= 0,
             "GPU requested with CPU engine"
         );
         let model = model.canonicalize()?;
@@ -528,9 +616,9 @@ impl ExternalProcess {
                 .env("TEMP", handle_root.path())
                 .env("TMP", handle_root.path());
         }
-        if use_gpu {
-            command.args(["--device", "CUDA0"]);
-        } else if bundle.is_cuda() {
+        if let Some(device) = device.filter(|_| use_gpu) {
+            command.args(["--device", device]);
+        } else if device.is_some() {
             command.args(["--device", "none", "--no-kv-offload", "--no-op-offload"]);
         }
         if embed {

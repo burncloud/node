@@ -10,7 +10,8 @@ param(
     [Parameter(Mandatory=$true)][string]$EngineDirectory,
     [string]$ArchiveDirectory,
     [Parameter(Mandatory=$true)][string]$WorkParent,
-    [string]$ExpectedGpuName = 'NVIDIA GeForce RTX 3060'
+    [string]$ExpectedGpuName = 'NVIDIA GeForce RTX 3060',
+    [ValidateSet('cuda13','vulkan')][string]$Backend = 'cuda13'
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -36,6 +37,48 @@ function Device {
     $total=[long]$g.total.Trim(); $used=[long]$g.used.Trim()
     Require ($total -gt 0 -and $used -ge 0 -and $used -le $total) 'Invalid device memory accounting'
     [ordered]@{index=0;name=$g.name.Trim();driver=$g.driver.Trim();compute_capability=$g.compute.Trim();total_mib=$total;used_mib=$used}
+}
+function Vulkan-Identity([string]$Text,[string]$Expected) {
+    $parts=$Text -split 'Available devices:\r?\n',2
+    Require ($parts.Count -eq 2) 'Official Vulkan list missing'
+    $rows=@($parts[1] -split '\r?\n' | ForEach-Object {$_.Trim()} | Where-Object {$_})
+    Require ($rows.Count -eq 1) 'Official Vulkan device is ambiguous or missing'
+    $pattern='^Vulkan0: '+[regex]::Escape($Expected)+' \(([0-9]+) MiB, ([0-9]+) MiB free\)$'
+    Require ($rows[0] -match $pattern) 'Official Vulkan device is not the expected physical GPU'
+    $total=[long]$Matches[1];$free=[long]$Matches[2]
+    Require ($total -gt 0 -and $free -gt 0 -and $free -le $total) 'Invalid Vulkan device memory'
+    [ordered]@{device='Vulkan0';name=$Expected;total_mib=$total;free_mib=$free}
+}
+function Probe-Vulkan {
+    # Independent direct probe of the already verified official executable,
+    # with the same minimal environment as Node. No external network or models.
+    $info=New-Object System.Diagnostics.ProcessStartInfo
+    $info.FileName=$script:serverExe
+    $info.WorkingDirectory=[IO.Path]::GetDirectoryName($script:serverExe)
+    $info.Arguments='--list-devices'
+    $info.UseShellExecute=$false
+    $info.RedirectStandardOutput=$true
+    $info.RedirectStandardError=$true
+    $info.CreateNoWindow=$true
+    $info.EnvironmentVariables.Clear()
+    $info.EnvironmentVariables['PATH']=$info.WorkingDirectory
+    $info.EnvironmentVariables['SystemRoot']=$env:SystemRoot
+    $info.EnvironmentVariables['WINDIR']=$env:SystemRoot
+    $p=New-Object System.Diagnostics.Process
+    $p.StartInfo=$info
+    try {
+        Require ($p.Start()) 'Cannot launch verified official Vulkan probe'
+        $out=$p.StandardOutput.ReadToEndAsync()
+        $err=$p.StandardError.ReadToEndAsync()
+        if (-not $p.WaitForExit(10000)) {
+            $p.Kill(); $null=$p.WaitForExit(5000)
+            throw 'Official Vulkan probe timed out'
+        }
+        Require ($p.ExitCode -eq 0) 'Official Vulkan probe failed'
+        $text=$out.GetAwaiter().GetResult()
+        Require (($text.Length+$err.GetAwaiter().GetResult().Length) -le 65536) 'Unexpected Vulkan probe output'
+        Vulkan-Identity $text $ExpectedGpuName
+    } finally { $p.Dispose() }
 }
 function Json-Api([string]$Path, [object]$Body=$null) {
     Require ($script:base -match '^http://127\.0\.0\.1:[1-9][0-9]{0,4}$') 'Invalid own loopback service address'
@@ -131,9 +174,10 @@ foreach ($prefix in @('BURNCLOUD','OLAMA')) {
         Require (-not (Test-Path ("Env:"+$prefix+"_WORKER_"+$suffix))) 'Use an isolated shell without Worker configuration'
     }
 }
-$work=Join-Path $parent ('official-cuda-pilot-'+[DateTime]::UtcNow.ToString('yyyyMMdd-HHmmss')+'-'+[Guid]::NewGuid().ToString('N'))
+$workPrefix=if ($Backend -eq 'cuda13') {'official-cuda-pilot-'} else {'official-vulkan-pilot-'}
+$work=Join-Path $parent ($workPrefix+[DateTime]::UtcNow.ToString('yyyyMMdd-HHmmss')+'-'+[Guid]::NewGuid().ToString('N'))
 [IO.Directory]::CreateDirectory($work) | Out-Null
-$report=[ordered]@{result='fail';scope='native Windows physical GPU pilot only, no WAN, production, durability or release claim';source_sha=$SourceSha;binary_sha256=$BinarySha256;weights=@{chat=$chatPin;embed=$embedPin};engine=@{kind='official-llama.cpp';tag='b13799';backend='cuda13'};start_utc=[DateTime]::UtcNow.ToString('o')}
+$report=[ordered]@{result='fail';scope='native Windows physical GPU pilot only, no WAN, production, durability or release claim';source_sha=$SourceSha;binary_sha256=$BinarySha256;weights=@{chat=$chatPin;embed=$embedPin};engine=@{kind='official-llama.cpp';tag='b13799';backend=$Backend};start_utc=[DateTime]::UtcNow.ToString('o')}
 $stage='engine-package'
 $node=$null
 $http=$null
@@ -142,22 +186,25 @@ try {
     if (-not (Test-Path -LiteralPath $engine)) {
         Require (-not [string]::IsNullOrWhiteSpace($ArchiveDirectory)) 'Exact offline archive directory required; pilot never downloads'
         $offline=(Get-Item -LiteralPath $ArchiveDirectory).FullName
-        $installer=& $exe engine install --backend cuda13 --archive-dir $offline --directory $engine | ConvertFrom-Json
-        Require ($LASTEXITCODE -eq 0 -and $installer.verified -eq $true -and $installer.tag -eq 'b13799') 'Official offline CUDA engine install failed'
+        $installer=& $exe engine install --backend $Backend --archive-dir $offline --directory $engine | ConvertFrom-Json
+        Require ($LASTEXITCODE -eq 0 -and $installer.verified -eq $true -and $installer.tag -eq 'b13799') 'Official offline GPU engine install failed'
     }
-    $proof=& $exe engine verify --backend cuda13 --directory $engine | ConvertFrom-Json
-    Require ($LASTEXITCODE -eq 0 -and $proof.verified -eq $true -and $proof.tag -eq 'b13799' -and $proof.backend -eq 'cuda13') 'Official CUDA bundle verification failed'
+    $proof=& $exe engine verify --backend $Backend --directory $engine | ConvertFrom-Json
+    Require ($LASTEXITCODE -eq 0 -and $proof.verified -eq $true -and $proof.tag -eq 'b13799' -and $proof.backend -eq $Backend) 'Official GPU bundle verification failed'
     $serverExe=(Get-Item -LiteralPath (Join-Path $engine 'llama-server.exe')).FullName
     $report.engine.executable_sha256=(Get-FileHash -LiteralPath $serverExe -Algorithm SHA256).Hash.ToLowerInvariant()
     $stage='gpu-device'
     $smi=@("$env:SystemRoot\System32\nvidia-smi.exe", "$env:ProgramFiles\NVIDIA Corporation\NVSMI\nvidia-smi.exe") | Where-Object {Test-Path -LiteralPath $_ -PathType Leaf} | Select-Object -First 1
     Require (-not [string]::IsNullOrEmpty($smi)) 'Trusted local NVIDIA tooling not found'
     $report.device_before=Device
+    if ($Backend -eq 'vulkan') {
+        $report.engine.physical_device=Probe-Vulkan
+    }
     $stage='isolated-service'
     $settings=@{
         BURNCLOUD_HOST='127.0.0.1:0';BURNCLOUD_MODELS=(Join-Path $work 'models')
         BURNCLOUD_REGISTRY='off';BURNCLOUD_P2P='off';BURNCLOUD_WORKER_PORT=$null
-        BURNCLOUD_LLAMA_ENGINE_DIR=$engine;BURNCLOUD_LLAMA_BACKEND='cuda13'
+        BURNCLOUD_LLAMA_ENGINE_DIR=$engine;BURNCLOUD_LLAMA_BACKEND=$Backend
         BURNCLOUD_MAX_LOADED_MODELS='2';BURNCLOUD_NUM_THREAD='1'
     }
     foreach ($key in $settings.Keys) {
@@ -186,23 +233,25 @@ try {
     $http=New-Object System.Net.Http.HttpClient($handler)
     $http.Timeout=[TimeSpan]::FromSeconds(180)
     $runtime=Json-Api '/api/runtime'
-    Require ($runtime.runtime -eq 'burncloud-node' -and $runtime.inference -eq $true -and $runtime.gpu_offload_supported -eq $true -and $runtime.engine.kind -eq 'official-llama.cpp' -and $runtime.engine.tag -eq 'b13799' -and $runtime.engine.backend -eq 'cuda13' -and $runtime.engine.bundle_verified -eq $true -and $runtime.engine.gpu_device_enumerated -eq $true) 'Official CUDA runtime not ready'
+    Require ($runtime.runtime -eq 'burncloud-node' -and $runtime.inference -eq $true -and $runtime.gpu_offload_supported -eq $true -and $runtime.engine.kind -eq 'official-llama.cpp' -and $runtime.engine.tag -eq 'b13799' -and $runtime.engine.backend -eq $Backend -and $runtime.engine.bundle_verified -eq $true -and $runtime.engine.gpu_device_enumerated -eq $true) 'Official GPU runtime not ready'
     $report.version=$runtime.version
     $hardware=(Json-Api '/api/recommendations').hardware
     Require ($hardware.os -eq 'windows' -and $hardware.architecture -eq 'x86_64' -and $hardware.gpu_visibility_filtered -eq $false) 'Unexpected native platform or GPU visibility configuration'
     Require (@(Children).Count -eq 0) 'Unexpected initialized external model'
     $stage='verified-weights'
-    Install-Model 'cuda-pilot-chat' $chatFile $chatPin
-    Install-Model 'cuda-pilot-embed' $embedFile $embedPin
+    $chatAlias=if ($Backend -eq 'cuda13') {'cuda-pilot-chat'} else {'vulkan-pilot-chat'}
+    $embedAlias=if ($Backend -eq 'cuda13') {'cuda-pilot-embed'} else {'vulkan-pilot-embed'}
+    Install-Model $chatAlias $chatFile $chatPin
+    Install-Model $embedAlias $embedFile $embedPin
     $stage='physical-chat'
-    $r=Json-Api '/api/generate' @{model='cuda-pilot-chat';prompt='What is the capital of France?';stream=$false;keep_alive='5m';options=@{num_gpu=-1;num_predict=16;temperature=0;seed=0;num_ctx=1024}}
+    $r=Json-Api '/api/generate' @{model=$chatAlias;prompt='What is the capital of France?';stream=$false;keep_alive='5m';options=@{num_gpu=-1;num_predict=16;temperature=0;seed=0;num_ctx=1024}}
     Require ($r.done -eq $true -and -not [string]::IsNullOrWhiteSpace($r.response) -and $r.eval_count -gt 0 -and $r.eval_duration -gt 0 -and $r.prompt_eval_count -gt 0) 'Actual generated text/token timing missing'
-    $report.chat=Model-Placement 'cuda-pilot-chat' $chatPin @()
+    $report.chat=Model-Placement $chatAlias $chatPin @()
     $report.chat.output_tokens=[int]$r.eval_count
     $report.chat.tokens_per_second=[Math]::Round(([double]$r.eval_count*1e9/[double]$r.eval_duration),3)
     $before=@(Children)
     $stage='physical-embedding'
-    $embedding=Json-Api '/api/embed' @{model='cuda-pilot-embed';input=@('hello world','local GPU pilot');truncate=$false;keep_alive='5m';options=@{num_gpu=-1;num_ctx=1024}}
+    $embedding=Json-Api '/api/embed' @{model=$embedAlias;input=@('hello world','local GPU pilot');truncate=$false;keep_alive='5m';options=@{num_gpu=-1;num_ctx=1024}}
     Require (@($embedding.embeddings).Count -eq 2) 'Wrong actual vector count'
     foreach ($v in $embedding.embeddings) {
         Require (@($v).Count -eq 384) 'Wrong actual vector dimensions'
@@ -215,13 +264,13 @@ try {
         Require ([Math]::Abs($norm-1.0) -lt 0.001) 'Unexpected vector norm'
     }
     Require ($embedding.prompt_eval_count -gt 0) 'Actual embedding token count missing'
-    $report.embedding=Model-Placement 'cuda-pilot-embed' $embedPin $before
+    $report.embedding=Model-Placement $embedAlias $embedPin $before
     $report.embedding.vectors=2
     $report.embedding.dimensions=384
     $report.embedding.input_tokens=[int]$embedding.prompt_eval_count
     $stage='owned-unload'
     $ids=@(Children)
-    foreach ($alias in @('cuda-pilot-chat','cuda-pilot-embed')) {
+    foreach ($alias in @($chatAlias,$embedAlias)) {
         $null=Json-Api '/api/generate' @{model=$alias;keep_alive=0;stream=$false}
     }
     $deadline=[DateTime]::UtcNow.AddSeconds(10)

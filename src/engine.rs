@@ -297,15 +297,13 @@ impl Engine {
 
     pub(crate) fn with_bundle(bundle: Option<VerifiedBundle>) -> Result<Self> {
         let available = bundle.is_some();
-        let backend = bundle
-            .as_ref()
-            .map(|b| if b.is_cuda() { "cuda13" } else { "cpu" });
+        let backend = bundle.as_ref().map(VerifiedBundle::backend_label);
         if let Some(engine) = &bundle {
             engine.prepare_process()?;
         }
         let gpu_offload_supported = bundle
             .as_ref()
-            .map(VerifiedBundle::probe_cuda)
+            .map(VerifiedBundle::probe_gpu)
             .transpose()?
             .unwrap_or(false);
         let slots = limit("BURNCLOUD_MAX_LOADED_MODELS", 1, 32)?;

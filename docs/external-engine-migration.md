@@ -95,3 +95,5 @@ the original authorized candidate by the operator/reviewer; a syntactically
 valid source string alone proves nothing. Missing data yields a failed pilot,
 never a CPU fallback or fabricated GPU pass. The parser/synthetic controls in
 CI explicitly do not use GPU hardware and do not count as physical evidence.
+
+Windows x64 has an explicit, separately verified b13799 Vulkan package, not an automatic substitute for CUDA. It uses the original upstream ZIP (31,226,193 bytes), must enumerate a single non-software Vulkan0, and still must prove actual requested model-layer offload before GPU inference is reported. Physical GPU runtime acceptance remains outstanding. Linux Vulkan is not pinned by this change. The existing physical pilot script accepts explicit `-Backend vulkan` while defaulting to the legacy `cuda13` test; it verifies the exact NVIDIA GPU identity again with the upstream Vulkan enumeration and measures each actual child process’s dedicated GPU memory, full layer offload, text throughput, 384-dimensional embeddings and unload. Its receipt must say `backend: vulkan`, never CUDA.
