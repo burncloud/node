@@ -6,6 +6,7 @@ use super::{Selection, check_directory, fetch, prepare_parent, verified_archive}
 use anyhow::{Context, Result, ensure};
 use clap::ValueEnum;
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File, OpenOptions},
     io::{Read, Write},
@@ -44,6 +45,10 @@ struct PrivateDir {
     _checked: cigar_windows_ipc::PrivateStorageDirectory,
 }
 fn private_dir(path: &Path) -> Result<PrivateDir> {
+    open_private_dir(path, true)
+}
+
+fn open_private_dir(path: &Path, create: bool) -> Result<PrivateDir> {
     absolute(path)?;
     let parent = path.parent().context("cache parent missing")?;
     #[cfg(windows)]
@@ -51,11 +56,11 @@ fn private_dir(path: &Path) -> Result<PrivateDir> {
         // The credential API requires the exact canonical protected parent,
         // not the original drive-letter spelling. Its verified handle also
         // rejects reparse-point ancestry; do not loosen ACLs to make it pass.
-        if !parent.try_exists()? {
+        if create && !parent.try_exists()? {
             prepare_parent(parent)?;
         }
         let exists = path.try_exists()?;
-        let checked = cigar_windows_ipc::PrivateStorageDirectory::open(path, !exists)?;
+        let checked = cigar_windows_ipc::PrivateStorageDirectory::open(path, create && !exists)?;
         checked.verify()?;
         let path = checked.path().to_path_buf();
         Ok(PrivateDir {
@@ -65,11 +70,18 @@ fn private_dir(path: &Path) -> Result<PrivateDir> {
     }
     #[cfg(unix)]
     {
-        prepare_parent(parent)?;
+        if create {
+            prepare_parent(parent)?;
+        } else {
+            // Read-only source discovery may not create missing ancestors.
+            for ancestor in parent.ancestors() {
+                check_directory(&fs::symlink_metadata(ancestor)?)?;
+            }
+        }
         use std::os::unix::fs::{DirBuilderExt, MetadataExt};
         match fs::symlink_metadata(path) {
             Ok(m) => check_directory(&m)?,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            Err(e) if create && e.kind() == std::io::ErrorKind::NotFound => {
                 fs::DirBuilder::new().mode(0o700).create(path)?;
             }
             Err(e) => return Err(e.into()),
@@ -348,7 +360,7 @@ impl Cache {
     }
 }
 
-fn read_tickets(path: &Path) -> Result<Vec<String>> {
+fn open_private_file(path: &Path) -> Result<File> {
     absolute(path)?;
     // Capabilities are bearer grants. Read the exact protected open handle;
     // do not accept an inherited public ACL or a broadly readable Unix file.
@@ -382,7 +394,11 @@ fn read_tickets(path: &Path) -> Result<Vec<String>> {
         );
         f
     };
-    parse_tickets(file)
+    Ok(file)
+}
+
+fn read_tickets(path: &Path) -> Result<Vec<String>> {
+    parse_tickets(open_private_file(path)?)
 }
 
 fn parse_tickets(input: impl Read) -> Result<Vec<String>> {
@@ -406,16 +422,35 @@ pub(super) fn import_ticket_file(
 ) -> Result<usize> {
     absolute(dest)?;
     let tickets = parse_tickets(input)?;
-    let pins: Vec<_> = selection.assets.iter().map(pin).collect();
-    crate::p2p::Network::engine_ticket_groups(&tickets, &pins)?;
+    validate_links(selection, &tickets)?;
     let parent = dest.parent().context("ticket destination parent missing")?;
     let guard = private_dir(parent)?;
     let dest = guard
         .path
         .join(dest.file_name().context("ticket name missing")?);
+    write_private_new(&dest, &ticket_bytes(&tickets))?;
+    Ok(tickets.len())
+}
+
+fn validate_links(selection: &Selection, links: &[String]) -> Result<()> {
+    let pins: Vec<_> = selection.assets.iter().map(pin).collect();
+    crate::p2p::Network::engine_ticket_groups(links, &pins)?;
+    Ok(())
+}
+
+fn ticket_bytes(tickets: &[String]) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    for ticket in tickets {
+        bytes.extend_from_slice(ticket.as_bytes());
+        bytes.push(b'\n');
+    }
+    bytes
+}
+
+fn write_private_new(dest: &Path, bytes: &[u8]) -> Result<()> {
     // New-file-only semantics: never replace an existing owner grant.
     #[cfg(windows)]
-    let mut file = cigar_windows_ipc::create_owner_only_credential_file(&dest)?;
+    let mut file = cigar_windows_ipc::create_owner_only_credential_file(dest)?;
     #[cfg(unix)]
     let mut file = {
         use std::os::unix::fs::OpenOptionsExt;
@@ -423,22 +458,132 @@ pub(super) fn import_ticket_file(
             .write(true)
             .create_new(true)
             .mode(0o600)
-            .open(&dest)?
+            .open(dest)?
     };
     let result = (|| -> Result<()> {
-        for ticket in &tickets {
-            writeln!(file, "{ticket}")?;
-        }
+        file.write_all(bytes)?;
         file.sync_all()?;
         Ok(())
     })();
     drop(file);
     if result.is_err() {
         // Only remove the new file this invocation created.
-        let _ = fs::remove_file(&dest);
+        let _ = fs::remove_file(dest);
     }
-    result?;
-    Ok(tickets.len())
+    result
+}
+
+/// Generation files are immutable. A commit marker is written only after
+/// the complete, protected ticket file has been synced and read back.
+/// No bearer secret is emitted; older records remain for explicit audit.
+pub(super) struct RegisteredSource {
+    pub(super) path: PathBuf,
+    pub(super) generation: u64,
+    pub(super) links: Vec<String>,
+}
+
+fn generation_path(root: &Path, generation: u64, suffix: &str) -> PathBuf {
+    root.join(format!("source-{generation:020}.{suffix}"))
+}
+
+fn registry_generations(root: &Path) -> Result<(u64, Option<u64>)> {
+    let mut highest = 0;
+    let mut committed = None::<u64>;
+    for (index, entry) in fs::read_dir(root)?.enumerate() {
+        ensure!(index < 2048, "too many registered source entries");
+        let entry = entry?;
+        let name = entry.file_name();
+        let name = name.to_str().context("invalid registered source name")?;
+        let (number, suffix) = name
+            .strip_prefix("source-")
+            .and_then(|s| s.split_once('.'))
+            .context("unknown registered source entry")?;
+        ensure!(
+            number.len() == 20
+                && number.bytes().all(|b| b.is_ascii_digit())
+                && matches!(suffix, "tickets" | "commit"),
+            "invalid registered source entry"
+        );
+        let generation: u64 = number.parse()?;
+        ensure!(generation > 0, "invalid source generation");
+        regular(&entry.path())?;
+        highest = highest.max(generation);
+        if suffix == "commit" {
+            committed = Some(committed.map_or(generation, |n| n.max(generation)));
+        }
+    }
+    Ok((highest, committed))
+}
+
+fn registered_from_guard(
+    selection: &Selection,
+    guard: &PrivateDir,
+) -> Result<Option<RegisteredSource>> {
+    let (_, Some(generation)) = registry_generations(&guard.path)? else {
+        return Ok(None);
+    };
+    let path = generation_path(&guard.path, generation, "tickets");
+    let links = read_tickets(&path)?;
+    validate_links(selection, &links)?;
+    let mut marker = String::new();
+    open_private_file(&generation_path(&guard.path, generation, "commit"))?
+        .take(66)
+        .read_to_string(&mut marker)?;
+    ensure!(
+        marker == format!("{:x}\n", Sha256::digest(ticket_bytes(&links))),
+        "registered source commitment mismatch"
+    );
+    Ok(Some(RegisteredSource {
+        path,
+        generation,
+        links,
+    }))
+}
+
+/// Read-only discovery of the most recent explicitly approved generation.
+/// A corrupt committed generation fails closed rather than using older grants.
+pub(super) fn registered_source(
+    selection: &Selection,
+    root: &Path,
+) -> Result<Option<RegisteredSource>> {
+    match fs::symlink_metadata(root) {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    }
+    let guard = open_private_dir(root, false)?;
+    registered_from_guard(selection, &guard)
+}
+
+pub(super) fn register_source(
+    selection: &Selection,
+    root: &Path,
+    input: impl Read,
+) -> Result<(u64, usize)> {
+    // Validate all pins before creating a directory or any bearer file.
+    let links = parse_tickets(input)?;
+    validate_links(selection, &links)?;
+    let bytes = ticket_bytes(&links);
+    let guard = private_dir(root)?;
+    let (highest, _) = registry_generations(&guard.path)?;
+    ensure!(highest < 1024, "registered source generation limit reached");
+    let generation = highest + 1;
+    let path = generation_path(&guard.path, generation, "tickets");
+    write_private_new(&path, &bytes)?;
+    let reloaded = read_tickets(&path)?;
+    ensure!(reloaded == links, "registered source readback mismatch");
+    let marker = format!("{:x}\n", Sha256::digest(&bytes));
+    write_private_new(
+        &generation_path(&guard.path, generation, "commit"),
+        marker.as_bytes(),
+    )?;
+    let recorded =
+        registered_from_guard(selection, &guard)?.context("missing registered source")?;
+    ensure!(
+        recorded.generation == generation && recorded.links == links,
+        "concurrent registration changed active source; inspect status before retrying"
+    );
+    Ok((generation, links.len()))
 }
 
 pub(super) async fn seed(
@@ -510,8 +655,17 @@ pub(super) async fn receive(
     cache_dir: &Path,
     relay: bool,
 ) -> Result<ReceiveResult> {
+    receive_links(selection, read_tickets(ticket_file)?, cache_dir, relay).await
+}
+
+pub(super) async fn receive_links(
+    selection: &Selection,
+    links: Vec<String>,
+    cache_dir: &Path,
+    relay: bool,
+) -> Result<ReceiveResult> {
     let pins: Vec<_> = selection.assets.iter().map(pin).collect();
-    let groups = crate::p2p::Network::engine_ticket_groups(&read_tickets(ticket_file)?, &pins)?;
+    let groups = crate::p2p::Network::engine_ticket_groups(&links, &pins)?;
     let cache = Cache::open(cache_dir, selection, relay)?;
     let mut transfers = Vec::new();
     for (a, ((digest, size), tickets)) in selection.assets.iter().zip(pins.into_iter().zip(groups))
@@ -679,6 +833,78 @@ mod tests {
         assert_eq!(read_tickets(&output)?, vec![ticket.clone()]);
         assert!(import_ticket_file(&sel, &output, ticket.as_bytes()).is_err());
         assert_eq!(read_tickets(&output)?, vec![ticket]);
+        Ok(())
+    }
+
+    #[test]
+    fn registry_discovers_only_committed_owner_approved_generation() -> Result<()> {
+        use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+        let parent = tempfile::tempdir()?;
+        let root = parent.path().join("sources");
+        let selection =
+            Selection::for_platform("windows", "x86_64", super::super::Backend::Vulkan)?;
+        let asset = &selection.assets[0];
+        let make_ticket = |cap: char| -> Result<String> {
+            let addr = iroh::EndpointAddr::new(iroh::SecretKey::generate().public())
+                .with_ip_addr("127.0.0.1:12345".parse()?);
+            let raw = json!({"addr":addr,"cap":cap.to_string().repeat(64),"content":{
+                "digest":format!("sha256:{}",asset.sha256),"size":asset.bytes,
+                "index":format!("sha256:{}","e".repeat(64))
+            }});
+            Ok(format!(
+                "burncloud1_{}",
+                URL_SAFE_NO_PAD.encode(serde_json::to_vec(&raw)?)
+            ))
+        };
+        assert!(registered_source(&selection, &root)?.is_none());
+        assert!(!root.exists());
+        assert!(register_source(&selection, &root, b"bad".as_slice()).is_err());
+        assert!(!root.exists());
+        let first = make_ticket('d')?;
+        let second = make_ticket('a')?;
+        let links = vec![first.clone(), second.clone()];
+        assert_eq!(
+            register_source(&selection, &root, ticket_bytes(&links).as_slice())?,
+            (1, 2)
+        );
+        let recorded = registered_source(&selection, &root)?.unwrap();
+        assert_eq!(recorded.generation, 1);
+        assert_eq!(recorded.links, links);
+        let old = recorded.path;
+        let next = make_ticket('b')?;
+        assert_eq!(register_source(&selection, &root, next.as_bytes())?, (2, 1));
+        assert_eq!(
+            registered_source(&selection, &root)?.unwrap().links,
+            vec![next.clone()]
+        );
+        assert_eq!(read_tickets(&old)?, links);
+        let guard = open_private_dir(&root, false)?;
+        // An interrupted registration leaves an uncommitted immutable file.
+        write_private_new(
+            &generation_path(&guard.path, 3, "tickets"),
+            first.as_bytes(),
+        )?;
+        assert_eq!(
+            registered_from_guard(&selection, &guard)?
+                .unwrap()
+                .generation,
+            2
+        );
+        assert_eq!(
+            register_source(&selection, &root, first.as_bytes())?,
+            (4, 1)
+        );
+        assert_eq!(
+            registered_from_guard(&selection, &guard)?
+                .unwrap()
+                .generation,
+            4
+        );
+        // A bad latest commit cannot silently fall back to revoked older grants.
+        write_private_new(&generation_path(&guard.path, 5, "tickets"), next.as_bytes())?;
+        write_private_new(&generation_path(&guard.path, 5, "commit"), b"bad")?;
+        assert!(registered_source(&selection, &root).is_err());
+        assert_eq!(read_tickets(&old)?, links);
         Ok(())
     }
 

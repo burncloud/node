@@ -918,8 +918,9 @@ function showEnginePlan(plan) {
     state.textContent=t('引擎方案格式异常，拒绝显示命令。|Invalid engine plan; commands withheld.');return;
   }
   state.textContent=t('只读方案 · 不下载、不启动引擎 · GPU 仍需实际验证。|Read-only plan; no download or launch. GPU still requires actual validation.')+
-    (plan.peer_source_configured===true?' '+t('已配置 P2P 官方包来源；不自动回退下载。|P2P official archive source configured; no automatic fallback.'):
-    ' '+t('尚未配置 P2P 官方包来源：首次安装须先导入授权种子票据，不自动访问源站。|No P2P official archive source configured: first install requires authorized seed tickets, without origin fallback.'))+
+    (plan.peer_source_registry_invalid===true?' '+t('已注册 P2P 来源校验失败；首次安装停止，不回退旧票据或源站。|Registered P2P source invalid; first install stops without stale-ticket or origin fallback.'):
+    plan.peer_source_configured===true?' '+t('已配置 P2P 官方包来源；不自动回退下载。|P2P official archive source configured; no automatic fallback.'):
+    ' '+t('尚未配置 P2P 官方包来源：首次安装须先注册授权种子票据，不自动访问源站。|No P2P official archive source configured: first install requires registered authorized seed tickets, without origin fallback.'))+
     (plan.owner_locked?' '+t('遵循所有者配置。|Owner configuration respected.'):'')+
     ' '+t('运行复制的启动命令前，请先退出当前 Node。|Stop the current Node before running a copied launch command.');
   for(const choice of plan.choices) {

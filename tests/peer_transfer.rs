@@ -708,19 +708,64 @@ async fn receive_native_engine_archive(relay: Option<iroh::RelayUrl>) -> Result<
     let installed = temp.path().join("installed engine");
     #[cfg(windows)]
     let result = {
-        let mut cmd = Daemon::command();
-        cmd.args([
-            "engine",
-            "install",
-            "--backend",
-            "vulkan",
-            "--peer-ticket-file",
-        ])
-        .arg(&private)
-        .arg("--peer-cache-dir")
-        .arg(&cache)
-        .arg("--directory")
-        .arg(&installed);
+        // Register the already authorized small ticket in an isolated profile.
+        // Resume through normal install without any source path or environment
+        // file override; this proves local backend-specific discovery.
+        let profile = temp.path().join("profile");
+        std::fs::create_dir(&profile)?;
+        let home_command = || {
+            let mut cmd = Daemon::command();
+            cmd.env("USERPROFILE", &profile).env("HOME", &profile);
+            cmd
+        };
+        let mut register = home_command()
+            .args(["engine", "peer-source-register", "--backend", "vulkan"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        register
+            .stdin
+            .take()
+            .context("registration stdin")?
+            .write_all(ticket.as_bytes())
+            .await?;
+        let registered = timeout(TIMEOUT, register.wait_with_output()).await??;
+        assert!(registered.status.success());
+        let receipt: Value = serde_json::from_slice(&registered.stdout)?;
+        assert_eq!(receipt["generation"], 1);
+        assert_eq!(receipt["ticket_count"], 1);
+        assert!(!String::from_utf8_lossy(&registered.stdout).contains(&ticket));
+        let status = timeout(
+            TIMEOUT,
+            home_command()
+                .args(["engine", "peer-source-status", "--backend", "vulkan"])
+                .output(),
+        )
+        .await??;
+        assert!(status.status.success());
+        assert_eq!(
+            serde_json::from_slice::<Value>(&status.stdout)?["registered"],
+            true
+        );
+        let cpu_status = timeout(
+            TIMEOUT,
+            home_command()
+                .args(["engine", "peer-source-status", "--backend", "cpu"])
+                .output(),
+        )
+        .await??;
+        assert!(cpu_status.status.success());
+        assert_eq!(
+            serde_json::from_slice::<Value>(&cpu_status.stdout)?["registered"],
+            false
+        );
+        let mut cmd = home_command();
+        cmd.args(["engine", "install", "--backend", "vulkan"])
+            .arg("--peer-cache-dir")
+            .arg(&cache)
+            .arg("--directory")
+            .arg(&installed);
         if let Some(url) = &relay {
             cmd.arg("--peer-relay")
                 .env("BURNCLOUD_P2P_RELAY_URLS", url.to_string());
@@ -738,6 +783,7 @@ async fn receive_native_engine_archive(relay: Option<iroh::RelayUrl>) -> Result<
     #[cfg(windows)]
     let progress = {
         assert_eq!(report["acquisition"]["source"], "p2p");
+        assert_eq!(report["acquisition"]["registered_generation"], 1);
         assert_eq!(report["already_verified"], false);
         let verified = timeout(
             TIMEOUT,
