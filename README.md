@@ -1,5 +1,7 @@
 # BurnCloud Node 0.3.2（候选版本）
 
+[English quickstart and tester guide](README.en.md)
+
 BurnCloud Node 是独立的 Rust 本地模型运行时。它实现 Ollama 常用命令和部分 HTTP 接口，可以直接从单文件 GGUF 生成文本和向量。无需安装、启动或调用 Ollama。
 
 Rust 负责下载、模型库、校验、模板、推理队列、模型驻留与卸载、命令行和 HTTP 服务。计算层通过 `llama-cpp-2` 在进程内调用 C/C++ 的 llama.cpp。网页使用内嵌的 HTML、CSS 和 JavaScript。程序运行无需 Node.js 或 Python。软件包不含权重。
