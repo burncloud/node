@@ -4,6 +4,8 @@ on:
     paths:
       - 'scripts/wan_*.py'
       - 'scripts/test_wan_*.py'
+      - 'scripts/test-udp-impaired-*.py'
+      - 'scripts/verify-udp-impaired-peer.py'
       - 'scripts/benchmark-peer-*.py'
       - 'scripts/benchmark_owned_relay.py'
       - 'scripts/test_benchmark_owned_relay.py'
@@ -27,3 +29,4 @@ jobs:
           python3 scripts/test_wan_owned_relay_config.py
           python3 scripts/test_wan_relay_proof.py
           python3 scripts/test_wan_relay_scope.py
+          python3 scripts/test-udp-impaired-controls.py
