@@ -11,7 +11,8 @@ param(
     [string]$ArchiveDirectory,
     [Parameter(Mandatory=$true)][string]$WorkParent,
     [string]$ExpectedGpuName = 'NVIDIA GeForce RTX 3060',
-    [ValidateSet('cuda13','vulkan')][string]$Backend = 'cuda13'
+    [ValidateSet('cuda13','vulkan')][string]$Backend = 'cuda13',
+    [switch]$StartupDiagnosticOnly
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -245,6 +246,77 @@ function Model-Placement([string]$Alias,[string]$Pin,[int[]]$Before) {
     $gpu=GpuMemory $new[0]
     [ordered]@{model=$Alias;weight_sha256=$Pin;gpu_layers=[int]$m.engine_gpu_layers;total_layers=[int]$m.engine_total_layers;process_id=$new[0];gpu_memory=$gpu;device=Device}
 }
+# Direct upstream startup diagnostic, not Node/GPU inference acceptance.
+# Only the exact verified local server, fixed verified model, loopback listener,
+# no inference request, no remote download, no changes to existing model store.
+function Probe-CudaStartup([string]$Model,[string]$Work) {
+    Require ($Backend -eq 'cuda13') 'Startup diagnostic currently supports CUDA13 only'
+    $rng=[Security.Cryptography.RandomNumberGenerator]::Create()
+    try { $bytes=New-Object byte[] 32; $rng.GetBytes($bytes) } finally { $rng.Dispose() }
+    $key=([BitConverter]::ToString($bytes)).Replace('-','').ToLowerInvariant()
+    $keyFile=Join-Path $Work 'temporary-probe-api.key'
+    $p=$null; $out=$null; $err=$null
+    $diagnostic=[ordered]@{scope='direct official CUDA startup diagnostic only; not BurnCloud inference acceptance';backend='cuda13';started=$false;alive_after_wait=$false;device_memory=$null;process_gpu_memory=$null}
+    try {
+        [IO.File]::WriteAllText($keyFile,$key+[Environment]::NewLine,(New-Object Text.UTF8Encoding($false)))
+        $acl=Get-Acl -LiteralPath $keyFile
+        $acl.SetAccessRuleProtection($true,$false)
+        $rule=New-Object Security.AccessControl.FileSystemAccessRule([Security.Principal.WindowsIdentity]::GetCurrent().User,'FullControl','Allow')
+        $acl.SetAccessRule($rule); Set-Acl -LiteralPath $keyFile -AclObject $acl
+        foreach ($path in @($Model,$keyFile)) { Require ($path -notmatch '["\r\n]' -and [IO.Path]::IsPathRooted($path)) 'Unsafe diagnostic argument path' }
+        $info=New-Object System.Diagnostics.ProcessStartInfo
+        $info.FileName=$script:serverExe
+        $info.WorkingDirectory=[IO.Path]::GetDirectoryName($script:serverExe)
+        $info.Arguments='--model "'+$Model+'" --host 127.0.0.1 --port 0 --api-key-file "'+$keyFile+'" --n-gpu-layers all --threads 1 --ctx-size 1024 --batch-size 512 --ubatch-size 512 --parallel 1 --no-ui --no-context-shift --alias burncloud-diagnostic --device CUDA0 --fit off --log-colors off --log-verbosity 3 --offline'
+        $info.UseShellExecute=$false
+        $info.CreateNoWindow=$true
+        $info.RedirectStandardOutput=$true; $info.RedirectStandardError=$true
+        $info.EnvironmentVariables.Clear()
+        $info.EnvironmentVariables['PATH']=$info.WorkingDirectory
+        $info.EnvironmentVariables['SystemRoot']=$env:SystemRoot
+        $info.EnvironmentVariables['WINDIR']=$env:SystemRoot
+        foreach ($name in @('HOME','TMPDIR','TEMP','TMP')) { $info.EnvironmentVariables[$name]=$Work }
+        $p=New-Object System.Diagnostics.Process
+        $p.StartInfo=$info
+        Require ($p.Start()) 'Could not start verified official CUDA diagnostic'
+        $diagnostic.started=$true
+        $diagnostic.process_id=$p.Id
+        $out=$p.StandardOutput.ReadToEndAsync()
+        $err=$p.StandardError.ReadToEndAsync()
+        $null=$p.WaitForExit(20000)
+        $diagnostic.alive_after_wait=(-not $p.HasExited)
+        if ($p.HasExited) { $diagnostic.upstream_exit_code=$p.ExitCode }
+        else {
+            try { $diagnostic.device_memory=Device } catch { $diagnostic.device_memory_error=$_.Exception.GetType().Name }
+            try { $diagnostic.process_gpu_memory=GpuMemory $p.Id } catch { $diagnostic.process_gpu_memory_error=$_.Exception.GetType().Name }
+            $p.Kill(); Require ($p.WaitForExit(5000)) 'Owned official probe cleanup timed out'
+        }
+        $stdout=$out.GetAwaiter().GetResult()
+        $stderr=$err.GetAwaiter().GetResult()
+        # Redact our generated temporary token and paths. Output only bounded
+        # model-loading diagnostics from this owned child; no prompt was sent.
+        $logFiles=@()
+        foreach ($entry in @(@{name='engine-startup-stdout.log';text=$stdout},@{name='engine-startup-stderr.log';text=$stderr})) {
+            $text=[string]$entry.text
+            foreach ($secret in @($key,$keyFile,$Model,$Work,$env:USERPROFILE) | Where-Object {$_}) {
+                $text=[regex]::Replace($text,[regex]::Escape($secret),'[redacted]','IgnoreCase')
+            }
+            if ($text.Length -gt 262144) { $text=$text.Substring(0,262144)+[Environment]::NewLine+'[truncated]' }
+            $dest=Join-Path $Work $entry.name
+            [IO.File]::WriteAllText($dest,$text,(New-Object Text.UTF8Encoding($false)))
+            $logFiles+=@{file=$entry.name;characters=$text.Length}
+        }
+        $diagnostic.logs=$logFiles
+        $diagnostic.offload_lines=@(($stdout+[Environment]::NewLine+$stderr) -split '\r?\n' | Where-Object {$_ -match '(?i)offloaded\s+\d+/\d+\s+layers\s+to\s+GPU'} | ForEach-Object { [regex]::Match($_,'(?i)offloaded\s+\d+/\d+\s+layers\s+to\s+GPU').Value } | Select-Object -First 16)
+    } finally {
+        if ($null -ne $p) {
+            if ($diagnostic.started -and -not $p.HasExited) { $p.Kill(); Require ($p.WaitForExit(5000)) 'Owned official probe cleanup timed out' }
+            $p.Dispose()
+        }
+        if (Test-Path -LiteralPath $keyFile) { Remove-Item -LiteralPath $keyFile -Force }
+    }
+    $diagnostic
+}
 function Install-Model([string]$Name,[string]$File,[string]$Pin) {
     $modelfile=Join-Path $script:work ($Name+'.Modelfile')
     [IO.File]::WriteAllText($modelfile, ("FROM "+($File | ConvertTo-Json -Compress)+"`nPARAMETER num_thread 1`n"), (New-Object Text.UTF8Encoding($false)))
@@ -293,6 +365,13 @@ try {
     $report.device_before=Device
     if ($Backend -eq 'vulkan') {
         $report.engine.physical_device=Probe-Vulkan
+    }
+    if ($StartupDiagnosticOnly) {
+        $stage='direct-official-cuda-startup'
+        $report.scope='direct official CUDA startup diagnostic only; not BurnCloud inference acceptance'
+        $report.startup_diagnostic=Probe-CudaStartup $chatFile $work
+        $report.result='diagnostic-only'
+        return
     }
     $stage='isolated-service'
     $settings=@{
