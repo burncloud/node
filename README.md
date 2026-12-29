@@ -25,12 +25,15 @@ Rust 负责下载、模型库、校验、模板、推理队列、模型驻留与
 Rust 可执行文件安装本机对应官方包，无需 Python 或原生编译。显式选择后端并执行：
 
 ```sh
+./burncloud engine plan
 ./burncloud engine catalog --backend cpu
 ./burncloud engine install --backend cpu
 ./burncloud engine verify --backend cpu
 export BURNCLOUD_LLAMA_BACKEND=cpu
 ./burncloud check-cpu
 ```
+
+`burncloud engine plan` 仅观察本机硬件，输出与系统和架构对应的固定官方包、总下载字节数及摘要。仅在单张已观察、未过滤且保守支持的 NVIDIA 卡、驱动分支 R620 或更新时建议 CUDA 13.5 包候选。R620 是依据 [NVIDIA 13.5 发布说明](https://docs.nvidia.com/cuda/cuda-toolkit-release-notes/index.html#cuda-driver) 采用的保守规划门槛，并不表示旧驱动必然不能运行；非明确 GPU 候选显示 CPU 计划，已指定后端或明确关闭时尊重拥有者设置。它不下载、不启动引擎、不保证驱动兼容或 GPU 推理；CUDA 仍须安装后实际枚举设备。尚未固定并完整校验官方包的平台明确返回不支持。
 
 **一条命令安装或复用官方 CPU 引擎并启动本机 UI：** `burncloud engine serve --backend cpu`（Windows 使用 `.\burncloud.exe`）。可以显式选择 `cuda13`，或附加 `--archive-dir <本地原始官方包目录>` 完全离线启动。已有明确引擎路径/后端设置时遵循原设置；冲突或显式关停时拒绝启动。直接选择 CUDA 必须真实枚举 CUDA0，否则失败，不静默走 CPU。
 

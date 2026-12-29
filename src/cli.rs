@@ -1352,6 +1352,18 @@ mod tests {
 
     #[cfg(feature = "inference")]
     #[test]
+    fn engine_plan_has_no_install_or_backend_override_arguments() {
+        assert!(Cli::try_parse_from(["burncloud", "engine", "plan"]).is_ok());
+        assert!(
+            Cli::try_parse_from(["burncloud", "engine", "plan", "--backend", "cuda13"]).is_err()
+        );
+        assert!(
+            Cli::try_parse_from(["burncloud", "engine", "plan", "--archive-dir", "local"]).is_err()
+        );
+    }
+
+    #[cfg(feature = "inference")]
+    #[test]
     fn combined_engine_serve_requires_explicit_backend() {
         assert!(Cli::try_parse_from(["burncloud", "engine", "serve"]).is_err());
         assert!(

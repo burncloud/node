@@ -116,8 +116,82 @@ impl Selection {
     }
 }
 
+/// An explicitly configured owner path implies the existing default CPU backend,
+/// unless the owner selected another one. Never print that path or alter it.
+#[derive(Clone, Copy)]
+enum PlanOwner {
+    Auto,
+    Disabled,
+    Explicit(Backend),
+}
+
+fn plan_owner() -> Result<PlanOwner> {
+    let directory = crate::config::var_os("BURNCLOUD_LLAMA_ENGINE_DIR");
+    if let Some(root) = &directory {
+        ensure!(!root.is_empty(), "empty BURNCLOUD_LLAMA_ENGINE_DIR");
+        if root == "off" {
+            return Ok(PlanOwner::Disabled);
+        }
+        let path = Path::new(root);
+        ensure!(
+            path.is_absolute() && path.file_name().is_some(),
+            "configured engine destination must be an absolute non-root directory"
+        );
+    }
+    if directory.is_some() || crate::config::var_os("BURNCLOUD_LLAMA_BACKEND").is_some() {
+        return Ok(PlanOwner::Explicit(configured_backend()?));
+    }
+    Ok(PlanOwner::Auto)
+}
+
+fn archive_rows(selection: &Selection) -> Vec<serde_json::Value> {
+    selection
+        .assets
+        .iter()
+        .map(|a| json!({"name":a.name,"bytes":a.bytes,"sha256":a.sha256,"url":a.url}))
+        .collect()
+}
+
+fn hardware_plan(
+    hardware: &crate::hardware::Hardware,
+    owner: PlanOwner,
+) -> Result<serde_json::Value> {
+    let supported = hardware.architecture == "x86_64" && matches!(hardware.os, "linux" | "windows");
+    let gpu_candidate = supported && crate::hardware::single_cuda_candidate(hardware);
+    let (backend, reason) = match (supported, owner, gpu_candidate) {
+        (_, PlanOwner::Disabled, _) => (None, "owner_disabled"),
+        (false, _, _) => (None, "no_pinned_official_bundle_for_platform"),
+        (true, PlanOwner::Explicit(backend), _) => (Some(backend), "owner_selected"),
+        (true, PlanOwner::Auto, true) => (
+            Some(Backend::Cuda13),
+            "observed_single_supported_gpu_candidate",
+        ),
+        (true, PlanOwner::Auto, false) => (Some(Backend::Cpu), "gpu_candidate_not_established"),
+    };
+    let selection = backend
+        .map(|b| Selection::for_platform(hardware.os, hardware.architecture, b))
+        .transpose()?;
+    let archives = selection.as_ref().map_or_else(Vec::new, archive_rows);
+    let archive_bytes = selection
+        .as_ref()
+        .map_or(0, |s| s.assets.iter().map(|a| a.bytes).sum::<u64>());
+    Ok(json!({
+        "engine":"official-llama.cpp","tag":"b13799","os":hardware.os,"architecture":hardware.architecture,
+        "candidate_backend":backend.map(Backend::label),"reason":reason,
+        "pinned_backends":if supported { vec!["cpu","cuda13"] } else { Vec::new() },
+        "gpu_observation":hardware.gpu_observation,"gpu_count":hardware.gpus.len(),
+        "gpu_visibility_filtered":hardware.gpu_visibility_filtered,"single_cuda_candidate_observed":gpu_candidate,
+        "cuda13_conservative_driver_branch":crate::hardware::CUDA13_5_PLANNING_DRIVER_BRANCH,
+        "requires_actual_cuda_probe":backend.is_some_and(Backend::is_cuda),
+        "archives":archives,"archive_bytes":archive_bytes,
+        "scope":"read-only package planning, not installation, driver compatibility, GPU execution or model capacity proof; no automatic download or fallback"
+    }))
+}
+
 #[derive(Subcommand)]
 pub(crate) enum EngineCommand {
+    /// Inspect local hardware and show a pinned official package plan (no download or launch)
+    Plan,
     /// Show the exact official package selection without network access
     Catalog {
         #[arg(long, value_enum, default_value = "cpu")]
@@ -157,12 +231,19 @@ pub(crate) enum EngineCommand {
 impl EngineCommand {
     pub(crate) async fn run(self) -> Result<()> {
         match self {
+            Self::Plan => {
+                let owner = plan_owner()?;
+                // Do not open/verify a configured bundle or launch an engine. The
+                // existing bounded hardware observation only probes local NVIDIA tools.
+                let report = crate::hardware::snapshot_for_engine(None, Some(false)).await;
+                println!("{}", hardware_plan(&report.hardware, owner)?);
+            }
             Self::Catalog { backend } => {
                 let s = Selection::current(backend)?;
                 println!(
                     "{}",
                     json!({"engine":"official-llama.cpp","tag":s.tag,"backend":backend.label(),
-                    "archives":s.assets.iter().map(|a|json!({"name":a.name,"bytes":a.bytes,"sha256":a.sha256,"url":a.url})).collect::<Vec<_>>()})
+                    "archives":archive_rows(&s)})
                 );
             }
             Self::Install {
@@ -692,6 +773,145 @@ mod tests {
         }
         Ok(())
     }
+    fn observed_hardware(
+        os: &'static str,
+        architecture: &'static str,
+    ) -> crate::hardware::Hardware {
+        crate::hardware::Hardware {
+            os,
+            architecture,
+            logical_cpus: Some(8),
+            inference_build: true,
+            cpu_preflight: None,
+            gpu_offload_supported: None,
+            cuda_build_targets: None,
+            memory_total_bytes: None,
+            memory_available_bytes: None,
+            cgroup_headroom_bytes: None,
+            cgroup_memory_observation: "test only",
+            gpu_observation: "nvidia-smi-observed",
+            gpu_visibility_filtered: false,
+            gpus: vec![crate::hardware::Gpu {
+                index: 0,
+                name: "synthetic RTX 3060".into(),
+                total_bytes: 12 << 30,
+                free_bytes: 8 << 30,
+                compute_capability: "8.6".into(),
+                driver: "621.24".into(),
+                mig_mode: "[N/A]".into(),
+            }],
+        }
+    }
+
+    #[test]
+    fn engine_plan_uses_exact_platform_assets_and_never_claims_gpu() -> Result<()> {
+        let mut h = observed_hardware("windows", "x86_64");
+        let p = hardware_plan(&h, PlanOwner::Auto)?;
+        assert_eq!(p["candidate_backend"], "cuda13");
+        assert_eq!(p["requires_actual_cuda_probe"], true);
+        assert_eq!(p["archives"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            p["archives"][0]["name"],
+            "llama-b13799-bin-win-cuda-13.5-x64.zip"
+        );
+        assert_eq!(p["archive_bytes"], 657_188_129_u64);
+        assert_eq!(
+            p["archives"][1]["sha256"],
+            "c2bf4cc202bfbaaa7a0b75f5082457c3811326947bb216059b72839d844e9cba"
+        );
+        assert!(p["scope"].as_str().unwrap().contains("not installation"));
+        h.os = "linux";
+        let p = hardware_plan(&h, PlanOwner::Auto)?;
+        assert_eq!(
+            p["archives"][0]["name"],
+            "llama-b13799-bin-ubuntu-cuda-13.5-x64.tar.gz"
+        );
+        assert_eq!(p["archive_bytes"], 672_849_121_u64);
+        h.gpus.clear();
+        let p = hardware_plan(&h, PlanOwner::Auto)?;
+        assert_eq!(p["candidate_backend"], "cpu");
+        assert_eq!(p["reason"], "gpu_candidate_not_established");
+        assert_eq!(
+            p["archives"][0]["name"],
+            "llama-b13799-bin-ubuntu-x64.tar.gz"
+        );
+        assert_eq!(p["requires_actual_cuda_probe"], false);
+        h.os = "windows";
+        let p = hardware_plan(&h, PlanOwner::Auto)?;
+        assert_eq!(p["archive_bytes"], 27_821_529_u64);
+        Ok(())
+    }
+
+    #[test]
+    fn engine_plan_respects_owner_and_ambiguous_or_unavailable_devices() -> Result<()> {
+        let mut h = observed_hardware("windows", "x86_64");
+        let p = hardware_plan(&h, PlanOwner::Explicit(Backend::Cpu))?;
+        assert_eq!(p["candidate_backend"], "cpu");
+        assert_eq!(p["reason"], "owner_selected");
+        let p = hardware_plan(&h, PlanOwner::Disabled)?;
+        assert!(p["candidate_backend"].is_null());
+        assert!(p["archives"].as_array().unwrap().is_empty());
+        assert_eq!(p["reason"], "owner_disabled");
+        h.gpu_visibility_filtered = true;
+        assert_eq!(
+            hardware_plan(&h, PlanOwner::Auto)?["candidate_backend"],
+            "cpu"
+        );
+        let p = hardware_plan(&h, PlanOwner::Explicit(Backend::Cuda13))?;
+        assert_eq!(p["candidate_backend"], "cuda13");
+        assert_eq!(p["requires_actual_cuda_probe"], true);
+        h.gpu_visibility_filtered = false;
+        h.gpus.push(h.gpus[0].clone());
+        assert_eq!(
+            hardware_plan(&h, PlanOwner::Auto)?["candidate_backend"],
+            "cpu"
+        );
+        h.gpus.pop();
+        h.gpus[0].mig_mode = "Enabled".into();
+        assert_eq!(
+            hardware_plan(&h, PlanOwner::Auto)?["candidate_backend"],
+            "cpu"
+        );
+        h.gpus[0].mig_mode = "[N/A]".into();
+        h.gpus[0].compute_capability = "7.0".into();
+        assert_eq!(
+            hardware_plan(&h, PlanOwner::Auto)?["candidate_backend"],
+            "cpu"
+        );
+        h.gpus[0].compute_capability = "8.6".into();
+        for version in ["619.99", "580.95.05", "621.bad", "", "621"] {
+            h.gpus[0].driver = version.into();
+            assert_eq!(
+                hardware_plan(&h, PlanOwner::Auto)?["candidate_backend"],
+                "cpu"
+            );
+        }
+        h.gpus[0].driver = "620.01".into();
+        assert_eq!(
+            hardware_plan(&h, PlanOwner::Auto)?["candidate_backend"],
+            "cuda13"
+        );
+        h.gpus[0].driver = "621.24".into();
+        h.gpu_observation = "nvidia-smi-unavailable";
+        assert_eq!(
+            hardware_plan(&h, PlanOwner::Auto)?["candidate_backend"],
+            "cpu"
+        );
+        for (os, architecture) in [
+            ("linux", "aarch64"),
+            ("macos", "aarch64"),
+            ("windows", "aarch64"),
+        ] {
+            h.os = os;
+            h.architecture = architecture;
+            let p = hardware_plan(&h, PlanOwner::Explicit(Backend::Cuda13))?;
+            assert!(p["candidate_backend"].is_null());
+            assert_eq!(p["reason"], "no_pinned_official_bundle_for_platform");
+            assert!(p["pinned_backends"].as_array().unwrap().is_empty());
+        }
+        Ok(())
+    }
+
     #[test]
     fn combined_service_respects_explicit_owner_configuration() -> Result<()> {
         let temp = tempfile::tempdir()?;

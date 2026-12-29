@@ -80,6 +80,8 @@ $env:BURNCLOUD_P2P = "off"
 .\burncloud.exe serve
 ```
 
+`burncloud engine plan` is a read-only hardware and platform package plan: exact pinned archive names, digests and total bytes. A single observed unfiltered, conservatively supported NVIDIA device with a driver branch R620 or newer yields a CUDA 13.5 candidate (a conservative planning threshold based on [NVIDIA release notes](https://docs.nvidia.com/cuda/cuda-toolkit-release-notes/index.html#cuda-driver), not a claim that older drivers cannot run it); other observations yield a CPU plan, respecting explicit owner choice or disablement. No download, engine launch or proof of driver compatibility/GPU inference; CUDA must pass actual device enumeration. Unpinned platforms report unsupported.
+
 One command to install or reuse the verified engine and open the local service: `burncloud engine serve --backend cpu`. Explicitly choose `cuda13` for CUDA (requires real CUDA0 enumeration; no silent CPU fallback), or add `--archive-dir <original-official-archives>` for entirely offline installation. The command respects any explicitly configured engine directory/backend and refuses conflicts or the owner’s `off` setting.
 
 The CPU pilot should not be used as a CUDA or physical GPU test. For an authorized offline installation, use `burncloud engine install --backend cuda13 --archive-dir <directory-of-original-official-archives>` (Windows/Linux x64), then explicitly select `BURNCLOUD_LLAMA_BACKEND=cuda13`. Do not use a different mirror or silently fall back.
