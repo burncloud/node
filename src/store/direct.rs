@@ -194,6 +194,9 @@ impl Store {
         self.put_checked(
             Model {
                 name,
+                license: crate::starter_notice::license(&digest, size)
+                    .unwrap_or_default()
+                    .into(),
                 digest,
                 size,
                 ..Model::default()

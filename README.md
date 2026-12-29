@@ -59,7 +59,7 @@ BURNCLOUD_REGISTRY=off BURNCLOUD_P2P=off ./burncloud serve
 
 网页的「管理模型 → 智能部署」同时显示本机观测与保守推荐；用户确认后从固定摘要来源下载或复用，校验、预加载及真实测试推理通过后自动选中可用模型。下载过程可取消，错误摘要或同名不同权重不覆盖。
 
-首批仅提供两份已真实烟测的固定 F16 GGUF：SmolLM2 135M（文本）与 all-MiniLM-L6-v2（向量）。明确执行 quick-deploy 才会安装或使用固定 SHA-256 权重；已安装同名不同摘要时拒绝覆盖。选择 `--file` 使用准确匹配的本地文件，不联系仓库或 P2P。
+首批仅提供两份已真实烟测的固定 F16 GGUF：SmolLM2 135M（文本）与 all-MiniLM-L6-v2（向量）。[第三方模型许可记录](docs/model-notices/README.md)与权重摘要绑定，新校验导入、直连下载和纯 P2P 拉取时保留对应的仓库许可文本（已有非空许可不覆盖）。可用 `burncloud show burncloud-minilm:latest --license` 查看；再分发前仍应核查上游转换来源及适用的附加声明。明确执行 quick-deploy 才会安装或使用固定 SHA-256 权重；已安装同名不同摘要时拒绝覆盖。选择 `--file` 使用准确匹配的本地文件，不联系仓库或 P2P。
 
 ```sh
 burncloud hardware --json

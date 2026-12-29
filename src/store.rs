@@ -385,6 +385,9 @@ impl Store {
             details,
             model_info,
             parameters: json!({}),
+            license: crate::starter_notice::license(&digest, size)
+                .unwrap_or_default()
+                .into(),
             ..Model::default()
         })
         .await?;
@@ -928,6 +931,7 @@ impl Store {
                 let _ = fs::remove_file(path.with_extension(ext)).await;
             }
         }
+        crate::starter_notice::fill_if_empty(&mut model.license, &model.digest, model.size);
         progress.send(json!({"status":"writing manifest"})).await?;
         self.put_checked(model, !if_missing).await?;
         progress.send(json!({"status":"success"})).await?;
@@ -1006,13 +1010,20 @@ impl Store {
             "push disabled: configure BURNCLOUD_REGISTRY on the server"
         );
         let (repo, tag) = registry.repository(name)?;
-        let model = self.get(name).await?;
+        let mut model = self.get(name).await?;
         let layer = Layer {
             media_type: MODEL.into(),
             digest: model.digest.clone(),
             size: model.size,
         };
-        let file = File::open(self.path(&layer.digest)?).await?;
+        let mut file = File::open(self.path(&layer.digest)?).await?;
+        crate::starter_notice::recover_for_push(
+            &mut file,
+            &mut model.license,
+            &model.digest,
+            model.size,
+        )
+        .await?;
         progress
             .send(json!({"status":"pushing model","digest":layer.digest,"total":layer.size}))
             .await?;

@@ -550,6 +550,9 @@ async fn create(s: &Store, name: &str, b: &Value) -> Result<Response> {
             );
             Model {
                 digest: digest.into(),
+                license: crate::starter_notice::license(digest, blob.metadata().await?.len())
+                    .unwrap_or_default()
+                    .into(),
                 ..Model::default()
             }
         }
