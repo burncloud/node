@@ -323,7 +323,7 @@ async fn nvidia_gpus() -> (&'static str, Vec<Gpu>) {
     }
 }
 
-fn supported_gpu(gpu: &Gpu, profile: Profile) -> bool {
+fn supported_device(gpu: &Gpu) -> bool {
     let mig = gpu.mig_mode.to_ascii_lowercase();
     let mig = mig.trim_matches(['[', ']']);
     let mig_ok = mig == "disabled"
@@ -335,7 +335,42 @@ fn supported_gpu(gpu: &Gpu, profile: Profile) -> bool {
         "8.6" | "8.9" | "10.0" | "10.3" | "12.0"
     ) && mig_ok
         && gpu.index == 0
-        && gpu.free_bytes >= profile.min_gpu_headroom_bytes
+}
+
+fn supported_gpu(gpu: &Gpu, profile: Profile) -> bool {
+    supported_device(gpu) && gpu.free_bytes >= profile.min_gpu_headroom_bytes
+}
+
+// NVIDIA lists R620 as the corresponding branch for CUDA 13.5; 13.x
+// minor-version compatibility can work on older drivers with limitations.
+// Use R620 only as a conservative *planning* threshold for the large package.
+// https://docs.nvidia.com/cuda/cuda-toolkit-release-notes/index.html#cuda-driver
+#[cfg(feature = "inference")]
+pub(crate) const CUDA13_5_PLANNING_DRIVER_BRANCH: u32 = 620;
+
+#[cfg(feature = "inference")]
+fn driver_branch(version: &str) -> Option<u32> {
+    let (major, minor) = version.split_once('.')?;
+    if minor
+        .split('.')
+        .any(|part| part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()))
+        || major.is_empty()
+        || !major.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    major.parse().ok()
+}
+
+/// A read-only candidate for the separate official CUDA engine package.
+/// This is not a CUDA driver compatibility or actual engine-offload proof.
+#[cfg(feature = "inference")]
+pub(crate) fn single_cuda_candidate(hardware: &Hardware) -> bool {
+    hardware.gpu_observation == "nvidia-smi-observed"
+        && !hardware.gpu_visibility_filtered
+        && matches!(hardware.gpus.as_slice(), [gpu] if
+            supported_device(gpu) && gpu.free_bytes > 0
+            && driver_branch(&gpu.driver).is_some_and(|v| v >= CUDA13_5_PLANNING_DRIVER_BRANCH))
 }
 
 fn recommend(hardware: &Hardware, profile: Profile) -> Recommendation {

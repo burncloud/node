@@ -40,6 +40,44 @@ def windows_ram_reference():
     return {'total_bytes': status.total_phys, 'available_bytes': status.avail_phys}
 
 
+
+def observe_engine_plan(binary, root, env, actual_os):
+    """Use the actual packaged CLI with a fresh profile and no engine files."""
+    home = root / 'engine-plan-home'
+    home.mkdir()
+    clean = {k:v for k,v in env.items() if not k.upper().startswith(('BURNCLOUD_LLAMA_', 'OLAMA_LLAMA_', 'OLLAMA_LLAMA_'))}
+    clean.update(HOME=str(home), USERPROFILE=str(home), APPDATA=str(home / 'roaming'), LOCALAPPDATA=str(home / 'local'))
+    def plan(changes):
+        proc = subprocess.run([str(binary), 'engine', 'plan'], env={**clean, **changes}, cwd=root,
+                              stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20, check=True)
+        value = json.loads(proc.stdout)
+        assert value['engine']=='official-llama.cpp' and value['tag']=='b13799' and value['os']==actual_os
+        assert value['architecture']=='x86_64' and value['pinned_backends']==['cpu','cuda13']
+        assert value['archive_bytes']==sum(a['bytes'] for a in value['archives'])
+        assert all(re.fullmatch('[0-9a-f]{64}', a['sha256']) and a['url'].startswith('https://github.com/ggml-org/llama.cpp/releases/download/b13799/') for a in value['archives'])
+        assert not list(home.iterdir()), 'read-only package plan wrote into empty home'
+        assert str(home) not in proc.stdout, 'plan disclosed owner directory'
+        return value
+    auto = plan({})
+    cpu = plan({'BURNCLOUD_LLAMA_ENGINE_DIR':str(home/'owner-choice')})
+    cuda = plan({'BURNCLOUD_LLAMA_BACKEND':'cuda13'})
+    off = plan({'BURNCLOUD_LLAMA_ENGINE_DIR':'off'})
+    assert auto['candidate_backend']==('cuda13' if auto['single_cuda_candidate_observed'] else 'cpu')
+    assert cpu['candidate_backend']=='cpu' and cpu['reason']=='owner_selected' and len(cpu['archives'])==1
+    assert cuda['candidate_backend']=='cuda13' and cuda['requires_actual_cuda_probe'] is True and len(cuda['archives'])==2
+    assert off['candidate_backend'] is None and off['reason']=='owner_disabled' and not off['archives']
+    for changes, message in (
+        ({'BURNCLOUD_LLAMA_BACKEND':'unknown'}, 'unsupported BURNCLOUD_LLAMA_BACKEND'),
+        ({'BURNCLOUD_LLAMA_ENGINE_DIR':'relative-dir'}, 'absolute non-root directory'),
+    ):
+        rejected = subprocess.run([str(binary), 'engine', 'plan'], env={**clean, **changes}, cwd=root,
+                                  stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20)
+        assert rejected.returncode != 0 and message in rejected.stderr and not rejected.stdout
+    assert not list(home.iterdir())
+    return {'auto_candidate':auto['candidate_backend'],'explicit_cpu':True,'explicit_cuda_requires_probe':True,
+            'owner_disable':True,'empty_home_unchanged':True,'owner_path_not_exposed':True,
+            'invalid_owner_config_refused':True}
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ('binary', 'chat', 'embed', 'report'):
@@ -60,6 +98,7 @@ def main():
     memory_reference = None
     with tempfile.TemporaryDirectory(prefix='burncloud-native-cpu-') as root:
         server = base['Server'](args.binary, Path(root), 8)
+        engine_plan_controls = observe_engine_plan(args.binary, Path(root), server.env, actual_os)
         try:
             runtime = server.start()
             assert runtime['inference'] is True and runtime['gpu_offload_supported'] is False
@@ -103,7 +142,7 @@ def main():
               'version':runtime['version'], 'os':actual_os, 'hardware':h,
               'chat_tokens':text['eval_count'], 'embedding_dimensions':len(vector),
               'weights_verified':True, 'cpu_placement':True, 'explicit_gpu_rejected':True,
-              'ui_http':True, 'disabled_share_refused':True, 'windows_sharing_refused':actual_os=='windows',
+              'ui_http':True, 'disabled_share_refused':True, 'engine_plan_controls':engine_plan_controls, 'windows_sharing_refused':actual_os=='windows',
               'scope':'native isolated CPU pilot; no GPU inference, installer, WAN, 24-hour or production claim'}
     if server.external_engine is not None:
         result['external_engine'] = server.external_engine
