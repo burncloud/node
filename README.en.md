@@ -6,11 +6,11 @@ BurnCloud Node is an independent, publicly developed Rust runtime for local GGUF
 models, with an embedded browser interface, verified model imports,
 owner-controlled inference admission and permissioned multi-source model
 transfer. It does not require an Ollama service. The inference engine uses
-llama.cpp in-process through a Rust binding; the portable runtime does not
+an independently installed, verified official llama.cpp server process; the portable runtime does not
 require Python, Node.js, Docker or WSL.
 
 **Current status: 0.3.2 CPU candidate, not an approved production release.**
-Linux x86_64 and a native Windows x64 CPU pilot are tested. Physical GPU
+Historical embedded CPU evidence is separate. The external Linux x86_64 CPU route has run real models; native Windows and physical GPU
 inference, public-network/NAT performance, a signed Windows installer,
 long-duration production acceptance and commercial shared-compute settlement
 are still separate gates. The project is looking for design partners who
@@ -33,15 +33,14 @@ or upload private documents for this pilot.
 ### Linux x86_64 (CPU)
 
 After extracting the verified runtime tarball, open a terminal in the
-extracted folder. The optimized candidate needs SSE4.2, AVX/AVX2, FMA, F16C,
-BMI2 and compatible Linux system libraries; the preflight reports
-unsupported CPU capabilities without starting a model.
+extracted folder. Acquire and hash-verify the official b13799 CPU package separately; configure its absolute extracted directory. The Rust control-plane check is not a proof of the external engine CPU requirements.
 
 ```sh
 sha256sum -c SHA256SUMS || exit 1
 ./burncloud --version || exit 1
 ./burncloud check-cpu || exit 1
 ./burncloud hardware --json
+export BURNCLOUD_LLAMA_ENGINE_DIR="$HOME/llama-b13799-cpu" BURNCLOUD_LLAMA_BACKEND=cpu
 export BURNCLOUD_MODELS="$(mktemp -d "$HOME/burncloud-pilot.XXXXXXXX")"
 export BURNCLOUD_HOST=127.0.0.1:11434
 export BURNCLOUD_REGISTRY=off BURNCLOUD_P2P=off
@@ -68,6 +67,8 @@ if ($LASTEXITCODE -ne 0) { throw "Version check failed" }
 .\burncloud.exe check-cpu
 if ($LASTEXITCODE -ne 0) { throw "CPU preflight failed" }
 .\burncloud.exe hardware --json
+$env:BURNCLOUD_LLAMA_ENGINE_DIR = Join-Path $HOME "llama-b13799-cpu"
+$env:BURNCLOUD_LLAMA_BACKEND = "cpu"
 $env:BURNCLOUD_MODELS = Join-Path $HOME ("burncloud-pilot-" + [guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Path $env:BURNCLOUD_MODELS | Out-Null
 $env:BURNCLOUD_HOST = "127.0.0.1:11434"

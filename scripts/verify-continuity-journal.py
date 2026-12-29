@@ -27,6 +27,13 @@ def verify(journal_path, report_path, seconds, trusted_candidate):
     report = json.loads(report_raw)
     need(report.get('result') == 'pass' and report.get('candidate') == trusted_candidate,
          'missing completed passing report or trusted candidate mismatch')
+    engine = report.get('external_engine')
+    if engine is not None:
+        need(engine == {'kind':'official-llama.cpp','tag':'b13799','backend':'cpu','bundle_verified':True,
+                        'gpu_device_enumerated':False,
+                        'executable_sha256':'0f0dbec11687586f01f563437fb8f47766de3f138a0588487ad66457377d59d5',
+                        'archive_sha256':'67be1aafc8f12ec0015e8b0d2a4021e7676229bf6056ed2087d7f29d1c484e7e'}
+             and report['soak'].get('external_engine') == engine, 'official engine identity differs')
     s = report['soak']
     need(s['requested_seconds'] == seconds and s['duration_s'] >= seconds and s['errors'] == 0 and
          s['post_soak_weight_verification'] is True and s['post_restart_real_inference'] is True,
@@ -55,6 +62,9 @@ def verify(journal_path, report_path, seconds, trusted_candidate):
                      re.fullmatch('[0-9a-f]{64}',p['identity_sha256']) is not None and
                      re.fullmatch('[0-9a-f]{32}',p['nonce']) is not None and
                      p['counts']=={'text':0,'embedding':0},'invalid start or candidate')
+                if engine is not None:
+                    need(p.get('external_engine') == engine and p.get('observed_process_count') == 3,
+                         'missing official Node and two-model-process continuity')
                 start=p
                 last_progress = {k: 0.0 for k in expected_counts}
             elif e['kind']=='complete':
@@ -91,7 +101,7 @@ def verify(journal_path, report_path, seconds, trusted_candidate):
             prior=digest;n+=1
     need(completed, 'journal missing terminal completion; interrupted run cannot pass')
     return {'result':'pass','requested_seconds':seconds,'samples':n-1,'journal_tip_sha256':prior,
-            'counts':expected_counts,'scope':'single-process continuity evidence; not cryptographic host attestation or production SLA'}
+            'counts':expected_counts,'scope':('Node and two official engine child processes' if engine is not None else 'single-process')+' continuity evidence; not cryptographic host attestation or production SLA'}
 
 
 if __name__=='__main__':

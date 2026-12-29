@@ -177,14 +177,19 @@ pub async fn report(include_service: bool) -> Value {
 
 /// Explicit local UI request: use the server's own typed status without
 /// making a second HTTP request or exposing additional store information.
-pub async fn server_report(gpu_offload_supported: bool, admission: Option<Value>) -> Value {
-    let hardware = crate::hardware::snapshot(Some(gpu_offload_supported))
-        .await
-        .hardware;
+pub async fn server_report(
+    gpu_offload_supported: bool,
+    inference: bool,
+    admission: Option<Value>,
+) -> Value {
+    let hardware =
+        crate::hardware::snapshot_for_engine(Some(gpu_offload_supported), Some(inference))
+            .await
+            .hardware;
     let service = json!({
         "status":"connected",
         "same_client_version":true,
-        "inference":cfg!(feature="inference"),
+        "inference":inference,
         "gpu_offload_supported":gpu_offload_supported,
         "admission":admission.as_ref().and_then(admission_summary)
     });

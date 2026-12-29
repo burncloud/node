@@ -14,11 +14,9 @@ import tomllib
 ROOT = Path(__file__).resolve().parent.parent
 TARGET = 'x86_64-pc-windows-msvc'
 OUTPUT = ROOT / 'WINDOWS-THIRD-PARTY-NOTICES.txt'
-# Cargo tree evaluates build dependencies on the *host*, not just TARGET.
-# Native Windows 1.92.0 includes winapi-util via the locked llama.cpp build
-# walkdir/same-file dependencies; a Linux-host cross-target tree omits it.
-# This set was observed in native CI, not inferred from the entire lockfile.
-WINDOWS_HOST_ONLY = {('winapi-util', '0.1.11')}
+# The embedded llama.cpp build/walkdir host-only dependency is gone.
+# The current cross-target graph has no separate known Windows build-only additions.
+WINDOWS_HOST_ONLY = set()
 NAME = re.compile(r'^([\w.-]+) v([\w.+-]+)')
 NOTICE = re.compile(r'^(license|licence|copying|notice|copyright)([._-].*|$)', re.I)
 
@@ -96,7 +94,7 @@ def render():
         (ROOT / 'Cargo.lock').read_text(encoding='utf-8'))['package']}
     sections = {}
     lines = ['BurnCloud Node | Windows x64 CPU pilot supplementary third-party notices', '',
-             'Read alongside THIRD-PARTY-NOTICES.txt (includes Rust 1.92 standard library and llama.cpp).',
+             'Read alongside THIRD-PARTY-NOTICES.txt (Rust standard library and historical engine notices).',
              'Generated from exact locked Windows-normal/build Cargo graph and package-supplied license files.',
              'Notice display normalizes line endings and trailing spaces; SHA-256 identifies original bytes.',
              'This supplemental list does not cover Windows system libraries or CUDA GPU redistribution.',

@@ -1,0 +1,933 @@
+//! Official llama.cpp process boundary. No llama.cpp FFI or native linkage.
+//! Pinned upstream package inventories; only Linux x64 CPU is runtime-tested.
+use anyhow::{Context, Result, ensure};
+use reqwest::{Client, StatusCode, Url};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::BTreeSet,
+    path::{Path, PathBuf},
+    process::Stdio,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
+};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt},
+    process::{Child, Command},
+    sync::mpsc,
+};
+
+const CATALOG: &str = include_str!("../engines/llama-b13799.json");
+const RESPONSE_LIMIT: usize = 16 * 1024 * 1024;
+
+#[derive(Deserialize)]
+struct Catalog {
+    linux_x64_cpu_verified_bundle: BundleRecord,
+    windows_x64_cpu_verified_bundle: BundleRecord,
+    windows_x64_cuda13_verified_bundle: BundleRecord,
+}
+#[derive(Clone, Deserialize)]
+struct BundleRecord {
+    executable: String,
+    entries: Vec<Entry>,
+}
+#[derive(Clone, Deserialize)]
+struct Entry {
+    path: String,
+    bytes: Option<u64>,
+    sha256: Option<String>,
+    symlink: Option<String>,
+}
+
+fn leaf(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && !name.contains(['/', '\\', ':'])
+        && !name.chars().any(char::is_control)
+}
+
+#[derive(Clone)]
+pub(crate) struct VerifiedBundle {
+    root: PathBuf,
+    executable: PathBuf,
+    cuda: bool,
+    record: BundleRecord,
+}
+impl VerifiedBundle {
+    pub(crate) fn configured() -> Result<Option<Self>> {
+        let Some(root) = crate::config::var_os("BURNCLOUD_LLAMA_ENGINE_DIR") else {
+            return Ok(None);
+        };
+        let backend =
+            crate::config::var_os("BURNCLOUD_LLAMA_BACKEND").unwrap_or_else(|| "cpu".into());
+        let catalog: Catalog = serde_json::from_str(CATALOG)?;
+        let (record, cuda) = match (
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+            backend.to_str(),
+        ) {
+            ("linux", "x86_64", Some("cpu")) => (catalog.linux_x64_cpu_verified_bundle, false),
+            ("windows", "x86_64", Some("cpu")) => (catalog.windows_x64_cpu_verified_bundle, false),
+            ("windows", "x86_64", Some("cuda13")) => {
+                (catalog.windows_x64_cuda13_verified_bundle, true)
+            }
+            _ => anyhow::bail!("no pinned official bundle for this OS, architecture and backend"),
+        };
+        let verified = Self::verify(Path::new(&root), record, cuda)?;
+        Ok(Some(verified))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn linux_cpu(root: &Path) -> Result<Self> {
+        ensure!(
+            cfg!(all(target_os = "linux", target_arch = "x86_64")),
+            "Linux x64 CPU only"
+        );
+        Self::verify(
+            root,
+            serde_json::from_str::<Catalog>(CATALOG)?.linux_x64_cpu_verified_bundle,
+            false,
+        )
+    }
+
+    /// Verify all exact bytes and relative symlinks, not just the main binary.
+    fn verify(root: &Path, record: BundleRecord, cuda: bool) -> Result<Self> {
+        ensure!(
+            root.is_absolute() && root.is_dir() && !root.is_symlink(),
+            "expected an absolute real engine directory"
+        );
+        #[cfg(windows)]
+        for path in root.ancestors() {
+            use std::os::windows::fs::MetadataExt;
+            ensure!(
+                std::fs::symlink_metadata(path)?.file_attributes() & 0x400 == 0,
+                "engine directory must not traverse reparse points"
+            );
+        }
+        let root = root.canonicalize()?;
+
+        let expected: BTreeSet<_> = record.entries.iter().map(|r| r.path.clone()).collect();
+        ensure!(
+            expected.len() == record.entries.len(),
+            "duplicate engine inventory paths"
+        );
+        let actual = std::fs::read_dir(&root)?
+            .map(|r| {
+                r?.file_name()
+                    .into_string()
+                    .map_err(|_| anyhow::anyhow!("invalid engine filename"))
+            })
+            .collect::<Result<BTreeSet<_>>>()?;
+        ensure!(actual == expected, "official engine bundle layout changed");
+        for entry in &record.entries {
+            ensure!(leaf(&entry.path), "invalid engine inventory path");
+            let p = root.join(&entry.path);
+            let meta = std::fs::symlink_metadata(&p)?;
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                ensure!(
+                    meta.file_attributes() & 0x400 == 0,
+                    "engine member is a reparse point"
+                );
+            }
+            if let Some(link) = &entry.symlink {
+                ensure!(
+                    leaf(link)
+                        && expected.contains(link)
+                        && meta.file_type().is_symlink()
+                        && std::fs::read_link(&p)? == Path::new(link),
+                    "engine bundle link changed"
+                );
+                ensure!(
+                    p.canonicalize()?.parent() == Some(root.as_path()),
+                    "engine bundle link escaped root"
+                );
+            } else {
+                ensure!(
+                    meta.is_file()
+                        && !meta.file_type().is_symlink()
+                        && Some(meta.len()) == entry.bytes,
+                    "engine bundle file changed"
+                );
+                use std::io::Read;
+                let mut input = std::fs::File::open(&p)?;
+                let mut digest = Sha256::new();
+                let mut buf = [0u8; 128 * 1024];
+                loop {
+                    let n = input.read(&mut buf)?;
+                    if n == 0 {
+                        break;
+                    }
+                    digest.update(&buf[..n]);
+                }
+                let hash = hex::encode(digest.finalize());
+                ensure!(
+                    Some(hash.as_str()) == entry.sha256.as_deref(),
+                    "engine bundle SHA-256 mismatch"
+                );
+            }
+        }
+        ensure!(
+            leaf(&record.executable) && expected.contains(&record.executable),
+            "invalid official executable"
+        );
+        let executable = root.join(&record.executable);
+        ensure!(
+            !executable.is_symlink() && executable.is_file(),
+            "invalid official server executable"
+        );
+        Ok(Self {
+            root,
+            executable,
+            cuda,
+            record,
+        })
+    }
+    fn reverify(&self) -> Result<()> {
+        Self::verify(&self.root, self.record.clone(), self.cuda).map(|_| ())
+    }
+    pub(crate) fn prepare_process(&self) -> Result<()> {
+        #[cfg(windows)]
+        contain_windows_process()?;
+        if self.cuda {
+            ensure!(
+                std::env::var_os("CUDA_VISIBLE_DEVICES").is_none()
+                    && std::env::var_os("NVIDIA_VISIBLE_DEVICES").is_none_or(|v| v == "all"),
+                "external CUDA device selection with visibility filters is not supported"
+            );
+        }
+        Ok(())
+    }
+
+    pub(crate) fn is_cuda(&self) -> bool {
+        self.cuda
+    }
+
+    /// A configured CUDA package is not sufficient: independently enumerate
+    /// a real upstream CUDA device before accepting GPU work.
+    pub(crate) fn probe_cuda(&self) -> Result<bool> {
+        if !self.cuda {
+            return Ok(false);
+        }
+        let mut c = std::process::Command::new(&self.executable);
+        c.current_dir(&self.root)
+            .env_clear()
+            .env("PATH", &self.root)
+            .arg("--list-devices")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        #[cfg(windows)]
+        {
+            let root = std::env::var_os("SystemRoot").context("Windows SystemRoot missing")?;
+            c.env("SystemRoot", &root).env("WINDIR", &root);
+        }
+        let mut child = c.spawn().context("enumerate official CUDA devices")?;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if child.try_wait()?.is_some() {
+                break;
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                anyhow::bail!("official CUDA device enumeration timed out");
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let out = child.wait_with_output()?;
+        ensure!(
+            out.status.success(),
+            "official CUDA device enumeration failed"
+        );
+        ensure!(
+            out.stdout.len() + out.stderr.len() <= 64 * 1024,
+            "unexpected device output"
+        );
+        let text = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        ensure!(
+            text.lines().any(|line| line.trim().starts_with("CUDA0:")),
+            "official CUDA package did not enumerate CUDA0; no CPU fallback"
+        );
+        Ok(true)
+    }
+}
+
+/// Put the Node process in an unnamed kill-on-close job before any
+/// official engine process is started. Every subsequent child inherits it.
+/// Keep the unique noninheritable handle until process exit; graceful Node
+/// shutdown still explicitly reaps engines first.
+#[cfg(windows)]
+fn contain_windows_process() -> Result<()> {
+    static RESULT: std::sync::OnceLock<std::result::Result<(), String>> =
+        std::sync::OnceLock::new();
+    let result = RESULT.get_or_init(|| {
+        let setup = || -> Result<()> {
+            let job = win32job::Job::create()?;
+            let mut info = job.query_extended_limit_info()?;
+            info.limit_kill_on_job_close();
+            job.set_extended_limit_info(&info)?;
+            job.assign_current_process()?;
+            std::mem::forget(job);
+            Ok(())
+        };
+        setup().map_err(|e| e.to_string())
+    });
+    result
+        .as_ref()
+        .map(|_| ())
+        .map_err(|e| anyhow::anyhow!("cannot establish Windows engine process containment: {e}"))
+}
+
+/// Parse only the ephemeral listening port printed by this child; no raw logs
+/// (which may contain model paths or other metadata) are returned to clients.
+fn listening_port(line: &[u8]) -> Option<u16> {
+    let s = std::str::from_utf8(line).ok()?;
+    let rest = s.split_once("listening on http://")?.1;
+    let port = rest
+        .strip_prefix("localhost:")
+        .or_else(|| rest.strip_prefix("127.0.0.1:"))?;
+    let n = port.trim().parse::<u16>().ok()?;
+    (n != 0).then_some(n)
+}
+
+fn offloaded_layers(line: &[u8]) -> Option<(u32, u32)> {
+    let text = std::str::from_utf8(line).ok()?;
+    let (counts, rest) = text
+        .split_once("offloaded ")?
+        .1
+        .split_once(" layers to GPU")?;
+    if !rest.trim().is_empty() {
+        return None;
+    }
+    let (offloaded, total) = counts.split_once('/')?;
+    let n: u32 = offloaded.parse().ok()?;
+    let total: u32 = total.parse().ok()?;
+    (total > 0 && n <= total).then_some((n, total))
+}
+async fn drain<R: AsyncRead + Unpin>(mut stream: R, tx: mpsc::Sender<u16>, layers: Arc<AtomicU64>) {
+    let mut chunk = [0u8; 4096];
+    let mut line = Vec::with_capacity(512);
+    let mut oversized = false;
+    loop {
+        let Ok(n) = stream.read(&mut chunk).await else {
+            break;
+        };
+        if n == 0 {
+            break;
+        }
+        for &b in &chunk[..n] {
+            if b == b'\n' {
+                if !oversized {
+                    if let Some((n, total)) = offloaded_layers(&line) {
+                        layers.store((u64::from(n) << 32) | u64::from(total), Ordering::Release);
+                    }
+                    if let Some(port) = listening_port(&line) {
+                        let _ = tx.try_send(port);
+                    }
+                }
+                line.clear();
+                oversized = false;
+            } else if !oversized {
+                if line.len() < 4096 {
+                    line.push(b)
+                } else {
+                    line.clear();
+                    oversized = true
+                }
+            }
+        }
+    }
+}
+
+pub(crate) struct ExternalProcess {
+    child: Child,
+    handle_root: tempfile::TempDir,
+    base: Url,
+    key: String,
+    alias: String,
+    bos: String,
+    vocab_size: u64,
+    train_context: u64,
+    offloaded: Option<(u32, u32)>,
+    client: Client,
+}
+
+impl ExternalProcess {
+    #[cfg(test)]
+    pub(crate) async fn start_cpu(
+        bundle: &VerifiedBundle,
+        model: &Path,
+        embed: bool,
+        threads: u32,
+        ctx: u32,
+    ) -> Result<Self> {
+        Self::start_options(bundle, model, embed, threads, ctx, ctx.min(512), "mean", 0).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn start_options(
+        bundle: &VerifiedBundle,
+        model: &Path,
+        embed: bool,
+        threads: u32,
+        ctx: u32,
+        batch: u32,
+        pooling: &str,
+        gpu_layers: i32,
+    ) -> Result<Self> {
+        ensure!(
+            model.is_absolute() && model.is_file(),
+            "model path must be a verified local file"
+        );
+        ensure!(
+            (1..=256).contains(&threads) && (32..=32768).contains(&ctx),
+            "invalid external model settings"
+        );
+        bundle.reverify()?;
+        let use_gpu = bundle.is_cuda() && gpu_layers != 0;
+        ensure!(
+            bundle.is_cuda() || gpu_layers <= 0,
+            "GPU requested with CPU engine"
+        );
+        let model = model.canonicalize()?;
+        let handle_root = tempfile::tempdir().context("create private engine directory")?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(handle_root.path(), std::fs::Permissions::from_mode(0o700))?;
+        }
+        let mut random = [0u8; 32];
+        getrandom::fill(&mut random)
+            .map_err(|_| anyhow::anyhow!("cannot create local engine credential"))?;
+        let key = hex::encode(random);
+        #[cfg(not(windows))]
+        let key_file = handle_root.path().join("engine.key");
+        #[cfg(windows)]
+        let key_file = handle_root.path().join("private").join("engine.key");
+        #[cfg(not(windows))]
+        let opts = {
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            opts
+        };
+        use std::io::Write;
+        #[cfg(not(windows))]
+        writeln!(opts.open(&key_file)?, "{key}")?;
+        #[cfg(windows)]
+        {
+            let root = cigar_windows_ipc::PrivateStorageDirectory::open(
+                &handle_root.path().join("private"),
+                true,
+            )
+            .context("external engine requires a protected current-owner local NTFS directory")?;
+            root.verify()?;
+            let mut file = cigar_windows_ipc::create_owner_only_credential_file(&key_file)?;
+            writeln!(file, "{key}")?;
+            file.sync_all()?;
+        }
+        let alias = format!("burncloud-{}", hex::encode(&random[..12]));
+        #[cfg(all(target_os = "linux", not(test)))]
+        let mut command = {
+            let mut c = Command::new(std::env::current_exe()?);
+            c.arg("__external-engine-child")
+                .arg(rustix::process::getpid().as_raw_pid().to_string())
+                .arg(&bundle.executable);
+            c
+        };
+        #[cfg(any(not(target_os = "linux"), test))]
+        let mut command = Command::new(&bundle.executable);
+        command
+            .current_dir(&bundle.root)
+            .env_clear()
+            .env("PATH", &bundle.root)
+            .env("HOME", handle_root.path())
+            .env("TMPDIR", handle_root.path())
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .arg("--model")
+            .arg(&model)
+            .args(["--host", "127.0.0.1", "--port", "0", "--api-key-file"])
+            .arg(&key_file)
+            .arg("--n-gpu-layers")
+            .arg(if use_gpu {
+                if gpu_layers < 0 {
+                    "all".to_owned()
+                } else {
+                    gpu_layers.to_string()
+                }
+            } else {
+                "0".to_owned()
+            })
+            .arg("--threads")
+            .arg(threads.to_string())
+            .arg("--ctx-size")
+            .arg(ctx.to_string())
+            .arg("--batch-size")
+            .arg(if embed { ctx.min(8192) } else { batch.min(ctx) }.to_string())
+            .arg("--ubatch-size")
+            .arg(if embed { ctx.min(8192) } else { batch.min(ctx) }.to_string())
+            .args([
+                "--parallel",
+                "1",
+                "--no-ui",
+                "--no-context-shift",
+                "--alias",
+            ])
+            .arg(&alias);
+        #[cfg(windows)]
+        {
+            let system_root =
+                std::env::var_os("SystemRoot").context("Windows SystemRoot missing")?;
+            command
+                .env("SystemRoot", &system_root)
+                .env("WINDIR", &system_root)
+                .env("TEMP", handle_root.path())
+                .env("TMP", handle_root.path());
+        }
+        if use_gpu {
+            command.args(["--device", "CUDA0"]);
+        } else if bundle.is_cuda() {
+            command.args(["--device", "none", "--no-kv-offload", "--no-op-offload"]);
+        }
+        if embed {
+            ensure!(
+                matches!(pooling, "mean" | "cls" | "last"),
+                "unsupported embedding pooling"
+            );
+            command.args(["--embedding", "--pooling", pooling]);
+        }
+        let mut child = command
+            .spawn()
+            .context("start official external llama-server")?;
+        let (tx, mut rx) = mpsc::channel(4);
+        let layers = Arc::new(AtomicU64::new(0));
+        tokio::spawn(drain(
+            child.stdout.take().context("engine stdout")?,
+            tx.clone(),
+            layers.clone(),
+        ));
+        tokio::spawn(drain(
+            child.stderr.take().context("engine stderr")?,
+            tx,
+            layers.clone(),
+        ));
+        let port = tokio::time::timeout(Duration::from_secs(90), rx.recv())
+            .await
+            .context("official engine readiness timeout")?
+            .context("official engine exited without port")?;
+        ensure!(
+            child.try_wait()?.is_none(),
+            "official engine exited during readiness"
+        );
+        let count = layers.load(Ordering::Acquire);
+        let offloaded = (count != 0).then_some(((count >> 32) as u32, count as u32));
+        if use_gpu {
+            ensure!(
+                offloaded.is_some_and(|(n, total)| n > 0
+                    && (if gpu_layers < 0 {
+                        n == total
+                    } else {
+                        n == (gpu_layers as u32).min(total)
+                    })),
+                "GPU execution refused: official model loader did not prove requested GPU offload"
+            );
+        } else {
+            ensure!(
+                offloaded.is_none_or(|(n, _)| n == 0),
+                "unexpected GPU offload for CPU request"
+            );
+        }
+        let base = Url::parse(&format!("http://127.0.0.1:{port}/"))?;
+        let client = Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(120))
+            .build()?;
+        let mut this = Self {
+            child,
+            handle_root,
+            base,
+            key,
+            alias,
+            bos: String::new(),
+            vocab_size: 0,
+            train_context: 0,
+            offloaded,
+            client,
+        };
+        let health = this.call("health", None).await?;
+        ensure!(health["status"] == "ok", "official engine not healthy");
+        let props = this.call("props", None).await?;
+        let actual = props["model_path"]
+            .as_str()
+            .context("engine did not report loaded path")?;
+        ensure!(
+            Path::new(actual).canonicalize()? == model && props["model_alias"] == this.alias,
+            "external engine loaded a different model"
+        );
+        this.bos = props["bos_token"].as_str().unwrap_or_default().to_owned();
+        let metadata = this.call("v1/models", None).await?;
+        let entries = metadata["data"]
+            .as_array()
+            .context("engine models metadata missing")?;
+        ensure!(
+            entries.len() == 1 && entries[0]["id"] == this.alias,
+            "unexpected external model identity"
+        );
+        this.vocab_size = entries[0]["meta"]["n_vocab"]
+            .as_u64()
+            .filter(|v| *v > 0 && *v <= i32::MAX as u64)
+            .context("engine vocab missing")?;
+        this.train_context = entries[0]["meta"]["n_ctx_train"]
+            .as_u64()
+            .filter(|v| *v > 0)
+            .context("engine context missing")?;
+        // Authentication is independently tested before client inputs.
+        let unauth = this.client.get(this.base.join("v1/models")?).send().await?;
+        ensure!(
+            matches!(
+                unauth.status(),
+                StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+            ),
+            "external engine authentication not enforced"
+        );
+        ensure!(
+            this.child.try_wait()?.is_none(),
+            "external engine exited during verification"
+        );
+        Ok(this)
+    }
+
+    pub(crate) fn gpu_layers(&self) -> Option<(u32, u32)> {
+        self.offloaded
+    }
+    pub(crate) async fn call(&mut self, path: &str, body: Option<Value>) -> Result<Value> {
+        ensure!(
+            matches!(
+                path,
+                "health"
+                    | "props"
+                    | "v1/models"
+                    | "v1/embeddings"
+                    | "v1/chat/completions"
+                    | "completion"
+                    | "apply-template"
+                    | "tokenize"
+                    | "detokenize"
+            ),
+            "unsupported engine endpoint"
+        );
+        ensure!(self.child.try_wait()?.is_none(), "official engine exited");
+        let url = self.base.join(path)?;
+        let req = if let Some(body) = body {
+            self.client.post(url).json(&body)
+        } else {
+            self.client.get(url)
+        };
+        let mut resp = req
+            .bearer_auth(&self.key)
+            .send()
+            .await
+            .context("official engine request failed")?;
+        ensure!(
+            resp.status() == StatusCode::OK,
+            "official engine request failed with HTTP {}",
+            resp.status()
+        );
+        ensure!(
+            resp.content_length()
+                .is_none_or(|n| n <= RESPONSE_LIMIT as u64),
+            "official engine response too large"
+        );
+        let mut data = Vec::new();
+        while let Some(chunk) = resp.chunk().await? {
+            ensure!(
+                data.len()
+                    .checked_add(chunk.len())
+                    .is_some_and(|n| n <= RESPONSE_LIMIT),
+                "official engine response too large"
+            );
+            data.extend_from_slice(&chunk);
+        }
+        ensure!(self.child.try_wait()?.is_none(), "official engine exited");
+        let value: Value =
+            serde_json::from_slice(&data).context("malformed official engine reply")?;
+        ensure!(
+            value.is_object() && value.get("error").is_none(),
+            "invalid official engine reply"
+        );
+        Ok(value)
+    }
+
+    pub(crate) fn alive(&mut self) -> bool {
+        self.child.try_wait().is_ok_and(|s| s.is_none())
+    }
+
+    pub(crate) fn valid_token(&self, token: u64) -> bool {
+        token < self.vocab_size
+    }
+
+    pub(crate) fn train_context(&self) -> u64 {
+        self.train_context
+    }
+
+    pub(crate) async fn tokenize(
+        &mut self,
+        text: &str,
+        special: bool,
+        parse_special: bool,
+    ) -> Result<Vec<u64>> {
+        let result = self
+            .call(
+                "tokenize",
+                Some(json!({"content":text,"add_special":special,"parse_special":parse_special})),
+            )
+            .await?;
+        let vals = result["tokens"]
+            .as_array()
+            .context("engine tokenizer missing tokens")?;
+        vals.iter()
+            .map(|v| {
+                v.as_u64()
+                    .filter(|n| self.valid_token(*n))
+                    .context("invalid engine token")
+            })
+            .collect()
+    }
+
+    pub(crate) async fn template(&mut self, messages: Value) -> Result<String> {
+        let result = self
+            .call("apply-template", Some(json!({"messages":messages})))
+            .await?;
+        Ok(result["prompt"]
+            .as_str()
+            .context("engine template missing prompt")?
+            .to_owned())
+    }
+
+    pub(crate) fn prompt_has_bos(&self, text: &str) -> bool {
+        !self.bos.is_empty() && text.starts_with(&self.bos)
+    }
+
+    pub(crate) async fn embedding_tokens(&mut self, inputs: &[Vec<u64>]) -> Result<Value> {
+        ensure!(
+            !inputs.is_empty() && inputs.len() <= 256,
+            "invalid embedding batch"
+        );
+        let alias = self.alias.clone();
+        self.call(
+            "v1/embeddings",
+            Some(json!({"model":alias,"input":inputs,"encoding_format":"float"})),
+        )
+        .await
+    }
+
+    /// The official native completion endpoint emits bounded SSE records with
+    /// generated token IDs and a single terminal metrics record.
+    pub(crate) async fn completion_stream(
+        &mut self,
+        body: Value,
+        mut visit: impl FnMut(&Value) -> Result<()>,
+    ) -> Result<Value> {
+        ensure!(self.alive(), "official engine exited");
+        let mut response = self
+            .client
+            .post(self.base.join("completion")?)
+            .bearer_auth(&self.key)
+            .json(&body)
+            .send()
+            .await?;
+        ensure!(
+            response.status() == StatusCode::OK,
+            "official completion request failed with HTTP {}",
+            response.status()
+        );
+        let mut pending = Vec::new();
+        let mut total = 0usize;
+        let mut terminal = None;
+        while let Some(chunk) = response.chunk().await? {
+            total = total
+                .checked_add(chunk.len())
+                .context("official completion response overflow")?;
+            ensure!(
+                total <= RESPONSE_LIMIT,
+                "official completion response too large"
+            );
+            for part in chunk.split_inclusive(|b| *b == b'\n') {
+                ensure!(
+                    pending.len() + part.len() <= 1024 * 1024,
+                    "official completion record too large"
+                );
+                pending.extend_from_slice(part);
+                if pending.ends_with(b"\n") {
+                    let line = std::str::from_utf8(&pending)?.trim();
+                    if !line.is_empty() {
+                        let data = line
+                            .strip_prefix("data: ")
+                            .context("malformed official completion event")?;
+                        ensure!(
+                            terminal.is_none(),
+                            "unexpected event after official completion terminal"
+                        );
+                        let v: Value = serde_json::from_str(data)?;
+                        ensure!(
+                            v.is_object() && v.get("error").is_none(),
+                            "official engine completion failed"
+                        );
+                        visit(&v)?;
+                        if v["stop"] == true {
+                            terminal = Some(v);
+                        } else {
+                            ensure!(
+                                v["stop"] == false,
+                                "official completion missing stop status"
+                            );
+                        }
+                    }
+                    pending.clear();
+                }
+            }
+        }
+        ensure!(
+            pending.iter().all(u8::is_ascii_whitespace),
+            "truncated official completion record"
+        );
+        ensure!(self.alive(), "official engine exited");
+        terminal.context("official completion missing terminal metrics")
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn embeddings(&mut self, inputs: &[String]) -> Result<Value> {
+        ensure!(
+            !inputs.is_empty()
+                && inputs.len() <= 128
+                && inputs.iter().map(String::len).sum::<usize>() <= 4 * 1024 * 1024,
+            "invalid embedding inputs"
+        );
+        let alias = self.alias.clone();
+        self.call(
+            "v1/embeddings",
+            Some(json!({"model":alias,"input":inputs,"encoding_format":"float"})),
+        )
+        .await
+    }
+
+    pub(crate) async fn stop(mut self) -> Result<()> {
+        if self.child.try_wait()?.is_none() {
+            self.child.kill().await?;
+        }
+        let _ = self.child.wait().await?;
+        // The private API-key directory is removed when this instance drops.
+        let _ = &self.handle_root;
+        Ok(())
+    }
+}
+
+/// Linux-only same-binary wrapper. Set the kernel death signal after spawn,
+/// close the parent-exit race, then replace this process with llama-server.
+/// This uses only safe Rust APIs; no post-fork closure or native build.
+#[cfg(target_os = "linux")]
+pub(crate) fn exec_child(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<()> {
+    use std::os::unix::process::CommandExt;
+    let parent: i32 = args
+        .next()
+        .context("missing engine parent")?
+        .into_string()
+        .map_err(|_| anyhow::anyhow!("invalid parent"))?
+        .parse()?;
+    rustix::process::set_parent_process_death_signal(Some(rustix::process::Signal::KILL))?;
+    ensure!(
+        rustix::process::getppid().map(|p| p.as_raw_pid()) == Some(parent),
+        "engine parent exited"
+    );
+    let exe = PathBuf::from(args.next().context("missing engine executable")?);
+    ensure!(
+        exe.is_absolute() && exe.file_name().is_some_and(|x| x == "llama-server"),
+        "invalid engine executable"
+    );
+    Err(std::process::Command::new(exe).args(args).exec().into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn port_parser_is_loopback_and_nonzero() {
+        assert_eq!(
+            listening_port(b"0.00.073.232 I srv server_on_li: listening on http://localhost:46797"),
+            Some(46797)
+        );
+        for bad in [
+            b"listening on http://0.0.0.0:1234".as_slice(),
+            b"listening on http://localhost:0",
+            b"listening on http://localhost:65536",
+            b"listening on http://localhost:1234/evil",
+        ] {
+            assert!(listening_port(bad).is_none())
+        }
+    }
+    #[test]
+    fn strict_gpu_offload_parser() {
+        assert_eq!(
+            offloaded_layers(b"0.12 I llama_model_load: offloaded 33/33 layers to GPU"),
+            Some((33, 33))
+        );
+        assert_eq!(
+            offloaded_layers(b"llama_model_load: offloaded 0/33 layers to GPU"),
+            Some((0, 33))
+        );
+        for bad in [
+            b"offloaded 34/33 layers to GPU".as_slice(),
+            b"offloaded 0/0 layers to GPU",
+            b"offloaded 4/33 layers to GPU bogus",
+            b"offloading 32 repeating layers to GPU",
+        ] {
+            assert!(offloaded_layers(bad).is_none());
+        }
+    }
+    #[tokio::test]
+    #[ignore = "requires individually verified official b13799 Linux CPU bundle and MiniLM GGUF; no build"]
+    async fn actual_official_engine_two_embeddings_and_cleanup() -> Result<()> {
+        let bundle = VerifiedBundle::linux_cpu(Path::new(&std::env::var(
+            "BURNCLOUD_TEST_OFFICIAL_BUNDLE",
+        )?))?;
+        let model = PathBuf::from(std::env::var("BURNCLOUD_TEST_OFFICIAL_EMBED")?);
+        let hash = hex::encode(Sha256::digest(std::fs::read(&model)?));
+        ensure!(
+            hash == "797b70c4edf85907fe0a49eb85811256f65fa0f7bf52166b147fd16be2be4662",
+            "wrong real fixture"
+        );
+        let mut engine = ExternalProcess::start_cpu(&bundle, &model, true, 2, 512).await?;
+        let r = engine
+            .embeddings(&["hello world".into(), "BurnCloud engine integration".into()])
+            .await?;
+        let data = r["data"].as_array().context("missing embeddings")?;
+        assert_eq!(data.len(), 2);
+        assert!(data.iter().all(|v| v["embedding"].as_array().is_some_and(
+            |a| a.len() == 384 && a.iter().all(|x| x.as_f64().is_some_and(f64::is_finite))
+        )));
+        let auth_port = engine.base.clone();
+        engine.stop().await?;
+        assert!(Client::new().get(auth_port).send().await.is_err());
+        Ok(())
+    }
+}

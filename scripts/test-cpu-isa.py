@@ -1,13 +1,11 @@
 #!/usr/bin/env python3
-"""Exercise actual embedding and failure paths under QEMU, not physical CPUs.
+"""Check the standalone Rust control plane on emulated CPU profiles.
 
-Text inference remains in native CPU acceptance; full text emulation can be
-orders of magnitude slower and is not a launch-throughput measurement.
+The official external engine is independently tested natively in clean CI.
+Do not mistake QEMU control-plane checks for upstream CPU/GPU compatibility.
 """
 import argparse
 import hashlib
-import json
-import math
 import os
 from pathlib import Path
 import subprocess
@@ -41,33 +39,20 @@ def main():
     for name in ('qemu', 'binary', 'embed'):
         setattr(args, name, getattr(args, name).resolve(strict=True))
     assert file_sha(args.embed) == EMBED_SHA
-    negative = [('Nehalem', 'AVX'), ('SandyBridge', 'FMA')]
-    negative += [('Haswell-noTSX,-' + flag, label) for flag, label in (
-        ('sse4.2', 'SSE4.2'), ('avx', 'AVX'), ('avx2', 'AVX2'),
-        ('fma', 'FMA'), ('f16c', 'F16C'), ('bmi2', 'BMI2'))]
+    profiles = ['Nehalem', 'SandyBridge', 'Haswell-noTSX']
+    profiles += ['Haswell-noTSX,-' + flag for flag in ('sse4.2','avx','avx2','fma','f16c','bmi2')]
     with tempfile.TemporaryDirectory(prefix='burncloud-cpu-isa-') as temp:
         root = Path(temp)
-        for cpu, label in negative:
+        for cpu in profiles:
             version = run(args, root, cpu, ['--version'])
             assert version.returncode == 0 and 'burncloud ' in version.stdout, (cpu, version)
-            for cmd in (['check-cpu'], ['serve'], ['infer', str(args.embed), 'hello', '--embed',
-                                     '--sha256', EMBED_SHA, '--json']):
-                result = run(args, root, cpu, cmd)
-                assert result.returncode == 1, (cpu, cmd[0], result)
-                assert 'unsupported x86-64 inference CPU: missing ' in result.stderr, (cpu, result)
-                missing = result.stderr.split('unsupported x86-64 inference CPU: missing ', 1)[1]
-                assert label in missing.split(' (requires ', 1)[0].split(', '), (cpu, result)
-                assert not (root / 'models').exists(), (cpu, 'unexpected model state')
-            print(f'{cpu}: version and safe check-cpu/infer/serve failure PASS', flush=True)
-        cpu = 'Haswell-noTSX'
-        preflight = run(args, root, cpu, ['check-cpu'])
-        assert preflight.returncode == 0 and 'inference=true' in preflight.stdout, preflight
-        embed = run(args, root, cpu, ['infer', str(args.embed), 'hello', '--embed',
-                                      '--sha256', EMBED_SHA, '--json'])
-        assert embed.returncode == 0, embed
-        vectors = json.loads(embed.stdout)['embeddings']
-        assert len(vectors) == 1 and len(vectors[0]) == 384 and all(map(math.isfinite, vectors[0]))
-        print(f'{cpu}: real 384 finite embedding dimensions PASS; candidate SHA256={file_sha(args.binary)}')
+            preflight = run(args, root, cpu, ['check-cpu'])
+            assert preflight.returncode == 0 and 'Rust control-plane CPU check passed' in preflight.stdout, (cpu, preflight)
+            embed = run(args, root, cpu, ['infer', str(args.embed), 'hello', '--embed',
+                                          '--sha256', EMBED_SHA, '--json'])
+            assert embed.returncode != 0 and 'official external engine is not configured' in embed.stderr, (cpu, embed)
+            assert not (root / 'models').exists(), (cpu, 'unexpected model state')
+            print(f'{cpu}: Rust control plane and fail-closed missing-engine contract PASS', flush=True)
 
 
 if __name__ == '__main__':

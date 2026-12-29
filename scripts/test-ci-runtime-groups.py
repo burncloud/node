@@ -52,7 +52,7 @@ class TestGroups(unittest.TestCase):
             (r/"dist-runtime").mkdir();(r/"dist-runtime"/"burncloud-node-0.3.2-linux-x86_64-runtime.tar.gz").touch()
             log=r/"stub-log";log.touch()
             # Stubs are isolated unit-test controls, never installed into the real runner.
-            env={"PATH":str(bin)+":"+os.defpath,"RUNNER_TEMP":str(r),"STUB_LOG":str(log),"STUB_PYTHON":str(bin/"python3")}
+            env={"BURNCLOUD_TEST_OFFICIAL_BUNDLE":str(r/"synthetic-engine"),"PATH":str(bin)+":"+os.defpath,"RUNNER_TEMP":str(r),"STUB_LOG":str(log),"STUB_PYTHON":str(bin/"python3")}
             proc=subprocess.run(["bash",str(SCRIPT),group],cwd=r,env=env,text=True,capture_output=True,timeout=30)
             return proc,log.read_text().splitlines()
     def test_each_group_routes_exact_expected_commands(self):

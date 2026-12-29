@@ -29,6 +29,9 @@ on:
       - '.cargo/**'
       - 'rust-toolchain'
       - 'rust-toolchain.toml'
+      - 'src/external_engine.rs'
+      - 'engines/**'
+      - 'scripts/provision-official-engine.py'
       - 'Cargo.toml'
       - 'Cargo.lock'
       - '.github/workflows/native-windows-cpu.yml'
@@ -61,9 +64,7 @@ jobs:
     timeout-minutes: 25
     env:
       CARGO_BUILD_JOBS: '3'
-      CMAKE_BUILD_PARALLEL_LEVEL: '3'
       CARGO_PROFILE_DEV_DEBUG: '0'
-      GGML_NATIVE: 'OFF'
     steps:
       - uses: actions/checkout@v4
         with:
@@ -77,7 +78,6 @@ jobs:
           rustup override set 1.92.0
           if ($LASTEXITCODE -ne 0) { throw 'rustup override failed' }
           rustc --version
-          cmake --version
           python --version
       - name: Windows seed/local-only checks
         shell: pwsh
@@ -99,9 +99,7 @@ jobs:
     timeout-minutes: 60
     env:
       CARGO_BUILD_JOBS: '3'
-      CMAKE_BUILD_PARALLEL_LEVEL: '3'
       CARGO_PROFILE_DEV_DEBUG: '0'
-      GGML_NATIVE: 'OFF'
     steps:
       - uses: actions/checkout@v4
         with:
@@ -115,7 +113,6 @@ jobs:
           rustup override set 1.92.0
           if ($LASTEXITCODE -ne 0) { throw 'rustup override failed' }
           rustc --version
-          cmake --version
           python --version
       - name: Verify locked notice sources before expensive compilation
         shell: pwsh
@@ -126,6 +123,15 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'runtime package offline controls failed' }
           python scripts/windows-notices.py --check
           if ($LASTEXITCODE -ne 0) { throw 'native Windows notice coverage unverified' }
+      - name: Provision hash-verified official Windows external CPU package
+        shell: pwsh
+        run: |
+          $engine = Join-Path $env:RUNNER_TEMP 'llama-official'
+          python scripts/provision-official-engine.py --destination $engine
+          if ($LASTEXITCODE -ne 0) { throw 'official engine provisioning failed' }
+          "BURNCLOUD_TEST_OFFICIAL_BUNDLE=$engine" >> $env:GITHUB_ENV
+          "BURNCLOUD_LLAMA_ENGINE_DIR=$engine" >> $env:GITHUB_ENV
+          "BURNCLOUD_LLAMA_BACKEND=cpu" >> $env:GITHUB_ENV
       - name: Build actual Windows CPU executable
         shell: pwsh
         run: |
@@ -139,13 +145,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'actual native receiver-only GGUF transfer failed' }
           cargo doc --locked --release --no-deps
           if ($LASTEXITCODE -ne 0) { throw 'doc failed' }
-          $cache = @(Get-ChildItem target/release/build/llama-cpp-sys-*/out/build/CMakeCache.txt)
-          if ($cache.Count -ne 1) { throw 'missing unique CMake cache' }
-          $data = Get-Content $cache[0].FullName
-          foreach ($entry in @('GGML_NATIVE:BOOL=OFF','GGML_CUDA:BOOL=OFF','GGML_AVX2:BOOL=ON','GGML_AVX512:BOOL=OFF')) {
-            if ($data -notcontains $entry) { throw "unexpected native feature: $entry" }
-            Write-Output $entry
-          }
+          $deps = cargo tree --locked -e normal,build
+          if ($LASTEXITCODE -ne 0 -or ($deps -match 'llama[-_]cpp|ggml|cudarc|cuda-sys')) { throw 'unexpected embedded engine dependency' }
       - name: Verify pinned real weights and actual CPU pilot
         shell: pwsh
         run: |

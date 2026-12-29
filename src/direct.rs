@@ -1,5 +1,5 @@
-//! Direct, in-process inference from a GGUF path. This path never constructs
-//! a registry, HTTP client, HTTP listener, peer endpoint or model store.
+//! Direct inference via a short-lived verified external engine and local loopback.
+//! No registry, peer endpoint or model store is constructed.
 use crate::{
     engine::{Engine, Event},
     store::{Model, hash_file, inspect},
@@ -47,7 +47,6 @@ pub struct Infer {
 
 impl Infer {
     pub async fn run(self) -> Result<()> {
-        crate::cpu::require_inference_cpu()?;
         let mut text = self.input.join(" ");
         if self.input.is_empty() && !io::stdin().is_terminal() {
             io::stdin()
@@ -59,20 +58,23 @@ impl Infer {
             "provide text as an argument or pipe it on stdin"
         );
         ensure!(text.len() <= 8 * 1024 * 1024, "input exceeds 8 MiB");
+        ensure!(
+            crate::config::var_os("BURNCLOUD_LLAMA_ENGINE_DIR").is_some(),
+            "official external engine is not configured"
+        );
         let path = self.file.canonicalize().context("cannot open GGUF file")?;
         let meta = tokio::fs::metadata(&path).await?;
         ensure!(meta.is_file(), "expected a regular GGUF file");
-        let mut digest = String::new();
+        let mut input = tokio::fs::File::open(&path).await?;
+        let actual = hex::encode(hash_file(&mut input).await?.finalize());
+        let digest = format!("sha256:{actual}");
         if let Some(pin) = self.sha256 {
             let pin = pin.strip_prefix("sha256:").unwrap_or(&pin);
             ensure!(
                 pin.len() == 64 && pin.bytes().all(|b| b.is_ascii_hexdigit()),
                 "expected 64 hexadecimal SHA-256 digits"
             );
-            let mut input = tokio::fs::File::open(&path).await?;
-            let actual = hex::encode(hash_file(&mut input).await?.finalize());
             ensure!(actual.eq_ignore_ascii_case(pin), "GGUF SHA-256 mismatch");
-            digest = format!("sha256:{actual}");
         }
         let (details, model_info) = inspect(&path).context("invalid GGUF file")?;
         let model = Model {
@@ -96,6 +98,10 @@ impl Infer {
                 "options":{"temperature":temperature,"num_predict":num_predict}})
         };
         let engine = Engine::new()?;
+        ensure!(
+            engine.available(),
+            "official external engine is not configured"
+        );
         let mut out = engine.submit(model, path, body, self.embed)?;
         let mut result = String::new();
         while let Some(event) = out.recv().await {

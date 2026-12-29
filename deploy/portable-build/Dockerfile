@@ -13,7 +13,7 @@ RUN apt-get update && \
 
 FROM runtime AS builder
 RUN apt-get update && \
-    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends build-essential cmake clang libclang-dev pkg-config git && \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends build-essential pkg-config git && \
     rm -rf /var/lib/apt/lists/*
 COPY --from=rust-toolchain /usr/local/rustup/toolchains/1.92.0-x86_64-unknown-linux-gnu /opt/rust
 ENV PATH="/opt/rust/bin:$PATH"

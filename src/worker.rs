@@ -334,6 +334,10 @@ impl Worker {
         let Some(config) = Config::read()? else {
             return Ok(None);
         };
+        ensure!(
+            engine.available(),
+            "Worker requires a verified official external engine"
+        );
         let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, config.port))
             .await
             .context("cannot bind Worker loopback port")?;

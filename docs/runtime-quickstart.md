@@ -2,7 +2,7 @@
 
 此包仅包含 BurnCloud Node 原生可执行文件、用户服务安装脚本、示例和第三方许可说明；不包含 Python、Node.js、模型权重、验收工具、构建工具，也不是正式上线或 GPU 验收声明。
 
-当前 Linux x86_64 CPU 候选需要支持 SSE4.2、AVX、AVX2、FMA、F16C、BMI2 的 CPU 与操作系统，以及对应的 glibc、libstdc++、libgcc 运行库。推理计算由 Rust 在进程内调用 llama.cpp 的 C/C++ 实现。
+BurnCloud Node 的 Rust 控制面不编译、不链接 llama.cpp。另行获取、校验并解压对应平台的官方 llama.cpp 预编译引擎。当前迁移候选固定 b13799，见 [官方 Release](https://github.com/ggml-org/llama.cpp/releases/tag/b13799)。设置 `BURNCLOUD_LLAMA_ENGINE_DIR` 为其绝对目录、`BURNCLOUD_LLAMA_BACKEND=cpu`。Node 在运行前验证全部文件。Windows CUDA 13.5 需匹配的官方运行库，原生 GPU 验收仍待完成。
 
 ## 校验与启动
 
@@ -18,7 +18,7 @@ sha256sum -c SHA256SUMS
 仅在本机使用，且显式禁用仓库和 P2P：
 
 ```sh
-BURNCLOUD_HOST=127.0.0.1:11434 BURNCLOUD_REGISTRY=off BURNCLOUD_P2P=off ./burncloud serve
+BURNCLOUD_LLAMA_ENGINE_DIR="$HOME/llama-b13799-cpu" BURNCLOUD_LLAMA_BACKEND=cpu BURNCLOUD_HOST=127.0.0.1:11434 BURNCLOUD_REGISTRY=off BURNCLOUD_P2P=off ./burncloud serve
 ```
 
 浏览器访问 http://127.0.0.1:11434/ui。另一个终端可导入可信且已经校验的 GGUF：

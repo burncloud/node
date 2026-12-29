@@ -1,10 +1,11 @@
 BurnCloud Node 0.3.2  |  THIRD-PARTY NOTICES
-Linux x86_64 CPU build with local inference
+Linux x86_64 Rust control plane with separate official inference engine
 
 This inventory covers the current Linux x86_64 CPU build and retains prior
 0.3.1/optional-platform notices, including build tools
-and procedural macros. It also records notices from the bundled llama.cpp
-source tree and the Rust 1.92.0 standard library. Some entries cover optional
+and procedural macros. It retains historical notices from the prior embedded llama.cpp
+source tree and the Rust 1.92.0 standard library. The external official engine
+is separately acquired; this Node executable does not compile or link llama.cpp. Some entries cover optional
 components or other targets. Inclusion does not imply that a component is
 linked into the executable. Model weights have separate terms.
 
@@ -16,7 +17,8 @@ additional copyright notices are preserved.
 1. Cargo dependency notices (306 listed current/historical and optional versions)
 =====================================================
 
-Current default Linux CPU cargo tree: 301 dependencies excluding BurnCloud Node.
+Historical embedded-engine Linux CPU cargo tree: 301 dependencies excluding BurnCloud Node.
+The current graph no longer includes the embedded llama.cpp binding/build dependencies.
 chrono and humantime are no longer direct dependencies or present in this target
 graph. Their notices remain historical; chrono remains in Cargo.lock for optional
 other-platform transitive dependencies. Six maintained time dependencies are

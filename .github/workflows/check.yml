@@ -67,12 +67,16 @@ jobs:
       actions: read
     runs-on: ubuntu-24.04
     timeout-minutes: 50
-    env:
-      CMAKE_BUILD_PARALLEL_LEVEL: "3"
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - name: Provision exact official external Linux CPU engine (no native compilation)
+        run: |
+          python3 scripts/provision-official-engine.py --destination "$RUNNER_TEMP/llama-official"
+          echo "BURNCLOUD_TEST_OFFICIAL_BUNDLE=$RUNNER_TEMP/llama-official" >> "$GITHUB_ENV"
+          echo "BURNCLOUD_LLAMA_ENGINE_DIR=$RUNNER_TEMP/llama-official" >> "$GITHUB_ENV"
+          echo "BURNCLOUD_LLAMA_BACKEND=cpu" >> "$GITHUB_ENV"
       - name: Prepare pinned Jammy build and clean runtime containers
         run: |
           docker build --platform linux/amd64 --target builder --tag burncloud-node-build:jammy deploy/portable-build
@@ -126,7 +130,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: bash scripts/ci-linux-dependency-cache.sh snapshot
-      - name: Record bounded native CPU build timing
+      - name: Record bounded Rust control-plane build timing
         run: |
           python3 - <<'PY'
           import json
@@ -148,20 +152,11 @@ jobs:
               "longest_units": [{key: item[key] for key in fields} for item in top],
           }, indent=2))
           PY
-      - name: Verify actual native CPU baseline in release CMake cache
+      - name: Require no embedded llama.cpp or native GPU dependency
         run: |
-          python3 - <<'PY'
-          from pathlib import Path
-          caches = list(Path("target/release/build").glob("llama-cpp-sys-*/out/build/CMakeCache.txt"))
-          assert len(caches) == 1, caches
-          actual = dict(line.split(":BOOL=", 1) for line in caches[0].read_text().splitlines() if ":BOOL=" in line)
-          on = ["SSE42", "AVX", "AVX2", "FMA", "F16C", "BMI2"]
-          off = ["NATIVE", "AVX_VNNI", "AVX512", "AVX512_VBMI", "AVX512_VNNI", "AVX512_BF16", "AMX_TILE", "AMX_INT8", "AMX_BF16"]
-          for feature, expected in [(k, "ON") for k in on] + [(k, "OFF") for k in off]:
-              key = "GGML_" + feature
-              assert actual.get(key) == expected, (key, actual.get(key), expected)
-              print(f"{key}={actual[key]}")
-          PY
+          bash scripts/run-portable-build.sh cargo tree --locked -e normal,build > "$RUNNER_TEMP/node-dependency-tree.txt"
+          if grep -Ei 'llama[-_]cpp|ggml|cudarc|cuda-sys' "$RUNNER_TEMP/node-dependency-tree.txt"; then exit 1; fi
+          if find target/release/build -path '*llama-cpp-sys*' -print -quit | grep .; then exit 1; fi
       - run: bash scripts/run-portable-build.sh cargo clippy --locked --release --all-targets -- -D warnings
       - run: bash scripts/run-portable-build.sh cargo test --locked --release -- --test-threads=1
       - run: bash scripts/run-portable-build.sh cargo doc --locked --release --no-deps
@@ -404,6 +399,12 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - name: Provision exact official external Linux CPU engine (no native compilation)
+        run: |
+          python3 scripts/provision-official-engine.py --destination "$RUNNER_TEMP/llama-official"
+          echo "BURNCLOUD_TEST_OFFICIAL_BUNDLE=$RUNNER_TEMP/llama-official" >> "$GITHUB_ENV"
+          echo "BURNCLOUD_LLAMA_ENGINE_DIR=$RUNNER_TEMP/llama-official" >> "$GITHUB_ENV"
+          echo "BURNCLOUD_LLAMA_BACKEND=cpu" >> "$GITHUB_ENV"
       - name: Fetch exact same-run full and runtime-only artifacts by ID and SHA
         timeout-minutes: 5
         env:

@@ -101,6 +101,8 @@ BURNCLOUD_MODELS=$work/models
 BURNCLOUD_P2P=off
 BURNCLOUD_REGISTRY=off
 BURNCLOUD_NUM_THREAD=1
+BURNCLOUD_LLAMA_ENGINE_DIR=${BURNCLOUD_TEST_OFFICIAL_BUNDLE:?verified external engine required}
+BURNCLOUD_LLAMA_BACKEND=cpu
 EOF
 export BURNCLOUD_HOST="127.0.0.1:$port"
 printf 'Primary package SHA-256 %s\n' "$primary_hash"

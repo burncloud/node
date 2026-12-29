@@ -21,11 +21,11 @@ if [[ $mode == prepare ]]; then
         exit 0
     fi
     fp=$(bash scripts/run-portable-build.sh sh -ec '
-      rustc -vV; cargo -V; cmake --version; gcc -dumpfullversion;
-      g++ -dumpfullversion; clang --version
+      rustc -vV; cargo -V; gcc -dumpfullversion;
+      g++ -dumpfullversion
       dpkg-query -W -f="\${Package}\t\${Version}\n" | LC_ALL=C sort
-      sha256sum "$(command -v rustc)" "$(command -v cargo)" "$(command -v gcc)" "$(command -v cmake)" "$(command -v clang)"
-      printf "cargo_jobs=%s cmake_jobs=%s GGML_NATIVE=%s GGML_AVX2=%s\n" "$CARGO_BUILD_JOBS" "$CMAKE_BUILD_PARALLEL_LEVEL" "$GGML_NATIVE" "$GGML_AVX2"
+      sha256sum "$(command -v rustc)" "$(command -v cargo)" "$(command -v gcc)"
+      printf "cargo_jobs=%s external_engine_layout=v1\n" "$CARGO_BUILD_JOBS"
     ' | sha256sum | cut -d' ' -f1)
     python3 scripts/ci-linux-dependency-cache.py prepare --root "$root" --toolchain "$fp" --base "$base" --mode "$kind"
 elif [[ $mode == restore ]]; then

@@ -40,7 +40,7 @@ if [[ "$group" == all || "$group" == core ]]; then
 # with the network disabled, not just in the build image.
 image=burncloud-node-runtime:jammy
 binary="/candidate/$(basename "$runtime" .tar.gz)/burncloud"
-docker_run=(docker run --rm --pull never --network none --platform linux/amd64 --user "$(id -u):$(id -g)" --mount "type=bind,source=$temporary,target=/candidate,readonly" --env HOME=/tmp "$image")
+docker_run=(docker run --rm --pull never --network none --platform linux/amd64 --user "$(id -u):$(id -g)" --mount "type=bind,source=$temporary,target=/candidate,readonly" --mount "type=bind,source=${BURNCLOUD_TEST_OFFICIAL_BUNDLE:?},target=/official-engine,readonly" --env BURNCLOUD_LLAMA_ENGINE_DIR=/official-engine --env BURNCLOUD_LLAMA_BACKEND=cpu --env HOME=/tmp "$image")
 "${docker_run[@]}" /bin/sh -ec '! command -v python && ! command -v python3'
 "${docker_run[@]}" "$binary" --version
 "${docker_run[@]}" "$binary" infer /candidate/chat.gguf "What is the capital of France?" --num-predict 12 --sha256 "$chat_pin" --json > "$temporary/jammy-text.json"

@@ -36,6 +36,14 @@ pub fn router(
     let gpu_offload_supported = engine.supports_gpu_offload();
     #[cfg(not(feature = "inference"))]
     let gpu_offload_supported = false;
+    #[cfg(feature = "inference")]
+    let inference_available = engine.available();
+    #[cfg(not(feature = "inference"))]
+    let inference_available = false;
+    #[cfg(feature = "inference")]
+    let engine_descriptor = engine.descriptor();
+    #[cfg(not(feature = "inference"))]
+    let engine_descriptor = Value::Null;
     let mut app = Router::new()
         .route("/", get(|| async { "BurnCloud Node is running" }))
         .route("/ui", get(ui))
@@ -46,14 +54,15 @@ pub fn router(
         )
         .route(
             "/api/runtime",
-            get(move || async move {
-                Json(json!({"runtime":"burncloud-node","product":"BurnCloud Node","version":env!("CARGO_PKG_VERSION"),
-                "inference":cfg!(feature="inference"),"gpu_offload_supported":gpu_offload_supported}))
+            get(move || {
+                let engine = engine_descriptor.clone();
+                async move { Json(json!({"runtime":"burncloud-node","product":"BurnCloud Node","version":env!("CARGO_PKG_VERSION"),
+                "inference":inference_available,"gpu_offload_supported":gpu_offload_supported,"engine":engine})) }
             }),
         )
         .route(
             "/api/recommendations",
-            get(move || async move { Json(crate::hardware::snapshot(Some(gpu_offload_supported)).await) }),
+            get(move || async move { Json(crate::hardware::snapshot_for_engine(Some(gpu_offload_supported), Some(inference_available)).await) }),
         )
         .route("/api/diagnostics", get(diagnostic_status))
         .route("/api/tags", get(list))
@@ -167,16 +176,17 @@ async fn ui() -> impl IntoResponse {
 
 async fn diagnostic_status(State(app): State<App>) -> Json<Value> {
     #[cfg(feature = "inference")]
-    let (gpu, admission) = (
+    let (gpu, inference, admission) = (
         app.engine.supports_gpu_offload(),
+        app.engine.available(),
         Some(admission_json(app.engine.admission().snapshot())),
     );
     #[cfg(not(feature = "inference"))]
-    let (gpu, admission) = {
+    let (gpu, inference, admission) = {
         let _ = app;
-        (false, None)
+        (false, false, None)
     };
-    Json(crate::diagnostics::server_report(gpu, admission).await)
+    Json(crate::diagnostics::server_report(gpu, inference, admission).await)
 }
 
 #[cfg(feature = "inference")]
@@ -297,7 +307,11 @@ async fn list(State(app): State<App>, uri: Uri) -> Response {
             json(if openai {
                 json!({"object":"list","data":records})
             } else {
-                json!({"models":records,"inference":cfg!(feature="inference"),"registry":app.store.registry_enabled()})
+                #[cfg(feature = "inference")]
+                let (inference, engine) = (app.engine.available(), app.engine.descriptor());
+                #[cfg(not(feature = "inference"))]
+                let (inference, engine) = (false, Value::Null);
+                json!({"models":records,"inference":inference,"registry":app.store.registry_enabled(),"engine":engine})
             })
         }
     }

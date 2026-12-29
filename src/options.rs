@@ -2,8 +2,6 @@
 #[cfg(any(feature = "inference", test))]
 use anyhow::bail;
 use anyhow::{Context, Result, ensure};
-#[cfg(feature = "inference")]
-use llama_cpp_2::{model::LlamaModel, sampling::LlamaSampler as Sampler};
 use serde::Deserialize;
 use serde_json::{Value, json};
 #[cfg(any(feature = "inference", test))]
@@ -102,56 +100,27 @@ impl Options {
         Ok(s)
     }
     #[cfg(feature = "inference")]
-    pub fn sampler(&self, model: &LlamaModel, format: &Value) -> Result<Sampler> {
-        let mut chain = Vec::new();
+    pub(crate) fn completion_options(&self, format: &Value) -> Result<Value> {
+        let mut v = json!({
+            "temperature":self.temperature,"top_k":self.top_k,"top_p":self.top_p,
+            "min_p":self.min_p,"typical_p":self.typical_p,"repeat_last_n":self.repeat_last_n,
+            "repeat_penalty":self.repeat_penalty,"frequency_penalty":self.frequency_penalty,
+            "presence_penalty":self.presence_penalty,"mirostat":self.mirostat,
+            "mirostat_tau":self.mirostat_tau,"mirostat_eta":self.mirostat_eta,
+            "seed":self.seed,"stop":self.stop,"n_keep":self.num_keep,
+        });
         if !format.is_null() && format != "" {
             let schema = match format {
-                Value::Object(_) => format.to_string(),
+                Value::Object(_) => format.clone(),
                 Value::String(s) if s == "json" => {
-                    r#"{"type":"object","additionalProperties":true}"#.to_owned()
+                    json!({"type":"object","additionalProperties":true})
                 }
                 _ => bail!("format must be json or a JSON Schema object"),
             };
-            ensure!(schema.len() <= 65536, "schema is too large");
-            let grammar = llama_cpp_2::json_schema_to_grammar(&schema)?;
-            chain.push(Sampler::grammar(model, &grammar, "root")?);
+            ensure!(schema.to_string().len() <= 65536, "schema is too large");
+            v["json_schema"] = schema;
         }
-        let vocab = model.vocab().n_tokens();
-        let n = if self.repeat_last_n < 0 {
-            self.num_ctx as i32
-        } else {
-            self.repeat_last_n
-        };
-        if n != 0 {
-            chain.push(Sampler::penalties(
-                vocab,
-                n,
-                self.repeat_penalty,
-                self.frequency_penalty,
-                self.presence_penalty,
-            ));
-        }
-        let seed = self.seed as u32;
-        if self.temperature == 0. {
-            chain.push(Sampler::greedy());
-        } else if self.mirostat != 0 {
-            chain.push(Sampler::temp(self.temperature));
-            chain.push(if self.mirostat == 1 {
-                Sampler::mirostat(vocab, seed, self.mirostat_tau, self.mirostat_eta, 100)
-            } else {
-                Sampler::mirostat_v2(seed, self.mirostat_tau, self.mirostat_eta)
-            });
-        } else {
-            chain.extend([
-                Sampler::top_k(self.top_k),
-                Sampler::typical(self.typical_p, 1),
-                Sampler::top_p(self.top_p, 1),
-                Sampler::min_p(self.min_p, 1),
-                Sampler::temp(self.temperature),
-                Sampler::dist(seed),
-            ]);
-        }
-        Ok(Sampler::chain_simple(chain))
+        Ok(v)
     }
 }
 

@@ -67,8 +67,11 @@ class Server:
                         BURNCLOUD_REGISTRY='off', BURNCLOUD_P2P='off', BURNCLOUD_MAX_QUEUE=str(queue),
                         BURNCLOUD_MAX_LOADED_MODELS='2', BURNCLOUD_NUM_THREAD='1',
                         TOKIO_WORKER_THREADS='2')
+        if os.environ.get("BURNCLOUD_TEST_OFFICIAL_BUNDLE"):
+            self.env.update(BURNCLOUD_LLAMA_ENGINE_DIR=os.environ["BURNCLOUD_TEST_OFFICIAL_BUNDLE"], BURNCLOUD_LLAMA_BACKEND="cpu")
         self.proc = None
         self.generation = 0
+        self.external_engine = None
 
     def start(self):
         self.generation += 1
@@ -85,6 +88,17 @@ class Server:
                 status, runtime = self.request('/api/runtime')
                 require(status == 200 and runtime['runtime'] == 'burncloud-node'
                         and runtime['inference'] is True, 'unexpected runtime')
+                if self.env.get('BURNCLOUD_LLAMA_ENGINE_DIR'):
+                    engine = runtime.get('engine')
+                    require(isinstance(engine, dict) and engine.get('kind') == 'official-llama.cpp'
+                            and engine.get('tag') == 'b13799' and engine.get('backend') == 'cpu'
+                            and engine.get('bundle_verified') is True
+                            and engine.get('gpu_device_enumerated') is False,
+                            'external engine identity mismatch')
+                    self.external_engine = {**engine, 'executable_sha256': '0f0dbec11687586f01f563437fb8f47766de3f138a0588487ad66457377d59d5',
+                                            'archive_sha256': '67be1aafc8f12ec0015e8b0d2a4021e7676229bf6056ed2087d7f29d1c484e7e'}
+                    require(file_sha(Path(self.env['BURNCLOUD_LLAMA_ENGINE_DIR']) / 'llama-server') == self.external_engine['executable_sha256'],
+                            'official executable hash differs')
                 return runtime
             time.sleep(.1)
         raise RuntimeError('server did not listen')
@@ -133,12 +147,31 @@ class Server:
         require(value.get('verified') is True and value.get('digest') == 'sha256:' + sha,
                 'installed model SHA mismatch')
 
+    def engine_processes(self):
+        if self.external_engine is None:
+            return []
+        result = subprocess.run(['ps', '-o', 'pid=,comm=', '--ppid', str(self.proc.pid)], text=True,
+                                capture_output=True, timeout=3)
+        require(result.returncode in (0, 1), 'failed external process observation')
+        children = []
+        for line in result.stdout.splitlines():
+            pid, name = line.split(maxsplit=1)
+            require(name == 'llama-server' and pid.isdigit(), 'unexpected external engine child')
+            executable = Path(f'/proc/{pid}/exe')
+            require(executable.resolve(strict=True) == (Path(self.env['BURNCLOUD_LLAMA_ENGINE_DIR']) / 'llama-server').resolve(strict=True),
+                    'external process executable identity differs')
+            children.append(int(pid))
+        return sorted(children)
+
     def rss_kib(self):
-        # Linux candidate scope only; sample the actual inference process.
-        if self.proc.poll() is not None:
-            raise RuntimeError('inference server exited')
-        status = Path(f'/proc/{self.proc.pid}/status').read_text(encoding='utf-8')
-        return int(re.search(r'VmRSS:\s+(\d+)', status).group(1))
+        # Count the Node control plane and every actual resident inference
+        # child; parent-only RSS is not inference memory evidence.
+        require(self.proc.poll() is None, 'inference server exited')
+        total = 0
+        for pid in [self.proc.pid, *self.engine_processes()]:
+            status = Path(f'/proc/{pid}/status').read_text(encoding='utf-8')
+            total += int(re.search(r'VmRSS:\s+(\d+)', status).group(1))
+        return total
 
 
 @contextmanager
@@ -307,17 +340,23 @@ class ContinuityJournal:
 
     def observe(self, server):
         require(server.proc.poll() is None, 'continuity: inference process exited')
-        pid = server.proc.pid
-        fields = Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[-1].split()
-        require(len(fields) > 19 and fields[19].isdigit(), 'continuity: invalid process start')
+        engine_pids = server.engine_processes()
+        if server.external_engine is not None:
+            require(len(engine_pids) == 2, 'continuity: missing or extra official model child')
+        processes = []
+        for pid in [server.proc.pid, *engine_pids]:
+            fields = Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[-1].split()
+            require(len(fields) > 19 and fields[19].isdigit() and fields[0] != 'Z',
+                    'continuity: invalid or exited process')
+            processes.append({'pid': pid, 'start_ticks': fields[19]})
         boot = Path('/proc/sys/kernel/random/boot_id').read_text().strip()
         require(re.fullmatch(r'[0-9a-f-]{36}', boot), 'continuity: invalid boot identity')
         identity = hashlib.sha256(self.canonical(
-            {'nonce': self.nonce, 'boot': boot, 'pid': pid, 'start_ticks': fields[19]}
+            {'nonce': self.nonce, 'boot': boot, 'processes': processes, 'external_engine': server.external_engine}
         )).hexdigest()
         return identity, time.monotonic(), time.clock_gettime(time.CLOCK_BOOTTIME)
 
-    def sample_observation(self, identity, mono, boot, rss, counts, first=False):
+    def sample_observation(self, identity, mono, boot, rss, counts, first=False, external_engine=None):
         require(math.isfinite(mono) and math.isfinite(boot) and type(rss) is int and rss > 0,
                 'continuity: invalid clock or RSS observation')
         require(set(counts) == {'text', 'embedding'} and all(
@@ -328,10 +367,13 @@ class ContinuityJournal:
             self.identity = identity
             self.last = (mono, boot, counts.copy())
             self.last_progress = {kind: mono for kind in counts}
-            self.append('start', {'candidate': self.record, 'requested_seconds': self.requested_seconds,
-                                  'identity_sha256': identity, 'nonce': self.nonce,
-                                  'elapsed_seconds': 0.0, 'boot_elapsed_seconds': 0.0,
-                                  'rss_kib': rss, 'counts': counts}, sync=True)
+            payload = {'candidate': self.record, 'requested_seconds': self.requested_seconds,
+                       'identity_sha256': identity, 'nonce': self.nonce,
+                       'elapsed_seconds': 0.0, 'boot_elapsed_seconds': 0.0,
+                       'rss_kib': rss, 'counts': counts}
+            if external_engine is not None:
+                payload.update(external_engine=external_engine, observed_process_count=3)
+            self.append('start', payload, sync=True)
             self.start_boot = boot
             self.last_sync = mono
             return
@@ -359,7 +401,7 @@ class ContinuityJournal:
             self.last_sync = mono
 
     def sample(self, server, rss, counts, first=False):
-        self.sample_observation(*self.observe(server), rss, counts, first=first)
+        self.sample_observation(*self.observe(server), rss, counts, first=first, external_engine=server.external_engine)
 
     def seal_soak(self):
         require(self.last is not None, 'continuity: no samples')
@@ -487,6 +529,9 @@ def soak(args, journal=None):
                 'post_soak_weight_verification': True, 'post_restart_real_inference': True}
         if continuity is not None:
             result['continuity'] = continuity
+        if server.external_engine is not None:
+            result['external_engine'] = server.external_engine
+            result['rss_scope'] = 'sum of Node and observed official engine child RSS (shared pages may be counted twice)'
         return result
 
 
@@ -519,6 +564,8 @@ def main():
                            'machine': os.uname().machine, 'logical_cpus': os.cpu_count()},
                   'overload': queue_test, 'soak': sustained,
                   'scope': 'isolated offline Linux CPU; not GPU, WAN, exclusive performance or production SLA'}
+        if 'external_engine' in sustained:
+            result['external_engine'] = sustained['external_engine']
         encoded = json.dumps(result, indent=2)
         if args.report is not None:
             with args.report.open('x', encoding='utf-8') as output:
