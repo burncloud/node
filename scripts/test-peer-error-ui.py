@@ -40,7 +40,7 @@ def run(browser_path):
                 post_requests.append(request.post_data_json)
                 if outcome['http'] == 200:
                     route.fulfill(content_type='application/x-ndjson',
-                                  body=json.dumps({'error': outcome['message']}) + '\n')
+                                  body=json.dumps(outcome.get('frame', {'error': outcome['message']})) + '\n')
                 else:
                     route.fulfill(status=outcome['http'], json={'error': outcome['message']})
             else:
@@ -115,10 +115,48 @@ def run(browser_path):
         unrelated = attempt(False, True, error='model digest mismatch')
         assert unrelated == 'model digest mismatch'
         assert len(post_requests) == 5 and not errors and not external
-        assert TICKET not in page.evaluate('JSON.stringify(localStorage)')
+
+        # A success-looking NDJSON frame with missing or mismatched proof must
+        # never be labeled as independently verified by the browser.
+        pin = 'a' * 64
+        expected = {'model': 'synthetic-model', 'tickets': [TICKET], 'replace': False, 'stream': True,
+                    'expected_digest': 'sha256:' + pin, 'expected_bytes': 123456}
+        frames = [
+            {'status':'success'},
+            {'status':'success', 'independent_pin_verified':True, 'digest':'sha256:'+'b'*64, 'bytes':123456},
+            {'status':'success', 'independent_pin_verified':True, 'digest':'sha256:'+pin, 'bytes':123457},
+            {'status':'success', 'independent_pin_verified':True, 'digest':'sha256:'+pin, 'bytes':123456},
+        ]
+        for i, frame in enumerate(frames):
+            outcome.update(http=200, frame=frame)
+            page.locator('#peerMenu').click()
+            page.locator('#peerContent').wait_for(state='visible')
+            page.locator('#privateIn').fill(TICKET)
+            page.locator('#fetchName').fill('synthetic-model')
+            page.locator('#peerPin summary').click()
+            page.locator('#peerExpectedSha').fill(pin)
+            page.locator('#peerExpectedBytes').fill('123456')
+            before=len(post_requests)
+            page.locator('#peerFetch').click()
+            if i < 3:
+                expect(page.locator('#peerError')).to_contain_text('Completion proof did not match')
+                expect(page.locator('#peerMessage')).to_have_text('')
+                expect(page.locator('#peerExpectedSha')).to_have_value(pin)
+            else:
+                expect(page.locator('#peerMessage')).to_have_text('synthetic-model · Download complete · Independent identity verified')
+                expect(page.locator('#peerExpectedSha')).to_have_value('')
+                expect(page.locator('#peerExpectedBytes')).to_have_value('')
+            page.locator('#peerActivity').wait_for(state='hidden')
+            assert post_requests[before:] == [expected]
+            page.locator('#peerManager .close').click()
+            expect(page.locator('#peerExpectedSha')).to_have_value('')
+            expect(page.locator('#peerExpectedBytes')).to_have_value('')
+        assert len(post_requests) == 9 and not errors and not external
+        storage=page.evaluate('JSON.stringify(localStorage)')
+        assert TICKET not in storage and pin not in storage
         context.close()
         browser.close()
-    print('PASS 10 controlled browser UI cases; relay policy and error guidance only, no real network or transfer')
+    print('PASS 14 controlled browser UI cases; relay policy, errors and independent proof, no real network or transfer')
 
 
 if __name__ == '__main__':
