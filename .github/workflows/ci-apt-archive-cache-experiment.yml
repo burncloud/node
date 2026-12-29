@@ -1,4 +1,4 @@
-name: Signed apt archive batch verification experiment (reuse exact cache)
+name: Signed apt archive cache builder image experiment (reuse exact cache)
 on:
   push:
     branches: ['test/ci-apt-archive-cache-20261229']
@@ -31,14 +31,14 @@ jobs:
           key: burncloud-apt-archive-exp-52484447684-1
           path: ${{ runner.temp }}/apt-archive-exp/archives/
           fail-on-cache-miss: true
-      - name: Batch verify every cached archive against current signed distro index
+      - name: Build only portable compiler image from verified cached archives
         env:
           EXACT_CACHE_HIT: ${{ steps.cache.outputs.cache-hit }}
         run: bash scripts/experiment-apt-archive-cache.sh warm "$RUNNER_TEMP/apt-archive-exp"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: burncloud-signed-apt-archive-batch-evidence
+          name: burncloud-signed-apt-archive-builder-evidence
           path: ${{ runner.temp }}/apt-archive-exp/evidence/
           if-no-files-found: error
           retention-days: 7

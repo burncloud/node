@@ -56,16 +56,49 @@ print('All restored public distro archives match exact seed manifest before pars
 PY
     start=$(cat "$root/start")
     restore_end=$(clock_ns)
-    chmod 755 "$root/evidence"
-    docker run --rm --pull never --platform linux/amd64 --mount "type=bind,source=$root/archives,target=/archives,readonly" --mount "type=bind,source=$root/evidence,target=/evidence" --mount "type=bind,source=$script,target=/probe.sh,readonly" "$image" /bin/bash /probe.sh warm
+    # Build only the actual portable builder image from the exact checked
+    # recipe, replacing the duplicate apt layer with a bind-mounted cache.
+    # The original runtime stage is kept intact; mounted .debs are not copied
+    # into image layers, and the isolated install helper revalidates signed metadata.
+    context="$root/context";mkdir -m 700 "$context"
+    cp -a "$root/archives" "$context/archives"
+    cp -- "$script" "$context/probe.sh"
+    python3 - deploy/portable-build/Dockerfile "$context/Dockerfile" <<'PY'
+import pathlib,sys
+src,dst=map(pathlib.Path,sys.argv[1:]);s=src.read_text()
+start=s.index('FROM runtime AS builder')
+end=s.index('COPY --from=rust-toolchain',start)
+old=s[start:end]
+assert old.count('RUN apt-get update')==1 and 'build-essential cmake clang libclang-dev pkg-config git' in old
+b='FROM ubuntu:22.04@sha256:9040fa528ca1bf83869d9572c53fa2047335e980ac5606774b369d3363d97591 AS builder\nRUN --mount=type=bind,source=archives,target=/archives,readonly --mount=type=bind,source=probe.sh,target=/probe.sh,readonly mkdir -p /evidence && /bin/bash /probe.sh warm && rm -rf /evidence /var/lib/apt/lists/* /var/cache/apt/archives/*.deb\n'
+dst.write_text(s[:start]+b+s[end:])
+PY
+    docker build --no-cache --progress=plain --platform linux/amd64 --target builder --tag burncloud-builder-cache-ab:local "$context"
     end=$(clock_ns)
+    container=(docker run --rm --pull never --network none --platform linux/amd64 burncloud-builder-cache-ab:local)
+    "${container[@]}" dpkg-query -W '-f=${Package}\t${Version}\t${Architecture}\n' | LC_ALL=C sort > "$root/evidence/packages.txt"
+    "${container[@]}" sh -ec '
+      export LC_ALL=C
+      rustc -vV
+      cargo --version
+      rustfmt --version
+      cargo clippy --version
+      gcc --version
+      g++ --version
+      clang --version
+      cmake --version
+      ldd --version
+      pkg-config --version
+      sha256sum "$(command -v rustc)" "$(command -v cargo)" "$(command -v rustfmt)" "$(command -v clippy-driver)" "$(command -v gcc)" "$(command -v g++)" "$(command -v clang)" "$(command -v cmake)"
+    ' > "$root/evidence/tools.txt"
     python3 - "$root" "$start" "$restore_end" "$end" <<'PY'
 import hashlib,json,os,pathlib,sys
 root=pathlib.Path(sys.argv[1]);start,restore,end=map(int,sys.argv[2:])
 d=(root/'evidence/packages.txt').read_bytes()
 sha=hashlib.sha256(d).hexdigest()
-r={'result':'verified-warm-install','scope':'two independent hosted runners, warm exact archive restore and fresh signed-index validation and install; no product build','workflow_sha':os.environ['GITHUB_SHA'],'run_id':os.environ['GITHUB_RUN_ID'],'cache_bytes':int(os.environ['CACHE_BYTES']),'manifest_sha256':os.environ['EXPECTED_MANIFEST_SHA'],'cold_download_only_ms':int(os.environ['COLD_MS']),'warm_restore_and_hash_ms':(restore-start)/1e6,'warm_total_with_apt_install_ms':(end-start)/1e6,'package_count':len(d.splitlines()),'packages_sha256':sha,'matches_prior_baseline_package_set':sha=='56de35d7667544f06be96b79c7e0bcc7ec94daa9c168cee8085894e4ef8cf167'}
+r={'result':'verified-warm-builder-image','scope':'hosted warm exact cache restore, fresh signed index, actual portable builder image only; no product build or ABI assertion','workflow_sha':os.environ['GITHUB_SHA'],'run_id':os.environ['GITHUB_RUN_ID'],'cache_bytes':int(os.environ['CACHE_BYTES']),'manifest_sha256':os.environ['EXPECTED_MANIFEST_SHA'],'cold_download_only_ms':int(os.environ['COLD_MS']),'warm_restore_and_hash_ms':(restore-start)/1e6,'warm_total_with_builder_image_ms':(end-start)/1e6,'package_count':len(d.splitlines()),'packages_sha256':sha,'matches_prior_baseline_package_set':sha=='56de35d7667544f06be96b79c7e0bcc7ec94daa9c168cee8085894e4ef8cf167','tools_sha256':hashlib.sha256((root/'evidence/tools.txt').read_bytes()).hexdigest()}
 (root/'evidence/report.json').write_text(json.dumps(r,indent=2)+'\n')
 print(json.dumps(r,indent=2))
+assert r['matches_prior_baseline_package_set'] and r['tools_sha256']=='43153b51e4e74f9f096aa4718cab3026690633b01477cd6cfebc3358b1126c4e'
 PY
 fi
