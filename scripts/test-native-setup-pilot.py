@@ -110,7 +110,23 @@ def verify_install(path,p):
     env={**os.environ,'BC_PILOT_LNK':str(link)}
     # Inspect the actual shell link with the OS, never launch an arbitrary link.
     cmd="$s=(New-Object -ComObject WScript.Shell).CreateShortcut($env:BC_PILOT_LNK); @{Target=$s.TargetPath;Args=$s.Arguments}|ConvertTo-Json -Compress"
-    out=subprocess.check_output(['powershell.exe','-NoProfile','-NonInteractive','-Command',cmd],env=env,timeout=15)
+    # Fresh standard-user profiles on hosted Windows may initialize WScript.Shell
+    # slowly. Use a bounded retry only for an OS inspection timeout, never for
+    # a mismatched shortcut or invalid output. Preserve the exact target gate.
+    powershell=Path(os.environ['SystemRoot'])/'System32'/'WindowsPowerShell'/'v1.0'/'powershell.exe'
+    need(powershell.is_file(),'native Windows PowerShell unavailable')
+    link_sha=sha(link)
+    for attempt in range(2):
+        try:
+            out=subprocess.check_output([str(powershell),'-NoProfile','-NonInteractive','-STA','-Command',cmd],
+                                        env=env,timeout=45)
+            break
+        except subprocess.TimeoutExpired:
+            if attempt:
+                raise
+            print('Shell link inspection timed out once; retrying unchanged shortcut',flush=True)
+            time.sleep(2)
+    need(sha(link)==link_sha,'shortcut changed during inspection')
     record=json.loads(out.decode('utf-8-sig'))
     need(record['Target'].lower()==str(path/'burncloud.exe').lower() and record['Args']=='serve','wrong shortcut target')
     return sha(path/'Uninstall.exe')
