@@ -230,17 +230,46 @@ jobs:
           package="$temporary/$(basename "$1" .tar.gz)"
           cmp "$package/burncloud" target/release/burncloud
           python3 scripts/test-benchmark-sender.py --binary "$package/burncloud" --sender "$package/scripts/benchmark-peer-sender.py" --receiver "$package/scripts/benchmark-peer-receiver.py" --fixture "$fixture" --sha256 "$pin"
-      - name: Install distro-signed QEMU user emulator for CPU profile acceptance
+      - name: Restore exact pinned QEMU executable (optional cache)
+        id: qemu_cache
         if: github.event_name != 'pull_request'
+        continue-on-error: true
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          key: burncloud-ci-qemu-ubuntu24-x64-v1-0e377037141d7fa7da4d4ca86ce3417db6f79d75035784f613126885cd00fe12
+          path: ${{ runner.temp }}/burncloud-ci-qemu-cache/qemu-x86_64-static
+      - name: Install distro-signed QEMU user emulator for CPU profile acceptance
+        id: qemu_provision
+        if: github.event_name != 'pull_request'
+        env:
+          EXACT_CACHE_HIT: ${{ steps.qemu_cache.outputs.cache-hit }}
         run: |
           set -euo pipefail
           qemu_dir="$RUNNER_TEMP/burncloud-ci-qemu-bin"
-          bash scripts/install-ci-qemu.sh "$qemu_dir"
+          cache_dir="$RUNNER_TEMP/burncloud-ci-qemu-cache"
+          if [[ "$EXACT_CACHE_HIT" == true ]]; then
+            bash scripts/install-ci-qemu.sh "$qemu_dir" --cached-executable "$cache_dir/qemu-x86_64-static"
+          else
+            bash scripts/install-ci-qemu.sh "$qemu_dir"
+            if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/heads/main && ! -e "$cache_dir" && ! -L "$cache_dir" ]]; then
+              mkdir -m 700 "$cache_dir"
+              install -m 700 "$qemu_dir/qemu-x86_64-static" "$cache_dir/qemu-x86_64-static"
+              sha256sum -c <<<"0e377037141d7fa7da4d4ca86ce3417db6f79d75035784f613126885cd00fe12  $cache_dir/qemu-x86_64-static"
+              echo 'cache_ready=true' >> "$GITHUB_OUTPUT"
+            fi
+          fi
           echo "$qemu_dir" >> "$GITHUB_PATH"
       - name: Actual clean Jammy inference, browser and resilience of extracted CPU candidate
         if: github.event_name != 'pull_request'
         timeout-minutes: 12
         run: bash scripts/ci-runtime-acceptance.sh all
+      - name: Save verified emulator after actual main ISA acceptance (optional)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.qemu_provision.outputs.cache_ready == 'true'
+        continue-on-error: true
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          key: burncloud-ci-qemu-ubuntu24-x64-v1-0e377037141d7fa7da4d4ca86ce3417db6f79d75035784f613126885cd00fe12
+          path: ${{ runner.temp }}/burncloud-ci-qemu-cache/qemu-x86_64-static
       - name: Verify candidate manifest and artifact layout
         run: |
           set -- dist/burncloud-node-*-linux-x86_64.tar.gz
@@ -394,12 +423,34 @@ jobs:
         run: |
           docker build --platform linux/amd64 --target runtime --tag burncloud-node-runtime:jammy deploy/portable-build
           docker run --rm --pull never --network none burncloud-node-runtime:jammy ldd --version
-      - name: Install distro-signed QEMU user emulator for CPU profile acceptance
+      - name: Restore exact pinned QEMU executable (optional cache)
+        id: qemu_cache
         if: matrix.group == 'core'
+        continue-on-error: true
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          key: burncloud-ci-qemu-ubuntu24-x64-v1-0e377037141d7fa7da4d4ca86ce3417db6f79d75035784f613126885cd00fe12
+          path: ${{ runner.temp }}/burncloud-ci-qemu-cache/qemu-x86_64-static
+      - name: Install distro-signed QEMU user emulator for CPU profile acceptance
+        id: qemu_provision
+        if: matrix.group == 'core'
+        env:
+          EXACT_CACHE_HIT: ${{ steps.qemu_cache.outputs.cache-hit }}
         run: |
           set -euo pipefail
           qemu_dir="$RUNNER_TEMP/burncloud-ci-qemu-bin"
-          bash scripts/install-ci-qemu.sh "$qemu_dir"
+          cache_dir="$RUNNER_TEMP/burncloud-ci-qemu-cache"
+          if [[ "$EXACT_CACHE_HIT" == true ]]; then
+            bash scripts/install-ci-qemu.sh "$qemu_dir" --cached-executable "$cache_dir/qemu-x86_64-static"
+          else
+            bash scripts/install-ci-qemu.sh "$qemu_dir"
+            if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/heads/main && ! -e "$cache_dir" && ! -L "$cache_dir" ]]; then
+              mkdir -m 700 "$cache_dir"
+              install -m 700 "$qemu_dir/qemu-x86_64-static" "$cache_dir/qemu-x86_64-static"
+              sha256sum -c <<<"0e377037141d7fa7da4d4ca86ce3417db6f79d75035784f613126885cd00fe12  $cache_dir/qemu-x86_64-static"
+              echo 'cache_ready=true' >> "$GITHUB_OUTPUT"
+            fi
+          fi
           echo "$qemu_dir" >> "$GITHUB_PATH"
       - name: Run assigned actual clean runtime test group (same extracted ELF)
         if: matrix.group != 'peer-systemd'
