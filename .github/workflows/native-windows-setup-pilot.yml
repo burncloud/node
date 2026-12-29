@@ -1,0 +1,105 @@
+name: Historical native Windows CPU setup pilot (no rebuild)
+on:
+  pull_request:
+    paths:
+      - 'packaging/windows/**'
+      - 'scripts/build-native-setup-pilot.py'
+      - 'scripts/test-native-setup-pilot.py'
+      - 'scripts/test-native-setup-pilot-controls.py'
+      - 'scripts/test-hosted-standard-user-setup-pilot.ps1'
+      - '.github/workflows/native-windows-setup-pilot.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+jobs:
+  setup-package:
+    if: github.repository == 'burncloud/node' && (github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    env:
+      PYTHONDONTWRITEBYTECODE: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Read exact historical native Windows originals, no compilation
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os,pathlib,runpy
+          b=runpy.run_path('scripts/build-native-setup-pilot.py')
+          fetch=runpy.run_path('scripts/verify-uploaded-candidate.py')['fetch_exact']
+          root=pathlib.Path(os.environ['RUNNER_TEMP'])/'setup-pilot-originals'
+          root.mkdir()
+          for p,r in b['CANDIDATES']:
+              for pin,name in ((p,'burncloud-node-native-windows-cpu-pilot'),(r,'burncloud-node-native-windows-x86_64-runtime')):
+                  i=pin['artifact_id']
+                  dest=root/f'{i}.zip'
+                  fetch(f'https://api.github.com/repos/burncloud/node/actions/artifacts/{i}',os.environ['GH_TOKEN'],str(i),p['run_id'],pin['outer_sha256'],dest,artifact_name=name)
+                  assert dest.stat().st_size==pin['outer_bytes']
+          PY
+      - name: Fetch fixed publicly verified packaging tools without installing globally
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import pathlib,os,runpy,subprocess,hashlib
+          b=runpy.run_path('scripts/build-native-setup-pilot.py')
+          root=pathlib.Path(os.environ['RUNNER_TEMP'])/'setup-pilot-debs'
+          root.mkdir()
+          for name,(path,size,pin) in b['DEBS'].items():
+              dest=root/name
+              subprocess.run(['curl','--fail','--silent','--show-error','--location','--max-time','60','https://deb.debian.org/debian/'+path,'-o',str(dest)],check=True)
+              data=dest.read_bytes()
+              assert len(data)==size and hashlib.sha256(data).hexdigest()==pin
+          PY
+      - name: Build unsigned x64 setup artifacts and independently verify PE/payload
+        run: |
+          set -euo pipefail
+          python3 scripts/build-native-setup-pilot.py --inputs "$RUNNER_TEMP/setup-pilot-originals" --debs "$RUNNER_TEMP/setup-pilot-debs" --output "$RUNNER_TEMP/setup-pilot-builds"
+          python3 scripts/test-native-setup-pilot-controls.py --builds "$RUNNER_TEMP/setup-pilot-builds"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: burncloud-historical-unsigned-native-setup-pilots
+          path: ${{ runner.temp }}/setup-pilot-builds
+          if-no-files-found: error
+          retention-days: 7
+  actual-standard-user-native:
+    needs: setup-package
+    runs-on: windows-2025
+    timeout-minutes: 15
+    env:
+      PYTHONDONTWRITEBYTECODE: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          architecture: x64
+      - uses: actions/download-artifact@v4
+        with:
+          name: burncloud-historical-unsigned-native-setup-pilots
+          path: ${{ runner.temp }}/setup-pilot-builds
+      - name: Native Windows CPU fixture and actual separate ordinary-user setup/rollback
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python -c "import struct,sys; assert sys.platform=='win32' and sys.version_info[:2]==(3,12) and struct.calcsize('P')==8"
+          if ($LASTEXITCODE -ne 0) { throw 'Native x64 Python required' }
+          $fixture = Join-Path $env:RUNNER_TEMP 'setup-pilot-embed.gguf'
+          curl.exe --fail --location --silent --show-error --max-time 120 'https://registry.ollama.ai/v2/library/all-minilm/blobs/sha256:797b70c4edf85907fe0a49eb85811256f65fa0f7bf52166b147fd16be2be4662' --output $fixture
+          if ($LASTEXITCODE -ne 0 -or (Get-FileHash -LiteralPath $fixture -Algorithm SHA256).Hash.ToLowerInvariant() -ne '797b70c4edf85907fe0a49eb85811256f65fa0f7bf52166b147fd16be2be4662') { throw 'Exact GGUF fixture missing' }
+          & scripts/test-hosted-standard-user-setup-pilot.ps1 -Builds (Join-Path $env:RUNNER_TEMP 'setup-pilot-builds') -Fixture $fixture -Report (Join-Path $env:RUNNER_TEMP 'setup-native-report.json')
+      - uses: actions/upload-artifact@v4
+        with:
+          name: burncloud-historical-native-setup-pilot-evidence
+          path: ${{ runner.temp }}/setup-native-report.json
+          if-no-files-found: error
+          retention-days: 7
