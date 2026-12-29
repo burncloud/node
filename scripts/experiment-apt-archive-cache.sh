@@ -56,20 +56,45 @@ print('All restored public distro archives match exact seed manifest before pars
 PY
     start=$(cat "$root/start")
     restore_end=$(clock_ns)
-    signed_script="$(pwd)/scripts/ci-apt-install-signed.sh"
-    bash scripts/test-ci-apt-install-signed.sh
-    signed_start=$(clock_ns)
-    docker run --rm --pull never --platform linux/amd64 \
-      --mount "type=bind,source=$root/archives,target=/archives,readonly" \
-      --mount "type=bind,source=$signed_script,target=/verify.sh,readonly" \
-      "$image" /bin/bash -ec 'apt-get -o APT::Update::Error-Mode=any update && /bin/bash /verify.sh verify /archives' | tee "$root/signed.log"
-    signed_end=$(clock_ns)
-    grep -Fx "Fresh signed metadata exactly matched 95 archives (184624642 bytes)" "$root/signed.log"
-    python3 - "$root" "$start" "$restore_end" "$signed_start" "$signed_end" <<'PY'
-import json,os,pathlib,sys
-root=pathlib.Path(sys.argv[1]);start,restore,sstart,send=map(int,sys.argv[2:])
-r={'result':'fresh-signed-index-matched-all-archives-before-parsing','scope':'exact previously verified public Ubuntu archives; native signed index lookup, no package parser, apt install, product build or ABI claim','workflow_sha':os.environ['GITHUB_SHA'],'run_id':os.environ['GITHUB_RUN_ID'],'cache_bytes':int(os.environ['CACHE_BYTES']),'manifest_sha256':os.environ['EXPECTED_MANIFEST_SHA'],'warm_restore_and_hash_ms':(restore-start)/1e6,'fresh_index_and_exact_verification_ms':(send-sstart)/1e6,'matched_archives':95}
+    # The production proposal retains the two original package stages.
+    # Exercise the exact wrapper in a disposable hosted VM with the existing
+    # independently pinned public archive cache. No rustc compile or Node
+    # build, no published image, no new cache seed.
+    apt_root="$RUNNER_TEMP/burncloud-ci-apt"
+    test ! -e "$apt_root" && mkdir -m 700 "$apt_root"
+    cp -a "$root/archives" "$apt_root/verified-archives"
+    bash scripts/test-ci-apt-builder.sh
+    build_start=$(clock_ns)
+    APT_WARM_READY=true APT_SEED_ALLOWED=false bash scripts/ci-apt-builder.sh build | tee "$root/build.log"
+    build_end=$(clock_ns)
+    grep -E '^apt_builder_mode=warm elapsed_ms=[0-9]+$' "$root/build.log"
+    container=(docker run --rm --pull never --network none --platform linux/amd64 burncloud-node-build:jammy)
+    "${container[@]}" dpkg-query -W '-f=${Package}\t${Version}\t${Architecture}\n' | LC_ALL=C sort > "$root/evidence/packages.txt"
+    "${container[@]}" sh -ec '
+      export LC_ALL=C
+      rustc -vV
+      cargo --version
+      rustfmt --version
+      cargo clippy --version
+      gcc --version
+      g++ --version
+      clang --version
+      cmake --version
+      ldd --version
+      pkg-config --version
+      sha256sum "$(command -v rustc)" "$(command -v cargo)" "$(command -v rustfmt)" "$(command -v clippy-driver)" "$(command -v gcc)" "$(command -v g++)" "$(command -v clang)" "$(command -v cmake)"
+    ' > "$root/evidence/tools.txt"
+    python3 - "$root" "$start" "$restore_end" "$build_start" "$build_end" <<'PY'
+import hashlib,json,os,pathlib,re,sys
+root=pathlib.Path(sys.argv[1]);start,restore,bs,be=map(int,sys.argv[2:])
+packages=(root/'evidence/packages.txt').read_bytes();tools=(root/'evidence/tools.txt').read_bytes()
+log=(root/'build.log').read_text()
+wrapper=re.search(r'^apt_builder_mode=warm elapsed_ms=([0-9]+)$',log,re.M)
+assert wrapper
+r={'result':'exact-two-phase-warm-builder','scope':'owned hosted pinned builder+runtime image only; no Rust/Node compilation, no production CI claim','workflow_sha':os.environ['GITHUB_SHA'],'run_id':os.environ['GITHUB_RUN_ID'],'cache_bytes':int(os.environ['CACHE_BYTES']),'manifest_sha256':os.environ['EXPECTED_MANIFEST_SHA'],'warm_restore_and_hash_ms':(restore-start)/1e6,'warm_total_with_exact_two_phase_builder_ms':(be-start)/1e6,'wrapper_ms':int(wrapper.group(1)),'package_count':len(packages.splitlines()),'packages_sha256':hashlib.sha256(packages).hexdigest(),'tools_sha256':hashlib.sha256(tools).hexdigest()}
+r['matches_prior_baseline_packages_and_tools']=(r['packages_sha256']=='56de35d7667544f06be96b79c7e0bcc7ec94daa9c168cee8085894e4ef8cf167' and r['tools_sha256']=='43153b51e4e74f9f096aa4718cab3026690633b01477cd6cfebc3358b1126c4e')
 (root/'evidence/report.json').write_text(json.dumps(r,indent=2)+'\n')
 print(json.dumps(r,indent=2))
+assert r['matches_prior_baseline_packages_and_tools']
 PY
 fi
