@@ -660,9 +660,21 @@ async fn transfer(store: Store, name: String, path: &str, b: Value) -> Result<Re
                 .pull_url(&name, field(&b, "url")?, field(&b, "digest")?, tx)
                 .await
         } else if fetch {
+            let pin = match (b.get("expected_digest"), b.get("expected_bytes")) {
+                (None, None) => None,
+                (Some(digest), Some(bytes)) => Some((
+                    digest
+                        .as_str()
+                        .context("expected digest must be a string")?,
+                    bytes
+                        .as_u64()
+                        .context("expected bytes must be an unsigned integer")?,
+                )),
+                _ => bail!("expected digest and bytes must be supplied together"),
+            };
             store
                 .network
-                .fetch(&store, &name, &b["tickets"], b["replace"] == true, tx)
+                .fetch(&store, &name, &b["tickets"], b["replace"] == true, pin, tx)
                 .await
         } else {
             store
