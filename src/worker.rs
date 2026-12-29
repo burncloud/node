@@ -1,5 +1,6 @@
 //! Opt-in authenticated same-host Router worker. No remote administration.
 //! A new process never restores shared consent from local intake defaults.
+use crate::worker_recovery::{Cache, Lookup, Refusal};
 use crate::{
     api::{self, App},
     engine::{Engine, Event},
@@ -8,7 +9,7 @@ use crate::{
 use anyhow::{Context, Result, bail, ensure};
 use axum::{
     Json, Router,
-    body::Bytes,
+    body::{Body, Bytes, to_bytes},
     extract::{DefaultBodyLimit, Request, State},
     http::{HeaderMap, StatusCode, header},
     middleware::{self, Next},
@@ -23,7 +24,7 @@ use std::io::Read;
 use std::{
     path::Path,
     sync::Arc,
-    time::{Duration, SystemTime},
+    time::{Duration, Instant, SystemTime},
 };
 use subtle::ConstantTimeEq;
 use tokio::{
@@ -48,6 +49,7 @@ struct Config {
     key_path: std::path::PathBuf,
     max_tokens: u64,
     mode: Mode,
+    recovery: bool,
 }
 
 fn config_value(name: &str) -> Result<Option<String>> {
@@ -137,6 +139,7 @@ impl Config {
         let mode = config_value("BURNCLOUD_WORKER_MODE")?;
         let dimensions = config_value("BURNCLOUD_WORKER_EMBED_DIMENSIONS")?;
         let profile = config_value("BURNCLOUD_WORKER_EMBED_PROFILE_SHA256")?;
+        let recovery = config_value("BURNCLOUD_WORKER_EMBED_RECOVERY")?;
         if port.is_none()
             && model.is_none()
             && digest.is_none()
@@ -145,13 +148,19 @@ impl Config {
             && mode.is_none()
             && dimensions.is_none()
             && profile.is_none()
+            && recovery.is_none()
         {
             return Ok(None);
         }
+        let recovery = match recovery.as_deref() {
+            None | Some("false") => false,
+            Some("true") => true,
+            _ => bail!("invalid Worker recovery opt-in"),
+        };
         let mode = match mode.as_deref().unwrap_or("chat") {
             "chat" => {
                 ensure!(
-                    dimensions.is_none() && profile.is_none(),
+                    dimensions.is_none() && profile.is_none() && !recovery,
                     "embedding settings require explicit Worker embedding mode"
                 );
                 Mode::Chat
@@ -234,6 +243,7 @@ impl Config {
             key_path: key.into(),
             max_tokens,
             mode,
+            recovery,
         }))
     }
 }
@@ -300,6 +310,7 @@ struct Inner {
     engine: Engine,
     active: RwLock<Option<Active>>,
     activation: Mutex<()>,
+    recovery: Mutex<Cache>,
 }
 #[derive(Clone)]
 pub struct Worker(Arc<Inner>);
@@ -326,22 +337,55 @@ impl Worker {
         let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, config.port))
             .await
             .context("cannot bind Worker loopback port")?;
-        Ok(Some((
-            listener,
-            Self(Arc::new(Inner {
-                config,
-                store,
-                engine,
-                active: RwLock::new(None),
-                activation: Mutex::new(()),
-            })),
-        )))
+        let recovery_enabled = config.recovery;
+        let worker = Self(Arc::new(Inner {
+            config,
+            store,
+            engine,
+            active: RwLock::new(None),
+            activation: Mutex::new(()),
+            recovery: Mutex::new(Cache::default()),
+        }));
+        if recovery_enabled {
+            let weak = Arc::downgrade(&worker.0);
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    let Some(inner) = weak.upgrade() else {
+                        break;
+                    };
+                    let live = {
+                        let mut cache = inner.recovery.lock().await;
+                        cache.trim(Instant::now());
+                        cache.has_live()
+                    };
+                    // Even without an HTTP request, revoke cached response access promptly if
+                    // the private owner credential disappears or changes.
+                    if live {
+                        let _ = Worker(inner).verify_key().await;
+                    }
+                }
+            });
+        }
+        Ok(Some((listener, worker)))
     }
     pub fn router(&self) -> Router {
         let router = Router::new().route("/v1/models", get(models));
         let router = match &self.0.config.mode {
             Mode::Chat => router.route(CHAT, post(chat)),
-            Mode::Embedding { .. } => router.route(EMBEDDINGS, post(embedding)),
+            Mode::Embedding { .. } => {
+                let router = router.route(EMBEDDINGS, post(embedding));
+                if self.0.config.recovery {
+                    router
+                        .route("/v1/embeddings/recovery", get(recover_embedding))
+                        .route(
+                            "/v1/embeddings/recovery/capabilities",
+                            get(recovery_capabilities),
+                        )
+                } else {
+                    router
+                }
+            }
         };
         router
             .fallback(|| async { error(StatusCode::NOT_FOUND, "unknown Worker endpoint") })
@@ -365,6 +409,7 @@ impl Worker {
         .unwrap_or(false);
         if !valid {
             self.0.engine.admission().revoke_shared();
+            self.0.recovery.lock().await.clear();
         }
         ensure!(
             valid,
@@ -548,6 +593,7 @@ impl Worker {
                 status["embedding_dimensions"] = json!(dimensions);
                 status["embedding_input_token_cap"] = json!(self.0.config.max_tokens);
                 status["serving_profile_sha256"] = json!(profile);
+                status["embedding_recovery_enabled"] = json!(self.0.config.recovery);
             }
         }
         status
@@ -823,6 +869,87 @@ fn embedding_pin_error(status: StatusCode, code: &str, message: &str) -> Respons
         .into_response()
 }
 
+const ATTEMPT_HEADER: &str = "x-burncloud-worker-attempt";
+const RECOVERY_HEADER: &str = "x-burncloud-worker-recovery";
+fn one_header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    let mut a = headers.get_all(name).iter();
+    let v = a.next()?.to_str().ok()?;
+    a.next().is_none().then_some(v)
+}
+fn recovery_id(headers: &HeaderMap) -> Result<Option<String>> {
+    if !headers.contains_key(ATTEMPT_HEADER) && !headers.contains_key(RECOVERY_HEADER) {
+        return Ok(None);
+    }
+    let id =
+        one_header(headers, ATTEMPT_HEADER).context("unique opaque Worker attempt required")?;
+    ensure!(
+        id.len() == 64
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+        "invalid Worker attempt"
+    );
+    ensure!(
+        one_header(headers, RECOVERY_HEADER) == Some("true"),
+        "explicit Worker recovery consent required"
+    );
+    Ok(Some(id.to_owned()))
+}
+async fn recovery_capabilities(State(worker): State<Worker>, headers: HeaderMap) -> Response {
+    let Mode::Embedding { profile, .. } = &worker.0.config.mode else {
+        return error(StatusCode::NOT_FOUND, "unknown Worker endpoint");
+    };
+    if !worker.0.config.recovery
+        || !headers.contains_key(MODEL_PIN_HEADER)
+        || check_model_pin(&headers, &worker.0.config.digest).is_err()
+        || one_header(&headers, PROFILE_PIN_HEADER) != Some(profile.as_str())
+    {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "exact Worker recovery profile required",
+        );
+    }
+    api::json(
+        json!({"schema":1,"scope":"volatile_same_host_opt_in","artifact_sha256":worker.0.config.digest,"serving_profile_sha256":profile,"ttl_seconds":60,"fetch_only":true}),
+    )
+}
+async fn recover_embedding(State(worker): State<Worker>, headers: HeaderMap) -> Response {
+    let Mode::Embedding { profile, .. } = &worker.0.config.mode else {
+        return error(StatusCode::NOT_FOUND, "unknown Worker endpoint");
+    };
+    if !worker.0.config.recovery
+        || !headers.contains_key(MODEL_PIN_HEADER)
+        || check_model_pin(&headers, &worker.0.config.digest).is_err()
+        || one_header(&headers, PROFILE_PIN_HEADER) != Some(profile.as_str())
+    {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "exact Worker recovery profile required",
+        );
+    }
+    let Ok(Some(id)) = recovery_id(&headers) else {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "valid opaque attempt and recovery consent required",
+        );
+    };
+    match worker.0.recovery.lock().await.lookup(&id, Instant::now()) {
+        Lookup::Ready(body) => Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "application/json")
+            .header("x-burncloud-worker-replayed", "true")
+            .body(Body::from(body))
+            .unwrap(),
+        Lookup::Pending => error(
+            StatusCode::CONFLICT,
+            "Worker result pending; do not retry inference",
+        ),
+        Lookup::Unknown => error(
+            StatusCode::NOT_FOUND,
+            "Worker result unavailable; nonadmission is not established",
+        ),
+    }
+}
 async fn embedding(State(worker): State<Worker>, headers: HeaderMap, raw: Bytes) -> Response {
     let Mode::Embedding {
         dimensions,
@@ -887,6 +1014,16 @@ async fn embedding(State(worker): State<Worker>, headers: HeaderMap, raw: Bytes)
             );
         }
     };
+    let attempt = match recovery_id(&headers) {
+        Ok(Some(id)) if worker.0.config.recovery => Some(id),
+        Ok(None) => None,
+        _ => {
+            return error(
+                StatusCode::BAD_REQUEST,
+                "explicit owner and request recovery consent required",
+            );
+        }
+    };
     let Ok(a) = worker.current().await else {
         return unavailable();
     };
@@ -895,16 +1032,94 @@ async fn embedding(State(worker): State<Worker>, headers: HeaderMap, raw: Bytes)
         engine: worker.0.engine.clone(),
         worker: None,
     };
-    crate::protocol::infer_shared_embedding(
-        app,
-        a.model,
-        b,
-        &worker.0.config.model,
-        a.epoch,
-        worker.0.config.max_tokens,
-    )
+    let Some(attempt) = attempt else {
+        return crate::protocol::infer_shared_embedding(
+            app,
+            a.model,
+            b,
+            &worker.0.config.model,
+            a.epoch,
+            worker.0.config.max_tokens,
+        )
+        .await
+        .unwrap_or_else(|e| api::failure(EMBEDDINGS, e));
+    };
+    let lease = match worker
+        .0
+        .recovery
+        .lock()
+        .await
+        .reserve(attempt, Instant::now())
+    {
+        Ok(v) => v,
+        Err(Refusal::Duplicate) => {
+            return error(
+                StatusCode::CONFLICT,
+                "Worker attempt already known; do not repeat",
+            );
+        }
+        Err(_) => {
+            return error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Worker recovery capacity unavailable",
+            );
+        }
+    };
+    // An admitted task must cache its bounded result even if the HTTP caller disconnected.
+    let task = worker.clone();
+    match tokio::spawn(async move {
+        let response = crate::protocol::infer_shared_embedding(
+            app,
+            a.model,
+            b,
+            &task.0.config.model,
+            a.epoch,
+            task.0.config.max_tokens,
+        )
+        .await
+        .unwrap_or_else(|e| api::failure(EMBEDDINGS, e));
+        if response.status() != StatusCode::OK {
+            task.0
+                .recovery
+                .lock()
+                .await
+                .finish(&lease, None, Instant::now());
+            return response;
+        }
+        let (parts, body) = response.into_parts();
+        let Ok(raw) = to_bytes(body, 16 * 1024 * 1024).await else {
+            task.0
+                .recovery
+                .lock()
+                .await
+                .finish(&lease, None, Instant::now());
+            return error(StatusCode::BAD_GATEWAY, "Worker response not recoverable");
+        };
+        let retained =
+            task.0
+                .recovery
+                .lock()
+                .await
+                .finish(&lease, Some(raw.clone()), Instant::now());
+        let mut response = Response::from_parts(parts, Body::from(raw));
+        response.headers_mut().insert(
+            "x-burncloud-worker-recovery-available",
+            if retained {
+                header::HeaderValue::from_static("true")
+            } else {
+                header::HeaderValue::from_static("false")
+            },
+        );
+        response
+    })
     .await
-    .unwrap_or_else(|e| api::failure(EMBEDDINGS, e))
+    {
+        Ok(response) => response,
+        Err(_) => error(
+            StatusCode::BAD_GATEWAY,
+            "Worker response unknown; do not retry inference",
+        ),
+    }
 }
 
 #[derive(Deserialize)]
