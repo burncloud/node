@@ -9,6 +9,7 @@ run-salted kernel boot hash, not private tickets, addresses or credentials.
 import argparse,base64,contextlib,hashlib,ipaddress,json,os,re,select,signal,subprocess,tempfile,time
 from pathlib import Path
 import wan_ticket as w
+import wan_route_observation as route_observation
 import benchmark_owned_relay as owned_relay
 import wan_relay_scope as relay_scope
 import wan_relay_proof as relay_proof
@@ -215,7 +216,8 @@ class ReceiverFailure(ValueError):
 
 def failure_receipt(ctx,report,diag,routes):
     w.write_new(report,w.encode({"schema":1,"context":ctx,"kernel":kernel_hash(ctx),
-                                 "failure":diag,"ticket_route_counts":routes}))
+                                 "failure":diag,"ticket_route_counts":routes,
+                                 "direct_route_assessment":route_observation.assessment(ctx["mode"],diag,routes)}))
     print("Receiver failed; wrote a bounded diagnostic only, no capability or address logged.")
 
 

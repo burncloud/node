@@ -17,6 +17,7 @@ import urllib.parse
 import urllib.request
 import zipfile
 import wan_ticket as w
+import wan_route_observation as route_observation
 import wan_relay_proof as relay
 
 MAX_SMALL=160*1024
@@ -90,10 +91,16 @@ def validate_terminal_report(ctx,data):
             relay.verify_isolation(ctx,data["isolation"])
             relay.verify_routes(data["receiver"]["sources"])
     else:
-        w.need(set(data)=={"schema","context","kernel","failure","ticket_route_counts"}
-               and isinstance(data["failure"],dict) and data["failure"].get("result")=="inconclusive"
-               and isinstance(data["ticket_route_counts"],list) and len(data["ticket_route_counts"]) in (0,2),
+        fields={"schema","context","kernel","failure","ticket_route_counts"}
+        # Original schema-1 receipts remain readable; new receipts add only a
+        # bounded, independently derivable observation (not a causal verdict).
+        w.need(set(data) in (fields,fields|{"direct_route_assessment"})
+               and isinstance(data["failure"],dict) and data["failure"].get("result")=="inconclusive",
                "invalid failed receiver envelope")
+        routes=route_observation.validate_counts(data["ticket_route_counts"])
+        if "direct_route_assessment" in data:
+            w.need(data["direct_route_assessment"]==route_observation.assessment(ctx["mode"],data["failure"],routes),
+                   "direct route observation inconsistent with redacted evidence")
     return True
 
 

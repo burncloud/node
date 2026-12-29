@@ -5,6 +5,7 @@ import json
 import unittest
 import wan_host as h
 import wan_artifact as a
+import wan_route_observation as route_observation
 
 class HostDiagnostics(unittest.TestCase):
     def setUp(self):
@@ -64,6 +65,38 @@ class HostDiagnostics(unittest.TestCase):
             with self.subTest(key=key),self.assertRaises(ValueError):
                 h.validate_child_diagnostic({**good,"accounting":{**good["accounting"],key:bad}},100)
         with self.assertRaises(ValueError):h.validate_child_diagnostic({**good,"accounting":None},100)
+
+    def test_direct_route_assessment_is_not_a_connectivity_verdict(self):
+        private={"loopback":0,"non_global":2,"global":0,"relay":0,"unknown":0}
+        routes=[private.copy(),private.copy()]
+        diag={"schema":4,"result":"inconclusive","phase":"transfer","reason":"no_reachable_peer_piece_table",
+              "peer_bytes_observed":0,"observation":{"endpoint_initialized":True,"last_stage":"finding peers",
+              "terminal_state":"interrupted","verified_progress_events":0,"verified_peer_bytes_in_timed_polls":0}}
+        assess=route_observation.assessment
+        self.assertEqual(assess("receive-direct",diag,routes),"no_global_direct_address_advertised")
+        self.assertEqual(assess("direct",diag,routes),"no_global_direct_address_advertised")
+        for mode in ("relay","receive-relay"):
+            self.assertEqual(assess(mode,diag,routes),"not_established")
+        for field in ("global","relay","unknown"):
+            altered=copy.deepcopy(routes);altered[1][field]=1
+            self.assertEqual(assess("receive-direct",diag,altered),"not_established")
+        for change in ({"reason":"request_timeout"},{"peer_bytes_observed":1},{"peer_bytes_observed":False},
+                       {"observation":{**diag["observation"],"verified_progress_events":1}},
+                       {"observation":{**diag["observation"],"endpoint_initialized":False}}):
+            self.assertEqual(assess("receive-direct",{**diag,**change},routes),"not_established")
+        self.assertEqual(assess("receive-direct",diag,[]),"not_established")
+        self.assertEqual(assess("receive-direct",diag,[private,{k:0 for k in private}]),"not_established")
+        failed={"schema":1,"context":self.ctx,"kernel":"1"*64,"failure":diag,"ticket_route_counts":routes,
+                "direct_route_assessment":"no_global_direct_address_advertised"}
+        self.assertTrue(a.validate_terminal_report(self.ctx,failed))
+        historic={k:v for k,v in failed.items() if k!="direct_route_assessment"}
+        self.assertTrue(a.validate_terminal_report(self.ctx,historic))
+        with self.assertRaises(ValueError):a.validate_terminal_report(self.ctx,{**failed,"direct_route_assessment":"not_established"})
+        for bad in ({"global":True},{"global":65},{"global":-1},{"global":"raw-address"},{"address":"private"},
+                    {"non_global":64,"loopback":1}):
+            mutated=[private.copy(),{**private,**bad}]
+            with self.subTest(bad=bad),self.assertRaises(ValueError):
+                a.validate_terminal_report(self.ctx,{**failed,"ticket_route_counts":mutated})
 
     def test_terminal_failure_is_bound_and_never_success_envelope(self):
         failed={"schema":1,"context":self.ctx,"kernel":"1"*64,
