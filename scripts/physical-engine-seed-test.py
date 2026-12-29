@@ -98,7 +98,7 @@ def main():
     marker = Path("ci/engine-user-p2p-seed-request.json")
     cert = Path("ci/engine-user-p2p-recipient.pem").resolve()
     req = json.loads(marker.read_text())
-    need(req["schema"] == 1 and req["request"] == "rtx3060-official-engine-download-20261230-0127"
+    need(req["schema"] == 1 and req["request"] == "rtx3060-official-engine-download-20261230-0315-renewal"
          and req["hold_seconds"] == 7200 and sha(cert) == req["public_certificate_sha256"],
          "wrong one-shot request")
     os.umask(0o077)

@@ -1,8 +1,8 @@
 {
   "schema": 1,
-  "request": "rtx3060-official-engine-download-20261230-0127",
-  "scope": "one bounded physical RTX 3060 integration test; original public archives only",
-  "public_certificate_sha256": "c643f6baa39d9c5d601f32e97c2c6634f2fd91b9ea9eecf9bece35728c92293b",
+  "request": "rtx3060-official-engine-download-20261230-0315-renewal",
+  "scope": "one bounded renewal for the same physical RTX 3060 owner-authorized integration test; original public archives only",
+  "public_certificate_sha256": "06ee85550cf93e6ec25e692097013b0724df03427333ed6269cadd810ab0b2b3",
   "seed_source_sha": "6a04addb6812705fee311e1150e621f9d4964907",
   "seed_run_id": "52573323605",
   "seed_artifact_id": "18167611497",
