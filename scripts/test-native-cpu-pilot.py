@@ -146,6 +146,13 @@ def main():
             runtime = server.start()
             assert runtime['inference'] is True and runtime['gpu_offload_supported'] is False
             observed = server.checked('/api/recommendations')
+            ui_plan = observed['official_engine_plan']
+            assert ui_plan['schema']==1 and ui_plan['status']=='available'
+            assert ui_plan['running_backend']==ui_plan['candidate_backend']=='cpu'
+            assert ui_plan['owner_locked'] is True and [c['backend'] for c in ui_plan['choices']]==['cpu']
+            assert ui_plan['choices'][0]['archive_bytes']==(27821529 if actual_os=='windows' else 24876045)
+            assert ui_plan['choices'][0]['requires_device_probe'] is False
+            engine_plan_controls['actual_local_ui_plan']=True
             h = observed['hardware']
             assert h['os'] == actual_os and h['architecture'] == 'x86_64'
             assert h['cpu_preflight'] is True, 'native CPU preflight failed'

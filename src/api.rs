@@ -44,6 +44,8 @@ pub fn router(
     let engine_descriptor = engine.descriptor();
     #[cfg(not(feature = "inference"))]
     let engine_descriptor = Value::Null;
+    #[cfg(feature = "inference")]
+    let running_backend = engine_descriptor["backend"].as_str().map(str::to_owned);
     let mut app = Router::new()
         .route("/", get(|| async { "BurnCloud Node is running" }))
         .route("/ui", get(ui))
@@ -62,7 +64,23 @@ pub fn router(
         )
         .route(
             "/api/recommendations",
-            get(move || async move { Json(crate::hardware::snapshot_for_engine(Some(gpu_offload_supported), Some(inference_available)).await) }),
+            get(move || {
+                #[cfg(feature = "inference")]
+                let running_backend = running_backend.clone();
+                async move {
+                    let mut report = crate::hardware::snapshot_for_engine(
+                        Some(gpu_offload_supported), Some(inference_available)
+                    ).await;
+                    #[cfg(feature = "inference")]
+                    let plan = crate::external_engine::install::ui_plan(
+                        &report.hardware, running_backend.as_deref()
+                    ).unwrap_or_else(|_| json!({"schema":1,"status":"unavailable"}));
+                    #[cfg(not(feature = "inference"))]
+                    let plan = json!({"schema":1,"status":"peer_only"});
+                    report.official_engine_plan = Some(plan);
+                    Json(report)
+                }
+            }),
         )
         .route("/api/diagnostics", get(diagnostic_status))
         .route("/api/tags", get(list))

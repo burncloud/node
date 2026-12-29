@@ -151,7 +151,12 @@ dialog footer{margin-top:20px}
 #deployStatus.ready{color:var(--online)}
 #smartPanel{margin:12px 0;padding:12px;border:1px solid var(--line);border-radius:12px;background:var(--side)}
 #smartPanel h3{margin:0;font-size:14px}
-#smartHardware,#smartStatus{font-size:12px;line-height:1.6;overflow-wrap:anywhere}
+#smartHardware,#smartStatus,#enginePlanState{font-size:12px;line-height:1.6;overflow-wrap:anywhere}
+#enginePlan{margin:10px 0;padding:9px;border:1px solid var(--line);border-radius:9px}
+#enginePlan summary{cursor:pointer;font-size:13px;font-weight:600}
+#enginePlanRows .engineRow{border-top:1px solid var(--line);padding:8px 0;font-size:12px;overflow-wrap:anywhere}
+#enginePlanRows code{display:block;font-size:12px;white-space:normal;overflow-wrap:anywhere;margin:5px 0}
+#enginePlanRows button{font-size:12px;padding:5px 8px;border:1px solid var(--line)}
 #smartRows .modelRow{border-top:1px solid var(--line);margin-top:5px;padding:8px 0}
 #smartRows .modelRow>div{min-width:0}
 #smartRows .modelRow button{padding:7px 10px;font-size:13px;border:1px solid var(--line)}
@@ -332,6 +337,11 @@ dialog footer{margin-top:20px}
   <div class="row between"><h3 data-t="智能部署 · 入门模型|Smart deploy · starter models"></h3>
    <button id="smartRefresh" class="square muted" data-icon="refresh" data-label="检测硬件并推荐|Check hardware and recommend"></button></div>
   <p id="smartHardware" class="muted"></p>
+  <details id="enginePlan" open>
+   <summary data-t="官方推理引擎 · 安装方案|Official engine · installation plan"></summary>
+   <p id="enginePlanState" class="muted" role="status" aria-live="polite" data-t="尚未检测|Not checked"></p>
+   <div id="enginePlanRows"></div>
+  </details>
   <div id="smartRows"></div>
   <div class="row between"><p id="smartStatus" role="status" aria-live="polite"></p>
    <button id="smartCancel" hidden data-t="取消|Cancel"></button></div>
@@ -565,6 +575,7 @@ function language() {
   renderHistory();
   if (!working) renderThread();
   renderOwner();
+  if(smartPlan)showEnginePlan(smartPlan.official_engine_plan);
 }
 $('lang').onclick = () => { english = !english; write('english',english); language(); };
 $('theme').onclick = () => { dark = !dark; write('dark',dark); theme(); };
@@ -778,10 +789,14 @@ function renderOwner() {
   status.className='muted';
   if(ownerBusy){status.textContent=t('正在确认接单状态…|Confirming intake state…');counts.textContent='';return;}
   if(!st){status.textContent=ownerMessage?t(ownerMessage):t('接单状态未知|Intake state unknown');counts.textContent='';return;}
-  status.textContent=st.accepting_new_work?t('正在接收新任务|Accepting new work'):
+  const storageOnly=connected===true&&!inference;
+  status.textContent=storageOnly?(st.accepting_new_work?
+    t('引擎未就绪，不能推理；接单开关开启|No inference engine; intake switch open'):
+    t('引擎未就绪，不能推理；接单开关暂停|No inference engine; intake switch paused')):
+    st.accepting_new_work?t('正在接收新任务|Accepting new work'):
     ownerSnapshot.drained?t('已暂停，所有已接任务完成|Paused; admitted work finished'):
     t('暂停接单，等待已接任务完成|Paused; draining admitted work');
-  if(st.accepting_new_work||ownerSnapshot.drained)status.className='ready';
+  if(!storageOnly&&(st.accepting_new_work||ownerSnapshot.drained))status.className='ready';
   counts.textContent=t('执行中|Active')+' '+st.active+' · '+t('队列|Queued')+' '+st.queued+'/'+st.queue_capacity+' · '+
     t('已完成|Completed')+' '+st.completed+' · '+t('暂停拒绝|Rejected while paused')+' '+st.rejected_draining+' · '+t('队列满拒绝|Rejected queue full')+' '+st.rejected_queue;
 }
@@ -865,8 +880,70 @@ function smartText(message, cls='muted') {
   $('smartStatus').textContent=message;
   $('smartStatus').className=cls;
 }
+const officialBackendLabels={cpu:'CPU',cuda13:'NVIDIA CUDA 13.5',vulkan:'Windows Vulkan'};
+function validOfficialChoice(choice) {
+  return !!choice && Object.hasOwn(officialBackendLabels,choice.backend) &&
+    Number.isSafeInteger(choice.archive_bytes) && choice.archive_bytes>0 &&
+    typeof choice.requires_device_probe==='boolean' &&
+    choice.requires_device_probe===(choice.backend!=='cpu') &&
+    Array.isArray(choice.archives) && choice.archives.length>=1 && choice.archives.length<=2 &&
+    choice.archives.every(a=>a && typeof a.name==='string' && /^(llama-|cudart-)[a-zA-Z0-9_.-]+$/.test(a.name) &&
+       (a.name.endsWith('.zip')||a.name.endsWith('.tar.gz')) &&
+       Number.isSafeInteger(a.bytes) && a.bytes>0 && typeof a.sha256==='string' && /^[a-f0-9]{64}$/.test(a.sha256)) &&
+    choice.archives.reduce((sum,a)=>sum+a.bytes,0)===choice.archive_bytes;
+}
+function showEnginePlan(plan) {
+  const state=$('enginePlanState'),rows=$('enginePlanRows');
+  rows.replaceChildren();
+  if(!plan||plan.schema!==1) {
+    state.textContent=t('引擎方案不可用。|Engine plan unavailable.');return;
+  }
+  const reason={
+    owner_disabled:'所有者已关闭推理，不建议自动启动。|Inference disabled by owner; no automatic startup.',
+    unsupported:'本机系统或架构没有固定的官方引擎包。|No pinned official engine package for this platform.',
+    peer_only:'此构建仅支持模型传输，不含推理控制面。|This peer-only build does not include inference.',
+    unavailable:'引擎配置或方案不可用，请检查本机配置。|Engine plan or configuration unavailable.'
+  };
+  if(plan.status!=='available') {
+    state.textContent=Object.hasOwn(reason,plan.status)?t(reason[plan.status]):t('引擎方案不可用。|Engine plan unavailable.');return;
+  }
+  if(plan.tag!=='b13799'||!['linux','windows'].includes(plan.os)||plan.architecture!=='x86_64'||
+     typeof plan.owner_locked!=='boolean'||!Object.hasOwn(officialBackendLabels,plan.candidate_backend)||
+     (plan.running_backend!==null&&!Object.hasOwn(officialBackendLabels,plan.running_backend))||
+     !Array.isArray(plan.choices)||!plan.choices.length||plan.choices.length>3||
+     !plan.choices.every(validOfficialChoice)||new Set(plan.choices.map(c=>c.backend)).size!==plan.choices.length||
+     !plan.choices.some(c=>c.backend===plan.candidate_backend)||
+     (plan.os!=='windows'&&plan.choices.some(c=>c.backend==='vulkan'))||
+     (plan.owner_locked&&plan.choices.length!==1)) {
+    state.textContent=t('引擎方案格式异常，拒绝显示命令。|Invalid engine plan; commands withheld.');return;
+  }
+  state.textContent=t('只读方案 · 不下载、不启动引擎 · GPU 仍需实际验证。|Read-only plan; no download or launch. GPU still requires actual validation.')+
+    (plan.owner_locked?' '+t('遵循所有者配置。|Owner configuration respected.'):'')+
+    ' '+t('运行复制的启动命令前，请先退出当前 Node。|Stop the current Node before running a copied launch command.');
+  for(const choice of plan.choices) {
+    const row=el('div','engineRow');row.dataset.engineBackend=choice.backend;
+    const isCurrent=choice.backend===plan.running_backend;
+    const labelText=officialBackendLabels[choice.backend]+' · '+size(choice.archive_bytes);
+    row.append(el('strong','',labelText));
+    row.append(el('div','muted',isCurrent?t('当前已校验的外部引擎，无需重新下载。|Current verified external engine; no re-download needed.'):
+      (choice.backend===plan.candidate_backend?t('候选方案。|Candidate plan.'):t('显式可选方案。|Explicit alternative.'))+
+      (choice.requires_device_probe?' '+t('必须实际枚举 GPU，不回退 CPU。|Requires actual GPU enumeration; no CPU fallback.'):'')));
+    const assets=el('details','');assets.append(el('summary','',t('官方包与 SHA-256|Official packages and SHA-256')));
+    for(const a of choice.archives)assets.append(el('div','muted',a.name+' · '+size(a.bytes)),el('code','',a.sha256));
+    row.append(assets);
+    if(!isCurrent) {
+      const command=(plan.os==='windows'?'.\\burncloud.exe':'burncloud')+' engine serve --backend '+choice.backend;
+      row.append(el('code','',command));
+      const copy=el('button','',t('复制命令|Copy command'));copy.type='button';
+      copy.onclick=async()=>{try {await navigator.clipboard.writeText(command);toast(t('已复制，尚未执行。|Copied, not executed.'));} catch {toast(t('请手动复制命令。|Copy the command manually.'));}};
+      row.append(copy);
+    }
+    rows.append(row);
+  }
+}
 function showSmart(plan) {
   smartPlan=plan;
+  showEnginePlan(plan.official_engine_plan);
   const h=plan.hardware||{};
   const ram=Number.isSafeInteger(h.memory_available_bytes)?size(h.memory_available_bytes):t('未知|Unknown');
   const cpu=Number.isSafeInteger(h.logical_cpus)?h.logical_cpus:t('未知|Unknown');
@@ -898,7 +975,7 @@ async function refreshSmart() {
     smartText(t('保守估算，不代表显存占用或模型必然适配。|Conservative estimate; not measured placement or guaranteed fit.'));
   } catch(e) {
     if(version!==smartRevision)return;
-    smartPlan=null;$('smartRows').replaceChildren();
+    smartPlan=null;$('smartRows').replaceChildren();showEnginePlan(null);
     $('smartHardware').textContent='';
     smartText(t('智能部署信息不可用|Smart deployment unavailable')+' · '+e.message,'warn');
   } finally {if(version===smartRevision)$('smartRefresh').disabled=false;}

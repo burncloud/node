@@ -35,6 +35,8 @@ export BURNCLOUD_LLAMA_BACKEND=cpu
 
 `burncloud engine plan` 仅观察本机硬件，输出与系统和架构对应的固定官方包、总下载字节数及摘要。仅在单张已观察、未过滤且保守支持的 NVIDIA 卡、驱动分支 R620 或更新时建议 CUDA 13.5 包候选。R620 是依据 [NVIDIA 13.5 发布说明](https://docs.nvidia.com/cuda/cuda-toolkit-release-notes/index.html#cuda-driver) 采用的保守规划门槛，并不表示旧驱动必然不能运行；非明确 GPU 候选显示 CPU 计划，已指定后端或明确关闭时尊重拥有者设置。它不下载、不启动引擎、不保证驱动兼容或 GPU 推理；CUDA 仍须安装后实际枚举设备。尚未固定并完整校验官方包的平台明确返回不支持。
 
+本机 UI 的「智能部署」会显示官方引擎方案、原包大小与 SHA-256、当前已校验后端及可选启动命令。此方案只读，不会自动下载、执行或切换后端；显式所有者配置优先，GPU 仍须实际验证。
+
 **一条命令安装或复用官方 CPU 引擎并启动本机 UI：** `burncloud engine serve --backend cpu`（Windows 使用 `.\burncloud.exe`）。可以显式选择 `cuda13`，或附加 `--archive-dir <本地原始官方包目录>` 完全离线启动。已有明确引擎路径/后端设置时遵循原设置；冲突或显式关停时拒绝启动。直接选择 CUDA 必须真实枚举 CUDA0，否则失败，不静默走 CPU。Windows x64 可显式选择小型官方 `vulkan` 单包（31,226,193 字节）；需真实枚举单个无歧义的 Vulkan0，且实测 GPU 层卸载，未完成物理 GPU 验收。不会自动切换到 Vulkan。
 
 如有防火墙，使用经授权的传输方式取得原始官方包，执行 `burncloud engine install --backend cuda13 --archive-dir <本地目录>` 离线校验安装；不会自动访问其他镜像或覆盖现有目录。默认安装路径为 `~/.burncloud/engines/b13799/<系统>-<架构>-<后端>`。默认只选择 CPU，CUDA 需显式设置后端；`BURNCLOUD_LLAMA_ENGINE_DIR=off` 可明确关闭推理。

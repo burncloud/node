@@ -124,6 +124,8 @@ pub struct Recommendation {
 pub struct Report {
     pub hardware: Hardware,
     pub profiles: Vec<Recommendation>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub official_engine_plan: Option<serde_json::Value>,
     pub scope: &'static str,
 }
 
@@ -480,6 +482,7 @@ pub async fn snapshot_for_engine(
             .map(|p| recommend(&hardware, p))
             .collect(),
         hardware,
+        official_engine_plan: None,
         scope: "read-only point-in-time host memory and NVIDIA observations; conservative starter estimates, not reservation, disk-capacity guarantee, actual GPU placement, benchmark or general model compatibility",
     }
 }

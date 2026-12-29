@@ -210,6 +210,65 @@ fn hardware_plan(
     }))
 }
 
+/// The browser uses the same immutable catalog and hardware estimate as the
+/// CLI. Only read-only plan metadata is returned; no owner path, execution,
+/// download, model compatibility or actual GPU proof.
+pub(crate) fn ui_plan(
+    hardware: &crate::hardware::Hardware,
+    running: Option<&str>,
+) -> Result<serde_json::Value> {
+    ui_plan_for(hardware, plan_owner()?, running)
+}
+
+fn ui_plan_for(
+    hardware: &crate::hardware::Hardware,
+    owner: PlanOwner,
+    running: Option<&str>,
+) -> Result<serde_json::Value> {
+    let current = match running {
+        Some("cpu") => Some(Backend::Cpu),
+        Some("cuda13") => Some(Backend::Cuda13),
+        Some("vulkan") => Some(Backend::Vulkan),
+        None => None,
+        _ => anyhow::bail!("unrecognized running backend"),
+    };
+    // Explicit off is never replaced with advice to start an engine; a running
+    // process can still be described if its owner configuration has changed.
+    let effective = match (owner, current) {
+        (PlanOwner::Disabled, _) => PlanOwner::Disabled,
+        (_, Some(backend)) => PlanOwner::Explicit(backend),
+        (owner, _) => owner,
+    };
+    let plan = hardware_plan(hardware, effective)?;
+    let candidate = plan["candidate_backend"].as_str();
+    let locked = !matches!(owner, PlanOwner::Auto);
+    let mut choices = Vec::new();
+    if candidate.is_some() {
+        for backend in [Backend::Cpu, Backend::Cuda13, Backend::Vulkan] {
+            if locked && candidate != Some(backend.label()) {
+                continue;
+            }
+            if let Ok(selection) =
+                Selection::for_platform(hardware.os, hardware.architecture, backend)
+            {
+                choices.push(json!({
+                    "backend":backend.label(),
+                    "archive_bytes":selection.assets.iter().map(|a|a.bytes).sum::<u64>(),
+                    "archives":archive_rows(&selection),
+                    "requires_device_probe":backend.device().is_some()
+                }));
+            }
+        }
+    }
+    Ok(json!({
+        "schema":1,
+        "status": if matches!(owner, PlanOwner::Disabled) { "owner_disabled" } else if candidate.is_none() { "unsupported" } else { "available" },
+        "tag":"b13799","os":hardware.os,"architecture":hardware.architecture,
+        "running_backend":current.map(Backend::label),"candidate_backend":candidate,
+        "owner_locked":locked,"reason":plan["reason"],"choices":choices
+    }))
+}
+
 #[derive(Subcommand)]
 pub(crate) enum EngineCommand {
     /// Inspect local hardware and show a pinned official package plan (no download or launch)
@@ -982,6 +1041,36 @@ mod tests {
         );
         fs::write(dest.join("ggml-vulkan.dll"), b"altered")?;
         assert!(VerifiedBundle::verify(&dest, selection()?.record, Backend::Vulkan).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn graphical_plan_respects_effective_backend_and_off_without_paths() -> Result<()> {
+        let mut h = observed_hardware("windows", "x86_64");
+        let auto = ui_plan_for(&h, PlanOwner::Auto, None)?;
+        assert_eq!(auto["candidate_backend"], "cuda13");
+        assert_eq!(auto["choices"].as_array().unwrap().len(), 3);
+        assert_eq!(auto["choices"][2]["backend"], "vulkan");
+        assert_eq!(auto["choices"][2]["archive_bytes"], 31_226_193);
+        let running = ui_plan_for(&h, PlanOwner::Auto, Some("cpu"))?;
+        assert_eq!(running["candidate_backend"], "cpu");
+        assert_eq!(running["running_backend"], "cpu");
+        let locked = ui_plan_for(&h, PlanOwner::Explicit(Backend::Vulkan), None)?;
+        assert_eq!(locked["owner_locked"], true);
+        assert_eq!(locked["choices"].as_array().unwrap().len(), 1);
+        let off = ui_plan_for(&h, PlanOwner::Disabled, None)?;
+        assert_eq!(off["status"], "owner_disabled");
+        assert!(off["candidate_backend"].is_null());
+        assert!(off["choices"].as_array().unwrap().is_empty());
+        h.os = "linux";
+        let linux = ui_plan_for(&h, PlanOwner::Auto, None)?;
+        assert_eq!(linux["choices"].as_array().unwrap().len(), 2);
+        h.architecture = "aarch64";
+        assert_eq!(
+            ui_plan_for(&h, PlanOwner::Auto, None)?["status"],
+            "unsupported"
+        );
+        assert!(ui_plan_for(&h, PlanOwner::Auto, Some("unknown")).is_err());
         Ok(())
     }
 
