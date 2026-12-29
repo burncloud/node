@@ -470,7 +470,11 @@ pub(crate) enum EngineCommand {
         #[arg(long, required_unless_present = "official_origin")]
         archive_dir: Option<PathBuf>,
         /// Seed operator only: acquire exact official upstream packages into temporary seed storage.
-        #[arg(long, conflicts_with = "archive_dir", required_unless_present = "archive_dir")]
+        #[arg(
+            long,
+            conflicts_with = "archive_dir",
+            required_unless_present = "archive_dir"
+        )]
         official_origin: bool,
         /// Optional real local directory holding an ephemeral seed copy.
         #[arg(long)]
@@ -1060,12 +1064,7 @@ fn unarchive(
     Ok(())
 }
 
-fn install(
-    selection: Selection,
-    backend: Backend,
-    dest: &Path,
-    archive_dir: &Path,
-) -> Result<()> {
+fn install(selection: Selection, backend: Backend, dest: &Path, archive_dir: &Path) -> Result<()> {
     must_not_exist(dest)?;
     let parent = dest.parent().context("engine destination has no parent")?;
     prepare_parent(parent)?;
@@ -1319,9 +1318,9 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
+    #[test]
     #[ignore = "requires pinned original Windows Vulkan archive; verifies ZIP bytes only"]
-    async fn windows_vulkan_official_zip_installs_and_detects_tampering() -> Result<()> {
+    fn windows_vulkan_official_zip_installs_and_detects_tampering() -> Result<()> {
         let archive = PathBuf::from(
             std::env::var_os("BURNCLOUD_TEST_VULKAN_ARCHIVE_DIR")
                 .context("supply original archive dir")?,
@@ -1490,69 +1489,43 @@ mod tests {
         assert!(!root.exists(), "read-only selection mutated local paths");
         Ok(())
     }
-    #[tokio::test]
+    #[test]
     #[cfg(target_os = "linux")]
     #[ignore = "requires official pinned local Linux CPU archive; never downloads"]
-    async fn installation_from_exact_official_archive_is_atomic() -> Result<()> {
+    fn installation_from_exact_official_archive_is_atomic() -> Result<()> {
         let root = tempfile::tempdir()?;
         let archive = PathBuf::from(
             std::env::var_os("BURNCLOUD_TEST_OFFICIAL_ARCHIVE_DIR")
                 .context("supply official archive dir")?,
         );
         let dest = root.path().join("engine");
-        install(
-            Selection::current(Backend::Cpu)?,
-            Backend::Cpu,
-            &dest,
-            Some(&archive),
-        )
-        .await?;
+        let selection = Selection::current(Backend::Cpu)?;
+        install(selection, Backend::Cpu, &dest, &archive)?;
         VerifiedBundle::verify(
             &dest,
             Selection::current(Backend::Cpu)?.record,
             Backend::Cpu,
         )?;
-        assert!(
-            install(
-                Selection::current(Backend::Cpu)?,
-                Backend::Cpu,
-                &dest,
-                Some(&archive)
-            )
-            .await
-            .is_err()
-        );
+        let selection = Selection::current(Backend::Cpu)?;
+        assert!(install(selection, Backend::Cpu, &dest, &archive).is_err());
         let missing = root.path().join("bad");
-        assert!(
-            install(
-                Selection::current(Backend::Cpu)?,
-                Backend::Cpu,
-                &missing,
-                Some(root.path())
-            )
-            .await
-            .is_err()
-        );
+        let selection = Selection::current(Backend::Cpu)?;
+        assert!(install(selection, Backend::Cpu, &missing, root.path()).is_err());
         assert!(!missing.exists());
         Ok(())
     }
-    #[tokio::test]
+    #[test]
     #[cfg(target_os = "linux")]
     #[ignore = "requires pinned original Linux CUDA 13.5 archives; validates bytes, not GPU"]
-    async fn linux_cuda_archive_and_runtime_are_installed_as_exact_bundle() -> Result<()> {
+    fn linux_cuda_archive_and_runtime_are_installed_as_exact_bundle() -> Result<()> {
         let archive = PathBuf::from(
             std::env::var_os("BURNCLOUD_TEST_CUDA_ARCHIVE_DIR")
                 .context("supply official CUDA archive dir")?,
         );
         let root = tempfile::tempdir_in(&archive)?;
         let dest = root.path().join("engine");
-        install(
-            Selection::current(Backend::Cuda13)?,
-            Backend::Cuda13,
-            &dest,
-            Some(&archive),
-        )
-        .await?;
+        let selection = Selection::current(Backend::Cuda13)?;
+        install(selection, Backend::Cuda13, &dest, &archive)?;
         VerifiedBundle::verify(
             &dest,
             Selection::current(Backend::Cuda13)?.record,
@@ -1560,9 +1533,9 @@ mod tests {
         )?;
         Ok(())
     }
-    #[tokio::test]
+    #[test]
     #[ignore = "requires pinned original Windows CPU and CUDA13 archives; verifies ZIP bytes only"]
-    async fn windows_official_zip_layouts_are_installed_without_execution() -> Result<()> {
+    fn windows_official_zip_layouts_are_installed_without_execution() -> Result<()> {
         let archive = PathBuf::from(
             std::env::var_os("BURNCLOUD_TEST_WINDOWS_ARCHIVE_DIR")
                 .context("supply official Windows archive dir")?,
@@ -1570,13 +1543,8 @@ mod tests {
         let root = tempfile::tempdir_in(&archive)?;
         for backend in [Backend::Cpu, Backend::Cuda13] {
             let dest = root.path().join(backend.label());
-            install(
-                Selection::for_platform("windows", "x86_64", backend)?,
-                backend,
-                &dest,
-                Some(&archive),
-            )
-            .await?;
+            let selection = Selection::for_platform("windows", "x86_64", backend)?;
+            install(selection, backend, &dest, &archive)?;
             VerifiedBundle::verify(
                 &dest,
                 Selection::for_platform("windows", "x86_64", backend)?.record,

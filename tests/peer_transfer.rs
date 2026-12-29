@@ -709,12 +709,18 @@ async fn receive_native_engine_archive(relay: Option<iroh::RelayUrl>) -> Result<
     #[cfg(windows)]
     let result = {
         let mut cmd = Daemon::command();
-        cmd.args(["engine", "install", "--backend", "vulkan", "--peer-ticket-file"])
-            .arg(&private)
-            .arg("--peer-cache-dir")
-            .arg(&cache)
-            .arg("--directory")
-            .arg(&installed);
+        cmd.args([
+            "engine",
+            "install",
+            "--backend",
+            "vulkan",
+            "--peer-ticket-file",
+        ])
+        .arg(&private)
+        .arg("--peer-cache-dir")
+        .arg(&cache)
+        .arg("--directory")
+        .arg(&installed);
         if let Some(url) = &relay {
             cmd.arg("--peer-relay")
                 .env("BURNCLOUD_P2P_RELAY_URLS", url.to_string());
@@ -742,7 +748,10 @@ async fn receive_native_engine_archive(relay: Option<iroh::RelayUrl>) -> Result<
         )
         .await??;
         assert!(verified.status.success());
-        assert_eq!(serde_json::from_slice::<Value>(&verified.stdout)?["verified"], true);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&verified.stdout)?["verified"],
+            true
+        );
         &report["acquisition"]["transfers"][0]
     };
     #[cfg(not(windows))]
