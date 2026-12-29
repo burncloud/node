@@ -20,16 +20,19 @@ Rust 负责下载、模型库、校验、模板、推理队列、模型驻留与
 
 ## 1. 开始使用
 
-下列命令在解压后的 Linux x86_64 程序目录执行。当前迁移候选固定官方 [llama.cpp b13799](https://github.com/ggml-org/llama.cpp/releases/tag/b13799)（上游预发行版，不代表 BurnCloud 正式版本）。从对应平台官方资产独立取得包、校验 SHA-256 后解压到一个新的独立目录。Node 在启动时核对全部文件及链接；不会从 PATH 寻找不受信任的可执行文件，也不会自动退回 CPU。当前仅 Linux x64 CPU 已实测；Windows x64 CPU/CUDA 13.5 的官方包已校验，仍须原生实机验收，不使用 WSL。
+下列命令在解压后的 Linux x86_64 程序目录执行。当前迁移候选固定官方 [llama.cpp b13799](https://github.com/ggml-org/llama.cpp/releases/tag/b13799)（上游预发行版，不代表 BurnCloud 正式版本）。从对应平台官方资产独立取得包、校验 SHA-256 后解压到一个新的独立目录。Node 在启动时核对全部文件及链接；不会从 PATH 寻找不受信任的可执行文件，也不会自动退回 CPU。当前仅 Linux x64 CPU 已实测；Windows x64 CPU/CUDA 13.5 和 Linux x64 CUDA 13.5 的官方包已校验，仍须原生实机验收，不使用 WSL。
 
-在源码检出目录可使用仅供测试/安装辅助的 Python 脚本（运行 Node 不依赖 Python）：
+Rust 可执行文件安装本机对应官方包，无需 Python 或原生编译。显式选择后端并执行：
 
 ```sh
-python3 scripts/provision-official-engine.py --destination "$HOME/llama-b13799-cpu"
-export BURNCLOUD_LLAMA_ENGINE_DIR="$HOME/llama-b13799-cpu"
+./burncloud engine catalog --backend cpu
+./burncloud engine install --backend cpu
+./burncloud engine verify --backend cpu
 export BURNCLOUD_LLAMA_BACKEND=cpu
 ./burncloud check-cpu
 ```
+
+如有防火墙，使用经授权的传输方式取得原始官方包，执行 `burncloud engine install --backend cuda13 --archive-dir <本地目录>` 离线校验安装；不会自动访问其他镜像或覆盖现有目录。默认安装路径为 `~/.burncloud/engines/b13799/<系统>-<架构>-<后端>`。默认只选择 CPU，CUDA 需显式设置后端；`BURNCLOUD_LLAMA_ENGINE_DIR=off` 可明确关闭推理。
 
 Windows 在 PowerShell 将 `BURNCLOUD_LLAMA_ENGINE_DIR` 设为已验证的绝对目录；`BURNCLOUD_LLAMA_BACKEND` 为 `cpu` 或 `cuda13`。CUDA 对应官方 CUDA 13.5 包与同版本官方运行库 ZIP 合并到同一新目录。完整资产及 SHA-256 见 [引擎清单](engines/llama-b13799.json)。没有配置引擎时只保留模型管理和传输能力；`check-cpu` 检查 Rust 控制面而非官方引擎的实机兼容性。
 

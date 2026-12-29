@@ -49,6 +49,8 @@ impl Server {
         if let Some(bundle) = bundle {
             cmd.env("BURNCLOUD_LLAMA_ENGINE_DIR", bundle)
                 .env("BURNCLOUD_LLAMA_BACKEND", "cpu");
+        } else {
+            cmd.env("BURNCLOUD_LLAMA_ENGINE_DIR", "off");
         }
         let mut child = cmd
             .arg("serve")

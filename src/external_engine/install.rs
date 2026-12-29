@@ -1,0 +1,699 @@
+//! Install only immutable official packages. No compilation, remote commands,
+//! shell extraction, implicit update, unverified executable or silent fallback.
+use super::{Asset, BundleRecord, CATALOG, Catalog, Entry, VerifiedBundle, leaf};
+use anyhow::{Context, Result, ensure};
+use clap::{Subcommand, ValueEnum};
+use futures_util::StreamExt;
+use reqwest::{Client, Url};
+use serde_json::json;
+use sha2::{Digest, Sha256};
+use std::{
+    collections::BTreeSet,
+    fs::{self, File, OpenOptions},
+    io::{Read, Seek, SeekFrom, Write},
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
+use tokio::io::AsyncWriteExt;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub(crate) enum Backend {
+    Cpu,
+    #[value(name = "cuda13")]
+    Cuda13,
+}
+impl Backend {
+    pub(super) fn is_cuda(self) -> bool {
+        self == Self::Cuda13
+    }
+    fn label(self) -> &'static str {
+        if self.is_cuda() { "cuda13" } else { "cpu" }
+    }
+}
+pub(super) fn configured_backend() -> Result<Backend> {
+    match crate::config::var_os("BURNCLOUD_LLAMA_BACKEND")
+        .as_deref()
+        .and_then(|v| v.to_str())
+    {
+        None if crate::config::var_os("BURNCLOUD_LLAMA_BACKEND").is_none() => Ok(Backend::Cpu),
+        Some("cpu") => Ok(Backend::Cpu),
+        Some("cuda13") => Ok(Backend::Cuda13),
+        _ => anyhow::bail!("unsupported BURNCLOUD_LLAMA_BACKEND; choose cpu or cuda13"),
+    }
+}
+
+pub(super) fn default_directory(home: &Path, backend: Backend) -> PathBuf {
+    home.join(".burncloud")
+        .join("engines")
+        .join("b13799")
+        .join(format!(
+            "{}-{}-{}",
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+            backend.label()
+        ))
+}
+
+pub(super) struct Selection {
+    pub(super) record: BundleRecord,
+    tag: String,
+    assets: Vec<Asset>,
+}
+impl Selection {
+    pub(super) fn current(backend: Backend) -> Result<Self> {
+        Self::for_platform(std::env::consts::OS, std::env::consts::ARCH, backend)
+    }
+    fn for_platform(os: &str, arch: &str, backend: Backend) -> Result<Self> {
+        let catalog: Catalog = serde_json::from_str(CATALOG)?;
+        let (record, names): (_, &[&str]) = match (os, arch, backend) {
+            ("linux", "x86_64", Backend::Cpu) => (
+                catalog.linux_x64_cpu_verified_bundle,
+                &["llama-b13799-bin-ubuntu-x64.tar.gz"],
+            ),
+            ("linux", "x86_64", Backend::Cuda13) => (
+                catalog.linux_x64_cuda13_verified_bundle,
+                &[
+                    "llama-b13799-bin-ubuntu-cuda-13.5-x64.tar.gz",
+                    "cudart-llama-b13799-bin-ubuntu-cuda-13.5-x64.tar.gz",
+                ],
+            ),
+            ("windows", "x86_64", Backend::Cpu) => (
+                catalog.windows_x64_cpu_verified_bundle,
+                &["llama-b13799-bin-win-cpu-x64.zip"],
+            ),
+            ("windows", "x86_64", Backend::Cuda13) => (
+                catalog.windows_x64_cuda13_verified_bundle,
+                &[
+                    "llama-b13799-bin-win-cuda-13.5-x64.zip",
+                    "cudart-llama-bin-win-cuda-13.5-x64.zip",
+                ],
+            ),
+            _ => anyhow::bail!("no pinned official bundle for this OS, architecture and backend"),
+        };
+        let assets = names
+            .iter()
+            .map(|name| {
+                catalog
+                    .assets
+                    .iter()
+                    .find(|a| a.name == *name)
+                    .cloned()
+                    .context("missing official archive pin")
+            })
+            .collect::<Result<Vec<_>>>()?;
+        ensure!(
+            catalog.tag == "b13799"
+                && assets
+                    .iter()
+                    .all(|a| leaf(&a.name) && a.bytes > 0 && a.sha256.len() == 64),
+            "invalid catalog pin"
+        );
+        Ok(Self {
+            record,
+            tag: catalog.tag,
+            assets,
+        })
+    }
+}
+
+#[derive(Subcommand)]
+pub(crate) enum EngineCommand {
+    /// Show the exact official package selection without network access
+    Catalog {
+        #[arg(long, value_enum, default_value = "cpu")]
+        backend: Backend,
+    },
+    /// Explicitly install official packages (downloads only if no --archive-dir)
+    Install {
+        #[arg(long, value_enum, default_value = "cpu")]
+        backend: Backend,
+        /// Optional absolute new directory. Default is the versioned local engine directory.
+        #[arg(long)]
+        directory: Option<PathBuf>,
+        /// Verify local original official archives instead of accessing the network.
+        #[arg(long)]
+        archive_dir: Option<PathBuf>,
+    },
+    /// Verify a selected already installed directory without launching a model
+    Verify {
+        #[arg(long, value_enum, default_value = "cpu")]
+        backend: Backend,
+        #[arg(long)]
+        directory: Option<PathBuf>,
+    },
+}
+impl EngineCommand {
+    pub(crate) async fn run(self) -> Result<()> {
+        match self {
+            Self::Catalog { backend } => {
+                let s = Selection::current(backend)?;
+                println!(
+                    "{}",
+                    json!({"engine":"official-llama.cpp","tag":s.tag,"backend":backend.label(),
+                    "archives":s.assets.iter().map(|a|json!({"name":a.name,"bytes":a.bytes,"sha256":a.sha256,"url":a.url})).collect::<Vec<_>>()})
+                );
+            }
+            Self::Install {
+                backend,
+                directory,
+                archive_dir,
+            } => {
+                let dest = destination(directory, backend)?;
+                let selection = Selection::current(backend)?;
+                let already_verified = match fs::symlink_metadata(&dest) {
+                    Ok(_) => {
+                        VerifiedBundle::verify(&dest, selection.record.clone(), backend.is_cuda())?;
+                        true
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+                    Err(e) => return Err(e.into()),
+                };
+                if !already_verified {
+                    install(selection, backend, &dest, archive_dir.as_deref()).await?;
+                }
+                println!(
+                    "{}",
+                    json!({"engine":"official-llama.cpp","tag":"b13799","backend":backend.label(),
+                    "directory":dest,"verified":true,"already_verified":already_verified,"scope":"package identity only; no inference or GPU acceptance"})
+                );
+            }
+            Self::Verify { backend, directory } => {
+                let dest = destination(directory, backend)?;
+                VerifiedBundle::verify(
+                    &dest,
+                    Selection::current(backend)?.record,
+                    backend.is_cuda(),
+                )?;
+                println!(
+                    "{}",
+                    json!({"engine":"official-llama.cpp","tag":"b13799","backend":backend.label(),
+                    "directory":dest,"verified":true,"scope":"package identity only; no inference or GPU acceptance"})
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
+fn destination(directory: Option<PathBuf>, backend: Backend) -> Result<PathBuf> {
+    let path = match directory {
+        Some(d) => d,
+        None => default_directory(
+            &std::env::home_dir().context("specify an absolute --directory")?,
+            backend,
+        ),
+    };
+    ensure!(
+        path.is_absolute() && path.file_name().is_some(),
+        "engine destination must be an absolute non-root directory"
+    );
+    Ok(path)
+}
+
+// Make only missing directories along the chosen path, never follow an
+// existing symlink/reparse point. No overwrite or repair of old installs.
+fn prepare_parent(path: &Path) -> Result<()> {
+    let mut ancestors: Vec<_> = path.ancestors().collect();
+    ancestors.reverse();
+    for p in ancestors {
+        if p.as_os_str().is_empty() {
+            continue;
+        }
+        match fs::symlink_metadata(p) {
+            Ok(m) => check_directory(&m)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                fs::create_dir(p)?;
+                check_directory(&fs::symlink_metadata(p)?)?;
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(())
+}
+fn check_directory(m: &fs::Metadata) -> Result<()> {
+    ensure!(
+        m.is_dir() && !m.file_type().is_symlink(),
+        "engine destination parent is not a real directory"
+    );
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        ensure!(
+            m.file_attributes() & 0x400 == 0,
+            "engine destination parent is a reparse point"
+        );
+    }
+    Ok(())
+}
+fn must_not_exist(path: &Path) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Ok(_) => {
+            anyhow::bail!("engine destination already exists; verify it or choose a new directory")
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+// Do not let a redirect take an official binary request to arbitrary hosts,
+// non-HTTPS origins, filesystem URLs or a credential-bearing URL.
+fn official_host(url: &Url) -> bool {
+    url.scheme() == "https"
+        && url.port().is_none_or(|p| p == 443)
+        && url.username().is_empty()
+        && url.password().is_none()
+        && matches!(
+            url.host_str(),
+            Some(
+                "github.com"
+                    | "release-assets.githubusercontent.com"
+                    | "objects.githubusercontent.com"
+            )
+        )
+}
+
+async fn fetch(asset: &Asset, path: &Path) -> Result<()> {
+    let url = Url::parse(&asset.url)?;
+    ensure!(
+        official_host(&url)
+            && url.host_str() == Some("github.com")
+            && url
+                .path()
+                .starts_with("/ggml-org/llama.cpp/releases/download/b13799/"),
+        "not an official pinned release URL"
+    );
+    let client = Client::builder()
+        .connect_timeout(Duration::from_secs(20))
+        .timeout(Duration::from_secs(600))
+        .redirect(reqwest::redirect::Policy::custom(|a| {
+            if a.previous().len() < 5 && official_host(a.url()) {
+                a.follow()
+            } else {
+                a.error("unexpected official asset redirect")
+            }
+        }))
+        .build()?;
+    let r = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|_| anyhow::anyhow!("official archive download failed"))?;
+    ensure!(
+        r.status().is_success(),
+        "official archive download failed: HTTP {}",
+        r.status()
+    );
+    if let Some(n) = r.content_length() {
+        ensure!(n == asset.bytes, "official archive length mismatch");
+    }
+    let mut file = tokio::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .await?;
+    let mut stream = r.bytes_stream();
+    let mut count = 0u64;
+    let mut digest = Sha256::new();
+    let started = Instant::now();
+    let mut last = started;
+    eprintln!(
+        "Fetching official {} ({} MiB)",
+        asset.name,
+        asset.bytes / (1024 * 1024)
+    );
+    while let Some(bytes) = stream.next().await {
+        let bytes = bytes.map_err(|_| anyhow::anyhow!("official archive transfer interrupted"))?;
+        count = count
+            .checked_add(bytes.len() as u64)
+            .context("archive length overflow")?;
+        ensure!(
+            count <= asset.bytes,
+            "official archive exceeded pinned length"
+        );
+        digest.update(&bytes);
+        file.write_all(&bytes).await?;
+        if last.elapsed() >= Duration::from_secs(4) {
+            let speed =
+                (count as f64 / started.elapsed().as_secs_f64().max(0.001)) / (1024.0 * 1024.0);
+            eprintln!(
+                "{}: {:.1}% · {:.1} MiB/s",
+                asset.name,
+                100.0 * count as f64 / asset.bytes as f64,
+                speed
+            );
+            last = Instant::now();
+        }
+    }
+    ensure!(
+        count == asset.bytes && hex::encode(digest.finalize()) == asset.sha256,
+        "official archive digest mismatch"
+    );
+    file.sync_all().await?;
+    Ok(())
+}
+
+fn verified_archive(path: &Path, asset: &Asset) -> Result<File> {
+    let meta = fs::symlink_metadata(path)?;
+    ensure!(
+        meta.is_file() && !meta.file_type().is_symlink() && meta.len() == asset.bytes,
+        "official archive length/type mismatch"
+    );
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        ensure!(
+            meta.file_attributes() & 0x400 == 0,
+            "archive is a reparse point"
+        );
+    }
+    let mut file = File::open(path)?;
+    let mut hash = Sha256::new();
+    let mut buffer = [0u8; 128 * 1024];
+    let mut count = 0u64;
+    loop {
+        let n = file.read(&mut buffer)?;
+        if n == 0 {
+            break;
+        }
+        count += n as u64;
+        ensure!(count <= asset.bytes, "official archive exceeded pin");
+        hash.update(&buffer[..n]);
+    }
+    ensure!(
+        count == asset.bytes && hex::encode(hash.finalize()) == asset.sha256,
+        "official archive SHA-256 mismatch"
+    );
+    file.seek(SeekFrom::Start(0))?;
+    Ok(file)
+}
+
+fn member<'a>(
+    name: &str,
+    record: &'a BundleRecord,
+    seen: &mut BTreeSet<String>,
+) -> Result<&'a Entry> {
+    ensure!(
+        leaf(name) && !name.ends_with([' ', '.']) && seen.insert(name.to_ascii_lowercase()),
+        "unexpected or duplicate archive entry"
+    );
+    record
+        .entries
+        .iter()
+        .find(|e| e.path == name)
+        .context("archive member not in official inventory")
+}
+fn copy_member(reader: &mut impl Read, dest: &Path, entry: &Entry, mode: u32) -> Result<()> {
+    ensure!(entry.symlink.is_none(), "unexpected regular archive member");
+    let cap = entry.bytes.context("missing official member size")?;
+    let mut f = OpenOptions::new().create_new(true).write(true).open(dest)?;
+    let mut hash = Sha256::new();
+    let mut count = 0u64;
+    let mut buf = [0u8; 128 * 1024];
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        count = count
+            .checked_add(n as u64)
+            .context("member size overflow")?;
+        ensure!(count <= cap, "decompressed member exceeds official size");
+        hash.update(&buf[..n]);
+        f.write_all(&buf[..n])?;
+    }
+    ensure!(
+        count == cap && entry.sha256.as_deref() == Some(hex::encode(hash.finalize()).as_str()),
+        "official member digest mismatch"
+    );
+    f.sync_all()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(
+            dest,
+            fs::Permissions::from_mode(if mode & 0o111 != 0 { 0o755 } else { 0o644 }),
+        )?;
+    }
+    #[cfg(not(unix))]
+    let _ = mode;
+    Ok(())
+}
+
+fn unarchive(
+    file: File,
+    asset: &Asset,
+    record: &BundleRecord,
+    stage: &Path,
+    seen: &mut BTreeSet<String>,
+    tag: &str,
+) -> Result<()> {
+    if asset.name.ends_with(".zip") {
+        let mut z = zip::ZipArchive::new(file)?;
+        for i in 0..z.len() {
+            let mut item = z.by_index(i)?;
+            let name = item.name()?.into_owned();
+            let expected = member(&name, record, seen)?;
+            let mode = item.unix_mode().unwrap_or(0);
+            ensure!(
+                !item.is_dir()
+                    && !item.is_symlink()
+                    && !item.encrypted()
+                    && matches!(mode & 0o170000, 0 | 0o100000)
+                    && expected.bytes == Some(item.size()),
+                "invalid official ZIP member"
+            );
+            copy_member(&mut item, &stage.join(name), expected, mode)?;
+        }
+        return Ok(());
+    }
+    ensure!(
+        asset.name.ends_with(".tar.gz"),
+        "unexpected upstream archive format"
+    );
+    let mut tar = tar::Archive::new(flate2::read::GzDecoder::new(file));
+    let prefix = if asset.name.starts_with("cudart-") {
+        asset
+            .name
+            .strip_suffix(".tar.gz")
+            .context("invalid official runtime archive name")?
+            .to_owned()
+    } else {
+        format!("llama-{tag}")
+    };
+    let mut root_seen = false;
+    for item in tar.entries()? {
+        let mut item = item?;
+        let path = item.path()?.into_owned();
+        let name = path.to_str().context("non-UTF8 archive path")?;
+        let kind = item.header().entry_type();
+        if name.trim_end_matches('/') == prefix {
+            ensure!(kind.is_dir() && !root_seen, "invalid archive root");
+            root_seen = true;
+            continue;
+        }
+        let name = name
+            .strip_prefix(&format!("{prefix}/"))
+            .context("archive escapes expected root")?;
+        let expected = member(name, record, seen)?;
+        if let Some(target) = &expected.symlink {
+            ensure!(
+                kind.is_symlink()
+                    && leaf(target)
+                    && record.entries.iter().any(|e| e.path == *target)
+                    && item.link_name()?.as_deref() == Some(Path::new(target)),
+                "invalid official symlink"
+            );
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(target, stage.join(name))?;
+            #[cfg(not(unix))]
+            anyhow::bail!("symlink archives are not supported on this platform");
+        } else {
+            ensure!(
+                kind.is_file() && expected.bytes == Some(item.size()),
+                "invalid official TAR member"
+            );
+            let mode = item.header().mode()?;
+            copy_member(&mut item, &stage.join(name), expected, mode)?;
+        }
+    }
+    Ok(())
+}
+
+async fn install(
+    selection: Selection,
+    backend: Backend,
+    dest: &Path,
+    archive_dir: Option<&Path>,
+) -> Result<()> {
+    must_not_exist(dest)?;
+    let parent = dest.parent().context("engine destination has no parent")?;
+    prepare_parent(parent)?;
+    let temp = tempfile::Builder::new()
+        .prefix(".official-engine-")
+        .tempdir_in(parent)?;
+    let stage = temp.path().join("bundle");
+    #[cfg(not(windows))]
+    fs::create_dir(&stage)?;
+    #[cfg(windows)]
+    {
+        // A protected directory is created without modifying existing ACLs.
+        let private = cigar_windows_ipc::PrivateStorageDirectory::open(&stage, true)?;
+        private.verify()?;
+    }
+    let mut seen = BTreeSet::new();
+    for asset in &selection.assets {
+        let archive = if let Some(dir) = archive_dir {
+            dir.join(&asset.name)
+        } else {
+            let p = temp.path().join(&asset.name);
+            fetch(asset, &p).await?;
+            p
+        };
+        eprintln!("Verifying and extracting official {}", asset.name);
+        let file = verified_archive(&archive, asset)?;
+        unarchive(
+            file,
+            asset,
+            &selection.record,
+            &stage,
+            &mut seen,
+            &selection.tag,
+        )?;
+    }
+    ensure!(
+        seen.len() == selection.record.entries.len(),
+        "official archive layout incomplete"
+    );
+    VerifiedBundle::verify(&stage, selection.record, backend.is_cuda())?;
+    must_not_exist(dest)?;
+    #[cfg(target_os = "linux")]
+    rustix::fs::renameat_with(
+        rustix::fs::CWD,
+        &stage,
+        rustix::fs::CWD,
+        dest,
+        rustix::fs::RenameFlags::NOREPLACE,
+    )?;
+    #[cfg(not(target_os = "linux"))]
+    fs::rename(&stage, dest)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn pinned_selections_and_redirects() -> Result<()> {
+        let a = Selection::for_platform("linux", "x86_64", Backend::Cpu)?;
+        assert_eq!(a.assets[0].bytes, 24_876_045);
+        let w = Selection::for_platform("windows", "x86_64", Backend::Cuda13)?;
+        assert_eq!(w.assets.len(), 2);
+        let l = Selection::for_platform("linux", "x86_64", Backend::Cuda13)?;
+        assert_eq!(l.assets.len(), 2);
+        assert_eq!(l.record.entries.len(), 65);
+        assert!(Selection::for_platform("linux", "aarch64", Backend::Cpu).is_err());
+        for url in [
+            "https://github.com/ggml-org/llama.cpp/releases/download/b13799/asset",
+            "https://release-assets.githubusercontent.com/abc",
+        ] {
+            assert!(official_host(&Url::parse(url)?));
+        }
+        for url in [
+            "http://github.com",
+            "https://github.com.evil.invalid",
+            "https://user@github.com",
+            "https://github.com:444",
+            "file:///etc/passwd",
+        ] {
+            assert!(!official_host(&Url::parse(url)?));
+        }
+        Ok(())
+    }
+    #[tokio::test]
+    #[cfg(target_os = "linux")]
+    #[ignore = "requires official pinned local Linux CPU archive; never downloads"]
+    async fn installation_from_exact_official_archive_is_atomic() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let archive = PathBuf::from(
+            std::env::var_os("BURNCLOUD_TEST_OFFICIAL_ARCHIVE_DIR")
+                .context("supply official archive dir")?,
+        );
+        let dest = root.path().join("engine");
+        install(
+            Selection::current(Backend::Cpu)?,
+            Backend::Cpu,
+            &dest,
+            Some(&archive),
+        )
+        .await?;
+        VerifiedBundle::verify(&dest, Selection::current(Backend::Cpu)?.record, false)?;
+        assert!(
+            install(
+                Selection::current(Backend::Cpu)?,
+                Backend::Cpu,
+                &dest,
+                Some(&archive)
+            )
+            .await
+            .is_err()
+        );
+        let missing = root.path().join("bad");
+        assert!(
+            install(
+                Selection::current(Backend::Cpu)?,
+                Backend::Cpu,
+                &missing,
+                Some(root.path())
+            )
+            .await
+            .is_err()
+        );
+        assert!(!missing.exists());
+        Ok(())
+    }
+    #[tokio::test]
+    #[cfg(target_os = "linux")]
+    #[ignore = "requires pinned original Linux CUDA 13.5 archives; validates bytes, not GPU"]
+    async fn linux_cuda_archive_and_runtime_are_installed_as_exact_bundle() -> Result<()> {
+        let archive = PathBuf::from(
+            std::env::var_os("BURNCLOUD_TEST_CUDA_ARCHIVE_DIR")
+                .context("supply official CUDA archive dir")?,
+        );
+        let root = tempfile::tempdir_in(&archive)?;
+        let dest = root.path().join("engine");
+        install(
+            Selection::current(Backend::Cuda13)?,
+            Backend::Cuda13,
+            &dest,
+            Some(&archive),
+        )
+        .await?;
+        VerifiedBundle::verify(&dest, Selection::current(Backend::Cuda13)?.record, true)?;
+        Ok(())
+    }
+    #[tokio::test]
+    #[ignore = "requires pinned original Windows CPU and CUDA13 archives; verifies ZIP bytes only"]
+    async fn windows_official_zip_layouts_are_installed_without_execution() -> Result<()> {
+        let archive = PathBuf::from(
+            std::env::var_os("BURNCLOUD_TEST_WINDOWS_ARCHIVE_DIR")
+                .context("supply official Windows archive dir")?,
+        );
+        let root = tempfile::tempdir_in(&archive)?;
+        for backend in [Backend::Cpu, Backend::Cuda13] {
+            let dest = root.path().join(backend.label());
+            install(
+                Selection::for_platform("windows", "x86_64", backend)?,
+                backend,
+                &dest,
+                Some(&archive),
+            )
+            .await?;
+            VerifiedBundle::verify(
+                &dest,
+                Selection::for_platform("windows", "x86_64", backend)?.record,
+                backend.is_cuda(),
+            )?;
+        }
+        Ok(())
+    }
+}

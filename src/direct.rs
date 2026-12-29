@@ -59,7 +59,7 @@ impl Infer {
         );
         ensure!(text.len() <= 8 * 1024 * 1024, "input exceeds 8 MiB");
         ensure!(
-            crate::config::var_os("BURNCLOUD_LLAMA_ENGINE_DIR").is_some(),
+            crate::external_engine::VerifiedBundle::configured_root()?.is_some(),
             "official external engine is not configured"
         );
         let path = self.file.canonicalize().context("cannot open GGUF file")?;

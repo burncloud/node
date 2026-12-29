@@ -36,6 +36,8 @@ fn command() -> Command {
     if let Some(bundle) = std::env::var_os("BURNCLOUD_TEST_OFFICIAL_BUNDLE") {
         cmd.env("BURNCLOUD_LLAMA_ENGINE_DIR", bundle)
             .env("BURNCLOUD_LLAMA_BACKEND", "cpu");
+    } else {
+        cmd.env("BURNCLOUD_LLAMA_ENGINE_DIR", "off");
     }
     cmd.kill_on_drop(true).env("TOKIO_WORKER_THREADS", "2");
     cmd

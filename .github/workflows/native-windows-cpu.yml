@@ -30,6 +30,7 @@ on:
       - 'rust-toolchain'
       - 'rust-toolchain.toml'
       - 'src/external_engine.rs'
+      - 'src/external_engine/**'
       - 'engines/**'
       - 'scripts/provision-official-engine.py'
       - 'Cargo.toml'
@@ -123,20 +124,53 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'runtime package offline controls failed' }
           python scripts/windows-notices.py --check
           if ($LASTEXITCODE -ne 0) { throw 'native Windows notice coverage unverified' }
-      - name: Provision hash-verified official Windows external CPU package
-        shell: pwsh
-        run: |
-          $engine = Join-Path $env:RUNNER_TEMP 'llama-official'
-          python scripts/provision-official-engine.py --destination $engine
-          if ($LASTEXITCODE -ne 0) { throw 'official engine provisioning failed' }
-          "BURNCLOUD_TEST_OFFICIAL_BUNDLE=$engine" >> $env:GITHUB_ENV
-          "BURNCLOUD_LLAMA_ENGINE_DIR=$engine" >> $env:GITHUB_ENV
-          "BURNCLOUD_LLAMA_BACKEND=cpu" >> $env:GITHUB_ENV
       - name: Build actual Windows CPU executable
         shell: pwsh
         run: |
           cargo build --locked --release
           if ($LASTEXITCODE -ne 0) { throw 'native build failed' }
+      - name: Provision hash-verified official Windows external CPU package with actual Rust CLI
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $binary = (Resolve-Path target/release/burncloud.exe).Path
+          $engine = Join-Path $env:RUNNER_TEMP 'BurnCloud Official 模型 Engine'
+          $catalog = (& $binary engine catalog --backend cpu | ConvertFrom-Json)
+          if ($LASTEXITCODE -ne 0 -or $catalog.tag -ne 'b13799' -or $catalog.archives.Count -ne 1 -or $catalog.archives[0].name -ne 'llama-b13799-bin-win-cpu-x64.zip') { throw 'wrong pinned official Windows engine catalog' }
+          $first = (& $binary engine install --backend cpu --directory $engine | ConvertFrom-Json)
+          if ($LASTEXITCODE -ne 0 -or -not $first.verified -or $first.already_verified -ne $false -or $first.tag -ne 'b13799') { throw 'actual Rust engine installation failed' }
+          $check = (& $binary engine verify --backend cpu --directory $engine | ConvertFrom-Json)
+          if ($LASTEXITCODE -ne 0 -or -not $check.verified -or $check.tag -ne 'b13799') { throw 'installed bundle verification failed' }
+          # An already installed, verified bundle must be reused even if the
+          # explicit archive directory does not exist. No second network fetch.
+          $absent = Join-Path $env:RUNNER_TEMP 'burncloud-install-no-archives'
+          if (Test-Path -LiteralPath $absent) { throw 'unexpected fixture path' }
+          $again = (& $binary engine install --backend cpu --directory $engine --archive-dir $absent | ConvertFrom-Json)
+          if ($LASTEXITCODE -ne 0 -or -not $again.verified -or -not $again.already_verified) { throw 'verified bundle was not reused' }
+          # A bad supplied offline archive must fail atomically, without
+          # admitting an unverified engine or silently downloading.
+          $badArchives = Join-Path $env:RUNNER_TEMP 'burncloud-bad-engine-archive'
+          New-Item -ItemType Directory -Path $badArchives | Out-Null
+          [IO.File]::WriteAllText((Join-Path $badArchives $catalog.archives[0].name), 'invalid test archive')
+          $badDest = Join-Path $env:RUNNER_TEMP 'burncloud-invalid-engine-dest'
+          $oldPreference = $ErrorActionPreference
+          $ErrorActionPreference = 'Continue'
+          try {
+            & $binary engine install --backend cpu --directory $badDest --archive-dir $badArchives
+            $badExit = $LASTEXITCODE
+          } finally { $ErrorActionPreference = $oldPreference }
+          if ($badExit -eq 0 -or (Test-Path -LiteralPath $badDest)) { throw 'unverified archive became visible' }
+          # The failed native process above is intentional. Confirm the original
+          # install is still valid; this actual successful native command also
+          # gives the Actions pwsh wrapper its final successful exit code.
+          $afterBad = (& $binary engine verify --backend cpu --directory $engine | ConvertFrom-Json)
+          if ($LASTEXITCODE -ne 0 -or -not $afterBad.verified -or $afterBad.tag -ne 'b13799') { throw 'original verified install lost after bad archive rejection' }
+          "BURNCLOUD_TEST_OFFICIAL_BUNDLE=$engine" >> $env:GITHUB_ENV
+          "BURNCLOUD_LLAMA_ENGINE_DIR=$engine" >> $env:GITHUB_ENV
+          "BURNCLOUD_LLAMA_BACKEND=cpu" >> $env:GITHUB_ENV
+      - name: Verify actual Windows Rust and inference controls
+        shell: pwsh
+        run: |
           cargo clippy --locked --release --all-targets -- -D warnings
           if ($LASTEXITCODE -ne 0) { throw 'full clippy failed' }
           cargo test --locked --release external_engine::tests::windows_key_uses_canonical_protected_parent -- --exact

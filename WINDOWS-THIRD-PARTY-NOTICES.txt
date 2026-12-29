@@ -4,7 +4,7 @@ Read alongside THIRD-PARTY-NOTICES.txt (Rust standard library and historical eng
 Generated from exact locked Windows-normal/build Cargo graph and package-supplied license files.
 Notice display normalizes line endings and trailing spaces; SHA-256 identifies original bytes.
 This supplemental list does not cover Windows system libraries or CUDA GPU redistribution.
-Windows graph: 298 packages; 32 additional versions.
+Windows graph: 307 packages; 32 additional versions.
 
 Package | Declared license | Exact package notice file(s)
 

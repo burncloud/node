@@ -20,6 +20,7 @@ import zipfile
 
 CATALOG = Path(__file__).resolve().parents[1] / "engines" / "llama-b13799.json"
 SELECTION = {
+    ("linux", "cuda13"): ("linux_x64_cuda13_verified_bundle", ["llama-b13799-bin-ubuntu-cuda-13.5-x64.tar.gz", "cudart-llama-b13799-bin-ubuntu-cuda-13.5-x64.tar.gz"]),
     ("linux", "cpu"): ("linux_x64_cpu_verified_bundle", ["llama-b13799-bin-ubuntu-x64.tar.gz"]),
     ("windows", "cpu"): ("windows_x64_cpu_verified_bundle", ["llama-b13799-bin-win-cpu-x64.zip"]),
     ("windows", "cuda13"): ("windows_x64_cuda13_verified_bundle", [
@@ -80,7 +81,7 @@ def extract(archive, directory, expected, seen, tag):
     with tarfile.open(archive, "r:gz") as source:
         for member in source:
             name = member.name
-            prefix = f"llama-{tag}"
+            prefix = archive.name.removesuffix(".tar.gz") if archive.name.startswith("cudart-") else f"llama-{tag}"
             if name.rstrip("/") == prefix:
                 require(member.isdir(), "invalid bundle root")
                 continue
