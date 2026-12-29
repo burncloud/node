@@ -129,6 +129,54 @@ jobs:
         run: |
           cargo build --locked --release
           if ($LASTEXITCODE -ne 0) { throw 'native build failed' }
+      - name: Build exact minimal native P2P test runtime (not formal release)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $builtBinary = (Resolve-Path target/release/burncloud.exe).Path
+          $sha = (Get-FileHash -LiteralPath $builtBinary -Algorithm SHA256).Hash.ToLowerInvariant()
+          # Cargo may publish a hard link to its deps output. The runtime
+          # verifier deliberately rejects linked files. Copy, never loosen it.
+          $stage = Join-Path $env:RUNNER_TEMP 'native-windows-bootstrap-source'
+          New-Item -ItemType Directory -Path $stage | Out-Null
+          $binary = Join-Path $stage 'burncloud.exe'
+          Copy-Item -LiteralPath $builtBinary -Destination $binary
+          if ((Get-FileHash -LiteralPath $binary -Algorithm SHA256).Hash.ToLowerInvariant() -ne $sha) { throw 'staged executable mismatch' }
+          python -c "import os,sys; m=os.lstat(sys.argv[1]); print('Staged candidate bytes/link count:',m.st_size,m.st_nlink); assert m.st_nlink==1" $binary
+          if ($LASTEXITCODE -ne 0) { throw 'staged executable is not independent' }
+          $source = (git rev-parse HEAD).Trim()
+          if ($LASTEXITCODE -ne 0) { throw 'source identity unavailable' }
+          # Build the portable runtime-only ZIP before real acceptance, then
+          # test only the executable from a fresh extraction with spaces and
+          # Unicode in the path. No duplicate inference or compiler run.
+          $version = (python -c "import tomllib; print(tomllib.load(open('Cargo.toml','rb'))['package']['version'])").Trim()
+          if ($LASTEXITCODE -ne 0 -or $version -notmatch '^\d+\.\d+\.\d+$') { throw 'invalid candidate version' }
+          $runtime = Join-Path $env:RUNNER_TEMP 'native-windows-runtime'
+          New-Item -ItemType Directory -Path $runtime | Out-Null
+          $archive = Join-Path $runtime "burncloud-node-$version-windows-x86_64-runtime.zip"
+          $checksum = "$archive.sha256"
+          $extract = Join-Path $env:RUNNER_TEMP 'BurnCloud Native 模型 Runtime'
+          $verification = Join-Path $runtime 'runtime-verification.json'
+          python scripts/windows-runtime-package.py build --archive $archive --sha-file $checksum --binary $binary --readme deploy/windows/README.txt --notice THIRD-PARTY-NOTICES.txt --windows-notice WINDOWS-THIRD-PARTY-NOTICES.txt --source-sha $source --ci-run-id $env:GITHUB_RUN_ID --version $version --binary-sha $sha
+          if ($LASTEXITCODE -ne 0) { throw 'portable runtime build failed' }
+          $archiveSha = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+          python scripts/windows-runtime-package.py verify --archive $archive --archive-sha $archiveSha --source-sha $source --ci-run-id $env:GITHUB_RUN_ID --version $version --binary-sha $sha --extract $extract --receipt $verification
+          if ($LASTEXITCODE -ne 0) { throw 'exact portable runtime extraction/verification failed' }
+          $runtimeBinary = Join-Path $extract 'burncloud.exe'
+          if ((Get-FileHash -LiteralPath $runtimeBinary -Algorithm SHA256).Hash.ToLowerInvariant() -ne $sha) { throw 'extracted runtime mismatch' }
+          # The early portable artifact is only for the explicitly requested native
+          # P2P integration test; the native unit, CPU/GUI/Worker gates continue.
+          $gpuCatalog = (& $runtimeBinary engine catalog --backend cuda13 | ConvertFrom-Json)
+          if ($LASTEXITCODE -ne 0 -or $gpuCatalog.archives.Count -ne 2 -or $gpuCatalog.tag -ne 'b13799') { throw 'native CUDA external archive plan failed' }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: burncloud-node-native-windows-p2p-test-bootstrap
+          path: |
+            ${{ runner.temp }}/native-windows-runtime/*.zip
+            ${{ runner.temp }}/native-windows-runtime/*.zip.sha256
+            ${{ runner.temp }}/native-windows-runtime/runtime-verification.json
+          if-no-files-found: error
+          retention-days: 1
       - name: Provision hash-verified official Windows external CPU package with actual Rust CLI
         shell: pwsh
         run: |
@@ -181,45 +229,6 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'native engine ticket ACL controls failed' }
           cargo test --locked --release external_engine::install::peer::tests::import_tickets_requires_exact_pins_and_never_overwrites -- --exact
           if ($LASTEXITCODE -ne 0) { throw 'native secure ticket import failed' }
-      - name: Build exact minimal native P2P test runtime (not formal release)
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $binary = (Resolve-Path target/release/burncloud.exe).Path
-          $sha = (Get-FileHash -LiteralPath $binary -Algorithm SHA256).Hash.ToLowerInvariant()
-          $source = (git rev-parse HEAD).Trim()
-          if ($LASTEXITCODE -ne 0) { throw 'source identity unavailable' }
-          # Build the portable runtime-only ZIP before real acceptance, then
-          # test only the executable from a fresh extraction with spaces and
-          # Unicode in the path. No duplicate inference or compiler run.
-          $version = (python -c "import tomllib; print(tomllib.load(open('Cargo.toml','rb'))['package']['version'])").Trim()
-          if ($LASTEXITCODE -ne 0 -or $version -notmatch '^\d+\.\d+\.\d+$') { throw 'invalid candidate version' }
-          $runtime = Join-Path $env:RUNNER_TEMP 'native-windows-runtime'
-          New-Item -ItemType Directory -Path $runtime | Out-Null
-          $archive = Join-Path $runtime "burncloud-node-$version-windows-x86_64-runtime.zip"
-          $checksum = "$archive.sha256"
-          $extract = Join-Path $env:RUNNER_TEMP 'BurnCloud Native 模型 Runtime'
-          $verification = Join-Path $runtime 'runtime-verification.json'
-          python scripts/windows-runtime-package.py build --archive $archive --sha-file $checksum --binary $binary --readme deploy/windows/README.txt --notice THIRD-PARTY-NOTICES.txt --windows-notice WINDOWS-THIRD-PARTY-NOTICES.txt --source-sha $source --ci-run-id $env:GITHUB_RUN_ID --version $version --binary-sha $sha
-          if ($LASTEXITCODE -ne 0) { throw 'portable runtime build failed' }
-          $archiveSha = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
-          python scripts/windows-runtime-package.py verify --archive $archive --archive-sha $archiveSha --source-sha $source --ci-run-id $env:GITHUB_RUN_ID --version $version --binary-sha $sha --extract $extract --receipt $verification
-          if ($LASTEXITCODE -ne 0) { throw 'exact portable runtime extraction/verification failed' }
-          $runtimeBinary = Join-Path $extract 'burncloud.exe'
-          if ((Get-FileHash -LiteralPath $runtimeBinary -Algorithm SHA256).Hash.ToLowerInvariant() -ne $sha) { throw 'extracted runtime mismatch' }
-          # The early portable artifact is only for the explicitly requested native
-          # P2P integration test, while the normal CPU/GUI/Worker gates continue.
-          $gpuCatalog = (& $runtimeBinary engine catalog --backend cuda13 | ConvertFrom-Json)
-          if ($LASTEXITCODE -ne 0 -or $gpuCatalog.archives.Count -ne 2 -or $gpuCatalog.tag -ne 'b13799') { throw 'native CUDA external archive plan failed' }
-      - uses: actions/upload-artifact@v4
-        with:
-          name: burncloud-node-native-windows-p2p-test-bootstrap
-          path: |
-            ${{ runner.temp }}/native-windows-runtime/*.zip
-            ${{ runner.temp }}/native-windows-runtime/*.zip.sha256
-            ${{ runner.temp }}/native-windows-runtime/runtime-verification.json
-          if-no-files-found: error
-          retention-days: 1
       - name: Continue ordinary native local API and inference controls
         shell: pwsh
         run: |

@@ -283,5 +283,7 @@ def main():
 if __name__ == "__main__":
     try:
         main()
-    except (ValueError, OSError, TypeError, KeyError, AttributeError, zipfile.BadZipFile, struct.error):
-        raise SystemExit("Native Windows runtime packaging/verification rejected.") from None
+    except ValueError as exc:
+        raise SystemExit("Native Windows runtime packaging/verification rejected: " + str(exc)) from None
+    except (OSError, TypeError, KeyError, AttributeError, zipfile.BadZipFile, struct.error) as exc:
+        raise SystemExit("Native Windows runtime packaging/verification rejected: " + type(exc).__name__) from None
