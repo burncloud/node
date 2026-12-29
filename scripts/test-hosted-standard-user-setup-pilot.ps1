@@ -80,6 +80,8 @@ try {
     if ($r.result -ne 'historical-unsigned-native-cpu-setup-side-by-side-pass' -or $r.actual_ordinary_user_sid -ne $sid.Value -or
         -not $r.same_model_bytes -or -not $r.tampered_candidate_rejected_before_execution -or -not $r.override_target_rejected -or
         -not $r.same_candidate_refused -or -not $r.user_file_preserved -or -not $r.both_registrations_removed -or
+        -not $r.preexisting_install_root_junction_rejected -or -not $r.preexisting_install_candidate_junction_rejected -or
+        -not $r.preexisting_uninstall_root_junction_rejected -or -not $r.preexisting_uninstall_candidate_junction_rejected -or
         $r.actual_inference.Count -ne 3 -or @($r.actual_inference | Where-Object { $_.dimensions -ne 384 -or $_.input_tokens -le 0 }).Count -ne 0) {
         throw 'Ordinary user setup receipt incomplete'
     }

@@ -95,4 +95,20 @@ Windows 便携 CPU 候选与正式安装包分开验收。正式 EXE 及 MSI（�
 
 工具要求 Windows `Get-AuthenticodeSignature` 状态为 Valid、嵌入签名、匹配指定发布者证书并存在时间戳；使用 SignTool 的 Authenticode 验证策略检查每个嵌入签名，任何错误或警告（含缺时间戳）均失败。验证期间保持候选与 SDK 工具的只读共享句柄并前后核对摘要。不改变证书信任、读取私钥、执行候选或发布制品；机器的信任链/撤销策略仍由 Windows 执行。验收环境、安装/卸载与签名后实际推理需要单独证据。正式发布者证书及真实签名后安装包尚未配置，测试 CI 验证未签名拒绝、模拟错误与托管测试机已安装的第三方签名文件副本（不执行、不修改原文件）；它不是 BurnCloud 正式签名的证明。
 
+#### NSIS 发行专用签名顺序与三件制品验收
+
+历史安装试验（#81）的两份 0.3.2 无签名包不同字节，已验证独立普通用户安装、真实推理、保留模型、手工回退及卸载。它不是两个正式版本之间的自动升级。普通 PR 保留该无签名试验，不依赖签名服务。
+
+正式 NSIS 安装包的三件 EXE（最终 Setup、内置 burncloud.exe、NSIS 生成的 Uninstall.exe）必须**分别**通过上述验证器。外层 Setup 有效签名不能使内层两个文件自动具有签名，注册表 Publisher 字符串也不是签名身份。发行专用链严格按以下顺序：
+
+1. 冻结已验真的 native build 源码 commit/tree、CI run、原 artifact 摘要及未签 runtime 摘要。由独立核实的获授权发布者签名 runtime 并核对签后字节；再生成该签名 runtime 的载荷清单与 SHA256SUMS。
+2. 通过获授权签名接口在 NSIS `!uninstfinalize` 阶段签署生成的卸载器，使嵌入后的签名字节与签署结果一致。签署/验证失败即中止，不接受未签卸载器。
+3. 完成打包后签名最终 Setup（`!finalize` 或隔离的后处理），再冻结最终签后摘要。密钥、签名凭据不得进入仓库、普通 PR CI 或制品。
+4. 从独立已认证的发布者签名记录获知每件制品的角色、真实签名后 SHA-256、大小、发布者证书 DER SHA-256、签名结果及可信时间戳证据；记录独立签名来源、相应签名前构建来源与冻结源码、版本、CI run。每件制品的预期 pin 必须来自候选包之外经认证的记录，禁止以候选包自报值为信任根。托管短期证书可能每日轮换（例如 Azure 有效期 72 小时），不能把某一叶证书指纹设为所有制品、所有版本的永久 pin。不同有效叶证书仍分别绑定获授权发布者及独立签名结果，不降低原验证器要求。
+5. 在实际干净 Windows 普通用户环境，先验最终 Setup 再执行；安装后、执行前分别验 runtime 和 Uninstall.exe，三次原生签名及时间戳证据与各自外部可信 pin 一致。随后对这些同一签名后字节执行首次启动、真实原生 GGUF、两个确切**不同版本**之间的实际升级与回滚、卸载，记录全部精确 EXE、原模型与独立文件哨兵的摘要。手工回滚不能计为自动更新，签名通过也不等于 SmartScreen 信誉或实际运行、GPU、WAN、正式上线。
+
+独立发行验收记录与实际安装/推理证据分开保存；缺少任一角色、使用自报 pin、内层未签或篡改、错误证书、时间戳缺失/警告时失败。只有在真实发布者授权、签名服务及上述验收齐备后才允许正式发行；当前尚无发布者签名配置。不要为满足第三方签名服务的既有公开发行要求而预先发布未签包。
+
+NSIS 参考：[!uninstfinalize / !finalize](https://nsis.sourceforge.io/Docs/Chapter5.html#uninstfinalize)，短期认证证书参考：[Microsoft certificate management](https://learn.microsoft.com/en-us/azure/artifact-signing/concept-certificate-management#short-lived-certificates)。
+
 参考：[Microsoft SignTool](https://learn.microsoft.com/en-us/windows/win32/seccrypto/signtool) 与 [Get-AuthenticodeSignature](https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.security/get-authenticodesignature)。
