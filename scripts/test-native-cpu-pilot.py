@@ -3,6 +3,7 @@
 import argparse
 import json
 import math
+import os
 from pathlib import Path
 import re
 import runpy
@@ -94,7 +95,10 @@ def observe_windows_vulkan_package(binary, root, env):
         return subprocess.run([str(binary), *args], env={**clean, **(changes or {})},
                               cwd=root, stdin=subprocess.DEVNULL,
                               capture_output=True, text=True, timeout=timeout)
-    installed = cli(['engine','install','--backend','vulkan','--directory',str(dest)])
+    archive = Path(os.environ['BURNCLOUD_TEST_ENGINE_ARCHIVE'])
+    assert archive.name == 'llama-b13799-bin-win-vulkan-x64.zip'
+    assert base['file_sha'](archive) == 'beb10e8a3fc3319606796edf76b3d0798a97619b5e78a48014bd33037d1eec5b'
+    installed = cli(['engine','install','--backend','vulkan','--directory',str(dest),'--archive-dir',str(archive.parent)])
     assert installed.returncode==0, installed.stderr
     receipt = json.loads(installed.stdout)
     assert receipt['backend']=='vulkan' and receipt['tag']=='b13799' and receipt['verified'] and not receipt['already_verified']

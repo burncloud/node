@@ -19,10 +19,10 @@ PAYLOAD = ("burncloud.exe", "README.txt", "THIRD-PARTY-NOTICES.txt",
            "WINDOWS-THIRD-PARTY-NOTICES.txt")
 MANIFEST = "runtime-manifest.json"
 SUMS = "SHA256SUMS"
-LIMITS = {PAYLOAD[0]: 128 * 1024**2, PAYLOAD[1]: 64 * 1024,
+LIMITS = {PAYLOAD[0]: 32 * 1024**2, PAYLOAD[1]: 64 * 1024,
           PAYLOAD[2]: 16 * 1024**2, PAYLOAD[3]: 16 * 1024**2,
           MANIFEST: 16 * 1024, SUMS: 4096}
-ARCHIVE_LIMIT = 180 * 1024**2
+ARCHIVE_LIMIT = 12 * 1024**2
 SCOPE = "native Windows x86_64 CPU portable candidate; signing and release approval not established"
 HEX40 = re.compile(r"[0-9a-f]{40}")
 HEX64 = re.compile(r"[0-9a-f]{64}")

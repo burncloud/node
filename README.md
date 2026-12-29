@@ -20,9 +20,9 @@ Rust 负责下载、模型库、校验、模板、推理队列、模型驻留与
 
 ## 1. 开始使用
 
-下列命令在解压后的 Linux x86_64 程序目录执行。当前迁移候选固定官方 [llama.cpp b13799](https://github.com/ggml-org/llama.cpp/releases/tag/b13799)（上游预发行版，不代表 BurnCloud 正式版本）。从对应平台官方资产独立取得包、校验 SHA-256 后解压到一个新的独立目录。Node 在启动时核对全部文件及链接；不会从 PATH 寻找不受信任的可执行文件，也不会自动退回 CPU。当前仅 Linux x64 CPU 已实测；Windows x64 CPU/CUDA 13.5 和 Linux x64 CUDA 13.5 的官方包已校验，仍须原生实机验收，不使用 WSL。
+下列命令在解压后的 Linux x86_64 程序目录执行。当前迁移候选固定官方 [llama.cpp b13799](https://github.com/ggml-org/llama.cpp/releases/tag/b13799)（上游预发行版，不代表 BurnCloud 正式版本）。从对应平台官方资产独立取得包、校验 SHA-256 后解压到一个新的独立目录。Node 在启动时核对全部文件及链接；不会从 PATH 寻找不受信任的可执行文件，也不会自动退回 CPU。Linux/Windows x64 CPU 与 Windows RTX 3060 CUDA 13.5 小模型物理短测已实测；其他 GPU、4B 和长期耐久待验收，不使用 WSL。
 
-Rust 可执行文件安装本机对应官方包，无需 Python 或原生编译。显式选择后端并执行：
+Rust 可执行文件安装本机对应官方包，无需 Python 或原生编译。首次安装前先导入授权的 P2P 票据并配置绝对私有 `BURNCLOUD_ENGINE_PEER_SOURCE_FILE`；参见下方 P2P 步骤。显式选择后端并执行：
 
 ```sh
 ./burncloud engine plan
@@ -327,4 +327,4 @@ Worker 仅提供认证 `GET /v1/models`（单一模型，真实授权、摘要�
 
 **通过 P2P 取得官方引擎原包（显式授权）**：已持有对应平台原始官方包的 Linux 节点执行 `burncloud engine peer-seed --target-os windows --backend vulkan --archive-dir <原包目录>`，将输出的私有票据经获准渠道交给接收方，保存在绝对路径的仅所有者可读文件（Unix 0600；Windows 当前所有者受保护 ACL）。Windows 接收方执行 `burncloud engine peer-install --backend vulkan --ticket-file <票据文件> --cache-dir <独立绝对私有缓存目录>`；CUDA 13.5 对应 `cuda13`，同一票据文件需覆盖两个官方包。仅接收不共享，默认直连，不自动启用中继（可显式 `--relay` 使用获准的中继配置）；不能保证受限网络一定可达。断点缓存只接受所选官方 SHA-256 和长度，完整归档及全部成员校验后原子安装，客户端不内嵌引擎，也不会自动执行或静默切换 CPU。
 
-接收方可先经获准安全通道将票据送入 `burncloud engine peer-source-import --backend vulkan --output <绝对私有文件>` 的标准输入，自动创建仅所有者可读文件（不把票据放在命令行，不覆盖现有文件）。一次配置 `BURNCLOUD_ENGINE_PEER_SOURCE_FILE`（绝对私有票据文件）后，正常 `burncloud engine serve --backend vulkan` 或 `engine install` 在首次安装时优先使用已授权的 P2P 来源；可选 `BURNCLOUD_ENGINE_PEER_CACHE_DIR` 独立缓存、`BURNCLOUD_ENGINE_PEER_POLICY=direct|relay`。明确本地 `--archive-dir` 仍完全离线；显式 `--peer-ticket-file`、`--peer-cache-dir`、`--peer-relay` 也可用于在同一命令下载并启动。配置 P2P 而来源不可用时直接失败，不偷偷切换到 HTTP。种子可用 `--work-dir` 指定较大本地工作盘，临时种子缓存随进程结束清理。
+接收方可先经获准安全通道将票据送入 `burncloud engine peer-source-import --backend vulkan --output <绝对私有文件>` 的标准输入，自动创建仅所有者可读文件（不把票据放在命令行，不覆盖现有文件）。一次配置 `BURNCLOUD_ENGINE_PEER_SOURCE_FILE`（绝对私有票据文件）后，正常 `burncloud engine serve --backend vulkan` 或 `engine install` 在首次安装时必须使用已授权的 P2P 来源（除非显式复用已取得的离线原包）；可选 `BURNCLOUD_ENGINE_PEER_CACHE_DIR` 独立缓存、`BURNCLOUD_ENGINE_PEER_POLICY=direct|relay`。明确本地 `--archive-dir` 仍完全离线；显式 `--peer-ticket-file`、`--peer-cache-dir`、`--peer-relay` 也可用于在同一命令下载并启动。没有来源或来源不可用时直接失败，不偷偷切换到 HTTP。只有显式 Linux 种子操作 `burncloud engine peer-seed --target-os windows --backend cuda13 --official-origin` 才从官方源站下载至临时种子存储，客户端接收大包仍只走 P2P。每次安装凭证记录 acquisition.source 和分包 transfers，不把缓存复用当成新传输。Windows portable ZIP 强制不超过 12 MiB，Rust EXE 不超过 32 MiB；禁止内嵌 CUDA/llama.cpp。当前种子票据仍须经认可渠道取得，正式长期源发现/运营仍待验收。种子可用 `--work-dir` 指定较大本地工作盘，临时种子缓存随进程结束清理。

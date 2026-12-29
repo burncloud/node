@@ -57,6 +57,18 @@ class RuntimePackageControls(unittest.TestCase):
         with self.assertRaises(ValueError):
             m["build"](self.archive, self.checksum, self.inputs, *self.identity)
 
+    def test_minimal_package_budget_rejects_oversized_payload(self):
+        self.assertEqual(m["ARCHIVE_LIMIT"], 12 * 1024**2)
+        self.assertEqual(m["LIMITS"]["burncloud.exe"], 32 * 1024**2)
+        with self.inputs["burncloud.exe"].open("r+b") as f:
+            f.truncate(m["LIMITS"]["burncloud.exe"] + 1)
+        with self.assertRaises(ValueError):
+            m["build"](self.root / "oversized.zip", self.root / "oversized.sha", self.inputs, *self.identity)
+        with self.archive.open("r+b") as f:
+            f.truncate(m["ARCHIVE_LIMIT"] + 1)
+        with self.assertRaises(ValueError):
+            m["verify"](self.archive, self.sha, *self.identity)
+
     def test_rejects_wrong_exact_identity_and_invalid_pe(self):
         for args in (("b"*40, "1234", "0.3.2", self.pin),
                      ("a"*40, "1235", "0.3.2", self.pin),
