@@ -152,7 +152,7 @@ impl Partial {
         self.map.flush().await?;
         Ok(())
     }
-    async fn commit(mut self, store: &Store, c: &Content) -> Result<()> {
+    async fn commit(mut self, store: &Store, c: &Content, keep_part: bool) -> Result<()> {
         self.data.sync_all().await?;
         self.data.seek(SeekFrom::Start(0)).await?;
         let digest = format!("sha256:{:x}", hash_file(&mut self.data).await?.finalize());
@@ -163,6 +163,13 @@ impl Partial {
         // into_std waits for pending blocking I/O before the handle is closed.
         drop(self.data.into_std().await);
         drop(self.map.into_std().await);
+        if keep_part {
+            // A Windows owner-private engine directory is pinned without
+            // write/delete sharing. Keep the already verified content under
+            // its stable partial name; the engine adapter rehashes it before
+            // use or export. Never relax the directory guard for a rename.
+            return Ok(());
+        }
         fs::rename(&self.part, &self.final_path)
             .await
             .context("publish verified P2P content")?;
@@ -661,7 +668,9 @@ impl Network {
             job.run(&mut partial, &mut p, seeds, discovery, deadline)
                 .await?;
             tx.send(p.update("verifying sha256 digest")).await?;
-            partial.commit(store, &c).await?;
+            partial
+                .commit(store, &c, cfg!(windows) && s.isolated_engine)
+                .await?;
             let _ = fs::remove_file(saved).await;
             Ok::<(), anyhow::Error>(())
         };

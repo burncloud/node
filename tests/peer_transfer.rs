@@ -731,6 +731,38 @@ async fn receive_native_engine_archive(relay: Option<iroh::RelayUrl>) -> Result<
     assert_eq!(digest(&std::fs::read(&exported)?), PIN);
     assert_no_test_capability(&cache, &ticket, &cap)?;
     sessions.abort_all();
+    #[cfg(windows)]
+    {
+        // Simulate a stopped copy after a real verified download. The same
+        // pinned private cache must repair it with no peer or origin reads.
+        let marker = cache
+            .join("blobs")
+            .join(format!("sha256-{}.export.state", &PIN[7..]));
+        let outside = temp.path().join("test-marker-backup");
+        ensure!(marker.is_file(), "missing export ownership marker");
+        std::fs::rename(&marker, &outside)?;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&exported)?
+            .set_len(123)?;
+        let refused = timeout(TIMEOUT, fetch().output()).await??;
+        ensure!(
+            !refused.status.success() && std::fs::metadata(&exported)?.len() == 123,
+            "unmarked export was overwritten"
+        );
+        std::fs::rename(&outside, &marker)?;
+        let repaired = timeout(TIMEOUT, fetch().output()).await??;
+        ensure!(
+            repaired.status.success(),
+            "marked archive export recovery failed: {}",
+            String::from_utf8_lossy(&repaired.stderr)
+        );
+        let receipt: Value = serde_json::from_slice(&repaired.stdout)?;
+        assert_eq!(receipt["transfers"][0]["peer_bytes"], 0);
+        assert_eq!(receipt["transfers"][0]["origin_bytes"], 0);
+        assert_eq!(receipt["transfers"][0]["reused_bytes"], SIZE);
+        assert_eq!(digest(&std::fs::read(&exported)?), PIN);
+    }
     let result = timeout(TIMEOUT, fetch().output()).await??;
     ensure!(
         result.status.success(),
