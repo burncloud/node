@@ -101,6 +101,31 @@ function Probe-Vulkan {
         Vulkan-Identity $text $ExpectedGpuName
     } finally { $p.Dispose() }
 }
+# Preserve bounded diagnostics from our own loopback Node. Never store an
+# arbitrary response body, model prompt, private paths, credentials or tickets.
+function Format-NodeApiFailure([int]$Status,[string]$Path,[string]$Json) {
+    $message='Node returned no usable JSON error'
+    if ($Json.Length -le 65536) {
+        try {
+            $data=$Json | ConvertFrom-Json
+            if ($null -ne $data -and $data.PSObject.Properties['error'] -and $data.error -is [string]) {
+                $message=[string]$data.error
+                if ($message.Length -gt 2048) { $message=$message.Substring(0,2048)+' [truncated]' }
+                # Scrub exact local root prefixes, then general absolute
+                # Windows paths, long hex/credential-like strings and controls.
+                foreach ($privatePath in @($env:USERPROFILE,$env:LOCALAPPDATA,$env:TEMP,$env:TMP) | Where-Object { $_ }) {
+                    $message=[regex]::Replace($message,[regex]::Escape($privatePath),'[local-path]','IgnoreCase')
+                }
+                $message=[regex]::Replace($message,'(?i)(?:\\\\\?\\)?[A-Z]:\\[^"''\r\n,;:|]+','[local-path]')
+                $message=[regex]::Replace($message,'(?i)\b(?:bearer|token|api[_ -]?key|secret|password)\s*[:= ]\s*[A-Za-z0-9._~+/=-]+','[credential]')
+                $message=[regex]::Replace($message,'(?i)\b[0-9a-f]{32,}\b','[hex]')
+                $message=[regex]::Replace($message,'[\x00-\x1f\x7f]',' ')
+                if ([string]::IsNullOrWhiteSpace($message)) { $message='Node returned an empty JSON error' }
+            }
+        } catch { $message='Node returned no usable JSON error' }
+    } else { $message='Node error body exceeded diagnostic limit' }
+    [ordered]@{http_status=$Status;api_path=$Path;error_message=$message}
+}
 function Json-Api([string]$Path, [object]$Body=$null) {
     Require ($script:base -match '^http://127\.0\.0\.1:[1-9][0-9]{0,4}$') 'Invalid own loopback service address'
     Require ($Path -match '^/api/[a-z]+$') 'Unexpected pilot API path'
@@ -112,8 +137,12 @@ function Json-Api([string]$Path, [object]$Body=$null) {
             $content=New-Object System.Net.Http.StringContent(($Body | ConvertTo-Json -Compress -Depth 8),[Text.Encoding]::UTF8,'application/json')
             $response=$script:http.PostAsync($script:base+$Path,$content).GetAwaiter().GetResult()
         }
-        Require ([int]$response.StatusCode -eq 200) 'Local Node request did not succeed'
         $json=$response.Content.ReadAsStringAsync().GetAwaiter().GetResult()
+        if ([int]$response.StatusCode -ne 200) {
+            $detail=Format-NodeApiFailure ([int]$response.StatusCode) $Path $json
+            $script:report.http_failure=$detail
+            throw ("Local Node HTTP "+$detail.http_status+" "+$detail.api_path+": "+$detail.error_message)
+        }
         Require ($json.Length -le 2000000) 'Unexpected local Node response size'
         $json | ConvertFrom-Json
     } finally {

@@ -8,7 +8,7 @@ $ast=[Management.Automation.Language.Parser]::ParseFile($pilot,[ref]$tokens,[ref
 if ($errors.Count -ne 0) { throw ($errors | Out-String) }
 # Load only the known top-level functions from our own test script; never run
 # its Windows/physical entry point. Substitute read-only synthetic observations.
-$wanted=@('Require','Exact-File','Device','Json-Api','Canonical-ChildPath','Classify-Child','Children','GpuMemory','Model-Placement','Vulkan-Identity')
+$wanted=@('Require','Exact-File','Device','Format-NodeApiFailure','Json-Api','Canonical-ChildPath','Classify-Child','Children','GpuMemory','Model-Placement','Vulkan-Identity')
 $defs=@($ast.EndBlock.Statements | Where-Object {$_ -is [Management.Automation.Language.FunctionDefinitionAst] -and $_.Name -in $wanted})
 if ($defs.Count -ne $wanted.Count) { throw 'Pilot control function missing' }
 . ([ScriptBlock]::Create(($defs | ForEach-Object {$_.Extent.Text}) -join "`n"))
@@ -37,6 +37,29 @@ try {
     Expect-Failure { Json-Api '/api/runtime' } 'loopback'
     $script:base='http://127.0.0.1:12345'
     Expect-Failure { Json-Api '/arbitrary' } 'API path'
+
+    # Keep the actual own Node HTTP failure as bounded, redacted evidence.
+    Add-Type -AssemblyName System.Net.Http
+    $script:report=[ordered]@{}
+    $errorJson='{"error":"GPU execution refused: official model loader did not prove requested GPU offload"}'
+    $response=[System.Net.Http.HttpResponseMessage]::new([System.Net.HttpStatusCode]::BadRequest)
+    $response.Content=[System.Net.Http.StringContent]::new($errorJson)
+    $fakeTask=[pscustomobject]@{response=$response}
+    $fakeTask | Add-Member ScriptMethod GetAwaiter { $this }
+    $fakeTask | Add-Member ScriptMethod GetResult { $this.response }
+    $script:http=[pscustomobject]@{task=$fakeTask}
+    $script:http | Add-Member ScriptMethod PostAsync { param($url,$content) $this.task }
+    Expect-Failure { Json-Api '/api/generate' @{model='pilot'} } 'HTTP 400 /api/generate: GPU execution refused'
+    Require ($script:report.http_failure.http_status -eq 400 -and $script:report.http_failure.api_path -eq '/api/generate' -and $script:report.http_failure.error_message -like '*did not prove requested GPU offload') 'HTTP failure detail missing'
+    $passes++
+    $example=(@{error=('failed under C:\Users\private\key.txt; bearer '+('a'*64))} | ConvertTo-Json -Compress)
+    $detail=Format-NodeApiFailure 500 '/api/generate' $example
+    Require ($detail.error_message -notlike '*C:\Users\private*' -and $detail.error_message -notlike ('*'+('a'*64)+'*') -and $detail.error_message -like '*failed under*') 'Private error data was not scrubbed'
+    $passes++
+    Require ((Format-NodeApiFailure 502 '/api/embed' '<not JSON>').error_message -eq 'Node returned no usable JSON error') 'Raw error body leaked'
+    $passes++
+    Require ((Format-NodeApiFailure 503 '/api/embed' ('x'*65537)).error_message -eq 'Node error body exceeded diagnostic limit') 'Unbounded diagnostic body accepted'
+    $passes++
 
     $vk=Vulkan-Identity "Available devices:`n  Vulkan0: Synthetic RTX GPU (12288 MiB, 12000 MiB free)`n" 'Synthetic RTX GPU'
     Require ($vk.device -eq 'Vulkan0' -and $vk.total_mib -eq 12288) 'Vulkan identity parsing failed'
