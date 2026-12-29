@@ -58,3 +58,18 @@ python3 scripts/verify-continuity-journal.py --seconds 86400 \
 超过四小时必须显式确认独立授权主机，并使用两个不同、尚不存在的输出文件。每秒记录一次进程/内核绑定摘要、单调及启动时钟、内存和请求计数，采样间隔超过 5 秒、休眠时钟差超过 2 秒、任一推理类型超过 180 秒没有新的成功请求、计数回退、进程退出或变更、日志缺终结记录均拒绝连续验收。每分钟持久化日志；故障后必须重新开始，不得续接或拼接。终结记录绑定完成报告，报告与日志都必须通过校验。哈希链不是远程主机或硬件认证。该测试只证明隔离 Linux CPU 负载的持续性，不证明 GPU、WAN、其他操作系统或生产 SLA。
 
 到达目标时间后停止新请求，并继续采样直到既有请求结束；Ctrl-C 或 SIGTERM 停止分发并清理独立测试服务，不能生成通过的终结记录。进程被强制杀死后的残缺日志也不能验收。
+
+### 本机 UDP 弱链路验收（冻结候选手动专项）
+
+对已独立验真并解压的 Linux CPU 候选以及固定摘要的 45,949,216 字节 GGUF，另行运行两条自有回环 UDP 用户态代理上的真实 QUIC 传输。代理每个方向增加 15 ms 延迟，并丢弃每个方向观测到的第 100 个数据报。无需特权网络操作、修改防火墙、使用公网中继或第三方授权票据。脚本检查两个来源实际贡献、零源站/复用字节、最终权重摘要、实际 384 维向量推理、代理流量及接收者身份与临时授权清理。
+
+```sh
+python3 scripts/test-udp-impaired-peer.py \
+  --binary /verified/burncloud --fixture /verified/all-minilm.gguf \
+  --manifest /verified/release-candidate.json --source-sha "$APPROVED_MAIN_SHA" \
+  --report /new/path/udp-impairment.json
+python3 scripts/verify-udp-impaired-peer.py \
+  --report /new/path/udp-impairment.json --manifest /verified/release-candidate.json
+```
+
+与同机应用层限速不同，这里实际丢弃 UDP 数据报，并记录代理观察到的字节及校验成功的 peer 分片字节守恒。数据报统计包含协议开销与重传，不等于应用有效字节；即使两条代理均观察到实际流量，也不能据此证明路径从未迁移或全部链路字节均经过代理。此验收仅为同机弱链路模拟，**不代表**实际公网/NAT/跨运营商、迅雷对标、GPU 或生产 SLA。仍需独立的实际网络门禁。普通 PR 只执行微型代理和合成报告反例检查，不重复 45.95 MB 实际下载。
