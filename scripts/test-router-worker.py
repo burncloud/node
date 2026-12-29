@@ -500,14 +500,23 @@ def main():
                     finally:
                         hardlink.unlink()
                     alias = root / "synthetic-key-junction"
+                    # These paths are owned temporary fixtures. Use the native
+                    # cmd mklink builtin rather than starting a second Windows
+                    # PowerShell host, which timed out before fixture creation.
+                    # Refuse metacharacters instead of interpolating untrusted
+                    # paths into a shell command. Do not skip the junction test.
+                    for path in (alias, private_dir):
+                        require(path.is_absolute() and not any(c in str(path) for c in '%!^&|<>"\r\n'),
+                                "unsafe synthetic junction path")
+                    cmd = Path(os.environ["SystemRoot"]) / "System32" / "cmd.exe"
                     junction = subprocess.run(
-                        ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
-                         "$ErrorActionPreference='Stop'; New-Item -ItemType Junction -Path $env:BC_TEST_JUNCTION -Target $env:BC_TEST_TARGET | Out-Null"],
-                        env={**server.env, "BC_TEST_JUNCTION":str(alias), "BC_TEST_TARGET":str(private_dir)},
-                        capture_output=True, timeout=20)
+                        [str(cmd), "/d", "/v:off", "/c", "mklink", "/J", str(alias), str(private_dir)],
+                        cwd=root, stdin=subprocess.DEVNULL, capture_output=True, timeout=20)
                     require(junction.returncode == 0, "could not prepare synthetic key directory junction")
-                    server.env["BURNCLOUD_WORKER_KEY_FILE"] = str(alias/"worker.key")
                     try:
+                        require(alias.is_junction() and os.path.samefile(alias, private_dir),
+                                "synthetic junction did not target the exact private fixture")
+                        server.env["BURNCLOUD_WORKER_KEY_FILE"] = str(alias/"worker.key")
                         rejected_start(server)
                     finally:
                         server.env["BURNCLOUD_WORKER_KEY_FILE"] = str(key_file)
