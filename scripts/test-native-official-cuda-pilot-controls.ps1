@@ -8,7 +8,7 @@ $ast=[Management.Automation.Language.Parser]::ParseFile($pilot,[ref]$tokens,[ref
 if ($errors.Count -ne 0) { throw ($errors | Out-String) }
 # Load only the known top-level functions from our own test script; never run
 # its Windows/physical entry point. Substitute read-only synthetic observations.
-$wanted=@('Require','Exact-File','Device','Format-NodeApiFailure','Json-Api','Canonical-ChildPath','Classify-Child','Children','GpuMemory','Model-Placement','Vulkan-Identity')
+$wanted=@('Require','Exact-File','Device','Format-NodeApiFailure','Json-Api','Canonical-ChildPath','Classify-Child','Children','GpuMemory','Model-Placement','Vulkan-Identity','Probe-CudaStartup')
 $defs=@($ast.EndBlock.Statements | Where-Object {$_ -is [Management.Automation.Language.FunctionDefinitionAst] -and $_.Name -in $wanted})
 if ($defs.Count -ne $wanted.Count) { throw 'Pilot control function missing' }
 . ([ScriptBlock]::Create(($defs | ForEach-Object {$_.Extent.Text}) -join "`n"))
@@ -149,6 +149,17 @@ try {
     $script:computeRows=@('111, N/A')
     $script:counterRows=@()
     Expect-Failure { Model-Placement 'pilot' $hash @() } 'No positive dedicated GPU memory'
+    # Exercise diagnostic-only subprocess/ACL/redirect paths with the local
+    # PowerShell executable, which rejects the official llama-server flags.
+    # This checks actual process logging and cleanup, not a GPU or upstream.
+    $script:Backend='cuda13'
+    $script:serverExe=(Get-Process -Id $PID -ErrorAction Stop).Path
+    $probeWork=Join-Path $root 'probe-control'
+    [IO.Directory]::CreateDirectory($probeWork) | Out-Null
+    $probe=Probe-CudaStartup $f $probeWork
+    Require ($probe.started -eq $true -and $probe.alive_after_wait -eq $false -and $probe.logs.Count -eq 2) 'Direct startup diagnostic fixture did not capture actual process exit/logs'
+    Require ((Test-Path -LiteralPath (Join-Path $probeWork 'engine-startup-stdout.log')) -and (Test-Path -LiteralPath (Join-Path $probeWork 'engine-startup-stderr.log')) -and -not (Test-Path -LiteralPath (Join-Path $probeWork 'temporary-probe-api.key'))) 'Diagnostic logfile/key cleanup fixture failed'
+    $passes++
     Write-Output "PASS $passes parser/fixture/synthetic GPU acceptance controls (NOT real GPU)"
 } finally {
     Remove-Item -LiteralPath $root -Recurse -Force

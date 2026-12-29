@@ -261,7 +261,7 @@ function Probe-CudaStartup([string]$Model,[string]$Work) {
         [IO.File]::WriteAllText($keyFile,$key+[Environment]::NewLine,(New-Object Text.UTF8Encoding($false)))
         $acl=Get-Acl -LiteralPath $keyFile
         $acl.SetAccessRuleProtection($true,$false)
-        $rule=New-Object Security.AccessControl.FileSystemAccessRule([Security.Principal.WindowsIdentity]::GetCurrent().User,'FullControl','Allow')
+        $rule=[Security.AccessControl.FileSystemAccessRule]::new([Security.Principal.WindowsIdentity]::GetCurrent().User,[Security.AccessControl.FileSystemRights]::FullControl,[Security.AccessControl.AccessControlType]::Allow)
         $acl.SetAccessRule($rule); Set-Acl -LiteralPath $keyFile -AclObject $acl
         foreach ($path in @($Model,$keyFile)) { Require ($path -notmatch '["\r\n]' -and [IO.Path]::IsPathRooted($path)) 'Unsafe diagnostic argument path' }
         $info=New-Object System.Diagnostics.ProcessStartInfo
@@ -270,7 +270,7 @@ function Probe-CudaStartup([string]$Model,[string]$Work) {
         $info.Arguments='--model "'+$Model+'" --host 127.0.0.1 --port 0 --api-key-file "'+$keyFile+'" --n-gpu-layers all --threads 1 --ctx-size 1024 --batch-size 512 --ubatch-size 512 --parallel 1 --no-ui --no-context-shift --alias burncloud-diagnostic --device CUDA0 --fit off --log-colors off --log-verbosity 3 --offline'
         $info.UseShellExecute=$false
         $info.CreateNoWindow=$true
-        $info.RedirectStandardOutput=$true; $info.RedirectStandardError=$true
+        $info.RedirectStandardInput=$true; $info.RedirectStandardOutput=$true; $info.RedirectStandardError=$true
         $info.EnvironmentVariables.Clear()
         $info.EnvironmentVariables['PATH']=$info.WorkingDirectory
         $info.EnvironmentVariables['SystemRoot']=$env:SystemRoot
@@ -280,6 +280,7 @@ function Probe-CudaStartup([string]$Model,[string]$Work) {
         $p.StartInfo=$info
         Require ($p.Start()) 'Could not start verified official CUDA diagnostic'
         $diagnostic.started=$true
+        $p.StandardInput.Close()
         $diagnostic.process_id=$p.Id
         $out=$p.StandardOutput.ReadToEndAsync()
         $err=$p.StandardError.ReadToEndAsync()
