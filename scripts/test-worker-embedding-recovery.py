@@ -1,0 +1,262 @@
+#!/usr/bin/env python3
+"""Real Linux loopback shared embedding and volatile recovery contract.
+
+Only an exact verified CPU candidate and fixed public embedding fixture, fresh
+owner store and synthetic credential. Not actual Router, WAN, GPU, durable
+idempotency or commercial billing. No private attempt IDs or raw vectors saved.
+"""
+import argparse
+import hashlib
+import http.client
+import json
+import math
+import os
+from pathlib import Path
+import re
+import runpy
+import secrets
+import sys
+import tempfile
+import time
+
+ROOT = Path(__file__).resolve().parent
+BASE = runpy.run_path(str(ROOT / 'test-runtime-resilience.py'))
+WORKER = runpy.run_path(str(ROOT / 'test-router-worker.py'))
+require = BASE['require']
+PIN = BASE['EMBED_SHA']
+ALIAS = 'worker-embedding-contract:latest'
+PATH = '/v1/embeddings'
+RECOVER = PATH + '/recovery'
+CAP = RECOVER + '/capabilities'
+PROFILE = 'sha256:' + hashlib.sha256(
+    ('synthetic-exact-worker-profile-v1:' + PIN + ':384:4096').encode()).hexdigest()
+PINS = {'X-BurnCloud-Model-SHA256': 'sha256:' + PIN,
+        'X-BurnCloud-Serving-Profile-SHA256': PROFILE}
+CAP_TOKENS = 4096
+
+
+def wire(worker, path, key, body=None, headers=(), hold=False):
+    host, port = worker.removeprefix('http://').split(':')
+    conn = http.client.HTTPConnection(host, int(port), timeout=120)
+    keep = False
+    try:
+        raw = json.dumps(body).encode() if body is not None else None
+        conn.putrequest('POST' if raw is not None else 'GET', path)
+        if key is not None:
+            conn.putheader('Authorization', 'Bearer ' + key)
+        for k, v in headers:
+            conn.putheader(k, v)
+        if raw is not None:
+            conn.putheader('Content-Type', 'application/json')
+            conn.putheader('Content-Length', str(len(raw)))
+        conn.endheaders(raw)
+        if hold:
+            keep = True
+            return conn
+        response = conn.getresponse()
+        return response.status, dict((k.lower(), v) for k, v in response.getheaders()), response.read()
+    finally:
+        if not keep:
+            conn.close()
+
+
+def pins(extra=None):
+    return list(PINS.items()) + list((extra or {}).items())
+
+
+def attempt_headers(attempt):
+    return {'X-BurnCloud-Worker-Attempt': attempt, 'X-BurnCloud-Worker-Recovery': 'true'}
+
+
+def body(inputs=None):
+    return {'model': ALIAS, 'input': inputs or ['hello world','the quick brown fox'],
+            'dimensions': 384, 'encoding_format': 'float', 'truncate': False}
+
+
+def actual_vectors(raw, count):
+    r = json.loads(raw)
+    require(r['model'] == ALIAS and r['object'] == 'list' and len(r['data']) == count,
+            'wrong embedding identity or batch length')
+    for i, vector in enumerate(r['data']):
+        v = vector['embedding']
+        require(vector['index'] == i and len(v) == 384 and all(math.isfinite(x) for x in v)
+                and abs(sum(x*x for x in v)-1) < .0001, 'invalid actual normalized embedding')
+    usage = r['usage']
+    require(set(usage) == {'prompt_tokens','total_tokens'}
+            and 0 < usage['prompt_tokens'] == usage['total_tokens'] <= CAP_TOKENS,
+            'not input-only token accounting')
+    return usage['prompt_tokens']
+
+
+def state(server):
+    return server.checked('/api/admission')
+
+
+def accepted(server):
+    return state(server)['state']['accepted']
+
+
+def ready(worker,key,expected):
+    status,_,raw=wire(worker,'/v1/models',key)
+    r=json.loads(raw)
+    require(status==200 and r['burncloud_readiness_schema']==2 and r['ready'] is expected,
+            'wrong schema 2 readiness')
+    if expected:
+        require(r['data']==[{'id':ALIAS,'object':'model','burncloud_model_sha256':'sha256:'+PIN,
+                            'burncloud_modality':'embedding','burncloud_embedding_dimensions':384,
+                            'burncloud_serving_profile_sha256':PROFILE}], 'wrong exact ready mapping')
+    else:
+        require(r['data']==[], 'closed Worker advertised model')
+
+
+def expect(worker,path,key,status,body_value=None,headers=()):
+    code,h,raw=wire(worker,path,key,body_value,headers)
+    require(code==status,f'{path}: expected status {status}, got {code}')
+    return h,raw
+
+
+def pin_error(worker,key,status,code,headers):
+    _,raw=expect(worker,PATH,key,status,body(),headers)
+    require(json.loads(raw)['error']['code']==code, 'incorrect exact pre-admission pin error classification')
+
+
+def fetch_recovered(worker,key,attempt,seconds=20):
+    deadline=time.monotonic()+seconds
+    while time.monotonic()<deadline:
+        code,h,raw=wire(worker,RECOVER,key,headers=pins(attempt_headers(attempt)))
+        if code==200:
+            require(h.get('x-burncloud-worker-replayed')=='true','missing replay indicator')
+            return raw
+        require(code in (404,409),'unexpected fetch-only state')
+        time.sleep(.05)
+    raise AssertionError('admitted synthetic request result not recovered')
+
+
+def main():
+    p=argparse.ArgumentParser(description=__doc__)
+    p.add_argument('--binary',type=Path,required=True)
+    p.add_argument('--manifest',type=Path,required=True)
+    p.add_argument('--embed',type=Path,required=True)
+    p.add_argument('--report',type=Path,required=True)
+    a=p.parse_args()
+    require(sys.platform=='linux','actual Linux CPU-only pilot required')
+    require(not a.report.exists(),'report already exists')
+    exe=a.binary.resolve(strict=True);fixture=a.embed.resolve(strict=True)
+    m=json.loads(a.manifest.read_text())
+    require(m.get('packaging_tree')=='clean' and re.fullmatch('[0-9a-f]{40}',m['source_sha'])
+            and re.fullmatch('[0-9a-f]{64}',m['archive_sha256'])
+            and re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+',m['version'])
+            and isinstance(m['ci_run_id'],str) and m['ci_run_id'].isdecimal()
+            and BASE['file_sha'](exe)==m['binary_sha256'] and BASE['file_sha'](fixture)==PIN,
+            'exact candidate or public fixture mismatch')
+    report={k:m[k] for k in ('source_sha','binary_sha256','archive_sha256','ci_run_id','version')}
+    report.update(passed=False,scope='actual same-host Linux CPU shared embedding and volatile recovery; not Router, WAN, GPU, durable idempotency or production',
+                  weight_sha256=PIN,serving_profile_sha256=PROFILE,checks=[])
+    checks=report['checks']
+    with tempfile.TemporaryDirectory(prefix='burncloud-worker-embed-') as d:
+        root=Path(d);s=BASE['Server'](exe,root,4)
+        key=secrets.token_hex(32);key_file=root/'synthetic-worker.key'
+        fd=os.open(key_file,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
+        with os.fdopen(fd,'w') as f:f.write(key+'\n')
+        try:
+            runtime=s.start()
+            require(runtime['gpu_offload_supported'] is False,'CPU-only candidate required')
+            s.install(ALIAS,fixture,PIN);s.stop()
+            s.env.update(BURNCLOUD_WORKER_PORT='0',BURNCLOUD_WORKER_MODEL=ALIAS,
+                         BURNCLOUD_WORKER_SHA256='sha256:'+PIN,BURNCLOUD_WORKER_KEY_FILE=str(key_file),
+                         BURNCLOUD_WORKER_MODE='embedding',BURNCLOUD_WORKER_EMBED_DIMENSIONS='384',
+                         BURNCLOUD_WORKER_EMBED_PROFILE_SHA256=PROFILE,BURNCLOUD_WORKER_MAX_TOKENS=str(CAP_TOKENS))
+            s.start();w=WORKER['locate_worker'](s);ready(w,key,False)
+            expect(w,PATH,key,503,body(),pins())
+            expect(w,CAP,key,404,headers=pins())
+            expect(w,RECOVER,key,404,headers=pins(attempt_headers(secrets.token_hex(32))))
+            s.checked('/api/worker/consent',{'accepting_shared_work':True});ready(w,key,True)
+            before=accepted(s)
+            expect(w,PATH,None,401,body(),pins())
+            pin_error(w,key,400,'worker_artifact_pin_required',[('X-BurnCloud-Serving-Profile-SHA256',PROFILE)])
+            pin_error(w,key,409,'worker_artifact_pin_mismatch',[('X-BurnCloud-Model-SHA256','sha256:'+'0'*64),('X-BurnCloud-Serving-Profile-SHA256',PROFILE)])
+            pin_error(w,key,400,'worker_artifact_pin_invalid',pins()+[('X-BurnCloud-Model-SHA256','sha256:'+PIN)])
+            pin_error(w,key,400,'worker_serving_profile_pin_required',[('X-BurnCloud-Model-SHA256','sha256:'+PIN)])
+            pin_error(w,key,409,'worker_serving_profile_pin_mismatch',[('X-BurnCloud-Model-SHA256','sha256:'+PIN),('X-BurnCloud-Serving-Profile-SHA256','sha256:'+'0'*64)])
+            pin_error(w,key,400,'worker_serving_profile_pin_invalid',pins()+[('X-BurnCloud-Serving-Profile-SHA256',PROFILE)])
+            expect(w,PATH,key,400,{**body(),'dimensions':128},pins())
+            expect(w,PATH,key,400,{**body(),'encoding_format':'base64'},pins())
+            expect(w,PATH,key,400,{**body(),'truncate':True},pins())
+            expect(w,PATH,key,400,body(['']),pins())
+            expect(w,PATH,key,400,body(['x']*97),pins())
+            expect(w,PATH,key,400,body(),pins(attempt_headers(secrets.token_hex(32))))
+            expect(w,'/v1/chat/completions',key,404,body(),pins())
+            require(accepted(s)==before,'pre-admission negative or disabled recovery submitted work')
+            # Aggregate token limit is checked after queue admission but
+            # before any decode/output; no partial vectors or success usage.
+            status,_,raw=wire(w,PATH,key,body(['hello '*64]*96),pins())
+            rejected=json.loads(raw)
+            require(status>=400 and 'data' not in rejected and 'usage' not in rejected,
+                    'oversized aggregate input produced vectors or success usage')
+            after_limit=accepted(s)
+            require(after_limit==before+1,'aggregate cap did not exercise actual admission')
+            report['aggregate_cap_http']=status
+            before=after_limit
+            _,raw=expect(w,PATH,key,200,body(),pins())
+            report['normal_input_tokens']=actual_vectors(raw,2)
+            require(accepted(s)==before+1,'normal actual embedding did not admit exactly once')
+            checks.append('closed by default; disabled recovery endpoints; exact schema2; auth and pin failures pre-admission; correct batch input-only usage')
+            s.stop()
+            s.env['BURNCLOUD_WORKER_EMBED_RECOVERY']='true'
+            s.start();w=WORKER['locate_worker'](s);ready(w,key,False)
+            s.checked('/api/worker/consent',{'accepting_shared_work':True});ready(w,key,True)
+            _,raw=expect(w,CAP,key,200,headers=pins())
+            c=json.loads(raw)
+            require(c['fetch_only'] is True and c['ttl_seconds']==60 and c['artifact_sha256']=='sha256:'+PIN
+                    and c['serving_profile_sha256']==PROFILE,'invalid explicit recovery capability')
+            attempt=secrets.token_hex(32)
+            before=accepted(s)
+            h,raw=expect(w,PATH,key,200,body(),pins(attempt_headers(attempt)))
+            require(h.get('x-burncloud-worker-recovery-available')=='true','result was not retained')
+            report['recoverable_input_tokens']=actual_vectors(raw,2)
+            replay=fetch_recovered(w,key,attempt)
+            require(replay==raw,'retrieval did not preserve exact original body')
+            expect(w,PATH,key,409,body(),pins(attempt_headers(attempt)))
+            expect(w,RECOVER,None,401,headers=pins(attempt_headers(attempt)))
+            expect(w,RECOVER,key,400,headers=[('X-BurnCloud-Model-SHA256','sha256:'+PIN)]+list(attempt_headers(attempt).items()))
+            require(accepted(s)==before+1,'fetch or duplicate submitted new actual work')
+            checks.append('explicit recovery capability; exact byte replay; duplicate and unauthenticated/wrong-profile fetch rejected; one admission')
+            # A remote caller closes its socket without reading the output,
+            # after the owner admission counter confirms real acceptance.
+            lost=secrets.token_hex(32);before=accepted(s)
+            conn=wire(w,PATH,key,body(['hello world ' * 24]*16),pins(attempt_headers(lost)),hold=True)
+            try:
+                WORKER['wait_state'](s,lambda v:v['state']['accepted']==before+1,seconds=10)
+            finally:
+                conn.close()
+            recovered=fetch_recovered(w,key,lost,seconds=30)
+            report['disconnected_input_tokens']=actual_vectors(recovered,16)
+            expect(w,PATH,key,409,body(),pins(attempt_headers(lost)))
+            require(accepted(s)==before+1,'disconnected request or retry was not exactly one admission')
+            checks.append('actual accepted batch socket closed without reading; exact recoverable result, no duplicate admission')
+            s.checked('/api/worker/consent',{'accepting_shared_work':False});ready(w,key,False)
+            before=accepted(s)
+            expect(w,PATH,key,503,body(),pins())
+            require(fetch_recovered(w,key,lost)==recovered and accepted(s)==before,'pause did not drain already retained response without admitting work')
+            key_file.chmod(0o644)
+            expect(w,RECOVER,key,401,headers=pins(attempt_headers(lost)))
+            key_file.chmod(0o600)
+            expect(w,RECOVER,key,404,headers=pins(attempt_headers(lost)))
+            ready(w,key,False)
+            checks.append('owner pause closes new work; previous response fetch only; credential revocation clears cache and consent, restore cannot reopen')
+            s.checked('/api/worker/consent',{'accepting_shared_work':True})
+            last=secrets.token_hex(32)
+            expect(w,PATH,key,200,body(),pins(attempt_headers(last)))
+            s.stop();s.start();w=WORKER['locate_worker'](s);ready(w,key,False)
+            expect(w,RECOVER,key,404,headers=pins(attempt_headers(last)))
+            require(accepted(s)==0,'restart replay admitted work')
+            checks.append('process restart clears volatile result and owner consent without inference')
+            report['passed']=True
+        finally:
+            s.stop()
+    a.report.write_text(json.dumps(report,indent=2)+'\n')
+    print('Actual shared embedding and volatile recovery contract PASS')
+
+
+if __name__=='__main__':
+    main()

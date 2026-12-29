@@ -329,7 +329,9 @@ jobs:
         if: github.event_name != 'pull_request'
         with:
           name: burncloud-node-worker-contract-evidence
-          path: ${{ runner.temp }}/burncloud-node-worker-contract.json
+          path: |
+            ${{ runner.temp }}/burncloud-node-worker-contract.json
+            ${{ runner.temp }}/burncloud-node-worker-embedding-recovery.json
           if-no-files-found: error
           retention-days: 7
       - uses: actions/upload-artifact@v4
@@ -556,7 +558,9 @@ jobs:
         if: matrix.group == 'resilience'
         with:
           name: burncloud-node-worker-contract-evidence
-          path: ${{ runner.temp }}/burncloud-node-worker-contract.json
+          path: |
+            ${{ runner.temp }}/burncloud-node-worker-contract.json
+            ${{ runner.temp }}/burncloud-node-worker-embedding-recovery.json
           if-no-files-found: error
           retention-days: 7
 
