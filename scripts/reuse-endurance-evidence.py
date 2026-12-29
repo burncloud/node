@@ -238,6 +238,48 @@ def verify_packaged_harness(dist, current):
             require(f.read() == (ROOT / HARNESS).read_bytes(), "packaged harness differs from source")
 
 
+def bind_prior_source(run, before, repo, token, helper):
+    """The workflow_run wrapper may start at a newer default-branch commit.
+
+    The actual job checked out the triggering successful Rust push, independently
+    reread its artifact and recorded that candidate. Do not mistake the wrapper
+    head for the tested source, nor trust an arbitrary source SHA in a report.
+    A mismatch needs a verified main ancestor, exact triggering Rust run and
+    immutable original candidate bytes. Manual dispatch still requires equality.
+    """
+    old = candidate(before)
+    wrapper_head = run["head_sha"]
+    require(isinstance(wrapper_head, str) and SHA40.fullmatch(wrapper_head), "invalid prior wrapper head")
+    if old["source_sha"] == wrapper_head:
+        return "wrapper_head_matches_candidate"
+    require(run["event"] == "workflow_run" and
+            subprocess.run(["git", "merge-base", "--is-ancestor", old["source_sha"], wrapper_head],
+                           cwd=ROOT, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                           timeout=20).returncode == 0,
+            "prior source is not an ancestor of the automatic wrapper head")
+    source_run = api(repo, f"actions/runs/{old['ci_run_id']}", token, helper)
+    select = runpy.run_path(str(ROOT / "scripts/select-endurance-artifact.py"))
+    select["verify_run"](source_run, old["ci_run_id"], old["source_sha"], repo)
+    require(type(source_run.get("run_attempt")) is int and source_run["run_attempt"] == 1
+            and source_run["repository"]["id"] == run["repository"]["id"],
+            "prior original Rust run is not the same-repository first successful attempt")
+    listing = api(repo, f"actions/runs/{old['ci_run_id']}/artifacts?name=burncloud-node-linux-x86_64&per_page=10",
+                  token, helper)
+    artifact_id, digest = select["select"](listing, old["ci_run_id"], old["source_sha"])
+    require(str(artifact_id) == before["artifact_id"] and digest == "sha256:" + before["artifact_sha256"]
+            and listing["artifacts"][0]["workflow_run"]["repository_id"] == run["repository"]["id"],
+            "prior original candidate artifact identity differs")
+    with tempfile.TemporaryDirectory(prefix="node-prior-source-readback-") as tmp:
+        original = Path(tmp) / "original.zip"
+        helper["fetch_exact"](f"https://api.github.com/repos/{repo}/actions/artifacts/{artifact_id}", token,
+                              str(artifact_id), old["ci_run_id"], before["artifact_sha256"], original)
+        verify = runpy.run_path(str(ROOT / "scripts/verify-release-candidate.py"))["verify_artifact"]
+        verified = verify(original, before["artifact_sha256"], old["source_sha"], old["version"],
+                          old["archive_sha256"], old["ci_run_id"])
+        require(verified == old, "prior original manifest or executable differs from completed report")
+    return "triggering_rust_artifact_independently_rebound"
+
+
 def find_reuse(current_readback, dist, repo, token, current_id):
     helper = runpy.run_path(str(ROOT / "scripts/verify-uploaded-candidate.py"))
     current = candidate(current_readback)
@@ -287,11 +329,12 @@ def find_reuse(current_readback, dist, repo, token, current_id):
                                   str(a["id"]), str(rid), a["digest"][7:], target, NAME)
             before, report = read_zip(target, a["size_in_bytes"], a["digest"][7:])
         old, _ = validate_actual(before, report, current_readback)
-        require(old["source_sha"] == run["head_sha"], "prior run source differs")
+        source_binding = bind_prior_source(run, before, repo, token, helper)
         harness_sha, transition = same_contract(old["source_sha"], current["source_sha"])
         result = {"schema": 1, "result": "reused-identical-runtime-not-new-soak",
                 "current_candidate": current, "prior_candidate": old,
                 "prior_endurance_run_id": rid, "prior_endurance_artifact_id": a["id"],
+                "prior_workflow_head_sha": run["head_sha"], "prior_source_binding": source_binding,
                 "prior_endurance_artifact_sha256": a["digest"][7:],
                 "harness_sha256": harness_sha, "duration_seconds": report["soak"]["duration_s"],
                 "ignored_cancelled_run_ids": cancelled,
