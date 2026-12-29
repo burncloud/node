@@ -175,3 +175,57 @@ async fn real_embedding_rejects_unrequested_truncation() -> Result<()> {
     assert!(!home.path().join("unused").exists());
     Ok(())
 }
+
+#[tokio::test]
+async fn diagnostic_report_is_offline_by_default_and_never_exports_config() -> Result<()> {
+    let (addr, log) = decoy().await?;
+    let home = tempfile::tempdir()?;
+    let result = timeout(
+        Duration::from_secs(15),
+        isolated(home.path(), &addr)
+            .env("BURNCLOUD_REGISTRY_TOKEN", "synthetic-secret-never-print")
+            .arg("diagnose")
+            .output(),
+    )
+    .await??;
+    ensure!(result.status.success() && result.stderr.is_empty());
+    let body: serde_json::Value = serde_json::from_slice(&result.stdout)?;
+    assert_eq!(body["schema"], 1);
+    assert_eq!(body["local_service"]["status"], "not-requested");
+    assert_eq!(
+        body["hardware"]["inference_build"],
+        cfg!(feature = "inference")
+    );
+    assert!(log.lock().unwrap().is_empty());
+    assert!(!String::from_utf8_lossy(&result.stdout).contains("synthetic-secret-never-print"));
+    assert!(!String::from_utf8_lossy(&result.stdout).contains(&addr));
+
+    let result = timeout(
+        Duration::from_secs(15),
+        isolated(home.path(), &addr)
+            .args(["diagnose", "--local-service"])
+            .output(),
+    )
+    .await??;
+    ensure!(result.status.success() && result.stderr.is_empty());
+    let body: serde_json::Value = serde_json::from_slice(&result.stdout)?;
+    assert_eq!(
+        body["local_service"],
+        json!({"status":"unexpected-service"})
+    );
+    assert_eq!(*log.lock().unwrap(), ["GET /api/runtime"]);
+
+    let result = isolated(home.path(), "http://example.invalid/?secret=private")
+        .args(["diagnose", "--local-service"])
+        .output()
+        .await?;
+    ensure!(result.status.success() && result.stderr.is_empty());
+    let body: serde_json::Value = serde_json::from_slice(&result.stdout)?;
+    assert_eq!(
+        body["local_service"],
+        json!({"status":"invalid-loopback-config"})
+    );
+    assert!(!String::from_utf8_lossy(&result.stdout).contains("private"));
+    assert!(!home.path().join("unused").exists());
+    Ok(())
+}

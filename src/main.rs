@@ -9,6 +9,7 @@ mod compat;
 mod config;
 #[cfg(feature = "inference")]
 mod cpu;
+mod diagnostics;
 #[cfg(feature = "inference")]
 mod direct;
 #[cfg(feature = "inference")]
