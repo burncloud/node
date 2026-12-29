@@ -159,8 +159,75 @@ fn copy_exact(a: &super::Asset, from: &Path, to: &Path) -> Result<()> {
     let mut temp = tempfile::NamedTempFile::new_in(parent)?;
     std::io::copy(&mut input, &mut temp)?;
     temp.as_file().sync_all()?;
-    verified_archive(temp.path(), a)?;
-    temp.persist_noclobber(to)?;
+    drop(verified_archive(temp.path(), a)?);
+    // Close all file handles before the no-clobber publication; Windows may
+    // reject a rename while even a temporary-file writer is still open.
+    temp.into_temp_path()
+        .persist_noclobber(to)
+        .context("publish verified original engine archive")?;
+    Ok(())
+}
+
+// Windows pinned storage allows ordinary in-place file writes but rejects
+// directory-entry renames. Never drop the ancestor guard or use a loose ACL.
+// A completed source is independently hashed before an exclusive destination
+// is created. The exact private receipt authorizes recovery of only our own
+// interrupted export; an unrelated existing file is never overwritten.
+#[cfg(windows)]
+fn export_marker(a: &super::Asset) -> Result<Vec<u8>> {
+    Ok(serde_json::to_vec(&json!({
+        "schema":1,"name":a.name,"bytes":a.bytes,"sha256":a.sha256
+    }))?)
+}
+
+#[cfg(windows)]
+fn verify_export_marker(a: &super::Asset, state: &Path) -> Result<()> {
+    regular(state)?;
+    let file = cigar_windows_ipc::open_owner_only_credential_file(state)?;
+    let mut bytes = Vec::new();
+    file.take(8193).read_to_end(&mut bytes)?;
+    ensure!(
+        bytes == export_marker(a)?,
+        "invalid engine export recovery marker"
+    );
+    Ok(())
+}
+
+#[cfg(windows)]
+fn copy_exact_windows(a: &super::Asset, from: &Path, to: &Path, state: &Path) -> Result<()> {
+    let mut input = verified_archive(from, a)?;
+    let mut output = if to.try_exists()? {
+        if verified_archive(to, a).is_ok() {
+            return Ok(());
+        }
+        verify_export_marker(a, state)?;
+        let output = mutable_file(to)?;
+        // The pinned cache and its exact marker belong to this archive. A
+        // previous process could have stopped mid-copy. No new network read.
+        output.set_len(0)?;
+        output
+    } else {
+        let marked = state.try_exists()?;
+        if marked {
+            verify_export_marker(a, state)?;
+        }
+        let output = cigar_windows_ipc::create_owner_only_credential_file(to)?;
+        if !marked {
+            let mut marker = cigar_windows_ipc::create_owner_only_credential_file(state)?;
+            marker.write_all(&export_marker(a)?)?;
+            marker.sync_all()?;
+        }
+        output
+    };
+    ensure!(
+        std::io::copy(&mut input, &mut output)? == a.bytes,
+        "short verified engine export"
+    );
+    output.sync_all()?;
+    drop(output);
+    // An interrupted export remains unusable: installer and every reuse
+    // verify the *entire* pinned size and SHA before execution.
+    drop(verified_archive(to, a)?);
     Ok(())
 }
 
@@ -233,7 +300,8 @@ impl Cache {
                         ".swarm.map",
                         ".swarm.hashes",
                         ".transfer.lock",
-                        ".partial"
+                        ".partial",
+                        ".export.state"
                     ]
                     .iter()
                     .any(|suffix| name == format!("{base}{suffix}"))),
@@ -261,6 +329,22 @@ impl Cache {
             _blobs: blobs_guard,
             _archives: archives_guard,
         })
+    }
+
+    #[cfg(windows)]
+    fn export_state(&self, a: &super::Asset) -> Result<PathBuf> {
+        Ok(self.store.path(&pin(a).0)?.with_extension("export.state"))
+    }
+
+    fn export(&self, a: &super::Asset, from: &Path, to: &Path) -> Result<()> {
+        #[cfg(windows)]
+        {
+            copy_exact_windows(a, from, to, &self.export_state(a)?)
+        }
+        #[cfg(not(windows))]
+        {
+            copy_exact(a, from, to)
+        }
     }
 }
 
@@ -426,14 +510,39 @@ pub(super) async fn receive(
     {
         let exported = cache.archives.join(&a.name);
         if exported.try_exists()? {
-            verified_archive(&exported, a)?;
-            eprintln!("Reusing verified original {}", a.name);
-            transfers.push(json!({"archive":a.name,"digest":digest,"total":size,"completed":size,"origin_bytes":0,"peer_bytes":0,"reused_bytes":size,"speed_bps":0,"elapsed_ms":0,"status":"success","source":"verified-export"}));
-            continue;
+            let verified = verified_archive(&exported, a);
+            if verified.is_ok() {
+                eprintln!("Reusing verified original {}", a.name);
+                transfers.push(json!({"archive":a.name,"digest":digest,"total":size,"completed":size,"origin_bytes":0,"peer_bytes":0,"reused_bytes":size,"speed_bps":0,"elapsed_ms":0,"status":"success","source":"verified-export"}));
+                continue;
+            }
+            #[cfg(windows)]
+            verify_export_marker(a, &cache.export_state(a)?)
+                .context("refusing to overwrite an unmarked engine archive")?;
+            #[cfg(not(windows))]
+            drop(verified?);
         }
         let path = cache.store.path(&digest)?;
-        if path.try_exists()? && verified_archive(&path, a).is_ok() {
-            copy_exact(a, &path, &exported)?;
+        let completed = if cfg!(windows) {
+            path.with_extension("swarm.part")
+        } else {
+            path.clone()
+        };
+        // An old candidate may already have used the final digest filename.
+        // A Windows stable part is reusable only after its entire pinned
+        // digest is independently checked, not from its bitmap alone.
+        let existing = if path.try_exists()? && verified_archive(&path, a).is_ok() {
+            Some(&path)
+        } else if completed != path
+            && completed.try_exists()?
+            && verified_archive(&completed, a).is_ok()
+        {
+            Some(&completed)
+        } else {
+            None
+        };
+        if let Some(existing) = existing {
+            cache.export(a, existing, &exported)?;
             transfers.push(json!({"archive":a.name,"digest":digest,"total":size,"completed":size,"origin_bytes":0,"peer_bytes":0,"reused_bytes":size,"speed_bps":0,"elapsed_ms":0,"status":"success","source":"verified-cache"}));
             continue;
         }
@@ -494,8 +603,8 @@ pub(super) async fn receive(
             "archive transfer receipt mismatch"
         );
         transfers.push(progress);
-        verified_archive(&path, a)?;
-        copy_exact(a, &path, &exported)?;
+        drop(verified_archive(&completed, a)?);
+        cache.export(a, &completed, &exported)?;
         eprintln!("Exact official P2P archive verified: {}", a.name);
     }
     Ok(ReceiveResult {

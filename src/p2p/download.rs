@@ -152,15 +152,27 @@ impl Partial {
         self.map.flush().await?;
         Ok(())
     }
-    async fn commit(mut self, store: &Store, c: &Content) -> Result<()> {
+    async fn commit(mut self, store: &Store, c: &Content, keep_part: bool) -> Result<()> {
         self.data.sync_all().await?;
         self.data.seek(SeekFrom::Start(0)).await?;
         let digest = format!("sha256:{:x}", hash_file(&mut self.data).await?.finalize());
         ensure!(digest == c.digest, "final model SHA-256 mismatch");
         let _guard = store.writes.lock().await;
         store.require_worker_weight_mutable(&c.digest)?;
-        fs::rename(&self.part, &self.final_path).await?;
-        drop(self.map);
+        // Windows rename/delete must not race with a retained Tokio file handle.
+        // into_std waits for pending blocking I/O before the handle is closed.
+        drop(self.data.into_std().await);
+        drop(self.map.into_std().await);
+        if keep_part {
+            // A Windows owner-private engine directory is pinned without
+            // write/delete sharing. Keep the already verified content under
+            // its stable partial name; the engine adapter rehashes it before
+            // use or export. Never relax the directory guard for a rename.
+            return Ok(());
+        }
+        fs::rename(&self.part, &self.final_path)
+            .await
+            .context("publish verified P2P content")?;
         let _ = fs::remove_file(&self.map_path).await;
         let _ = fs::remove_file(self.final_path.with_extension("partial")).await;
         Ok(())
@@ -634,7 +646,18 @@ impl Network {
                 tx.send(p.update("using verified local weight")).await?;
                 return Ok(());
             }
-            super::atomic_write(&saved, &index).await?;
+            // A verified table is available. Distinguish local persistence
+            // failure from discovery failure without exposing bearer grants.
+            tx.send(p.update("verified piece table")).await?;
+            // Only model transfers can fall back to a registry using a saved
+            // table. Engine archives always require a live authenticated
+            // pinned peer table on every attempt, so saving it is unnecessary.
+            // Resume still rehashes every marked piece against the new table.
+            if !s.isolated_engine {
+                super::atomic_write(&saved, &index)
+                    .await
+                    .context("persist verified P2P piece table locally")?;
+            }
             let mut partial = Partial::open(path, &c).await?;
             let job = PieceJob {
                 shared: s,
@@ -645,7 +668,9 @@ impl Network {
             job.run(&mut partial, &mut p, seeds, discovery, deadline)
                 .await?;
             tx.send(p.update("verifying sha256 digest")).await?;
-            partial.commit(store, &c).await?;
+            partial
+                .commit(store, &c, cfg!(windows) && s.isolated_engine)
+                .await?;
             let _ = fs::remove_file(saved).await;
             Ok::<(), anyhow::Error>(())
         };

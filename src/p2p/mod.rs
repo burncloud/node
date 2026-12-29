@@ -15,6 +15,7 @@ use sha2::{Digest, Sha256};
 use stats::{Limits, Stats};
 use std::{
     collections::BTreeMap,
+    io::Write,
     path::{Path, PathBuf},
     sync::{
         Arc, RwLock,
@@ -23,7 +24,7 @@ use std::{
 };
 use tokio::{
     fs::File,
-    io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, SeekFrom},
+    io::{AsyncReadExt, AsyncSeekExt, SeekFrom},
     sync::{Mutex, OnceCell, Semaphore},
 };
 
@@ -178,17 +179,44 @@ fn number(key: &str, default: u64, min: u64, max: u64) -> Result<u64> {
 }
 
 async fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {
-    let parent = path.parent().context("invalid state path")?;
-    tokio::fs::create_dir_all(parent).await?;
-    let tmp = tempfile::NamedTempFile::new_in(parent)?;
-    let mut file = File::from_std(tmp.reopen()?);
-    file.write_all(data).await?;
-    file.sync_all().await?;
-    drop(file);
-    tmp.persist(path)?;
-    #[cfg(unix)]
-    File::open(parent).await?.sync_all().await?;
-    Ok(())
+    let path = path.to_owned();
+    let data = data.to_vec();
+    // Never reopen the named temporary file via tokio::fs::File. On Windows
+    // its blocking I/O can retain another OS handle across drop/persist.
+    // Keep write, sync, close/rename and directory sync in one blocking task.
+    tokio::task::spawn_blocking(move || {
+        let parent = path.parent().context("invalid state path")?;
+        std::fs::create_dir_all(parent)?;
+        let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+        tmp.write_all(&data)?;
+        tmp.as_file().sync_all()?;
+        // A scanner may briefly hold the file without FILE_SHARE_DELETE.
+        // Retry only a transient Windows sharing/lock violation. Never delete
+        // the destination, loosen its ACL or publish unverified bytes.
+        let mut retries = 0;
+        loop {
+            match tmp.persist(&path) {
+                Ok(file) => {
+                    drop(file);
+                    break;
+                }
+                Err(error)
+                    if cfg!(windows)
+                        && matches!(error.error.raw_os_error(), Some(32 | 33))
+                        && retries < 5 =>
+                {
+                    tmp = error.file;
+                    retries += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(50 * retries));
+                }
+                Err(error) => return Err(error).context("atomic P2P state publication failed"),
+            }
+        }
+        #[cfg(unix)]
+        std::fs::File::open(parent)?.sync_all()?;
+        Ok(())
+    })
+    .await?
 }
 
 impl Shared {
@@ -753,6 +781,32 @@ mod local_only_state_tests {
         let cfg = initial_config(root.path(), true)?;
         assert!(cfg.peers.is_empty() && cfg.shares.is_empty());
         assert!(!root.path().join("p2p").exists());
+        Ok(())
+    }
+}
+
+// Native Windows regression: repeatedly publish both fresh and existing
+// piece-table files without a second handle, and immediately remove/reopen.
+#[cfg(test)]
+mod atomic_state_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn piece_table_publish_and_replace_closes_all_handles() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("cache").join("archive.swarm.hashes");
+        for i in 0..64u8 {
+            let expected = vec![i; 32 * 109];
+            atomic_write(&path, &expected).await?;
+            assert_eq!(std::fs::read(&path)?, expected);
+            if i % 2 == 1 {
+                std::fs::remove_file(&path)?;
+            }
+            assert_eq!(
+                std::fs::read_dir(path.parent().unwrap())?.count(),
+                usize::from(i % 2 == 0)
+            );
+        }
         Ok(())
     }
 }
