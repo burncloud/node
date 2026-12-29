@@ -192,10 +192,10 @@ impl Config {
             }
             _ => bail!("unsupported Worker mode"),
         };
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", windows)))]
         ensure!(
             matches!(&mode, Mode::Chat),
-            "shared embedding Worker is an experimental Linux-only pilot pending native platform acceptance"
+            "shared embedding Worker requires a validated native Linux or Windows platform"
         );
         #[cfg(windows)]
         ensure!(
