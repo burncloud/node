@@ -1,0 +1,226 @@
+#!/usr/bin/env python3
+"""Actual historical setup proof, only in a disposable native Windows standard user.
+
+No signature, production, GPU, real update service or cross-version release claim.
+The two bundled historical CPU payloads have the same semantic version.
+"""
+import argparse
+import csv
+import ctypes
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import runpy
+import stat
+import subprocess
+import sys
+import time
+
+ROOT = Path(__file__).resolve().parent
+BASE = runpy.run_path(str(ROOT/'test-runtime-resilience.py'))
+PIN = BASE['EMBED_SHA']
+BINARY_PINS = ('15456f64336d94e8b3a627e4748de645ab52d885726146ae5cc2de0c79419b1d',
+               '3121dc4db1f73a338a5511be02d7d14dd8fdd6ff4acb28a6fef85511f7057b74')
+FILES = {'burncloud.exe','README.txt','THIRD-PARTY-NOTICES.txt','WINDOWS-THIRD-PARTY-NOTICES.txt',
+         'runtime-manifest.json','SHA256SUMS','NSIS-NOTICES.txt'}
+MODEL = 'setup-pilot-embed:latest'
+
+
+def need(ok, msg):
+    if not ok:
+        raise ValueError(msg)
+
+
+def sha(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def plain_dir(path):
+    s = path.lstat()
+    need(stat.S_ISDIR(s.st_mode) and not getattr(s,'st_file_attributes',0)&0x400, 'unexpected or reparse directory')
+
+
+def plain_file(path):
+    s = path.lstat()
+    need(stat.S_ISREG(s.st_mode) and s.st_nlink==1 and not getattr(s,'st_file_attributes',0)&0x400,
+         'unexpected, linked or reparse file')
+
+
+def verify_setup(path, pin):
+    plain_file(path)
+    need(path.stat().st_size == pin['setup_bytes'] and sha(path)==pin['setup_sha256'],'setup bytes mismatch')
+    need(pin['binary_sha256'] in BINARY_PINS and pin['candidate_id']==pin['binary_sha256'][:12]
+         and pin['setup_file']==path.name and set(pin['payload_sha256'])==FILES
+         and pin['payload_sha256']['burncloud.exe']==pin['binary_sha256']
+         and pin['pe']=={'machine':'x64','execution_level':'asInvoker','ui_access':False,'signed':False}
+         and pin['installer_runtime_verified'] is False, 'invalid unsigned historical pilot metadata')
+
+
+def run(exe, *args, expect=0):
+    p = subprocess.run([str(exe),*args],capture_output=True,timeout=90)
+    need(p.returncode==expect, f'unexpected native setup exit: {p.returncode}, expected {expect}')
+
+
+def snapshot(path):
+    files={}
+    for p in sorted(path.rglob('*')):
+        rel=str(p.relative_to(path)).replace('\\','/')
+        if p.is_dir():
+            plain_dir(p)
+        else:
+            plain_file(p)
+            files[rel]=sha(p)
+    return files
+
+
+def regpath(p):
+    return 'Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\BurnCloud-Node-Pilot-'+p['candidate_id']
+
+
+def loadreg(p):
+    import winreg
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER,regpath(p),0,winreg.KEY_READ|winreg.KEY_WOW64_64KEY) as k:
+            return {name:winreg.QueryValueEx(k,name)[0] for name in ('DisplayName','DisplayVersion','InstallLocation','UninstallString','Publisher','NoModify','NoRepair')}
+    except FileNotFoundError:
+        return None
+
+
+def shortcut(p):
+    return Path(os.environ['APPDATA'])/'Microsoft'/'Windows'/'Start Menu'/'Programs'/('BurnCloud Node CPU Pilot '+p['candidate_id']+'.lnk')
+
+
+def verify_install(path,p):
+    plain_dir(path)
+    expected=FILES|{'Uninstall.exe'}
+    need({x.name for x in path.iterdir()}==expected,'unexpected installed payload')
+    for name in FILES:
+        plain_file(path/name)
+        need(sha(path/name)==p['payload_sha256'][name],'installed payload mismatch')
+    plain_file(path/'Uninstall.exe')
+    values=loadreg(p)
+    need(values and values['InstallLocation'].lower()==str(path).lower()
+         and values['UninstallString']=='"'+str(path/'Uninstall.exe')+'"'
+         and values['Publisher']=='BurnCloud' and values['NoModify']==values['NoRepair']==1,'wrong per-user uninstall entry')
+    link=shortcut(p);plain_file(link)
+    env={**os.environ,'BC_PILOT_LNK':str(link)}
+    # Inspect the actual shell link with the OS, never launch an arbitrary link.
+    cmd="$s=(New-Object -ComObject WScript.Shell).CreateShortcut($env:BC_PILOT_LNK); @{Target=$s.TargetPath;Args=$s.Arguments}|ConvertTo-Json -Compress"
+    out=subprocess.check_output(['powershell.exe','-NoProfile','-NonInteractive','-Command',cmd],env=env,timeout=15)
+    record=json.loads(out.decode('utf-8-sig'))
+    need(record['Target'].lower()==str(path/'burncloud.exe').lower() and record['Args']=='serve','wrong shortcut target')
+    return sha(path/'Uninstall.exe')
+
+
+def infer(exe, modelroot, fixture, install=False):
+    s=BASE['Server'](exe,modelroot,2)
+    try:
+        runtime=s.start()
+        need(runtime['gpu_offload_supported'] is False,'actual native CPU required')
+        if install:
+            s.install(MODEL,fixture,PIN)
+        else:
+            s.verify(MODEL,PIN)
+        r=s.checked('/v1/embeddings',{'model':MODEL,'input':['hello world'],'encoding_format':'float'})
+        v=r['data'][0]['embedding']
+        need(len(v)==384 and all(math.isfinite(x) for x in v) and any(v)
+             and r['usage']['total_tokens']==r['usage']['prompt_tokens']>0,'invalid real CPU vector')
+        return {'binary_sha256':sha(exe),'dimensions':len(v),'input_tokens':r['usage']['prompt_tokens']}
+    finally:
+        s.stop()
+
+
+def uninstall(path,p):
+    # NSIS may launch its copied uninstaller and return before that process exits.
+    run(path/'Uninstall.exe','/S')
+    deadline=time.monotonic()+30
+    while time.monotonic()<deadline:
+        if loadreg(p) is None and not (path/'burncloud.exe').exists() and not (path/'Uninstall.exe').exists() and not shortcut(p).exists():
+            return
+        time.sleep(.2)
+    raise ValueError('native uninstallation did not complete')
+
+
+def main():
+    ap=argparse.ArgumentParser(description=__doc__)
+    ap.add_argument('--builds',type=Path,required=True)
+    ap.add_argument('--fixture',type=Path,required=True)
+    ap.add_argument('--work',type=Path,required=True)
+    ap.add_argument('--report',type=Path,required=True)
+    ap.add_argument('--expected-sid',required=True)
+    a=ap.parse_args()
+    need(sys.platform=='win32' and not ctypes.windll.shell32.IsUserAnAdmin(), 'native Windows standard user required')
+    row=list(csv.reader(subprocess.check_output(['whoami','/user','/fo','csv','/nh'],text=True).splitlines()))
+    need(len(row)==1 and row[0][-1]==a.expected_sid,'unexpected Windows account')
+    # Independently bind the per-user destinations to the actual synthetic SID.
+    # A runner's inherited environment must never redirect installation into another profile.
+    import winreg
+    with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE,
+                        'SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\ProfileList\\'+a.expected_sid,
+                        0,winreg.KEY_READ|winreg.KEY_WOW64_64KEY) as key:
+        profile_path=Path(os.path.expandvars(winreg.QueryValueEx(key,'ProfileImagePath')[0]))
+    expected_local=profile_path/'AppData'/'Local'
+    expected_roaming=profile_path/'AppData'/'Roaming'
+    for p in (profile_path,profile_path/'AppData',expected_local,expected_roaming):plain_dir(p)
+    for name,path in [('LOCALAPPDATA',expected_local),('APPDATA',expected_roaming)]:
+        existing=os.environ.get(name)
+        need(not existing or Path(existing)==path,'foreign per-user application directory')
+        os.environ[name]=str(path)
+    root=expected_local/'BurnCloud-Node-Installer-Pilot'
+    need(not root.exists() and not a.report.exists(),'requires fresh disposable profile')
+    plain_dir(a.work);plain_file(a.fixture);need(sha(a.fixture)==PIN,'wrong real GGUF fixture')
+    build=json.loads((a.builds/'setup-build-report.json').read_text())
+    pins=build['candidates'];need(build['result']=='unsigned-native-setup-pilot-built-and-payload-verified'
+         and [p['binary_sha256'] for p in pins]==list(BINARY_PINS),'wrong historical build report')
+    setups=[a.builds/p['setup_file'] for p in pins]
+    for exe,p in zip(setups,pins):verify_setup(exe,p)
+    # A mutated candidate is rejected by exact bytes before any execution.
+    bad=a.work/'corrupt-setup.exe';raw=bytearray(setups[0].read_bytes());raw[-1]^=1;bad.write_bytes(raw)
+    try:
+        verify_setup(bad,pins[0])
+    except ValueError:
+        pass
+    else:
+        raise ValueError('tampered setup admitted')
+    paths=[root/p['candidate_id'] for p in pins]
+    for p in pins:need(loadreg(p) is None and not shortcut(p).exists(),'existing pilot metadata')
+    # NSIS /D is a last unquoted override; this deliberate unsupported target must be refused.
+    forbidden=Path(os.environ['LOCALAPPDATA'])/'BurnCloud-Forbidden-Setup-Pilot'
+    need(' ' not in str(forbidden) and not forbidden.exists(),'unsafe negative fixture path')
+    run(setups[0],'/S',f'/D={forbidden}',expect=10)
+    need(not forbidden.exists() and not paths[0].exists(),'override wrote files')
+    run(setups[0],'/S');a_un=verify_install(paths[0],pins[0])
+    # Exact same ID must not overwrite installed files, even though the version is unchanged.
+    before_a=snapshot(paths[0])
+    run(setups[0],'/S',expect=11);need(snapshot(paths[0])==before_a,'candidate collision changed bytes')
+    modelroot=a.work/'isolated-model-root';modelroot.mkdir()
+    first=infer(paths[0]/'burncloud.exe',modelroot,a.fixture,install=True)
+    models=modelroot/'models';before_models=snapshot(models);need(before_models,'model bytes missing')
+    run(setups[1],'/S');b_un=verify_install(paths[1],pins[1])
+    need(snapshot(paths[0])==before_a,'side-by-side install changed earlier candidate')
+    second=infer(paths[1]/'burncloud.exe',modelroot,a.fixture)
+    need(snapshot(models)==before_models,'new candidate changed model bytes')
+    sentinel=paths[1]/'user-owned-sentinel.txt';sentinel.write_text('unrelated synthetic user file\n')
+    uninstall(paths[1],pins[1])
+    need(sentinel.read_text()=='unrelated synthetic user file\n' and snapshot(paths[0])==before_a
+         and snapshot(models)==before_models,'uninstall altered unrelated data or prior candidate')
+    rolled=infer(paths[0]/'burncloud.exe',modelroot,a.fixture)
+    need(snapshot(models)==before_models,'rollback changed model bytes')
+    uninstall(paths[0],pins[0])
+    need(sentinel.exists() and snapshot(models)==before_models
+         and loadreg(pins[0]) is None and loadreg(pins[1]) is None,'uninstall removed data or left registration')
+    report={'result':'historical-unsigned-native-cpu-setup-side-by-side-pass',
+            'scope':'two historical same-semver unsigned CPU installers, native Windows standard user, manual rollback; not signed production release or GPU',
+            'actual_ordinary_user_sid':a.expected_sid,'setup_sha256':[p['setup_sha256'] for p in pins],
+            'uninstaller_sha256':[a_un,b_un],'actual_inference':[first,second,rolled],
+            'same_model_bytes':True,'tampered_candidate_rejected_before_execution':True,
+            'override_target_rejected':True,'same_candidate_refused':True,'user_file_preserved':True,
+            'both_registrations_removed':True}
+    a.report.write_text(json.dumps(report,indent=2)+'\n')
+    print(report['result'])
+
+
+if __name__=='__main__':
+    main()
