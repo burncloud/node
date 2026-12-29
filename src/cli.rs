@@ -1350,6 +1350,30 @@ mod tests {
         assert!(Cli::try_parse_from(["burncloud", "p2p", "fetch", "demo"]).is_err());
     }
 
+    #[cfg(feature = "inference")]
+    #[test]
+    fn combined_engine_serve_requires_explicit_backend() {
+        assert!(Cli::try_parse_from(["burncloud", "engine", "serve"]).is_err());
+        assert!(
+            Cli::try_parse_from(["burncloud", "engine", "serve", "--backend", "unknown"]).is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "burncloud",
+                "engine",
+                "serve",
+                "--backend",
+                "cpu",
+                "--archive-dir",
+                "local"
+            ])
+            .is_ok()
+        );
+        assert!(
+            Cli::try_parse_from(["burncloud", "engine", "serve", "--backend", "cuda13"]).is_ok()
+        );
+    }
+
     #[test]
     fn direct_download_requires_an_exclusive_source_and_a_digest() {
         let source = "https://weights.test/demo.gguf";

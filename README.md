@@ -32,6 +32,8 @@ export BURNCLOUD_LLAMA_BACKEND=cpu
 ./burncloud check-cpu
 ```
 
+**一条命令安装或复用官方 CPU 引擎并启动本机 UI：** `burncloud engine serve --backend cpu`（Windows 使用 `.\burncloud.exe`）。可以显式选择 `cuda13`，或附加 `--archive-dir <本地原始官方包目录>` 完全离线启动。已有明确引擎路径/后端设置时遵循原设置；冲突或显式关停时拒绝启动。直接选择 CUDA 必须真实枚举 CUDA0，否则失败，不静默走 CPU。
+
 如有防火墙，使用经授权的传输方式取得原始官方包，执行 `burncloud engine install --backend cuda13 --archive-dir <本地目录>` 离线校验安装；不会自动访问其他镜像或覆盖现有目录。默认安装路径为 `~/.burncloud/engines/b13799/<系统>-<架构>-<后端>`。默认只选择 CPU，CUDA 需显式设置后端；`BURNCLOUD_LLAMA_ENGINE_DIR=off` 可明确关闭推理。
 
 Windows 在 PowerShell 将 `BURNCLOUD_LLAMA_ENGINE_DIR` 设为已验证的绝对目录；`BURNCLOUD_LLAMA_BACKEND` 为 `cpu` 或 `cuda13`。CUDA 对应官方 CUDA 13.5 包与同版本官方运行库 ZIP 合并到同一新目录。完整资产及 SHA-256 见 [引擎清单](engines/llama-b13799.json)。没有配置引擎时只保留模型管理和传输能力；`check-cpu` 检查 Rust 控制面而非官方引擎的实机兼容性。

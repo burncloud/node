@@ -292,7 +292,10 @@ pub struct Engine {
 }
 impl Engine {
     pub fn new() -> Result<Self> {
-        let bundle = VerifiedBundle::configured()?;
+        Self::with_bundle(VerifiedBundle::configured()?)
+    }
+
+    pub(crate) fn with_bundle(bundle: Option<VerifiedBundle>) -> Result<Self> {
         let available = bundle.is_some();
         let backend = bundle
             .as_ref()

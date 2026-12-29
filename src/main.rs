@@ -57,6 +57,19 @@ fn base_url() -> String {
 }
 
 async fn serve() -> Result<()> {
+    serve_with_engine(
+        #[cfg(feature = "inference")]
+        None,
+    )
+    .await
+}
+
+// A combined engine-install-and-serve command passes an exact verified
+// selection directly. Never mutate the process environment or start a
+// second daemon to communicate the selected package.
+async fn serve_with_engine(
+    #[cfg(feature = "inference")] selected: Option<external_engine::VerifiedBundle>,
+) -> Result<()> {
     #[cfg(not(feature = "inference"))]
     ensure!(
         !["PORT", "MODEL", "SHA256", "KEY_FILE", "MAX_TOKENS"]
@@ -106,7 +119,10 @@ async fn serve() -> Result<()> {
     let store = store::Store::new(root)?;
     store.network.restore().await?;
     #[cfg(feature = "inference")]
-    let engine = engine::Engine::new()?;
+    let engine = match selected {
+        Some(bundle) => engine::Engine::with_bundle(Some(bundle))?,
+        None => engine::Engine::new()?,
+    };
     #[cfg(feature = "inference")]
     let engine_shutdown = engine.clone();
     #[cfg(feature = "inference")]

@@ -30,6 +30,13 @@ impl Server {
         state: Option<&[u8]>,
         bundle: Option<std::ffi::OsString>,
     ) -> Result<Self> {
+        Self::start_with_command(state, bundle, false).await
+    }
+    async fn start_with_command(
+        state: Option<&[u8]>,
+        bundle: Option<std::ffi::OsString>,
+        combined: bool,
+    ) -> Result<Self> {
         #[cfg(not(feature = "inference"))]
         let _ = &bundle;
         let root = tempfile::tempdir()?;
@@ -46,21 +53,35 @@ impl Server {
             }
         }
         #[cfg(feature = "inference")]
-        if let Some(bundle) = bundle {
+        if combined {
+            let bundle = bundle.context("combined serve needs an exact local official bundle")?;
+            // Explicitly nonexistent source proves verified install reuse, and
+            // prevents any network fetch.
+            cmd.args(["engine", "serve", "--backend", "cpu", "--directory"])
+                .arg(bundle)
+                .arg("--archive-dir")
+                .arg(root.path().join("no-archives"));
+        } else if let Some(bundle) = bundle {
             cmd.env("BURNCLOUD_LLAMA_ENGINE_DIR", bundle)
                 .env("BURNCLOUD_LLAMA_BACKEND", "cpu");
         } else {
             cmd.env("BURNCLOUD_LLAMA_ENGINE_DIR", "off");
         }
+        if !combined {
+            cmd.arg("serve");
+        }
         let mut child = cmd
-            .arg("serve")
             .env("BURNCLOUD_HOST", "127.0.0.1:0")
             .env("BURNCLOUD_MODELS", root.path().join("models"))
             .env_remove("BURNCLOUD_REGISTRY")
             .env_remove("BURNCLOUD_REGISTRY_TOKEN")
             .env(
                 "BURNCLOUD_P2P",
-                if cfg!(windows) { "off" } else { "direct" },
+                if cfg!(windows) || combined {
+                    "off"
+                } else {
+                    "direct"
+                },
             )
             .env("BURNCLOUD_P2P_PORT", "0")
             .env("BURNCLOUD_P2P_PARALLELISM", "4")
@@ -130,6 +151,70 @@ impl Server {
     async fn models(&self) -> Result<Value> {
         Ok(serde_json::from_str(&self.cli(&["ps", "--json"]).await?)?)
     }
+}
+
+#[cfg(feature = "inference")]
+#[tokio::test]
+#[ignore = "requires exact verified official CPU bundle; no download"]
+async fn combined_engine_serve_reuses_bundle_without_archives() -> Result<()> {
+    let bundle = std::env::var_os("BURNCLOUD_TEST_OFFICIAL_BUNDLE")
+        .context("provide the exact official test bundle")?;
+    let s = Server::start_with_command(None, Some(bundle), true).await?;
+    let runtime: Value = s
+        .client
+        .get(format!("{}/api/runtime", s.url))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(runtime["inference"], true);
+    assert_eq!(runtime["gpu_offload_supported"], false);
+    assert_eq!(runtime["engine"]["kind"], "official-llama.cpp");
+    assert_eq!(runtime["engine"]["tag"], "b13799");
+    assert_eq!(runtime["engine"]["backend"], "cpu");
+    assert_eq!(runtime["engine"]["bundle_verified"], true);
+    assert!(!s.root.path().join("no-archives").exists());
+    Ok(())
+}
+
+#[cfg(feature = "inference")]
+#[tokio::test]
+async fn combined_engine_serve_fails_before_publication_on_missing_archive_or_off() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let dest = root.path().join("new-engine");
+    for disabled in [false, true] {
+        let mut cmd = Command::new(EXE);
+        for key in std::env::vars_os().map(|(name, _)| name) {
+            let var = key.to_string_lossy().to_ascii_lowercase();
+            if var.starts_with("burncloud_") || var.starts_with("olama_") {
+                cmd.env_remove(key);
+            }
+        }
+        if disabled {
+            cmd.env("BURNCLOUD_LLAMA_ENGINE_DIR", "off");
+        }
+        let output = tokio::time::timeout(
+            Duration::from_secs(15),
+            cmd.args(["engine", "serve", "--backend", "cpu", "--directory"])
+                .arg(&dest)
+                .arg("--archive-dir")
+                .arg(root.path().join("absent"))
+                .env("BURNCLOUD_MODELS", root.path().join("models"))
+                .env("BURNCLOUD_HOST", "127.0.0.1:0")
+                .stdin(Stdio::null())
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await??;
+        assert!(!output.status.success());
+        assert!(!dest.exists());
+        assert!(!root.path().join("models").exists());
+        if disabled {
+            assert!(String::from_utf8_lossy(&output.stderr).contains("explicitly disabled"));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(windows)]
