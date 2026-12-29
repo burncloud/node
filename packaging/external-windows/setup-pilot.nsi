@@ -21,6 +21,15 @@ SetCompressor /SOLID zlib
   !error "Missing candidate version"
 !endif
 
+ ; These are the exact two separately pinned same-version test candidates,
+ ; not an arbitrary shortcut command or a signed release transition.
+!if "${PILOT_ID}" == "05e8fb145832"
+  !define PILOT_LAUNCH "serve"
+!else if "${PILOT_ID}" == "a5307b0c00ec"
+  !define PILOT_LAUNCH "engine serve --backend cpu"
+!else
+  !error "Unknown exact external engine setup pilot candidate"
+!endif
 !define ROOTNAME "BurnCloud-Node-External-Setup-Pilot"
 !define DISPLAY "BurnCloud Node External Engine Pilot ${PILOT_ID}"
 !define REGKEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\BurnCloud-Node-External-Pilot-${PILOT_ID}"
@@ -93,7 +102,7 @@ Section "Install verified CPU pilot"
   WriteUninstaller "$INSTDIR\Uninstall.exe"
   IfErrors failed
   ; Only the current user's candidate-specific Start menu shortcut and uninstall entry.
-  CreateShortCut "$SMPROGRAMS\${SHORTCUT}" "$INSTDIR\burncloud.exe" "engine serve --backend cpu"
+  CreateShortCut "$SMPROGRAMS\${SHORTCUT}" "$INSTDIR\burncloud.exe" "${PILOT_LAUNCH}"
   IfErrors failed
   WriteRegStr HKCU "${REGKEY}" "DisplayName" "${DISPLAY}"
   WriteRegStr HKCU "${REGKEY}" "DisplayVersion" "${PILOT_VERSION}"

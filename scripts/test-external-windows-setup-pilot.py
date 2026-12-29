@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Actual unsigned Windows setup + official external CPU engine first start/reuse.
+"""Two exact unsigned same-version Windows setup candidates: external engine reuse and rollback.
 Run only in the disposable native Windows ordinary-user fixture, not on a user's PC.
 """
 import argparse
@@ -22,19 +22,25 @@ need, sha, plain_dir, plain_file, run, snapshot = (H[k] for k in
 FILES = H['FILES']
 PIN = H['PIN']
 BINARY = 'a5307b0c00ecd1d8fae3bc1c7d551a47fd0bce82be291ef0055750d156fac13c'
+PREVIOUS = '05e8fb14583215067e4d2ed667b0af29d5ad65e4974fe0bb8bb049d6c8c128c1'
 ENGINE = '3505b00b7efecec68f0141e8e0714ee5ed2343e57d59edd15c69028454c958d6'
 ARCHIVE = 'llama-b13799-bin-win-cpu-x64.zip'
 ARCHIVE_SHA = '39fec3843d82ad1c0ee7adbcadd5e784af62a380630e02a61325ba42fe9a13f5'
 MODEL = 'external-setup-embed:latest'
 ARGS = ['engine','serve','--backend','cpu']
+CANDIDATE_ARGS = {PREVIOUS:['serve'], BINARY:ARGS}
+SETUP_SHA = {PREVIOUS:'ba6f23b9095f334b2b82b33fbd958608ff41d90b669edf05bef5913911427e86',
+             BINARY:'7305a8b67eb1dfd79dc306323e06c7fe36e925d61184ae00eba0730407448366'}
 
 
 def verify_setup(path,p):
     plain_file(path)
-    need(path.name == p['setup_file'] and path.stat().st_size == p['setup_bytes']
-         and sha(path) == p['setup_sha256'] and p['binary_sha256'] == BINARY
-         and p['candidate_id'] == BINARY[:12] and set(p['payload_sha256']) == FILES
-         and p['payload_sha256']['burncloud.exe'] == BINARY
+    binary=p['binary_sha256']
+    need(binary in CANDIDATE_ARGS and p['launch_args']==CANDIDATE_ARGS[binary]
+         and path.name == p['setup_file'] and path.stat().st_size == p['setup_bytes']
+         and sha(path) == p['setup_sha256'] == SETUP_SHA[binary]
+         and p['candidate_id'] == binary[:12] and set(p['payload_sha256']) == FILES
+         and p['payload_sha256']['burncloud.exe'] == binary
          and p['pe'] == {'machine':'x64','execution_level':'asInvoker','ui_access':False,'signed':False}
          and p['installer_runtime_verified'] is False, 'wrong exact unsigned external setup bytes')
 
@@ -64,27 +70,31 @@ def verify_install(path,p):
     r=metadata(p)
     need(r and r['InstallLocation'].lower()==str(path).lower()
          and r['UninstallString']=='"'+str(path/'Uninstall.exe')+'"'
-         and r['Publisher']=='BurnCloud' and r['NoModify']==r['NoRepair']==1,'wrong per-user installation')
+         and r['Publisher']=='BurnCloud' and r['DisplayVersion']=='0.3.2'
+         and r['DisplayName']=='BurnCloud Node External Engine Pilot '+p['candidate_id']
+         and r['NoModify']==r['NoRepair']==1,'wrong per-user installation')
     link=shortcut(p);plain_file(link)
     env={**os.environ,'BC_PILOT_LNK':str(link)}
     cmd="$s=(New-Object -ComObject WScript.Shell).CreateShortcut($env:BC_PILOT_LNK); @{Target=$s.TargetPath;Args=$s.Arguments}|ConvertTo-Json -Compress"
     raw=subprocess.check_output(['powershell.exe','-NoProfile','-NonInteractive','-Command',cmd],env=env,timeout=15)
     r=json.loads(raw.decode('utf-8-sig'))
-    need(r['Target'].lower()==str(path/'burncloud.exe').lower() and r['Args']==' '.join(ARGS),
+    need(r['Target'].lower()==str(path/'burncloud.exe').lower() and r['Args']==' '.join(CANDIDATE_ARGS[p['binary_sha256']]),
          'shortcut must launch exact external engine command; no auto start at install')
     return sha(path/'Uninstall.exe')
 
 
 class ExternalServer(BASE['Server']):
-    def start_combined(self, extra):
+    def start_command(self, arguments):
+        binary=sha(self.binary)
+        need(binary in CANDIDATE_ARGS and arguments==CANDIDATE_ARGS[binary],'unexpected candidate shortcut arguments')
         self.generation += 1
-        log=self.root/f'combined-{self.generation}.log'
+        log=self.root/f'{binary[:12]}-serve-{self.generation}.log'
         with log.open('wb') as out:
-            self.proc=subprocess.Popen([str(self.binary),*ARGS,*extra],env=self.env,cwd=self.root,
+            self.proc=subprocess.Popen([str(self.binary),*arguments],env=self.env,cwd=self.root,
                                        stdin=subprocess.DEVNULL,stdout=out,stderr=out)
         deadline=time.monotonic()+90
         while time.monotonic()<deadline:
-            need(self.proc.poll() is None,'external combined command exited before listening')
+            need(self.proc.poll() is None,'external engine candidate exited before listening')
             match=re.search(r'http://127\.0\.0\.1:[0-9]+',log.read_text(errors='replace'))
             if match:
                 self.base=match.group()
@@ -99,9 +109,9 @@ class ExternalServer(BASE['Server']):
         raise ValueError('external setup failed to listen')
 
 
-def infer(server, bundle, fixture, extra, install):
+def infer(server, bundle, fixture, arguments, install):
     try:
-        engine=server.start_combined(extra)
+        engine=server.start_command(arguments)
         plain_file(bundle/'llama-server.exe')
         need(sha(bundle/'llama-server.exe')==ENGINE,'official executable bytes differ')
         if install:
@@ -145,18 +155,22 @@ def main():
     need(sha(a.fixture)==PIN and sha(a.archives/ARCHIVE)==ARCHIVE_SHA,'wrong public fixtures')
     build=json.loads((a.builds/'setup-build-report.json').read_text())
     need(build['result']=='unsigned-external-engine-setup-pilot-built-and-payload-verified'
-         and len(build['candidates'])==1 and build['external_engine']['executable_sha256']==ENGINE
-         and build['external_engine']['archive_sha256']==ARCHIVE_SHA,'wrong build report')
-    p=build['candidates'][0];setup=a.builds/p['setup_file'];verify_setup(setup,p)
-    badroot=a.work/'corrupt-setup';badroot.mkdir();bad=badroot/setup.name
-    raw=bytearray(setup.read_bytes());raw[-1]^=1;bad.write_bytes(raw)
-    try:
-        verify_setup(bad,p)
-    except ValueError:
-        pass
-    else:
-        raise ValueError('tampered unsigned setup accepted')
-    path=root/p['candidate_id']
+         and [x['binary_sha256'] for x in build['candidates']]==[PREVIOUS,BINARY]
+         and build['external_engine']['executable_sha256']==ENGINE
+         and build['external_engine']['archive_sha256']==ARCHIVE_SHA,'wrong two-candidate build report')
+    p,new=build['candidates'];setup=a.builds/p['setup_file'];new_setup=a.builds/new['setup_file']
+    badroot=a.work/'corrupt-setup';badroot.mkdir()
+    for candidate,exe in ((p,setup),(new,new_setup)):
+        verify_setup(exe,candidate)
+        bad=badroot/exe.name
+        raw=bytearray(exe.read_bytes());raw[-1]^=1;bad.write_bytes(raw)
+        try:
+            verify_setup(bad,candidate)
+        except ValueError:
+            pass
+        else:
+            raise ValueError('tampered unsigned setup accepted')
+    path=root/p['candidate_id'];newpath=root/new['candidate_id']
     need(metadata(p) is None and not shortcut(p).exists(),'existing pilot metadata')
     forbidden=a.work/'forbidden-setup'
     need(' ' not in str(forbidden) and not forbidden.exists(),'unsafe override fixture')
@@ -207,35 +221,64 @@ def main():
     store=a.work/'model-root';store.mkdir()
     server=ExternalServer(path/'burncloud.exe',store,2)
     need(not server.env.get('BURNCLOUD_LLAMA_ENGINE_DIR'),'unexpected inherited engine directory')
-    # First launch uses the separately transferred official archive. The setup payload itself never contains it.
-    first=infer(server,bundle,a.fixture,['--archive-dir',str(a.archives)],True)
-    model_bytes=snapshot(store/'models')
-    engine_bytes=snapshot(bundle)
+    # #92 predates the combined command, so explicitly install the original CPU archive once.
+    installed=subprocess.run([str(server.binary),'engine','install','--backend','cpu','--archive-dir',str(a.archives)],
+                             env=server.env,cwd=store,stdin=subprocess.DEVNULL,capture_output=True,text=True,timeout=90,check=True)
+    receipt=json.loads(installed.stdout)
+    need(receipt['engine']=='official-llama.cpp' and receipt['tag']=='b13799' and receipt['backend']=='cpu'
+         and receipt['verified'] is True and receipt['already_verified'] is False
+         and Path(receipt['directory'])==bundle,'old candidate did not install exact separate official engine')
+    first=infer(server,bundle,a.fixture,CANDIDATE_ARGS[PREVIOUS],True)
+    model_bytes=snapshot(store/'models');engine_bytes=snapshot(bundle)
     need(model_bytes and engine_bytes,'model or external engine not persisted')
+    previous_bytes=snapshot(path);previous_meta=metadata(p);previous_shortcut=sha(shortcut(p))
+    need(metadata(new) is None and not shortcut(new).exists() and not newpath.exists(),'new candidate already installed')
+    run(new_setup,'/S');new_unsha=verify_install(newpath,new)
+    need(snapshot(path)==previous_bytes and metadata(p)==previous_meta and sha(shortcut(p))==previous_shortcut,
+         'new setup changed prior candidate')
+    new_bytes=snapshot(newpath);run(new_setup,'/S',expect=11)
+    need(snapshot(newpath)==new_bytes and snapshot(path)==previous_bytes,'duplicate new candidate changed bytes')
+    upgraded=ExternalServer(newpath/'burncloud.exe',store,2)
+    need(not upgraded.env.get('BURNCLOUD_LLAMA_ENGINE_DIR'),'unexpected inherited engine directory')
     available=a.archives/ARCHIVE;unavailable=a.archives/(ARCHIVE+'.withheld')
     available.rename(unavailable)
+    def remove_candidate(candidate, candidate_path):
+        run(candidate_path/'Uninstall.exe','/S')
+        deadline=time.monotonic()+30
+        while time.monotonic()<deadline:
+            if (metadata(candidate) is None and not shortcut(candidate).exists()
+                    and not (candidate_path/'Uninstall.exe').exists() and not (candidate_path/'burncloud.exe').exists()):
+                return
+            time.sleep(.2)
+        raise ValueError('native uninstall did not finish')
     try:
-        # Exact shortcut command, no archive argument. Poisoned proxy makes an unexpected outbound fetch fail.
-        server.env.update(HTTPS_PROXY='http://127.0.0.1:9',HTTP_PROXY='http://127.0.0.1:9',ALL_PROXY='http://127.0.0.1:9',NO_PROXY='127.0.0.1')
-        second=infer(server,bundle,a.fixture,[],False)
-        need(snapshot(store/'models')==model_bytes and snapshot(bundle)==engine_bytes,'reuse changed verified engine/model bytes')
+        # New combined shortcut and manual rollback only reuse the verified package.
+        # A poisoned proxy makes an unexpected download fail; no automatic fallback.
+        for instance in (server,upgraded):
+            instance.env.update(HTTPS_PROXY='http://127.0.0.1:9',HTTP_PROXY='http://127.0.0.1:9',
+                                ALL_PROXY='http://127.0.0.1:9',NO_PROXY='127.0.0.1')
+        second=infer(upgraded,bundle,a.fixture,CANDIDATE_ARGS[BINARY],False)
+        need(snapshot(store/'models')==model_bytes and snapshot(bundle)==engine_bytes,'new candidate changed model/engine')
+        sentinel=newpath/'user-owned-sentinel.txt';sentinel.write_text('unrelated synthetic user file')
+        remove_candidate(new,newpath)
+        need(sentinel.read_text()=='unrelated synthetic user file' and snapshot(path)==previous_bytes
+             and metadata(p)==previous_meta and sha(shortcut(p))==previous_shortcut,
+             'new uninstall changed prior candidate or unrelated user file')
+        rolled=infer(server,bundle,a.fixture,CANDIDATE_ARGS[PREVIOUS],False)
+        need(snapshot(store/'models')==model_bytes and snapshot(bundle)==engine_bytes,'rollback changed model/engine')
+        remove_candidate(p,path)
+        need(sentinel.read_text()=='unrelated synthetic user file' and snapshot(store/'models')==model_bytes
+             and snapshot(bundle)==engine_bytes and metadata(p) is None and metadata(new) is None,
+             'final uninstall changed unrelated data or left a registration')
     finally:
         unavailable.rename(available)
-    sentinel=path/'user-owned-sentinel.txt';sentinel.write_text('unrelated synthetic user file')
-    run(path/'Uninstall.exe','/S')
-    deadline=time.monotonic()+30
-    while time.monotonic()<deadline:
-        if metadata(p) is None and not shortcut(p).exists() and not (path/'Uninstall.exe').exists() and not (path/'burncloud.exe').exists():
-            break
-        time.sleep(.2)
-    else:
-        raise ValueError('native uninstall did not finish')
-    need(sentinel.read_text()=='unrelated synthetic user file' and snapshot(store/'models')==model_bytes
-         and snapshot(bundle)==engine_bytes,'uninstall changed user model, engine or unrelated file')
-    report={'result':'unsigned-external-engine-native-standard-user-setup-pass',
-            'scope':'one same-semver exact unsigned CPU candidate; offline official package first launch and exact shortcut reuse, not signed release/GPU/upgrade',
-            'actual_ordinary_user_sid':a.expected_sid,'setup_sha256':p['setup_sha256'],'uninstaller_sha256':unsha,
-            'actual_inference':[first,second],'separate_official_engine':True,'same_model_engine_bytes':True,
+    report={'result':'unsigned-external-engine-native-standard-user-rollback-pass',
+            'scope':'two different same-semver exact unsigned CPU candidates, side-by-side manual rollback, not signed release/GPU/cross-version upgrade',
+            'actual_ordinary_user_sid':a.expected_sid,'setup_sha256':[p['setup_sha256'],new['setup_sha256']],
+            'uninstaller_sha256':[unsha,new_unsha],
+            'actual_inference':[first,second,rolled],'separate_official_engine':True,'same_model_engine_bytes':True,
+            'previous_engine_installed_offline':True,'new_shortcut_reused':True,'old_rollback_reused':True,
+            'same_semver':True,'side_by_side_isolated':True,
             'tampered_setup_refused':True,'override_refused':True,'duplicate_refused':True,
             'root_junction_refused':True,'candidate_junction_refused':True,
             'uninstall_root_candidate_junctions_refused':True,'per_user_uninstalled':True,'user_file_preserved':True}
