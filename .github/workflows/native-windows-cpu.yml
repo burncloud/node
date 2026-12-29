@@ -183,6 +183,7 @@ jobs:
           curl.exe -fLsS --retry 1 --max-time 120 'https://github.com/ggml-org/llama.cpp/releases/download/b13799/llama-b13799-bin-win-vulkan-x64.zip' -o $fixture
           if ($LASTEXITCODE -ne 0 -or (Get-FileHash -LiteralPath $fixture -Algorithm SHA256).Hash.ToLowerInvariant() -ne 'beb10e8a3fc3319606796edf76b3d0798a97619b5e78a48014bd33037d1eec5b') { throw 'original archive pin mismatch' }
           $env:BURNCLOUD_TEST_ENGINE_ARCHIVE = $fixture
+          "BURNCLOUD_TEST_ENGINE_ARCHIVE=$fixture" >> $env:GITHUB_ENV
           cargo test --locked --release --test peer_transfer engine_archive_native_receiver_publishes_verified_piece_table -- --ignored --exact --nocapture --test-threads=1
           if ($LASTEXITCODE -ne 0) { throw 'actual native Windows archive download/resume failed' }
       - uses: actions/upload-artifact@v4
@@ -202,7 +203,21 @@ jobs:
           $engine = Join-Path $env:RUNNER_TEMP 'BurnCloud Official 模型 Engine'
           $catalog = (& $binary engine catalog --backend cpu | ConvertFrom-Json)
           if ($LASTEXITCODE -ne 0 -or $catalog.tag -ne 'b13799' -or $catalog.archives.Count -ne 1 -or $catalog.archives[0].name -ne 'llama-b13799-bin-win-cpu-x64.zip') { throw 'wrong pinned official Windows engine catalog' }
-          $first = (& $binary engine install --backend cpu --directory $engine | ConvertFrom-Json)
+          # Missing peer configuration must fail before any archive or destination is created.
+          $oldPreference = $ErrorActionPreference
+          $ErrorActionPreference = 'Continue'
+          try {
+            & $binary engine install --backend cpu --directory $engine
+            $missingPeerExit = $LASTEXITCODE
+          } finally { $ErrorActionPreference = $oldPreference }
+          if ($missingPeerExit -eq 0 -or (Test-Path -LiteralPath $engine)) { throw 'fresh engine bypassed required P2P source' }
+          # This isolated CPU test uses an explicit pinned offline fixture, not a client HTTP fallback.
+          $cpuArchives = Join-Path $env:RUNNER_TEMP 'cpu-official-archives'
+          New-Item -ItemType Directory -Path $cpuArchives | Out-Null
+          $cpuArchive = Join-Path $cpuArchives $catalog.archives[0].name
+          curl.exe -fLsS --retry 1 --max-time 120 'https://github.com/ggml-org/llama.cpp/releases/download/b13799/llama-b13799-bin-win-cpu-x64.zip' -o $cpuArchive
+          if ($LASTEXITCODE -ne 0 -or (Get-FileHash -LiteralPath $cpuArchive -Algorithm SHA256).Hash.ToLowerInvariant() -ne $catalog.archives[0].sha256) { throw 'official CPU fixture mismatch' }
+          $first = (& $binary engine install --backend cpu --directory $engine --archive-dir $cpuArchives | ConvertFrom-Json)
           if ($LASTEXITCODE -ne 0 -or -not $first.verified -or $first.already_verified -ne $false -or $first.tag -ne 'b13799') { throw 'actual Rust engine installation failed' }
           $check = (& $binary engine verify --backend cpu --directory $engine | ConvertFrom-Json)
           if ($LASTEXITCODE -ne 0 -or -not $check.verified -or $check.tag -ne 'b13799') { throw 'installed bundle verification failed' }

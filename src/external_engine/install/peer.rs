@@ -2,7 +2,7 @@
 //! metadata) is the authority. Separate private cache; no model manifests,
 //! registry credentials, auto-seeding, external listener on Windows, code
 //! compilation, or silent direct-HTTP fallback.
-use super::{Selection, check_directory, prepare_parent, verified_archive};
+use super::{Selection, check_directory, fetch, prepare_parent, verified_archive};
 use anyhow::{Context, Result, ensure};
 use clap::ValueEnum;
 use serde_json::json;
@@ -443,7 +443,7 @@ pub(super) fn import_ticket_file(
 
 pub(super) async fn seed(
     selection: Selection,
-    archive_dir: &Path,
+    archive_dir: Option<&Path>,
     work_dir: Option<&Path>,
     relay: bool,
 ) -> Result<()> {
@@ -451,8 +451,10 @@ pub(super) async fn seed(
         !cfg!(windows),
         "official engine seeder requires the currently supported native Linux/Unix opt-in sharing mode"
     );
-    absolute(archive_dir)?;
-    check_directory(&fs::symlink_metadata(archive_dir)?)?;
+    if let Some(dir) = archive_dir {
+        absolute(dir)?;
+        check_directory(&fs::symlink_metadata(dir)?)?;
+    }
     // Install Unix signal handlers before making large temporary seed copies.
     // SIGTERM (CI/owner shutdown) and Ctrl-C both drop the owned temp cache.
     #[cfg(unix)]
@@ -475,7 +477,13 @@ pub(super) async fn seed(
     let store = crate::store::Store::new_engine_cache(temp.path().to_path_buf(), relay, false)?;
     for a in &selection.assets {
         let (digest, size) = pin(a);
-        copy_exact(a, &archive_dir.join(&a.name), &store.path(&digest)?)?;
+        let path = store.path(&digest)?;
+        if let Some(dir) = archive_dir {
+            copy_exact(a, &dir.join(&a.name), &path)?;
+        } else {
+            fetch(a, &path).await?;
+            drop(verified_archive(&path, a)?);
+        }
         let ticket = store
             .network
             .share_engine_archive(&store, &digest, size)

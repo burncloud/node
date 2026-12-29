@@ -704,6 +704,30 @@ async fn receive_native_engine_archive(relay: Option<iroh::RelayUrl>) -> Result<
         !saved.exists(),
         "isolated archive left an unnecessary saved table"
     );
+    #[cfg(windows)]
+    let installed = temp.path().join("installed engine");
+    #[cfg(windows)]
+    let result = {
+        let mut cmd = Daemon::command();
+        cmd.args([
+            "engine",
+            "install",
+            "--backend",
+            "vulkan",
+            "--peer-ticket-file",
+        ])
+        .arg(&private)
+        .arg("--peer-cache-dir")
+        .arg(&cache)
+        .arg("--directory")
+        .arg(&installed);
+        if let Some(url) = &relay {
+            cmd.arg("--peer-relay")
+                .env("BURNCLOUD_P2P_RELAY_URLS", url.to_string());
+        }
+        timeout(TIMEOUT, cmd.output()).await??
+    };
+    #[cfg(not(windows))]
     let result = timeout(TIMEOUT, fetch().output()).await??;
     ensure!(
         result.status.success(),
@@ -711,6 +735,26 @@ async fn receive_native_engine_archive(relay: Option<iroh::RelayUrl>) -> Result<
         String::from_utf8_lossy(&result.stderr)
     );
     let report: Value = serde_json::from_slice(&result.stdout)?;
+    #[cfg(windows)]
+    let progress = {
+        assert_eq!(report["acquisition"]["source"], "p2p");
+        assert_eq!(report["already_verified"], false);
+        let verified = timeout(
+            TIMEOUT,
+            Daemon::command()
+                .args(["engine", "verify", "--backend", "vulkan", "--directory"])
+                .arg(&installed)
+                .output(),
+        )
+        .await??;
+        assert!(verified.status.success());
+        assert_eq!(
+            serde_json::from_slice::<Value>(&verified.stdout)?["verified"],
+            true
+        );
+        &report["acquisition"]["transfers"][0]
+    };
+    #[cfg(not(windows))]
     let progress = &report["transfers"][0];
     assert_eq!(report["verified"], true);
     assert_eq!(progress["completed"], SIZE);

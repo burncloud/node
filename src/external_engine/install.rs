@@ -380,7 +380,7 @@ async fn ensure_installed_from_selected_source(
     dest: &Path,
     archive_dir: Option<&Path>,
     args: PeerOptions,
-) -> Result<(VerifiedBundle, bool)> {
+) -> Result<(VerifiedBundle, bool, serde_json::Value)> {
     let source = resolve_peer_source(
         args,
         archive_dir,
@@ -396,6 +396,7 @@ async fn ensure_installed_from_selected_source(
                 return Ok((
                     VerifiedBundle::verify(dest, selection.record, backend)?,
                     true,
+                    json!({"source":"verified-install","transfers":[]}),
                 ));
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -409,9 +410,19 @@ async fn ensure_installed_from_selected_source(
         )
         .await?;
         eprintln!("Original official P2P archive(s) verified; installing offline.");
-        return ensure_installed(backend, dest, Some(&receipt.archives)).await;
+        let (bundle, reused) = ensure_installed(backend, dest, Some(&receipt.archives))?;
+        return Ok((
+            bundle,
+            reused,
+            json!({"source":"p2p","transfers":receipt.transfers}),
+        ));
     }
-    ensure_installed(backend, dest, archive_dir).await
+    let (bundle, reused) = ensure_installed(backend, dest, archive_dir)?;
+    Ok((
+        bundle,
+        reused,
+        json!({"source":if reused {"verified-install"} else {"offline-archive"},"transfers":[]}),
+    ))
 }
 
 #[derive(Subcommand)]
@@ -423,7 +434,7 @@ pub(crate) enum EngineCommand {
         #[arg(long, value_enum, default_value = "cpu")]
         backend: Backend,
     },
-    /// Explicitly install official packages (downloads only if no --archive-dir)
+    /// Install pinned packages from P2P or an explicitly supplied verified offline archive
     Install {
         #[arg(long, value_enum, default_value = "cpu")]
         backend: Backend,
@@ -456,8 +467,15 @@ pub(crate) enum EngineCommand {
         backend: Backend,
         #[arg(long, value_enum)]
         target_os: peer::TargetOs,
-        #[arg(long)]
-        archive_dir: PathBuf,
+        #[arg(long, required_unless_present = "official_origin")]
+        archive_dir: Option<PathBuf>,
+        /// Seed operator only: acquire exact official upstream packages into temporary seed storage.
+        #[arg(
+            long,
+            conflicts_with = "archive_dir",
+            required_unless_present = "archive_dir"
+        )]
+        official_origin: bool,
         /// Optional real local directory holding an ephemeral seed copy.
         #[arg(long)]
         work_dir: Option<PathBuf>,
@@ -534,7 +552,7 @@ impl EngineCommand {
                 peer,
             } => {
                 let dest = destination(directory, backend)?;
-                let (_, already_verified) = ensure_installed_from_selected_source(
+                let (_, already_verified, receipt) = ensure_installed_from_selected_source(
                     backend,
                     &dest,
                     archive_dir.as_deref(),
@@ -544,7 +562,7 @@ impl EngineCommand {
                 println!(
                     "{}",
                     json!({"engine":"official-llama.cpp","tag":"b13799","backend":backend.label(),
-                    "directory":dest,"verified":true,"already_verified":already_verified,"scope":"package identity only; no inference or GPU acceptance"})
+                    "directory":dest,"verified":true,"already_verified":already_verified,"acquisition":receipt,"scope":"package identity only; no inference or GPU acceptance"})
                 );
             }
             Self::Serve {
@@ -554,7 +572,7 @@ impl EngineCommand {
                 peer,
             } => {
                 let dest = serve_destination(directory, backend)?;
-                let (bundle, already_verified) = ensure_installed_from_selected_source(
+                let (bundle, already_verified, receipt) = ensure_installed_from_selected_source(
                     backend,
                     &dest,
                     archive_dir.as_deref(),
@@ -570,6 +588,7 @@ impl EngineCommand {
                         "installed"
                     }
                 );
+                eprintln!("Official engine acquisition: {}", receipt["source"]);
                 // The configured GPU bundle must independently enumerate its selected
                 // device before Engine starts; failure is not a CPU fallback.
                 return crate::serve_with_engine(Some(bundle)).await;
@@ -578,12 +597,17 @@ impl EngineCommand {
                 backend,
                 target_os,
                 archive_dir,
+                official_origin,
                 work_dir,
                 relay,
             } => {
+                ensure!(
+                    official_origin != archive_dir.is_some(),
+                    "choose exactly one seed source"
+                );
                 peer::seed(
                     Selection::for_platform(target_os.label(), "x86_64", backend)?,
-                    &archive_dir,
+                    archive_dir.as_deref(),
                     work_dir.as_deref(),
                     relay,
                 )
@@ -627,20 +651,22 @@ impl EngineCommand {
             } => {
                 let dest = destination(directory, backend)?;
                 let selection = Selection::current(backend)?;
-                match fs::symlink_metadata(&dest) {
+                let receipt = match fs::symlink_metadata(&dest) {
                     Ok(_) => {
                         VerifiedBundle::verify(&dest, selection.record.clone(), backend)?;
+                        json!({"source":"verified-install","transfers":[]})
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                         let archives =
                             peer::receive(&selection, &ticket_file, &cache_dir, relay).await?;
-                        ensure_installed(backend, &dest, Some(&archives.archives)).await?;
+                        ensure_installed(backend, &dest, Some(&archives.archives))?;
+                        json!({"source":"p2p","transfers":archives.transfers})
                     }
                     Err(e) => return Err(e.into()),
-                }
+                };
                 println!(
                     "{}",
-                    json!({"verified":true,"directory":dest,"backend":backend.label(),"source":"verified cache or explicit p2p","scope":"package identity only; no GPU execution"})
+                    json!({"verified":true,"directory":dest,"backend":backend.label(),"source":"verified cache or explicit p2p","acquisition":receipt,"scope":"package identity only; no GPU execution"})
                 );
             }
             Self::Verify { backend, directory } => {
@@ -709,7 +735,7 @@ fn resolve_serve_destination(
 
 /// Verify an existing install once. For a fresh atomic installation, verify
 /// the final directory too, binding the returned handle to the actual path.
-async fn ensure_installed(
+fn ensure_installed(
     backend: Backend,
     dest: &Path,
     archive_dir: Option<&Path>,
@@ -719,7 +745,10 @@ async fn ensure_installed(
     match fs::symlink_metadata(dest) {
         Ok(_) => Ok((VerifiedBundle::verify(dest, record, backend)?, true)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            install(selection, backend, dest, archive_dir).await?;
+            let archive_dir = archive_dir.context(
+                "P2P source required for a fresh official engine; configure --peer-ticket-file or BURNCLOUD_ENGINE_PEER_SOURCE_FILE (or explicitly supply already verified --archive-dir)",
+            )?;
+            install(selection, backend, dest, archive_dir)?;
             Ok((VerifiedBundle::verify(dest, record, backend)?, false))
         }
         Err(e) => Err(e.into()),
@@ -1035,12 +1064,7 @@ fn unarchive(
     Ok(())
 }
 
-async fn install(
-    selection: Selection,
-    backend: Backend,
-    dest: &Path,
-    archive_dir: Option<&Path>,
-) -> Result<()> {
+fn install(selection: Selection, backend: Backend, dest: &Path, archive_dir: &Path) -> Result<()> {
     must_not_exist(dest)?;
     let parent = dest.parent().context("engine destination has no parent")?;
     prepare_parent(parent)?;
@@ -1058,13 +1082,7 @@ async fn install(
     }
     let mut seen = BTreeSet::new();
     for asset in &selection.assets {
-        let archive = if let Some(dir) = archive_dir {
-            dir.join(&asset.name)
-        } else {
-            let p = temp.path().join(&asset.name);
-            fetch(asset, &p).await?;
-            p
-        };
+        let archive = archive_dir.join(&asset.name);
         eprintln!("Verifying and extracting official {}", asset.name);
         let file = verified_archive(&archive, asset)?;
         unarchive(
@@ -1300,9 +1318,9 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
+    #[test]
     #[ignore = "requires pinned original Windows Vulkan archive; verifies ZIP bytes only"]
-    async fn windows_vulkan_official_zip_installs_and_detects_tampering() -> Result<()> {
+    fn windows_vulkan_official_zip_installs_and_detects_tampering() -> Result<()> {
         let archive = PathBuf::from(
             std::env::var_os("BURNCLOUD_TEST_VULKAN_ARCHIVE_DIR")
                 .context("supply original archive dir")?,
@@ -1310,7 +1328,7 @@ mod tests {
         let root = tempfile::tempdir_in(&archive)?;
         let dest = root.path().join("vulkan");
         let selection = || Selection::for_platform("windows", "x86_64", Backend::Vulkan);
-        install(selection()?, Backend::Vulkan, &dest, Some(&archive)).await?;
+        install(selection()?, Backend::Vulkan, &dest, &archive)?;
         VerifiedBundle::verify(&dest, selection()?.record, Backend::Vulkan)?;
         assert!(
             VerifiedBundle::verify(
@@ -1352,6 +1370,20 @@ mod tests {
             "unsupported"
         );
         assert!(ui_plan_for(&h, PlanOwner::Auto, Some("unknown")).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn fresh_engine_requires_peer_or_explicit_offline_archive() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        for backend in [Backend::Cpu, Backend::Cuda13] {
+            let path = temp.path().join(backend.label());
+            let error = ensure_installed(backend, &path, None)
+                .err()
+                .context("missing refusal")?;
+            assert!(error.to_string().contains("P2P source required"));
+            assert!(!path.exists());
+        }
         Ok(())
     }
 
@@ -1457,69 +1489,43 @@ mod tests {
         assert!(!root.exists(), "read-only selection mutated local paths");
         Ok(())
     }
-    #[tokio::test]
+    #[test]
     #[cfg(target_os = "linux")]
     #[ignore = "requires official pinned local Linux CPU archive; never downloads"]
-    async fn installation_from_exact_official_archive_is_atomic() -> Result<()> {
+    fn installation_from_exact_official_archive_is_atomic() -> Result<()> {
         let root = tempfile::tempdir()?;
         let archive = PathBuf::from(
             std::env::var_os("BURNCLOUD_TEST_OFFICIAL_ARCHIVE_DIR")
                 .context("supply official archive dir")?,
         );
         let dest = root.path().join("engine");
-        install(
-            Selection::current(Backend::Cpu)?,
-            Backend::Cpu,
-            &dest,
-            Some(&archive),
-        )
-        .await?;
+        let selection = Selection::current(Backend::Cpu)?;
+        install(selection, Backend::Cpu, &dest, &archive)?;
         VerifiedBundle::verify(
             &dest,
             Selection::current(Backend::Cpu)?.record,
             Backend::Cpu,
         )?;
-        assert!(
-            install(
-                Selection::current(Backend::Cpu)?,
-                Backend::Cpu,
-                &dest,
-                Some(&archive)
-            )
-            .await
-            .is_err()
-        );
+        let selection = Selection::current(Backend::Cpu)?;
+        assert!(install(selection, Backend::Cpu, &dest, &archive).is_err());
         let missing = root.path().join("bad");
-        assert!(
-            install(
-                Selection::current(Backend::Cpu)?,
-                Backend::Cpu,
-                &missing,
-                Some(root.path())
-            )
-            .await
-            .is_err()
-        );
+        let selection = Selection::current(Backend::Cpu)?;
+        assert!(install(selection, Backend::Cpu, &missing, root.path()).is_err());
         assert!(!missing.exists());
         Ok(())
     }
-    #[tokio::test]
+    #[test]
     #[cfg(target_os = "linux")]
     #[ignore = "requires pinned original Linux CUDA 13.5 archives; validates bytes, not GPU"]
-    async fn linux_cuda_archive_and_runtime_are_installed_as_exact_bundle() -> Result<()> {
+    fn linux_cuda_archive_and_runtime_are_installed_as_exact_bundle() -> Result<()> {
         let archive = PathBuf::from(
             std::env::var_os("BURNCLOUD_TEST_CUDA_ARCHIVE_DIR")
                 .context("supply official CUDA archive dir")?,
         );
         let root = tempfile::tempdir_in(&archive)?;
         let dest = root.path().join("engine");
-        install(
-            Selection::current(Backend::Cuda13)?,
-            Backend::Cuda13,
-            &dest,
-            Some(&archive),
-        )
-        .await?;
+        let selection = Selection::current(Backend::Cuda13)?;
+        install(selection, Backend::Cuda13, &dest, &archive)?;
         VerifiedBundle::verify(
             &dest,
             Selection::current(Backend::Cuda13)?.record,
@@ -1527,9 +1533,9 @@ mod tests {
         )?;
         Ok(())
     }
-    #[tokio::test]
+    #[test]
     #[ignore = "requires pinned original Windows CPU and CUDA13 archives; verifies ZIP bytes only"]
-    async fn windows_official_zip_layouts_are_installed_without_execution() -> Result<()> {
+    fn windows_official_zip_layouts_are_installed_without_execution() -> Result<()> {
         let archive = PathBuf::from(
             std::env::var_os("BURNCLOUD_TEST_WINDOWS_ARCHIVE_DIR")
                 .context("supply official Windows archive dir")?,
@@ -1537,13 +1543,8 @@ mod tests {
         let root = tempfile::tempdir_in(&archive)?;
         for backend in [Backend::Cpu, Backend::Cuda13] {
             let dest = root.path().join(backend.label());
-            install(
-                Selection::for_platform("windows", "x86_64", backend)?,
-                backend,
-                &dest,
-                Some(&archive),
-            )
-            .await?;
+            let selection = Selection::for_platform("windows", "x86_64", backend)?;
+            install(selection, backend, &dest, &archive)?;
             VerifiedBundle::verify(
                 &dest,
                 Selection::for_platform("windows", "x86_64", backend)?.record,
