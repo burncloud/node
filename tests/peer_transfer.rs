@@ -540,8 +540,31 @@ async fn receive_only_accepts_native_test_seed_without_saving_capabilities() -> 
             .await
             .is_err()
     );
+    // A ticket is a capability, not the independent authority on model identity.
+    // Reject well-formed but wrong SHA/length before creating a Node endpoint or blob.
+    let wrong_digest = format!("sha256:{}", "0".repeat(64));
+    let size = data.len().to_string();
+    let wrong_size = (data.len() + 1).to_string();
+    for (pin, bytes) in [(&wrong_digest, &size), (&hash, &wrong_size)] {
+        let rejected = receiver
+            .cli(
+                &[
+                    "p2p", "fetch", "received", "--sha256", pin, "--bytes", bytes, "-",
+                ],
+                &format!("{ticket}\n"),
+            )
+            .await;
+        assert!(rejected.is_err());
+        assert_eq!(receiver.status().await?["node_id"], "");
+        assert!(!receiver.blob(&hash).exists());
+    }
     receiver
-        .cli(&["p2p", "fetch", "received", "-"], &format!("{ticket}\n"))
+        .cli(
+            &[
+                "p2p", "fetch", "received", "--sha256", &hash, "--bytes", &size, "-",
+            ],
+            &format!("{ticket}\n"),
+        )
         .await?;
     receiver.verify("received", &hash).await?;
     let status = receiver.status().await?;

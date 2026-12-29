@@ -1,5 +1,6 @@
 //! The final authority is the registry's digest for pull, or a trusted ticket
-//! for an offline fetch. A bad piece is never marked present on disk.
+//! for an offline fetch (optionally independently pinned by its recipient).
+//! A bad piece is never marked present on disk.
 use super::{
     Content, Model, Network, PIECE, Shared, Store, Ticket, piece_len, stats::Progress, tickets,
 };
@@ -432,9 +433,21 @@ impl Network {
         name: &str,
         links: &Value,
         replace: bool,
+        pin: Option<(&str, u64)>,
         tx: Sender<Value>,
     ) -> Result<()> {
         let list = tickets(links)?;
+        if let Some((digest, size)) = pin {
+            super::raw(digest)?;
+            ensure!((24..=1 << 40).contains(&size), "invalid expected GGUF size");
+            ensure!(
+                !list.is_empty()
+                    && list
+                        .iter()
+                        .all(|t| t.content.digest == digest && t.content.size == size),
+                "peer ticket does not match independent GGUF pin"
+            );
+        }
         let c = list
             .first()
             .context("fetch needs a trusted ticket")?
@@ -451,7 +464,9 @@ impl Network {
         crate::starter_notice::fill_if_empty(&mut m.license, &m.digest, m.size);
         tx.send(json!({"status":"writing manifest"})).await?;
         store.put_checked(m, replace).await?;
-        tx.send(json!({"status":"success"})).await?;
+        tx.send(json!({"status":"success","digest":c.digest,"bytes":c.size,
+            "independent_pin_verified":pin.is_some()}))
+            .await?;
         Ok(())
     }
     /// Pinned executable archive transfer, without registering a model.
