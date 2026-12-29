@@ -143,6 +143,87 @@ def uninstall(path,p):
     raise ValueError('native uninstallation did not complete')
 
 
+def junction(link, target):
+    """Create a controlled, ordinary-user directory junction in the disposable profile."""
+    plain_dir(target)
+    need(not os.path.lexists(link), 'junction path already exists')
+    need(all(' ' not in str(x) and '"' not in str(x) for x in (link,target)),
+         'unexpected synthetic junction fixture path')
+    subprocess.run(['cmd.exe','/d','/c','mklink','/J',str(link),str(target)],
+                   check=True,capture_output=True,timeout=15)
+    info=link.lstat()
+    need(getattr(info,'st_file_attributes',0)&0x400 and os.path.samefile(link,target),
+         'junction fixture not the expected reparse target')
+
+
+def remove_junction(link,target):
+    # Never recurse or remove a real directory. This path belongs only to the
+    # disposable standard-user fixture, and its target is independently bound.
+    info=link.lstat()
+    need(getattr(info,'st_file_attributes',0)&0x400 and os.path.samefile(link,target),
+         'refusing to remove a changed junction fixture')
+    os.rmdir(link)
+    need(not os.path.lexists(link) and target.is_dir(),'junction cleanup affected target')
+
+
+def rejected_installer_junctions(setup,p,root,path,work):
+    target=work/'installer-junction-target'
+    target.mkdir()
+    (target/'unrelated-sentinel.txt').write_text('synthetic protected junction target\n')
+    before=snapshot(target)
+    # Reject a preexisting junction to an unrelated directory even when target
+    # contents are a valid writable directory.
+    junction(root,target)
+    try:
+        run(setup,'/S',expect=11)
+        need(snapshot(target)==before and loadreg(p) is None and not shortcut(p).exists(),
+             'root junction rejection affected target or metadata')
+    finally:
+        remove_junction(root,target)
+    root.mkdir()
+    junction(path,target)
+    try:
+        run(setup,'/S',expect=11)
+        need(snapshot(target)==before and loadreg(p) is None and not shortcut(p).exists(),
+             'candidate junction rejection affected target or metadata')
+    finally:
+        remove_junction(path,target)
+    # Restore the original first-install test: the installer must still create
+    # its own root in the fresh standard-user profile.
+    root.rmdir()
+    need(not os.path.lexists(root),'installer fixture root was not restored')
+
+
+def rejected_uninstaller_junctions(root,path,p,work):
+    # Use a byte-identical copy of the installed unsigned test uninstaller.
+    # NSIS _?= is last and prevents its detached temp child, allowing the
+    # actual errorlevel to be observed. Never execute an altered unsigned file.
+    probe=work/'exact-uninstaller-negative.exe'
+    need(not probe.exists(),'uninstaller fixture already exists')
+    probe.write_bytes((path/'Uninstall.exe').read_bytes())
+    need(sha(probe)==sha(path/'Uninstall.exe'),'uninstaller copy mismatch')
+    before=snapshot(path); reg=loadreg(p); shortcut_sha=sha(shortcut(p))
+    for victim in (root,path):
+        stash=victim.with_name(victim.name+'-junction-control-stash')
+        need(not os.path.lexists(stash),'junction stash already exists')
+        victim.rename(stash)
+        expected=stash/path.name if victim==root else stash
+        try:
+            junction(victim,stash)
+            try:
+                run(probe,'/S',f'_?={path}',expect=13)
+                need(snapshot(expected)==before and loadreg(p)==reg and sha(shortcut(p))==shortcut_sha,
+                     'junction uninstaller altered owned payload or metadata')
+            finally:
+                remove_junction(victim,stash)
+        finally:
+            # Do not overwrite any unexpectedly changed path or recurse.
+            need(not os.path.lexists(victim),'refusing to overwrite a changed fixture')
+            stash.rename(victim)
+        need(snapshot(path)==before and loadreg(p)==reg and sha(shortcut(p))==shortcut_sha,
+             'fixture restore changed installed bytes or metadata')
+
+
 def main():
     ap=argparse.ArgumentParser(description=__doc__)
     ap.add_argument('--builds',type=Path,required=True)
@@ -191,7 +272,9 @@ def main():
     need(' ' not in str(forbidden) and not forbidden.exists(),'unsafe negative fixture path')
     run(setups[0],'/S',f'/D={forbidden}',expect=10)
     need(not forbidden.exists() and not paths[0].exists(),'override wrote files')
+    rejected_installer_junctions(setups[0],pins[0],root,paths[0],a.work)
     run(setups[0],'/S');a_un=verify_install(paths[0],pins[0])
+    rejected_uninstaller_junctions(root,paths[0],pins[0],a.work)
     # Exact same ID must not overwrite installed files, even though the version is unchanged.
     before_a=snapshot(paths[0])
     run(setups[0],'/S',expect=11);need(snapshot(paths[0])==before_a,'candidate collision changed bytes')
@@ -217,7 +300,9 @@ def main():
             'uninstaller_sha256':[a_un,b_un],'actual_inference':[first,second,rolled],
             'same_model_bytes':True,'tampered_candidate_rejected_before_execution':True,
             'override_target_rejected':True,'same_candidate_refused':True,'user_file_preserved':True,
-            'both_registrations_removed':True}
+            'both_registrations_removed':True,
+            'preexisting_install_root_junction_rejected':True,'preexisting_install_candidate_junction_rejected':True,
+            'preexisting_uninstall_root_junction_rejected':True,'preexisting_uninstall_candidate_junction_rejected':True}
     a.report.write_text(json.dumps(report,indent=2)+'\n')
     print(report['result'])
 

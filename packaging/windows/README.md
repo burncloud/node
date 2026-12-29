@@ -25,7 +25,11 @@ The intended test covers first install, model import and true CPU embedding,
 side-by-side historical candidate install, CPU inference with preserved model
 files, removal of the newer candidate, manual rollback to the earlier one,
 and deletion of only package-owned files. A same-candidate overwrite, arbitrary
-destination override and tampered payload are rejected. Two same-semver
+destination override and tampered payload are rejected. The native controls also
+require rejection of preexisting root/candidate directory junctions during both
+installation and uninstallation, without touching the target or metadata.
+These are fixed-path controls, not proof against concurrent hostile path races.
+Two same-semver
 historical builds do **not** prove automatic updates or true cross-version
 release rollback.
 
