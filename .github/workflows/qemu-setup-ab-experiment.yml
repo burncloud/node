@@ -1,0 +1,50 @@
+name: Isolated exact QEMU setup timing experiment (no rebuild)
+on:
+  push:
+    branches:
+      - 'test/qemu-install-ab-20261229'
+permissions:
+  contents: read
+  actions: read
+jobs:
+  compare-exact-emulator:
+    if: github.repository == 'burncloud/node' && github.ref == 'refs/heads/test/qemu-install-ab-20261229'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      PYTHONDONTWRITEBYTECODE: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Fetch and verify fixed historical exact candidate
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir "$RUNNER_TEMP/qemu-ab"
+          python3 - <<'PY'
+          import os,pathlib,runpy
+          root=pathlib.Path(os.environ['RUNNER_TEMP'])/'qemu-ab'
+          fetch=runpy.run_path('scripts/verify-uploaded-candidate.py')['fetch_exact']
+          fetch('https://api.github.com/repos/burncloud/node/actions/artifacts/18125290874',os.environ['GH_TOKEN'],'18125290874','52473347884','1275ef1014a2567a811d7948ce375929513632d55ad6c893a89d8aed215f69d1',root/'original.zip',artifact_name='burncloud-node-linux-x86_64')
+          assert (root/'original.zip').stat().st_size==12486796
+          PY
+          python3 scripts/verify-release-candidate.py --artifact-zip "$RUNNER_TEMP/qemu-ab/original.zip" --artifact-sha256 1275ef1014a2567a811d7948ce375929513632d55ad6c893a89d8aed215f69d1 --source-sha ff74f18c185c5548f843def5e5fd60bcb60ec5fa --version 0.3.2 --archive-sha256 c7ad04c931598c06435a32a59e1cc809e127b49bd11584d5e0da8bf87587503f --run-id 52473347884
+          cd "$RUNNER_TEMP/qemu-ab"
+          unzip -q original.zip
+          tar -xzf burncloud-node-0.3.2-linux-x86_64.tar.gz
+          sha256sum -c <<<"63f5b38f41e35d5a721b1ff3e5fc1ccb7a99bc2618001bc0b0a5c3a6c0d33a01  burncloud-node-0.3.2-linux-x86_64/burncloud"
+          curl -fLsS --max-time 120 https://registry.ollama.ai/v2/library/all-minilm/blobs/sha256:797b70c4edf85907fe0a49eb85811256f65fa0f7bf52166b147fd16be2be4662 -o embed.gguf
+          sha256sum -c <<<"797b70c4edf85907fe0a49eb85811256f65fa0f7bf52166b147fd16be2be4662  embed.gguf"
+      - name: Compare exact packages and run unchanged actual CPU ISA suite twice
+        run: bash scripts/experiment-qemu-setup-ab.sh "$RUNNER_TEMP/qemu-ab"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: burncloud-exact-qemu-setup-comparison
+          path: |
+            ${{ runner.temp }}/qemu-ab/evidence/*.json
+            ${{ runner.temp }}/qemu-ab/evidence/*.log
+          if-no-files-found: error
+          retention-days: 7
