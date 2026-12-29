@@ -158,7 +158,49 @@ def test(args, manifest, root, out):
                 page.locator('#privateIn').fill('\n'.join(tickets))
                 page.locator('#fetchName').fill(MODEL)
                 require(page.evaluate("document.querySelector('#privateIn').value.trim().split(/\\s+/).filter(Boolean).length === 2 && document.querySelector('#fetchName').value.length > 0 && document.querySelector('#peerForm').checkValidity()"), 'receive form not ready')
-                phase = 'click download button'
+                phase = 'independent pin validation before networking'
+                page.locator('#peerPin summary').click()
+                page.locator('#peerExpectedSha').fill(EMBED_SHA)
+                page.locator('#peerFetch').click()
+                require('Enter both a valid SHA-256' in page.locator('#peerError').inner_text()
+                        and not requests and not responses, 'unpaired pin reached API')
+                page.locator('#peerExpectedBytes').fill('1e9')
+                page.locator('#peerFetch').click()
+                require('Enter both a valid SHA-256' in page.locator('#peerError').inner_text()
+                        and not requests and not responses, 'noninteger pin reached API')
+                page.locator('#peerExpectedBytes').fill(str(2**40+1))
+                page.locator('#peerFetch').click()
+                require('outside the allowed range' in page.locator('#peerError').inner_text()
+                        and not requests and not responses, 'oversize pin reached API')
+                phase = 'actual rejected independent digest and length'
+                for bad_hash, bad_size in [('0'*64, fixture_size), (EMBED_SHA, fixture_size+1)]:
+                    page.locator('#peerExpectedSha').fill(bad_hash)
+                    page.locator('#peerExpectedBytes').fill(str(bad_size))
+                    page.locator('#peerFetch').click()
+                    # The real Node UI deliberately forbids unsafe-eval under
+                    # CSP; Playwright wait_for_function uses dynamic evaluation.
+                    # Poll the actual rendered text without changing that policy.
+                    limit = time.monotonic() + 10
+                    while time.monotonic() < limit:
+                        message = page.locator('#peerError').text_content().strip()
+                        if message:
+                            require('No transfer started.' in message
+                                    and 'independent SHA-256 or byte count' in message,
+                                    'wrong independent pin rejection message')
+                            break
+                        page.wait_for_timeout(100)
+                    else:
+                        require(False, 'independent pin refusal not shown')
+                    page.locator('#peerActivity').wait_for(state='hidden', timeout=10000)
+                    cold=api(base, '/api/p2p')
+                    require(cold['node_id']=='' and cold['downloaded']==0 and not cold['active']
+                            and not api(base,'/api/tags')['models']
+                            and not (root/'receiver-models'/'blobs'/('sha256-'+EMBED_SHA)).exists(),
+                            'bad pin created endpoint, transfer or model')
+                require(len(requests)==2 and responses==[400,400], 'expected both server pin refusals')
+                phase = 'click exact independently pinned download'
+                page.locator('#peerExpectedSha').fill('SHA256:'+EMBED_SHA.upper())
+                page.locator('#peerExpectedBytes').fill(str(fixture_size))
                 page.locator('#peerFetch').click()
                 phase = 'wait for actual UI success or explicit error'
                 # Stop waiting if the UI explicitly reports an error, rather
@@ -175,9 +217,9 @@ def test(args, manifest, root, out):
                 page.locator('#peerActivity').wait_for(state='hidden', timeout=10000)
                 phase = 'verify cleared receive fields and exact completion status'
                 require(not page.locator('#peerError').inner_text().strip(), 'UI transfer reported an error after completion')
-                require(page.evaluate("!document.querySelector('#privateIn').value && !document.querySelector('#fetchName').value"), 'receive fields not cleared')
-                require(page.locator('#peerMessage').text_content() == MODEL + ' · Download complete', 'wrong completion status')
-                require(len(requests) == 1 and responses == [200], 'expected one successful browser fetch POST')
+                require(page.evaluate("!document.querySelector('#privateIn').value && !document.querySelector('#fetchName').value && !document.querySelector('#peerExpectedSha').value && !document.querySelector('#peerExpectedBytes').value && !document.querySelector('#peerPin').open"), 'receive fields not cleared')
+                require(page.locator('#peerMessage').text_content() == MODEL + ' · Download complete · Independent identity verified', 'wrong completion status')
+                require(len(requests) == 3 and responses == [400,400,200], 'expected two rejected and one successful browser fetch POST')
                 phase = 'verify actual cold two-source transfer and installed GGUF'
                 state = api(base, '/api/p2p')
                 final = state['last']
@@ -234,6 +276,8 @@ def test(args, manifest, root, out):
                             ['empty-form', 'Enter tickets and a local model name.'],
                             ['disabled', 'P2P is disabled'],
                             ['missing-ticket', 'fetch needs a trusted ticket'],
+                            ['independent-pin', 'No transfer started.'],
+                            ['independent-proof', 'Completion proof did not match'],
                             ['network', 'Failed to fetch'],
                             ['origin', 'only same-origin loopback requests are accepted'],
                             ['invalid-ticket', 'invalid ticket'],
@@ -287,7 +331,7 @@ def test(args, manifest, root, out):
                   'browser_version': browser_version, 'model_sha256': EMBED_SHA, 'bytes': fixture_size,
                   'peer_bytes': final['peer_bytes'], 'origin_bytes': 0, 'reused_bytes': 0,
                   'source_contributions': [{'bytes': s['bytes'], 'sampled_route_bytes': s['sampled_route_bytes']} for s in sources],
-                  'verified': True, 'dimensions': len(vector), 'source_grants_revoked': True, 'screenshots': captures,
+                  'verified': True, 'independent_pin_verified': True, 'rejected_before_network': 2, 'client_invalid_pins_rejected': 3, 'dimensions': len(vector), 'source_grants_revoked': True, 'screenshots': captures,
                   'scope':'actual offline Chromium, same-host direct-only two-source P2P receive; not WAN, wire traffic, GPU, or Xunlei comparison'}
         (out / 'ui-peer-evidence.json').write_text(json.dumps(report, indent=2)+'\n', encoding='utf-8')
         print(json.dumps(report, indent=2), flush=True)

@@ -424,6 +424,16 @@ dialog footer{margin-top:20px}
     <label><span data-t="本地模型名称（仅直接下载时需要）|Local model name (downloads only)"></span>
      <input id="fetchName" required autocomplete="off" spellcheck="false" autocapitalize="off" data-placeholder="例如 my-model|e.g. my-model">
     </label>
+    <details id="peerPin">
+     <summary data-t="独立校验模型身份（推荐）|Verify independent model identity (recommended)"></summary>
+     <p class="muted notes" data-t="从可信发布方另行取得 SHA-256 和精确字节数，两项须同时填写。不要从下载凭证本身推导校验值。留空则仅验证凭证指定的权重；保存来源不会应用这些校验值。|Obtain both SHA-256 and exact bytes independently from a trusted publisher, not from the download ticket. Leave both blank to verify only the ticket's weights. Saving sources does not apply these pins."></p>
+     <label><span data-t="预期 SHA-256|Expected SHA-256"></span>
+      <input id="peerExpectedSha" autocomplete="off" spellcheck="false" autocapitalize="off" autocorrect="off" data-placeholder="64 位十六进制摘要|64 hexadecimal characters">
+     </label>
+     <label><span data-t="预期文件字节数|Expected file bytes"></span>
+      <input id="peerExpectedBytes" inputmode="numeric" autocomplete="off" spellcheck="false" data-placeholder="精确整数（字节）|Exact integer (bytes)">
+     </label>
+    </details>
     <div class="row buttons">
      <button type="button" id="saveSources" data-t="保存来源|Save sources"></button>
      <button type="submit" id="peerFetch" class="primary" data-icon="download"><span data-t="直接下载|Download"></span></button>
@@ -1171,6 +1181,7 @@ const peerDialog = $('peerManager');
 let peerState, peerTimer, peerRevision=0, peerBusy=false, receiving=null, peerEpoch=0, preferredShare;
 let peerReachability=null;
 function peerFetchError(message,mode) {
+  if (message==='peer ticket does not match independent GGUF pin') return t('凭证与独立校验的 SHA-256 或字节数不一致；未开始传输。请核对可信发布方的校验值和凭证。|Ticket does not match the independent SHA-256 or byte count. No transfer started. Check the trusted publisher pins and ticket.');
   if (message!=='no reachable peer provided the pinned piece table') return message;
   const retry=t('未找到可访问的已授权来源。请确认分享端在线，重新获取模型凭证后再试。|No authorized source was reachable. Check that the source is online, obtain fresh tickets, and try again.');
   return mode==='direct' ? retry+' '+t('当前传输仅允许直连。若所有设备拥有者及网络策略允许，可由双方手动配置受信任的中继，重新获取凭证；中继可能暴露连接元数据。不会自动切换。|This transfer allowed direct connections only. If all device owners and network policies permit it, manually configure a trusted relay on both sides and obtain fresh tickets; relays may expose connection metadata. No automatic switch.') : retry;
@@ -1214,6 +1225,19 @@ function clearTicket() {
   $('privatePanel').hidden = true;
   $('ticketLabel').textContent = $('shareTicket').value = '';
 }
+function clearPeerPin() {
+  $('peerExpectedSha').value=$('peerExpectedBytes').value='';
+  $('peerPin').open=false;
+}
+function peerPin() {
+  const rawHash=$('peerExpectedSha').value.trim(), rawSize=$('peerExpectedBytes').value.trim();
+  if(!rawHash&&!rawSize) return {};
+  const hash=rawHash.replace(/^sha256:/i,'').toLowerCase();
+  if(!/^[0-9a-f]{64}$/.test(hash)||!/^\d+$/.test(rawSize)) throw new Error(t('须同时填写有效的 SHA-256（64 位十六进制）和精确文件字节数。|Enter both a valid SHA-256 (64 hexadecimal characters) and the exact file byte count.'));
+  const bytes=Number(rawSize);
+  if(!Number.isSafeInteger(bytes)||bytes<24||bytes>2**40) throw new Error(t('文件字节数超出允许范围（24 至 1099511627776）。|File byte count is outside the allowed range (24 to 1099511627776).'));
+  return {expected_digest:'sha256:'+hash,expected_bytes:bytes};
+}
 function peerPage(name) {
   for (const button of peerDialog.querySelectorAll('[data-page]')) {
     const show = button.dataset.page === name;
@@ -1221,12 +1245,12 @@ function peerPage(name) {
     $(button.dataset.page).hidden = !show;
   }
   if (name!=='sharing') clearTicket();
-  if (name!=='receive') $('privateIn').value='';
+  if (name!=='receive') { $('privateIn').value=''; clearPeerPin(); }
   $('peerMessage').textContent = $('peerError').textContent = '';
 }
 function peerActions() {
   const busy=peerBusy || !!receiving;
-  $('saveSources').disabled = $('privateIn').disabled = $('fetchName').disabled = busy;
+  $('saveSources').disabled = $('privateIn').disabled = $('fetchName').disabled = $('peerExpectedSha').disabled = $('peerExpectedBytes').disabled = busy;
   $('peerFetch').disabled = peerBusy;
   $('peerFetch').hidden = !!receiving;
   $('peerCancel').hidden = !receiving;
@@ -1405,6 +1429,7 @@ peerDialog.onclose=()=>{
   clearTicket();
   $('privateIn').value='';
   if (!receiving) $('fetchName').value='';
+  clearPeerPin();
 };
 $('peerMenu').onclick=$('peerReceive').onclick=()=>openPeer('receive');
 $('peerRefresh').onclick=async()=>{await refresh(); await peerRefresh();};
@@ -1478,6 +1503,12 @@ $('peerForm').onsubmit=async event=>{
     $('peerError').textContent=t('请填写凭证和本地模型名称。|Enter tickets and a local model name.');
     return;
   }
+  let pin;
+  try { pin=peerPin(); } catch(e) {
+    $('peerPin').open=true;
+    $('peerError').textContent=e.message;
+    return;
+  }
   const replace=models.some(m=>[model.toLowerCase(),model.toLowerCase()+':latest'].includes(m.name));
   if (replace && !confirm(t('本地已有同名模型，确认覆盖模型和本地设置？|Replace this local model and its settings?'))) return;
   const transferMode=peerReachability;
@@ -1488,14 +1519,18 @@ $('peerForm').onsubmit=async event=>{
   peerActions();
   let success=false;
   try {
-    await stream('p2p/fetch',{model,tickets:list,replace},p=>{
+    await stream('p2p/fetch',{model,tickets:list,replace,...pin},p=>{
       success=p.status==='success';
+      if(success && pin.expected_digest &&
+        (p.independent_pin_verified!==true || p.digest!==pin.expected_digest || p.bytes!==pin.expected_bytes))
+        throw new Error(t('未收到与独立校验值一致的完成证明；请勿将此次下载视为通过独立校验。|Completion proof did not match the independent pins. Do not treat this download as independently verified.'));
       $('peerProgress').textContent=[transferLabel(p.status),progressText(p)].filter(Boolean).join(' · ');
       showMeter($('peerBar'),p);
     },receiving.signal);
     if(!success) throw new Error(t('传输中断，请重试。|Transfer interrupted. Try again.'));
     $('privateIn').value=$('fetchName').value='';
-    const msg=model+' · '+t('下载完成|Download complete');
+    clearPeerPin();
+    const msg=model+' · '+t('下载完成|Download complete')+(pin.expected_digest?' · '+t('独立校验通过|Independent identity verified'):'');
     if (peerDialog.open) $('peerMessage').textContent=msg;
     else toast(msg);
     await refresh();
