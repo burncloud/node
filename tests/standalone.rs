@@ -60,6 +60,14 @@ async fn wrong_runtime_receives_only_identity_probes() -> Result<()> {
         &["run", "demo", "sensitive prompt"][..],
         &["deploy", "demo", "--file", "private.gguf"],
         &["rm", "demo"],
+        &[
+            "benchmark-embed",
+            "demo",
+            "--sha256",
+            "797b70c4edf85907fe0a49eb85811256f65fa0f7bf52166b147fd16be2be4662",
+            "--dimensions",
+            "384",
+        ],
     ] {
         let result = timeout(
             Duration::from_secs(15),
@@ -73,7 +81,7 @@ async fn wrong_runtime_receives_only_identity_probes() -> Result<()> {
             result
         );
     }
-    assert_eq!(*log.lock().unwrap(), ["GET /api/runtime"; 3]);
+    assert_eq!(*log.lock().unwrap(), ["GET /api/runtime"; 4]);
     Ok(())
 }
 

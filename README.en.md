@@ -130,6 +130,23 @@ Stop the server with Ctrl+C when finished. Model data stays in the
 explicitly selected directory; removing the portable executable does not
 erase that data. Keep any weights you intend to reuse.
 
+## Optional: local embedding throughput
+
+On an otherwise idle local Node with the verified model already installed:
+
+```sh
+./burncloud benchmark-embed burncloud-minilm:latest --sha256 797b70c4edf85907fe0a49eb85811256f65fa0f7bf52166b147fd16be2be4662 --dimensions 384 --compute cpu --threads 4 --batches 8 --batch-size 8 --max-seconds 180
+```
+
+This measures unique synthetic English documents, actual completed tokens,
+wall-clock throughput and batch P95. One warm-up is reported separately.
+No model download or upload occurs. The workload is not a retrieval-quality
+or provider-cost comparison. `--compute gpu` explicitly requests offload
+only on a capable daemon; the report does **not** prove physical GPU placement.
+Use the same corpus hash, model SHA, dimensions, threads and batch settings
+for comparisons. Results are refused if unrelated work changes admission
+counters or the measured deadline is missed.
+
 ## What we would like to learn from early testers
 
 - Could you start an isolated local candidate without changing your existing

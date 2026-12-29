@@ -72,6 +72,19 @@ burncloud quick-deploy embedding-small --file ./all-minilm.gguf --compute cpu --
 
 `auto` 只在实际启动的后端报告支持 GPU、单张可识别目标架构且估算内存充足时请求显式 GPU 层；否则保守使用 CPU。资源条件在下载后重新检查，变化时停止而非静默改变选择。输出 `ready` 需要真实固定文本/384维向量烟测及驻留摘要确认，`compute_requested` 只是请求后端；`actual_gpu_placement_verified` 为 false，真实 GPU 验收仍需单独物理遥测。这个小型目录不是完整模型市场，也不保证更大模型/业务负载的显存、磁盘、速度或 SLA。
 
+### 本机向量吞吐量实测
+
+在空闲的本机服务上，对已校验安装的模型运行：
+
+```sh
+burncloud benchmark-embed burncloud-minilm:latest --sha256 797b70c4edf85907fe0a49eb85811256f65fa0f7bf52166b147fd16be2be4662 --dimensions 384 --compute cpu --threads 4 --batches 8 --batch-size 8 --max-seconds 180
+```
+
+固定且唯一的合成英文文档，按批测量实际 Token、文档每秒吞吐及批次 P95，
+校验时间和一次预热单独记录。不下载模型、不上传内容；其他工作改变接纳计数器或超时则拒绝出具成功结果。
+比较时必须使用相同语料摘要、权重摘要、向量维度、线程和批次数量。
+可用 `--compute gpu` 请求 GPU 后端，但报告不能证明物理 GPU 实际卸载，更不能证明跨网时延、检索质量或商用成本优势。
+
 ### 本机诊断报告
 
 在网页「管理模型 → 本机诊断 → 生成报告」可以预览本机 JSON，
