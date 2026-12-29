@@ -160,6 +160,11 @@ jobs:
             $badExit = $LASTEXITCODE
           } finally { $ErrorActionPreference = $oldPreference }
           if ($badExit -eq 0 -or (Test-Path -LiteralPath $badDest)) { throw 'unverified archive became visible' }
+          # The failed native process above is intentional. Confirm the original
+          # install is still valid; this actual successful native command also
+          # gives the Actions pwsh wrapper its final successful exit code.
+          $afterBad = (& $binary engine verify --backend cpu --directory $engine | ConvertFrom-Json)
+          if ($LASTEXITCODE -ne 0 -or -not $afterBad.verified -or $afterBad.tag -ne 'b13799') { throw 'original verified install lost after bad archive rejection' }
           "BURNCLOUD_TEST_OFFICIAL_BUNDLE=$engine" >> $env:GITHUB_ENV
           "BURNCLOUD_LLAMA_ENGINE_DIR=$engine" >> $env:GITHUB_ENV
           "BURNCLOUD_LLAMA_BACKEND=cpu" >> $env:GITHUB_ENV
