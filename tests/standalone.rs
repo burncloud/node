@@ -37,6 +37,8 @@ fn isolated(root: &Path, addr: &str) -> Command {
     if let Some(bundle) = std::env::var_os("BURNCLOUD_TEST_OFFICIAL_BUNDLE") {
         cmd.env("BURNCLOUD_LLAMA_ENGINE_DIR", bundle)
             .env("BURNCLOUD_LLAMA_BACKEND", "cpu");
+    } else {
+        cmd.env("BURNCLOUD_LLAMA_ENGINE_DIR", "off");
     }
     cmd
 }

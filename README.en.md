@@ -40,7 +40,9 @@ sha256sum -c SHA256SUMS || exit 1
 ./burncloud --version || exit 1
 ./burncloud check-cpu || exit 1
 ./burncloud hardware --json
-export BURNCLOUD_LLAMA_ENGINE_DIR="$HOME/llama-b13799-cpu" BURNCLOUD_LLAMA_BACKEND=cpu
+./burncloud engine install --backend cpu
+./burncloud engine verify --backend cpu
+export BURNCLOUD_LLAMA_BACKEND=cpu
 export BURNCLOUD_MODELS="$(mktemp -d "$HOME/burncloud-pilot.XXXXXXXX")"
 export BURNCLOUD_HOST=127.0.0.1:11434
 export BURNCLOUD_REGISTRY=off BURNCLOUD_P2P=off
@@ -67,7 +69,8 @@ if ($LASTEXITCODE -ne 0) { throw "Version check failed" }
 .\burncloud.exe check-cpu
 if ($LASTEXITCODE -ne 0) { throw "CPU preflight failed" }
 .\burncloud.exe hardware --json
-$env:BURNCLOUD_LLAMA_ENGINE_DIR = Join-Path $HOME "llama-b13799-cpu"
+.\burncloud.exe engine install --backend cpu
+.\burncloud.exe engine verify --backend cpu
 $env:BURNCLOUD_LLAMA_BACKEND = "cpu"
 $env:BURNCLOUD_MODELS = Join-Path $HOME ("burncloud-pilot-" + [guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Path $env:BURNCLOUD_MODELS | Out-Null
@@ -77,7 +80,7 @@ $env:BURNCLOUD_P2P = "off"
 .\burncloud.exe serve
 ```
 
-The CPU pilot should not be used as a CUDA or physical GPU test.
+The CPU pilot should not be used as a CUDA or physical GPU test. For an authorized offline installation, use `burncloud engine install --backend cuda13 --archive-dir <directory-of-original-official-archives>` (Windows/Linux x64), then explicitly select `BURNCLOUD_LLAMA_BACKEND=cuda13`. Do not use a different mirror or silently fall back.
 
 ### Run a model
 

@@ -2,7 +2,7 @@
 
 此包仅包含 BurnCloud Node 原生可执行文件、用户服务安装脚本、示例和第三方许可说明；不包含 Python、Node.js、模型权重、验收工具、构建工具，也不是正式上线或 GPU 验收声明。
 
-BurnCloud Node 的 Rust 控制面不编译、不链接 llama.cpp。另行获取、校验并解压对应平台的官方 llama.cpp 预编译引擎。当前迁移候选固定 b13799，见 [官方 Release](https://github.com/ggml-org/llama.cpp/releases/tag/b13799)。设置 `BURNCLOUD_LLAMA_ENGINE_DIR` 为其绝对目录、`BURNCLOUD_LLAMA_BACKEND=cpu`。Node 在运行前验证全部文件。Windows CUDA 13.5 需匹配的官方运行库，原生 GPU 验收仍待完成。
+BurnCloud Node 的 Rust 控制面不编译、不链接 llama.cpp。另行获取、校验并解压对应平台的官方 llama.cpp 预编译引擎。当前迁移候选固定 b13799。可执行 `burncloud engine install --backend cpu` 自动下载并核验；或者指定 `--archive-dir` 从原始官方包离线安装。见 [官方 Release](https://github.com/ggml-org/llama.cpp/releases/tag/b13799)。默认安装目录可由 Node 自动识别；自定义目录设置 `BURNCLOUD_LLAMA_ENGINE_DIR` 为其绝对路径，`BURNCLOUD_LLAMA_BACKEND=cpu`。Node 在运行前验证全部文件。Windows CUDA 13.5 需匹配的官方运行库，原生 GPU 验收仍待完成。
 
 ## 校验与启动
 

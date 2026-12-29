@@ -49,6 +49,10 @@ enum Command {
         #[arg(long)]
         local_service: bool,
     },
+    /// Install or inspect the official external inference engine, without compiling it
+    #[cfg(feature = "inference")]
+    #[command(subcommand)]
+    Engine(crate::external_engine::install::EngineCommand),
     /// Install, verify, preload and run a real smoke inference with a pinned starter
     QuickDeploy(deploy::QuickDeploy),
     /// Run or verify an explicitly authorized local, non-monetary sharing pilot
@@ -226,6 +230,10 @@ pub async fn run() -> Result<()> {
     if let Command::Infer(args) = command {
         return args.run().await;
     }
+    #[cfg(feature = "inference")]
+    if let Command::Engine(args) = command {
+        return args.run().await;
+    }
     #[cfg(all(windows, feature = "inference"))]
     if let Command::WorkerKeyInit { directory } = command {
         crate::worker_key_windows::provision(&directory)?;
@@ -341,7 +349,7 @@ async fn dispatch(client: &Client, command: Command) -> Result<()> {
     );
     match command {
         #[cfg(feature = "inference")]
-        Command::Infer(_) => unreachable!(),
+        Command::Infer(_) | Command::Engine(_) => unreachable!(),
         #[cfg(all(windows, feature = "inference"))]
         Command::WorkerKeyInit { .. } => unreachable!(),
         Command::Serve

@@ -1,5 +1,6 @@
 //! Official llama.cpp process boundary. No llama.cpp FFI or native linkage.
 //! Pinned upstream package inventories; only Linux x64 CPU is runtime-tested.
+pub(crate) mod install;
 use anyhow::{Context, Result, ensure};
 use reqwest::{Client, StatusCode, Url};
 use serde::Deserialize;
@@ -26,9 +27,19 @@ const RESPONSE_LIMIT: usize = 16 * 1024 * 1024;
 
 #[derive(Deserialize)]
 struct Catalog {
+    tag: String,
+    assets: Vec<Asset>,
     linux_x64_cpu_verified_bundle: BundleRecord,
+    linux_x64_cuda13_verified_bundle: BundleRecord,
     windows_x64_cpu_verified_bundle: BundleRecord,
     windows_x64_cuda13_verified_bundle: BundleRecord,
+}
+#[derive(Clone, Deserialize)]
+struct Asset {
+    name: String,
+    bytes: u64,
+    sha256: String,
+    url: String,
 }
 #[derive(Clone, Deserialize)]
 struct BundleRecord {
@@ -59,27 +70,33 @@ pub(crate) struct VerifiedBundle {
     record: BundleRecord,
 }
 impl VerifiedBundle {
-    pub(crate) fn configured() -> Result<Option<Self>> {
-        let Some(root) = crate::config::var_os("BURNCLOUD_LLAMA_ENGINE_DIR") else {
+    pub(crate) fn configured_root() -> Result<Option<PathBuf>> {
+        if let Some(root) = crate::config::var_os("BURNCLOUD_LLAMA_ENGINE_DIR") {
+            ensure!(!root.is_empty(), "empty BURNCLOUD_LLAMA_ENGINE_DIR");
+            if root == "off" {
+                return Ok(None);
+            }
+            return Ok(Some(PathBuf::from(root)));
+        }
+        let Some(home) = std::env::home_dir() else {
             return Ok(None);
         };
-        let backend =
-            crate::config::var_os("BURNCLOUD_LLAMA_BACKEND").unwrap_or_else(|| "cpu".into());
-        let catalog: Catalog = serde_json::from_str(CATALOG)?;
-        let (record, cuda) = match (
-            std::env::consts::OS,
-            std::env::consts::ARCH,
-            backend.to_str(),
-        ) {
-            ("linux", "x86_64", Some("cpu")) => (catalog.linux_x64_cpu_verified_bundle, false),
-            ("windows", "x86_64", Some("cpu")) => (catalog.windows_x64_cpu_verified_bundle, false),
-            ("windows", "x86_64", Some("cuda13")) => {
-                (catalog.windows_x64_cuda13_verified_bundle, true)
-            }
-            _ => anyhow::bail!("no pinned official bundle for this OS, architecture and backend"),
+        let backend = install::configured_backend()?;
+        let root = install::default_directory(&home, backend);
+        if root.try_exists()? || std::fs::symlink_metadata(&root).is_ok() {
+            Ok(Some(root))
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub(crate) fn configured() -> Result<Option<Self>> {
+        let Some(root) = Self::configured_root()? else {
+            return Ok(None);
         };
-        let verified = Self::verify(Path::new(&root), record, cuda)?;
-        Ok(Some(verified))
+        let backend = install::configured_backend()?;
+        let selection = install::Selection::current(backend)?;
+        Self::verify(&root, selection.record, backend.is_cuda()).map(Some)
     }
 
     #[cfg(test)]
