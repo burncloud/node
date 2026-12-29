@@ -1,0 +1,29 @@
+name: Native GPU pilot controls (no GPU)
+on:
+  pull_request:
+    paths:
+      - 'scripts/test-native-official-cuda-pilot.ps1'
+      - 'scripts/test-native-official-cuda-pilot-controls.ps1'
+      - '.github/workflows/native-gpu-pilot-controls.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+jobs:
+  native-gpu-pilot-controls:
+    runs-on: windows-2025
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Native Windows PowerShell 5.1 parser and synthetic fail-closed controls
+        shell: powershell
+        run: |
+          & scripts/test-native-official-cuda-pilot-controls.ps1
+      - name: Native PowerShell 7 parser and synthetic fail-closed controls
+        shell: pwsh
+        run: |
+          & scripts/test-native-official-cuda-pilot-controls.ps1
