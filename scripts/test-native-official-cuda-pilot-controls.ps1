@@ -8,7 +8,7 @@ $ast=[Management.Automation.Language.Parser]::ParseFile($pilot,[ref]$tokens,[ref
 if ($errors.Count -ne 0) { throw ($errors | Out-String) }
 # Load only the known top-level functions from our own test script; never run
 # its Windows/physical entry point. Substitute read-only synthetic observations.
-$wanted=@('Require','Exact-File','Device','Format-NodeApiFailure','Json-Api','Canonical-ChildPath','Classify-Child','Children','GpuMemory','Model-Placement','Vulkan-Identity','Probe-CudaStartup','Check-EmbeddingResult','P95','Check-ContinuousWindow','Check-Resident')
+$wanted=@('Require','Exact-File','Device','Format-NodeApiFailure','Json-Api','Canonical-ChildPath','Classify-Child','Children','GpuMemory','Model-Placement','Vulkan-Identity','Probe-CudaStartup','Check-EmbeddingResult','P95','Check-ContinuousWindow','Check-Resident','Check-FixedProductAnswer')
 $defs=@($ast.EndBlock.Statements | Where-Object {$_ -is [Management.Automation.Language.FunctionDefinitionAst] -and $_.Name -in $wanted})
 if ($defs.Count -ne $wanted.Count) { throw 'Pilot control function missing' }
 . ([ScriptBlock]::Create(($defs | ForEach-Object {$_.Extent.Text}) -join "`n"))
@@ -168,6 +168,35 @@ try {
     Check-Resident 'pilot' $hash 4
     $passes++
     Expect-Failure { Check-Resident 'pilot' $hash 3 } 'placement drift'
+    # Separate, objectively checkable product-answer evidence. The controls
+    # are synthetic, not proof of Qwen behavior.
+    $fixed=[pscustomobject]@{response='{"answer":56}';done=$true;eval_count=8;eval_duration=100000000;prompt_eval_count=10}
+    $visible=Check-FixedProductAnswer $fixed
+    Require ($visible.result -eq 'pass' -and $visible.raw_json_correct -and $visible.non_thinking_observed) 'Valid fixed product answer rejected'
+    $passes++
+    $fixed.response='<think>private synthetic thought</think>{"answer":56}'
+    $visible=Check-FixedProductAnswer $fixed
+    Require ($visible.result -eq 'fail' -and $visible.final_answer_correct -and $visible.thinking_marker_visible -and -not $visible.non_thinking_observed) 'Thought prefix incorrectly passed'
+    Require (($visible | ConvertTo-Json -Compress) -notmatch 'private synthetic thought') 'Generated reasoning leaked'
+    $passes++
+    $fixed.response='<think>incomplete'
+    $visible=Check-FixedProductAnswer $fixed
+    Require ($visible.result -eq 'fail' -and -not $visible.final_answer_correct) 'Thought-only text incorrectly passed'
+    $passes++
+    $fixed.response='{"answer":55}'
+    Require ((Check-FixedProductAnswer $fixed).result -eq 'fail') 'Wrong answer incorrectly passed'
+    $passes++
+    $fixed.response='{"answer":56,"answer":56}'
+    Require ((Check-FixedProductAnswer $fixed).result -eq 'fail') 'Duplicate answer key incorrectly passed'
+    $passes++
+    $fixed.response='{"answer":56}';$fixed.done=$false
+    Require ((Check-FixedProductAnswer $fixed).result -eq 'fail') 'Incomplete response incorrectly passed'
+    $passes++
+    $fixed.done=$true;$fixed | Add-Member NoteProperty thinking 'sensitive synthetic thought'
+    $visible=Check-FixedProductAnswer $fixed
+    Require ($visible.result -eq 'fail' -and $visible.separate_thinking_present) 'Separate thinking incorrectly passed'
+    Require (($visible | ConvertTo-Json -Compress) -notmatch 'sensitive synthetic thought') 'Separate reasoning leaked'
+    $passes++
     # Exercise diagnostic-only subprocess/ACL/redirect paths with the local
     # PowerShell executable, which rejects the official llama-server flags.
     # This checks actual process logging and cleanup, not a GPU or upstream.

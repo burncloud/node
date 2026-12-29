@@ -423,6 +423,32 @@ function Run-GpuEndurance([string]$ChatAlias,[string]$EmbedAlias,[int]$Seconds) 
     $script:report.endurance.gpu_samples=$samples
     $script:report.endurance.unload_pending=$true
 }
+# Separate product-answer evidence; the physical GPU and endurance gates
+# remain unchanged. Never preserve any generated reasoning or raw text.
+function Check-FixedProductAnswer([object]$Response) {
+    $raw=if ($Response.PSObject.Properties['response'] -and $Response.response -is [string]) {$Response.response.Trim()} else {''}
+    $format='\A\{\s*"answer"\s*:\s*56\s*\}\z'
+    $marker=[regex]::IsMatch($raw,'(?i)</?think>')
+    $visible=$raw
+    $closed=[regex]::Match($raw,'(?is)\A\s*(?:<think>)?(?<thought>.*?)</think>\s*(?<answer>.*)\z')
+    if ($closed.Success) { $visible=$closed.Groups['answer'].Value.Trim() }
+    $separate=$Response.PSObject.Properties['thinking'] -and -not [string]::IsNullOrWhiteSpace([string]$Response.thinking)
+    $finalCorrect=[regex]::IsMatch($visible,$format)
+    $rawCorrect=[regex]::IsMatch($raw,$format)
+    $complete=$Response.PSObject.Properties['done'] -and $Response.done -is [bool] -and $Response.done
+    $timings=$Response.PSObject.Properties['eval_count'] -and $Response.PSObject.Properties['eval_duration'] -and $Response.PSObject.Properties['prompt_eval_count'] -and $Response.eval_count -gt 0 -and $Response.eval_duration -gt 0 -and $Response.prompt_eval_count -gt 0
+    $valid=$complete -and $timings -and $rawCorrect -and -not $separate
+    [ordered]@{
+        result=if ($valid) {'pass'} else {'fail'}
+        route='/api/generate';stream=$false;non_thinking_requested=$true
+        completed=[bool]$complete;token_timings_present=[bool]$timings
+        final_answer_correct=$finalCorrect;raw_json_correct=$rawCorrect
+        thinking_marker_visible=$marker;separate_thinking_present=[bool]$separate
+        non_thinking_observed=([bool]$rawCorrect -and -not $marker -and -not $separate)
+        output_tokens=if ($timings) {[int]$Response.eval_count} else {0}
+        decode_tokens_per_second=if ($timings) {[Math]::Round(([double]$Response.eval_count*1e9/[double]$Response.eval_duration),3)} else {0}
+    }
+}
 function Install-Model([string]$Name,[string]$File,[string]$Pin) {
     $modelfile=Join-Path $script:work ($Name+'.Modelfile')
     [IO.File]::WriteAllText($modelfile, ("FROM "+($File | ConvertTo-Json -Compress)+"`nPARAMETER num_thread 1`n"), (New-Object Text.UTF8Encoding($false)))
@@ -540,6 +566,30 @@ try {
     if ($EnduranceSeconds -gt 0) {
         $stage='physical-gpu-endurance'
         Run-GpuEndurance $chatAlias $embedAlias $EnduranceSeconds
+    }
+    # Run once AFTER timing the hardware workload. Qwen3 may emit thought-only
+    # text with a small token budget; the original smoke is hardware evidence,
+    # while this checks a specific user-visible answer separately.
+    if ($ChatProfile -eq 'qwen3-4b-q4km') {
+        $stage='visible-answer'
+        $report.product_answer=[ordered]@{result='fail';route='/api/generate';stream=$false;non_thinking_requested=$true}
+        $answerClock=[Diagnostics.Stopwatch]::StartNew()
+        try {
+            $answer=Json-Api '/api/generate' @{model=$chatAlias;prompt='What is 7 times 8? Respond only with one JSON object having the numeric key "answer". No explanation. /no_think';stream=$false;keep_alive='5m';options=@{num_gpu=-1;num_predict=128;temperature=0;seed=0;num_ctx=1024}}
+            $report.product_answer=Check-FixedProductAnswer $answer
+        } catch {
+            $report.product_answer.failure_type=$_.Exception.GetType().Name
+        } finally {
+            $answerClock.Stop()
+            $report.product_answer.wall_ms=[Math]::Round($answerClock.Elapsed.TotalMilliseconds,3)
+        }
+        # A semantic failure must not be misreported as a GPU failure, nor
+        # may it weaken the already required full offload/process residency.
+        Check-Resident $chatAlias $chatPin ([int]$report.chat.gpu_layers)
+        Check-Resident $embedAlias $embedPin ([int]$report.embedding.gpu_layers)
+        $answerChildren=@(Children)
+        Require ($answerChildren.Count -eq 2 -and [int]$report.chat.process_id -in $answerChildren -and [int]$report.embedding.process_id -in $answerChildren) 'Product answer GPU residency changed'
+        $report.product_answer.gpu_residency_proven=$true
     }
     $stage='owned-unload'
     $ids=@(Children)
