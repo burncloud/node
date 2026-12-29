@@ -1,0 +1,65 @@
+name: Signed apt archive cache cross-runner experiment (no Node rebuild)
+on:
+  push:
+    branches: ['test/ci-apt-archive-cache-20261229']
+permissions:
+  contents: read
+env:
+  CACHE_KEY: burncloud-apt-archive-exp-${{ github.run_id }}-${{ github.run_attempt }}
+jobs:
+  seed:
+    if: github.repository == 'burncloud/node' && github.ref == 'refs/heads/test/ci-apt-archive-cache-20261229'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    outputs:
+      manifest_sha: ${{ steps.seed.outputs.manifest_sha }}
+      cold_ms: ${{ steps.seed.outputs.cold_ms }}
+      cache_bytes: ${{ steps.seed.outputs.cache_bytes }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Download only distro-verified exact archives on a disposable Jammy container
+        id: seed
+        run: bash scripts/experiment-apt-archive-cache.sh seed "$RUNNER_TEMP/apt-archive-exp"
+      - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          key: ${{ env.CACHE_KEY }}
+          path: ${{ runner.temp }}/apt-archive-exp/archives/
+  warm:
+    needs: seed
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    env:
+      EXPECTED_MANIFEST_SHA: ${{ needs.seed.outputs.manifest_sha }}
+      COLD_MS: ${{ needs.seed.outputs.cold_ms }}
+      CACHE_BYTES: ${{ needs.seed.outputs.cache_bytes }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Pull same fixed base and start warm acquisition timer
+        run: |
+          set -euo pipefail
+          docker pull --platform linux/amd64 ubuntu:22.04@sha256:9040fa528ca1bf83869d9572c53fa2047335e980ac5606774b369d3363d97591
+          root="$RUNNER_TEMP/apt-archive-exp"
+          test ! -e "$root"
+          mkdir -p "$root/evidence"
+          python3 -c 'import time;print(time.monotonic_ns())' > "$root/start"
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        id: cache
+        with:
+          key: ${{ env.CACHE_KEY }}
+          path: ${{ runner.temp }}/apt-archive-exp/archives/
+          fail-on-cache-miss: true
+      - name: Verify restored files against seed digest and current signed distro index
+        env:
+          EXACT_CACHE_HIT: ${{ steps.cache.outputs.cache-hit }}
+        run: bash scripts/experiment-apt-archive-cache.sh warm "$RUNNER_TEMP/apt-archive-exp"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: burncloud-signed-apt-archive-cache-evidence
+          path: ${{ runner.temp }}/apt-archive-exp/evidence/
+          if-no-files-found: error
+          retention-days: 7
