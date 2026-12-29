@@ -177,6 +177,8 @@ jobs:
           $ErrorActionPreference = 'Stop'
           cargo test --locked --release p2p::atomic_state_tests::piece_table_publish_and_replace_closes_all_handles -- --exact
           if ($LASTEXITCODE -ne 0) { throw 'atomic piece table regression failed' }
+          cargo test --locked --release external_engine::tests::gpu_evidence_waits_for_delayed_loader_pipe_and_fails_closed -- --exact
+          if ($LASTEXITCODE -ne 0) { throw 'external loader evidence regression failed' }
           $fixture = Join-Path $env:RUNNER_TEMP 'llama-b13799-bin-win-vulkan-x64.zip'
           curl.exe -fLsS --retry 1 --max-time 120 'https://github.com/ggml-org/llama.cpp/releases/download/b13799/llama-b13799-bin-win-vulkan-x64.zip' -o $fixture
           if ($LASTEXITCODE -ne 0 -or (Get-FileHash -LiteralPath $fixture -Algorithm SHA256).Hash.ToLowerInvariant() -ne 'beb10e8a3fc3319606796edf76b3d0798a97619b5e78a48014bd33037d1eec5b') { throw 'original archive pin mismatch' }
