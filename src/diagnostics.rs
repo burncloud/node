@@ -6,7 +6,7 @@ use std::{net::IpAddr, time::Duration};
 
 const BODY_LIMIT: usize = 64 * 1024;
 
-fn loopback_url(raw: &str) -> Option<Url> {
+pub(crate) fn loopback_url(raw: &str) -> Option<Url> {
     let mut url = Url::parse(raw).ok()?;
     if url.scheme() != "http"
         || url.path() != "/"

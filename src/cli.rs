@@ -1,5 +1,6 @@
 //! The client talks to the same API used by third-party applications.
 //! Local GGUFs and Modelfiles are opened on the client, never by server path.
+mod benchmark_embed;
 mod deploy;
 use crate::modelfile;
 use anyhow::{Context, Result, bail, ensure};
@@ -51,6 +52,8 @@ enum Command {
     },
     /// Install, verify, preload and run a real smoke inference with a pinned starter
     QuickDeploy(deploy::QuickDeploy),
+    /// Measure actual local synthetic embedding throughput (no download or upload)
+    BenchmarkEmbed(benchmark_embed::BenchmarkEmbed),
     /// Run or verify an explicitly authorized local, non-monetary sharing pilot
     #[command(subcommand)]
     Pilot(crate::pilot::PilotCommand),
@@ -297,6 +300,9 @@ pub async fn run() -> Result<()> {
         }
         return Ok(());
     }
+    if let Command::BenchmarkEmbed(args) = command {
+        return args.execute().await;
+    }
     if let Command::Pilot(args) = command {
         return args.execute().await;
     }
@@ -348,6 +354,7 @@ async fn dispatch(client: &Client, command: Command) -> Result<()> {
         | Command::CheckCpu
         | Command::Hardware { .. }
         | Command::Diagnose { .. }
+        | Command::BenchmarkEmbed(_)
         | Command::Pilot(_) => {
             unreachable!()
         }

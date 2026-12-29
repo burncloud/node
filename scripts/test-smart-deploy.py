@@ -74,6 +74,21 @@ def main():
                 assert any(m['name'] == data['model'] and m['digest'] == digest
                            for m in server.checked('/api/ps')['models'])
                 print(f'{profile}: pinned real offline CPU inference PASS', flush=True)
+            measured = subprocess.run([
+                str(args.binary), 'benchmark-embed', 'burncloud-minilm:latest',
+                '--sha256', EMBED_SHA, '--dimensions', '384', '--compute', 'cpu',
+                '--threads', '1', '--batches', '2', '--batch-size', '2', '--max-seconds', '60',
+            ], env={**server.env, 'BURNCLOUD_HOST': server.base}, cwd=root,
+                stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=180)
+            if measured.returncode != 0:
+                raise RuntimeError(f'local embedding benchmark failed: {measured.stderr}')
+            bench = json.loads(measured.stdout)
+            assert bench['result'] == 'pass' and bench['documents_completed'] == 4
+            assert bench['embedding_dimensions'] == 384 and bench['input_tokens'] > 0
+            assert bench['weight_sha256'] == 'sha256:' + EMBED_SHA
+            assert bench['admission_delta_verified'] is True and bench['actual_gpu_placement_verified'] is False
+            assert bench['measured_ms'] > 0 and bench['input_tokens_per_second'] > 0
+            print('Actual local embedding throughput (four synthetic documents) PASS', flush=True)
         finally:
             server.stop()
     print(f'Smart deployment PASS for exact candidate {candidate["binary_sha256"]}; no GPU or WAN', flush=True)
