@@ -1,0 +1,36 @@
+name: One-shot physical 3060 Qwen4B P2P software test
+on:
+  push:
+    branches: [test/physical-qwen4b-seed-20261230-0717]
+    paths:
+      - '.github/workflows/physical-qwen4b-seed.yml'
+permissions:
+  contents: read
+  actions: read
+jobs:
+  physical-model-seed:
+    if: github.repository == 'burncloud/node' && github.run_attempt == 1 && github.ref == 'refs/heads/test/physical-qwen4b-seed-20261230-0717'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Verify original candidate, acquire exact model, start bounded test seed
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 scripts/physical-qwen4b-seed.py start
+      - uses: actions/upload-artifact@v4
+        with:
+          name: physical-3060-encrypted-qwen4b-ticket
+          path: |
+            ${{ runner.temp }}/physical-qwen4b-seed/delivery/ticket.cms
+            ${{ runner.temp }}/physical-qwen4b-seed/delivery/receipt.json
+          if-no-files-found: error
+          retention-days: 1
+      - name: Hold only for the physical software acceptance test
+        run: python3 scripts/physical-qwen4b-seed.py hold
+      - name: Revoke and stop only the owned test seed
+        if: always()
+        run: python3 scripts/physical-qwen4b-seed.py cleanup
