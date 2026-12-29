@@ -1,0 +1,70 @@
+name: Isolated portable builder apt setup experiment (no Node rebuild)
+on:
+  push:
+    branches: ['test/ci-builder-apt-ab-20261229']
+permissions:
+  contents: read
+jobs:
+  arm:
+    if: github.repository == 'burncloud/node' && github.ref == 'refs/heads/test/ci-builder-apt-ab-20261229'
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [baseline, combined]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    env:
+      MODE: ${{ matrix.mode }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build only portable compiler image, exact package selection
+        run: bash scripts/experiment-builder-apt-ab.sh "$MODE" "$RUNNER_TEMP/builder-apt-ab"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: burncloud-portable-builder-${{ matrix.mode }}-evidence
+          path: ${{ runner.temp }}/builder-apt-ab/evidence/
+          if-no-files-found: error
+          retention-days: 7
+  audit:
+    needs: arm
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: burncloud-portable-builder-baseline-evidence
+          path: ${{ runner.temp }}/baseline
+      - uses: actions/download-artifact@v4
+        with:
+          name: burncloud-portable-builder-combined-evidence
+          path: ${{ runner.temp }}/combined
+      - name: Compare installed distro packages and exact compiler fingerprints
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os,pathlib,json,hashlib
+          root=pathlib.Path(os.environ['RUNNER_TEMP'])
+          a,b=[json.loads((root/p/'report.json').read_text()) for p in ('baseline','combined')]
+          assert a['mode']=='baseline' and b['mode']=='combined' and a['run_id']==b['run_id']==os.environ['GITHUB_RUN_ID']
+          assert a['source_sha']==b['source_sha']==os.environ['GITHUB_SHA']
+          for p,r in (('baseline',a),('combined',b)):
+              for k in ('packages','tools'):
+                  data=(root/p/(k+'.txt')).read_bytes()
+                  assert hashlib.sha256(data).hexdigest()==r[k+'_sha256']
+          same_packages=(root/'baseline/packages.txt').read_bytes()==(root/'combined/packages.txt').read_bytes()
+          same_tools=(root/'baseline/tools.txt').read_bytes()==(root/'combined/tools.txt').read_bytes()
+          result={'result':'equivalent-toolchain-observation' if same_packages and same_tools else 'different-toolchain-do-not-integrate','scope':'two separate hosted runners; image setup only; not product ABI, Rust build, inference or whole CI','source_sha':os.environ['GITHUB_SHA'],'run_id':os.environ['GITHUB_RUN_ID'],'same_packages':same_packages,'same_tools':same_tools,'baseline':a,'combined':b}
+          (root/'comparison.json').write_text(json.dumps(result,indent=2)+'\n')
+          print(json.dumps(result,indent=2))
+          assert same_packages and same_tools
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: burncloud-portable-builder-apt-comparison
+          path: ${{ runner.temp }}/comparison.json
+          if-no-files-found: error
+          retention-days: 7
