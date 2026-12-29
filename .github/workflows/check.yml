@@ -47,6 +47,7 @@ jobs:
           python3 scripts/test_wan_host_diagnostic.py
           python3 scripts/test-continuity-journal.py
           python3 scripts/test-ci-linux-dependency-cache.py
+          bash scripts/test-ci-qemu-setup.sh
       - name: Offline parallel CI routing and final-gate controls
         if: github.event_name == 'pull_request'
         run: |
@@ -232,9 +233,10 @@ jobs:
       - name: Install distro-signed QEMU user emulator for CPU profile acceptance
         if: github.event_name != 'pull_request'
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends qemu-user-static
-          qemu-x86_64-static --version
+          set -euo pipefail
+          qemu_dir="$RUNNER_TEMP/burncloud-ci-qemu-bin"
+          bash scripts/install-ci-qemu.sh "$qemu_dir"
+          echo "$qemu_dir" >> "$GITHUB_PATH"
       - name: Actual clean Jammy inference, browser and resilience of extracted CPU candidate
         if: github.event_name != 'pull_request'
         timeout-minutes: 12
@@ -395,9 +397,10 @@ jobs:
       - name: Install distro-signed QEMU user emulator for CPU profile acceptance
         if: matrix.group == 'core'
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends qemu-user-static
-          qemu-x86_64-static --version
+          set -euo pipefail
+          qemu_dir="$RUNNER_TEMP/burncloud-ci-qemu-bin"
+          bash scripts/install-ci-qemu.sh "$qemu_dir"
+          echo "$qemu_dir" >> "$GITHUB_PATH"
       - name: Run assigned actual clean runtime test group (same extracted ELF)
         if: matrix.group != 'peer-systemd'
         timeout-minutes: 12
