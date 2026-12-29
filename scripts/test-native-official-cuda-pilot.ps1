@@ -1,0 +1,257 @@
+# Native Windows, owner-authorized isolated GPU pilot. No WSL, compiler, remote
+# downloads, firewall/driver changes, existing model store or shared work.
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory=$true)][string]$Binary,
+    [Parameter(Mandatory=$true)][ValidatePattern('^[0-9a-f]{64}$')][string]$BinarySha256,
+    [Parameter(Mandatory=$true)][ValidatePattern('^[0-9a-f]{40}$')][string]$SourceSha,
+    [Parameter(Mandatory=$true)][string]$Chat,
+    [Parameter(Mandatory=$true)][string]$Embed,
+    [Parameter(Mandatory=$true)][string]$EngineDirectory,
+    [string]$ArchiveDirectory,
+    [Parameter(Mandatory=$true)][string]$WorkParent,
+    [string]$ExpectedGpuName = 'NVIDIA GeForce RTX 3060'
+)
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+$chatPin = 'f535f83ec568d040f88ddc04a199fa6da90923bbb41d4dcaed02caa924d6ef57'
+$embedPin = '797b70c4edf85907fe0a49eb85811256f65fa0f7bf52166b147fd16be2be4662'
+function Require([bool]$Condition, [string]$Message) {
+    if (-not $Condition) { throw $Message }
+}
+function Exact-File([string]$Path, [string]$Pin) {
+    $item = Get-Item -LiteralPath $Path
+    Require (-not $item.PSIsContainer -and -not ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) 'Expected a regular, non-reparse file'
+    Require ((Get-FileHash -LiteralPath $item.FullName -Algorithm SHA256).Hash.ToLowerInvariant() -ceq $Pin) 'File SHA-256 mismatch'
+    $item.FullName
+}
+function Device {
+    $out = & $script:smi --query-gpu=index,name,driver_version,compute_cap,memory.total,memory.used --format=csv,noheader,nounits
+    Require ($LASTEXITCODE -eq 0) 'NVIDIA GPU query failed'
+    $rows = @($out | ConvertFrom-Csv -Header index,name,driver,compute,total,used)
+    Require ($rows.Count -eq 1) 'Pilot requires exactly one visible NVIDIA GPU'
+    $g=$rows[0]
+    Require ($g.index.Trim() -eq '0' -and $g.name.Trim() -eq $ExpectedGpuName) 'Physical GPU identity differs from expected'
+    Require ($g.total.Trim() -match '^\d+$' -and $g.used.Trim() -match '^\d+$' -and $g.compute.Trim() -match '^\d+\.\d+$') 'GPU memory/capability not measurable'
+    $total=[long]$g.total.Trim(); $used=[long]$g.used.Trim()
+    Require ($total -gt 0 -and $used -ge 0 -and $used -le $total) 'Invalid device memory accounting'
+    [ordered]@{index=0;name=$g.name.Trim();driver=$g.driver.Trim();compute_capability=$g.compute.Trim();total_mib=$total;used_mib=$used}
+}
+function Json-Api([string]$Path, [object]$Body=$null) {
+    Require ($script:base -match '^http://127\.0\.0\.1:[1-9][0-9]{0,4}$') 'Invalid own loopback service address'
+    Require ($Path -match '^/api/[a-z]+$') 'Unexpected pilot API path'
+    $content=$null; $response=$null
+    try {
+        if ($null -eq $Body) {
+            $response=$script:http.GetAsync($script:base+$Path).GetAwaiter().GetResult()
+        } else {
+            $content=New-Object System.Net.Http.StringContent(($Body | ConvertTo-Json -Compress -Depth 8),[Text.Encoding]::UTF8,'application/json')
+            $response=$script:http.PostAsync($script:base+$Path,$content).GetAwaiter().GetResult()
+        }
+        Require ([int]$response.StatusCode -eq 200) 'Local Node request did not succeed'
+        $json=$response.Content.ReadAsStringAsync().GetAwaiter().GetResult()
+        Require ($json.Length -le 2000000) 'Unexpected local Node response size'
+        $json | ConvertFrom-Json
+    } finally {
+        if ($null -ne $content) { $content.Dispose() }
+        if ($null -ne $response) { $response.Dispose() }
+    }
+}
+function Children {
+    $rows=@(Get-CimInstance Win32_Process -Filter ("ParentProcessId = "+$script:node.Id) -ErrorAction Stop)
+    foreach ($child in $rows) {
+        Require ($child.Name -ieq 'llama-server.exe' -and $child.ExecutablePath) 'Unexpected external process identity'
+        $actual=[IO.Path]::GetFullPath($child.ExecutablePath)
+        Require ($actual -ieq $script:serverExe) 'Child executable is not the verified official server'
+        [int]$child.ProcessId
+    }
+}
+function GpuMemory([int]$ProcessId) {
+    # WDDM can report N/A in nvidia-smi. Accept only positive PID-specific
+    # dedicated GPU memory from either independent native observation.
+    for ($attempt=0; $attempt -lt 4; $attempt++) {
+        $cmd=@();$queryOk=$false
+        try {
+            $cmd=@(& $script:smi --query-compute-apps=pid,used_gpu_memory --format=csv,noheader,nounits 2>$null)
+            $queryOk=($LASTEXITCODE -eq 0)
+        } catch { } # WDDM may not expose an NVIDIA process query.
+        if ($queryOk) {
+            foreach ($line in @($cmd)) {
+                $parts=$line -split ','
+                if ($parts.Count -eq 2 -and $parts[0].Trim() -eq "$ProcessId" -and $parts[1].Trim() -match '^\d+$') {
+                    $mib=[long]$parts[1].Trim()
+                    if ($mib -gt 0) { return [ordered]@{source='nvidia-smi-process';dedicated_bytes=$mib*1MB} }
+                }
+            }
+        }
+        try {
+            $rows=@(Get-CimInstance -ClassName Win32_PerfFormattedData_GPUPerformanceCounters_GPUProcessMemory -ErrorAction Stop |
+                Where-Object { $_.Name -match ("^pid_"+$ProcessId+"_") })
+            $values=@($rows | ForEach-Object { [long]$_.DedicatedUsage } | Where-Object { $_ -gt 0 })
+            if ($values.Count -gt 0) {
+                return [ordered]@{source='windows-wddm-process-dedicated';dedicated_bytes=($values | Measure-Object -Maximum).Maximum}
+            }
+        } catch { } # Missing WDDM provider is not a successful observation.
+        Start-Sleep -Seconds 1
+    }
+    throw 'No positive dedicated GPU memory measured on the actual official engine child'
+}
+function Model-Placement([string]$Alias,[string]$Pin,[int[]]$Before) {
+    $ps=Json-Api '/api/ps'
+    $models=@($ps.models | Where-Object { $_.name -eq ($Alias+':latest') })
+    Require ($models.Count -eq 1) 'Expected verified resident model missing'
+    $m=$models[0]
+    Require ($m.digest -ceq $Pin -and $m.engine_gpu_layers -gt 0 -and $m.engine_gpu_layers -eq $m.engine_total_layers) 'Full positive GPU offload not proven'
+    $now=@(Children)
+    $new=@($now | Where-Object { $_ -notin $Before })
+    Require ($new.Count -eq 1) 'Expected one newly owned official model process'
+    $gpu=GpuMemory $new[0]
+    [ordered]@{model=$Alias;weight_sha256=$Pin;gpu_layers=[int]$m.engine_gpu_layers;total_layers=[int]$m.engine_total_layers;process_id=$new[0];gpu_memory=$gpu;device=Device}
+}
+function Install-Model([string]$Name,[string]$File,[string]$Pin) {
+    $modelfile=Join-Path $script:work ($Name+'.Modelfile')
+    [IO.File]::WriteAllText($modelfile, ("FROM "+($File | ConvertTo-Json -Compress)+"`nPARAMETER num_thread 1`n"), (New-Object Text.UTF8Encoding($false)))
+    # Known local CLI; no registry and no external URLs.
+    & $script:exe create $Name -f $modelfile | Out-Null
+    Require ($LASTEXITCODE -eq 0) 'Local model import failed'
+    $proof=Json-Api '/api/verify' @{model=$Name}
+    Require ($proof.verified -eq $true -and $proof.digest -ceq ('sha256:'+$Pin)) 'Imported model SHA mismatch'
+}
+Require ($env:OS -eq 'Windows_NT' -and [Environment]::Is64BitOperatingSystem) 'Native 64-bit Windows is required'
+$exe=Exact-File $Binary $BinarySha256
+$chatFile=Exact-File $Chat $chatPin
+$embedFile=Exact-File $Embed $embedPin
+$parentItem=Get-Item -LiteralPath $WorkParent
+Require ($parentItem.PSIsContainer -and -not ($parentItem.Attributes -band [IO.FileAttributes]::ReparsePoint)) 'Work parent must be an existing non-reparse directory'
+$parent=$parentItem.FullName
+Require ([IO.Path]::IsPathRooted($EngineDirectory)) 'Specify an absolute engine directory'
+$engine=[IO.Path]::GetFullPath($EngineDirectory)
+foreach ($prefix in @('BURNCLOUD','OLAMA')) {
+    foreach ($suffix in @('PORT','MODEL','SHA256','KEY_FILE','MAX_TOKENS','MODE','EMBED_DIMENSIONS','EMBED_PROFILE_SHA256','EMBED_RECOVERY')) {
+        Require (-not (Test-Path ("Env:"+$prefix+"_WORKER_"+$suffix))) 'Use an isolated shell without Worker configuration'
+    }
+}
+$work=Join-Path $parent ('official-cuda-pilot-'+[DateTime]::UtcNow.ToString('yyyyMMdd-HHmmss')+'-'+[Guid]::NewGuid().ToString('N'))
+[IO.Directory]::CreateDirectory($work) | Out-Null
+$report=[ordered]@{result='fail';scope='native Windows physical GPU pilot only, no WAN, production, durability or release claim';source_sha=$SourceSha;binary_sha256=$BinarySha256;weights=@{chat=$chatPin;embed=$embedPin};engine=@{kind='official-llama.cpp';tag='b13799';backend='cuda13'};start_utc=[DateTime]::UtcNow.ToString('o')}
+$stage='engine-package'
+$node=$null
+$http=$null
+$changed=@{}
+try {
+    if (-not (Test-Path -LiteralPath $engine)) {
+        Require (-not [string]::IsNullOrWhiteSpace($ArchiveDirectory)) 'Exact offline archive directory required; pilot never downloads'
+        $offline=(Get-Item -LiteralPath $ArchiveDirectory).FullName
+        $installer=& $exe engine install --backend cuda13 --archive-dir $offline --directory $engine | ConvertFrom-Json
+        Require ($LASTEXITCODE -eq 0 -and $installer.verified -eq $true -and $installer.tag -eq 'b13799') 'Official offline CUDA engine install failed'
+    }
+    $proof=& $exe engine verify --backend cuda13 --directory $engine | ConvertFrom-Json
+    Require ($LASTEXITCODE -eq 0 -and $proof.verified -eq $true -and $proof.tag -eq 'b13799' -and $proof.backend -eq 'cuda13') 'Official CUDA bundle verification failed'
+    $serverExe=(Get-Item -LiteralPath (Join-Path $engine 'llama-server.exe')).FullName
+    $report.engine.executable_sha256=(Get-FileHash -LiteralPath $serverExe -Algorithm SHA256).Hash.ToLowerInvariant()
+    $stage='gpu-device'
+    $smi=@("$env:SystemRoot\System32\nvidia-smi.exe", "$env:ProgramFiles\NVIDIA Corporation\NVSMI\nvidia-smi.exe") | Where-Object {Test-Path -LiteralPath $_ -PathType Leaf} | Select-Object -First 1
+    Require (-not [string]::IsNullOrEmpty($smi)) 'Trusted local NVIDIA tooling not found'
+    $report.device_before=Device
+    $stage='isolated-service'
+    $settings=@{
+        BURNCLOUD_HOST='127.0.0.1:0';BURNCLOUD_MODELS=(Join-Path $work 'models')
+        BURNCLOUD_REGISTRY='off';BURNCLOUD_P2P='off';BURNCLOUD_WORKER_PORT=$null
+        BURNCLOUD_LLAMA_ENGINE_DIR=$engine;BURNCLOUD_LLAMA_BACKEND='cuda13'
+        BURNCLOUD_MAX_LOADED_MODELS='2';BURNCLOUD_NUM_THREAD='1'
+    }
+    foreach ($key in $settings.Keys) {
+        $changed[$key]=[Environment]::GetEnvironmentVariable($key,'Process')
+        [Environment]::SetEnvironmentVariable($key,$settings[$key],'Process')
+    }
+    $stdout=Join-Path $work 'node-stdout.log'
+    $stderr=Join-Path $work 'node-stderr.log'
+    $node=Start-Process -FilePath $exe -ArgumentList 'serve' -WorkingDirectory $work -RedirectStandardOutput $stdout -RedirectStandardError $stderr -PassThru
+    $deadline=[DateTime]::UtcNow.AddSeconds(45)
+    $base=''
+    while ([DateTime]::UtcNow -lt $deadline) {
+        Require (-not $node.HasExited) 'Isolated Node stopped before readiness'
+        $line=[IO.File]::ReadAllText($stdout)+[IO.File]::ReadAllText($stderr)
+        if ($line -match 'http://127\.0\.0\.1:[1-9][0-9]{0,4}') { $base=$Matches[0]; break }
+        Start-Sleep -Milliseconds 200
+    }
+    Require ($base.Length -gt 0) 'Isolated Node did not listen'
+    $env:BURNCLOUD_HOST=$base
+    # Use only the private loopback endpoint: no proxy or redirects, even
+    # when the machine has a separately configured system HTTP proxy.
+    Add-Type -AssemblyName System.Net.Http
+    $handler=New-Object System.Net.Http.HttpClientHandler
+    $handler.UseProxy=$false
+    $handler.AllowAutoRedirect=$false
+    $http=New-Object System.Net.Http.HttpClient($handler)
+    $http.Timeout=[TimeSpan]::FromSeconds(180)
+    $runtime=Json-Api '/api/runtime'
+    Require ($runtime.runtime -eq 'burncloud-node' -and $runtime.inference -eq $true -and $runtime.gpu_offload_supported -eq $true -and $runtime.engine.kind -eq 'official-llama.cpp' -and $runtime.engine.tag -eq 'b13799' -and $runtime.engine.backend -eq 'cuda13' -and $runtime.engine.bundle_verified -eq $true -and $runtime.engine.gpu_device_enumerated -eq $true) 'Official CUDA runtime not ready'
+    $report.version=$runtime.version
+    $hardware=(Json-Api '/api/recommendations').hardware
+    Require ($hardware.os -eq 'windows' -and $hardware.architecture -eq 'x86_64' -and $hardware.gpu_visibility_filtered -eq $false) 'Unexpected native platform or GPU visibility configuration'
+    Require (@(Children).Count -eq 0) 'Unexpected initialized external model'
+    $stage='verified-weights'
+    Install-Model 'cuda-pilot-chat' $chatFile $chatPin
+    Install-Model 'cuda-pilot-embed' $embedFile $embedPin
+    $stage='physical-chat'
+    $r=Json-Api '/api/generate' @{model='cuda-pilot-chat';prompt='What is the capital of France?';stream=$false;keep_alive='5m';options=@{num_gpu=-1;num_predict=16;temperature=0;seed=0;num_ctx=1024}}
+    Require ($r.done -eq $true -and -not [string]::IsNullOrWhiteSpace($r.response) -and $r.eval_count -gt 0 -and $r.eval_duration -gt 0 -and $r.prompt_eval_count -gt 0) 'Actual generated text/token timing missing'
+    $report.chat=Model-Placement 'cuda-pilot-chat' $chatPin @()
+    $report.chat.output_tokens=[int]$r.eval_count
+    $report.chat.tokens_per_second=[Math]::Round(([double]$r.eval_count*1e9/[double]$r.eval_duration),3)
+    $before=@(Children)
+    $stage='physical-embedding'
+    $embedding=Json-Api '/api/embed' @{model='cuda-pilot-embed';input=@('hello world','local GPU pilot');truncate=$false;keep_alive='5m';options=@{num_gpu=-1;num_ctx=1024}}
+    Require (@($embedding.embeddings).Count -eq 2) 'Wrong actual vector count'
+    foreach ($v in $embedding.embeddings) {
+        Require (@($v).Count -eq 384) 'Wrong actual vector dimensions'
+        $norm=0.0
+        foreach ($value in $v) {
+            $n=[double]$value
+            Require (-not [double]::IsNaN($n) -and -not [double]::IsInfinity($n)) 'Non-finite actual vector'
+            $norm+=$n*$n
+        }
+        Require ([Math]::Abs($norm-1.0) -lt 0.001) 'Unexpected vector norm'
+    }
+    Require ($embedding.prompt_eval_count -gt 0) 'Actual embedding token count missing'
+    $report.embedding=Model-Placement 'cuda-pilot-embed' $embedPin $before
+    $report.embedding.vectors=2
+    $report.embedding.dimensions=384
+    $report.embedding.input_tokens=[int]$embedding.prompt_eval_count
+    $stage='owned-unload'
+    $ids=@(Children)
+    foreach ($alias in @('cuda-pilot-chat','cuda-pilot-embed')) {
+        $null=Json-Api '/api/generate' @{model=$alias;keep_alive=0;stream=$false}
+    }
+    $deadline=[DateTime]::UtcNow.AddSeconds(10)
+    do {
+        if (@(Children).Count -eq 0 -and @((Json-Api '/api/ps').models).Count -eq 0) { break }
+        Start-Sleep -Milliseconds 200
+    } while ([DateTime]::UtcNow -lt $deadline)
+    Require (@(Children).Count -eq 0 -and @((Json-Api '/api/ps').models).Count -eq 0) 'Owner unload did not release all external children'
+    foreach ($id in $ids) {
+        # PIDs are checked only; never kill another process by a stale PID.
+        Require (-not (Get-Process -Id $id -ErrorAction SilentlyContinue)) 'Expected external child PID still resident'
+    }
+    $report.device_after=Device
+    $report.unload_proven=$true
+    $report.result='pass'
+} catch {
+    $report.failure_stage=$stage
+    $report.failure_type=$_.Exception.GetType().Name
+    [Console]::Error.WriteLine("GPU pilot failed at ${stage}: "+$_.Exception.Message)
+} finally {
+    if ($null -ne $http) { $http.Dispose() }
+    if ($null -ne $node -and -not $node.HasExited) {
+        try { $node.Kill(); Require ($node.WaitForExit(10000)) 'Owned Node cleanup timed out'  } catch { $report.result='fail'; $report.failure_stage='owned-process-cleanup' }
+    }
+    foreach ($key in $changed.Keys) {
+        [Environment]::SetEnvironmentVariable($key,$changed[$key],'Process')
+    }
+    $report.end_utc=[DateTime]::UtcNow.ToString('o')
+    $reportPath=Join-Path $work 'gpu-pilot-report.json'
+    [IO.File]::WriteAllText($reportPath,($report | ConvertTo-Json -Depth 12),(New-Object Text.UTF8Encoding($false)))
+    Write-Output "GPU pilot report: $reportPath"
+}
+if ($report.result -ne 'pass') { throw "GPU pilot failed: $($report.failure_stage)" }

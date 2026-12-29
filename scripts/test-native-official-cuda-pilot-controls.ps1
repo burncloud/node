@@ -1,0 +1,111 @@
+# Parser and synthetic negative tests only. This does not run GPU inference,
+# touch a remote device, download engines or authorize a physical GPU result.
+Set-StrictMode -Version Latest
+$ErrorActionPreference='Stop'
+$pilot=Join-Path $PSScriptRoot 'test-native-official-cuda-pilot.ps1'
+$tokens=$null;$errors=$null
+$ast=[Management.Automation.Language.Parser]::ParseFile($pilot,[ref]$tokens,[ref]$errors)
+if ($errors.Count -ne 0) { throw ($errors | Out-String) }
+# Load only the known top-level functions from our own test script; never run
+# its Windows/physical entry point. Substitute read-only synthetic observations.
+$wanted=@('Require','Exact-File','Device','Json-Api','Children','GpuMemory','Model-Placement')
+$defs=@($ast.EndBlock.Statements | Where-Object {$_ -is [Management.Automation.Language.FunctionDefinitionAst] -and $_.Name -in $wanted})
+if ($defs.Count -ne $wanted.Count) { throw 'Pilot control function missing' }
+. ([ScriptBlock]::Create(($defs | ForEach-Object {$_.Extent.Text}) -join "`n"))
+$passes=0
+function Expect-Failure([scriptblock]$Block,[string]$Message) {
+    $failed=$false
+    try { & $Block | Out-Null } catch {
+        if ($_.Exception.Message -notlike "*$Message*") { throw }
+        $failed=$true
+    }
+    if (-not $failed) {throw "Expected failure did not occur: $Message"}
+    $script:passes++
+}
+$root=Join-Path ([IO.Path]::GetTempPath()) ('burncloud-cuda-controls-'+[Guid]::NewGuid().ToString('N'))
+[IO.Directory]::CreateDirectory($root)|Out-Null
+try {
+    # Real hash pin checking of a synthetic local file, no model claims.
+    $f=Join-Path $root 'synthetic.bin'
+    [IO.File]::WriteAllText($f,'synthetic bytes')
+    $hash=(Get-FileHash -LiteralPath $f -Algorithm SHA256).Hash.ToLowerInvariant()
+    Require ((Exact-File $f $hash) -eq $f) 'Correct synthetic SHA rejected'
+    $passes++
+    Expect-Failure { Exact-File $f ('0'*64) } 'SHA-256 mismatch'
+    Expect-Failure { Exact-File $root $hash } 'regular'
+    $script:base='https://not-local.invalid';$script:http=$null
+    Expect-Failure { Json-Api '/api/runtime' } 'loopback'
+    $script:base='http://127.0.0.1:12345'
+    Expect-Failure { Json-Api '/arbitrary' } 'API path'
+
+    # Device identity and memory observation must not accept ambiguous devices.
+    $script:ExpectedGpuName='Synthetic RTX GPU'
+    $script:smi='Fake-Smi'
+    $script:gpuRows=@('0, Synthetic RTX GPU, 621.24, 8.6, 12288, 120')
+    $script:computeRows=@('111, 123')
+    function Fake-Smi {
+        $global:LASTEXITCODE=0
+        if ($args[0] -like '--query-gpu=*') { $script:gpuRows } else { $script:computeRows }
+    }
+    $d=Device
+    Require ($d.total_mib -eq 12288 -and $d.used_mib -eq 120) 'Synthetic device parsing failed'
+    $passes++
+    $script:gpuRows=@('0, Wrong GPU, 621.24, 8.6, 12288, 120')
+    Expect-Failure { Device } 'identity differs'
+    $script:gpuRows=@('0, Synthetic RTX GPU, 621.24, 8.6, 12288, 120','1, Synthetic RTX GPU, 621.24, 8.6, 12288, 120')
+    Expect-Failure { Device } 'exactly one'
+    $script:gpuRows=@('0, Synthetic RTX GPU, 621.24, 8.6, 12288, 22228')
+    Expect-Failure { Device } 'memory accounting'
+    $script:gpuRows=@('0, Synthetic RTX GPU, 621.24, 8.6, 12288, N/A')
+    Expect-Failure { Device } 'not measurable'
+    $script:gpuRows=@('0, Synthetic RTX GPU, 621.24, 8.6, 12288, 120')
+    $m=GpuMemory 111
+    Require ($m.source -eq 'nvidia-smi-process' -and $m.dedicated_bytes -eq 123MB) 'Synthetic process memory check failed'
+    $passes++
+
+    # Windows WDDM may only expose a per-PID counter, not NVIDIA process memory.
+    $script:computeRows=@('999, 222','111, N/A')
+    $script:counterRows=@([pscustomobject]@{Name='pid_111_luid_0_phys_0';DedicatedUsage=67108864},[pscustomobject]@{Name='pid_1111_luid_0_phys_0';DedicatedUsage=999999999})
+    function Get-CimInstance {
+        param($ClassName,$Filter,$ErrorAction)
+        if ($ClassName -eq 'Win32_PerfFormattedData_GPUPerformanceCounters_GPUProcessMemory') { $script:counterRows }
+        elseif ($ClassName -eq 'Win32_Process') { $script:processRows }
+        else {throw 'unexpected synthetic query'}
+    }
+    function Start-Sleep { param($Seconds,$Milliseconds) }
+    $m=GpuMemory 111
+    Require ($m.source -eq 'windows-wddm-process-dedicated' -and $m.dedicated_bytes -eq 67108864) 'WDDM PID attribution failed'
+    $passes++
+    $script:counterRows=@([pscustomobject]@{Name='pid_1111_luid_0_phys_0';DedicatedUsage=999999999})
+    Expect-Failure { GpuMemory 111 } 'No positive dedicated GPU memory'
+    $script:computeRows=@('111, 123')
+    $script:node=[pscustomobject]@{Id=42}
+    $script:serverExe=Join-Path $root 'llama-server.exe'
+    $script:processRows=@([pscustomobject]@{Name='llama-server.exe';ExecutablePath=$script:serverExe;ProcessId=111})
+    Require (@(Children).Count -eq 1 -and @(Children)[0] -eq 111) 'Synthetic child identity failed'
+    $passes++
+    $script:processRows=@([pscustomobject]@{Name='llama-server.exe';ExecutablePath=(Join-Path $root 'other/llama-server.exe');ProcessId=111})
+    Expect-Failure { Children } 'not the verified official server'
+    $script:processRows=@([pscustomobject]@{Name='llama-server.exe';ExecutablePath=$script:serverExe;ProcessId=111})
+
+    # Full offload, exact weight, and newly owned PID must ALL hold, in
+    # addition to independent positive process GPU memory. No CPU fallback.
+    $script:model=[pscustomobject]@{name='pilot:latest';digest=$hash;engine_gpu_layers=4;engine_total_layers=4}
+    function Json-Api { param($Path,$Body) [pscustomobject]@{models=@($script:model)} }
+    $p=Model-Placement 'pilot' $hash @()
+    Require ($p.gpu_layers -eq 4 -and $p.gpu_memory.dedicated_bytes -eq 123MB -and $p.process_id -eq 111) 'Synthetic placement controls failed'
+    $passes++
+    $script:model.engine_gpu_layers=0
+    Expect-Failure { Model-Placement 'pilot' $hash @() } 'offload not proven'
+    $script:model.engine_gpu_layers=3
+    Expect-Failure { Model-Placement 'pilot' $hash @() } 'offload not proven'
+    $script:model.engine_gpu_layers=4
+    Expect-Failure { Model-Placement 'pilot' ('0'*64) @() } 'offload not proven'
+    Expect-Failure { Model-Placement 'pilot' $hash @(111) } 'newly owned'
+    $script:computeRows=@('111, N/A')
+    $script:counterRows=@()
+    Expect-Failure { Model-Placement 'pilot' $hash @() } 'No positive dedicated GPU memory'
+    Write-Output "PASS $passes parser/fixture/synthetic GPU acceptance controls (NOT real GPU)"
+} finally {
+    Remove-Item -LiteralPath $root -Recurse -Force
+}
