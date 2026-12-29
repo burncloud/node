@@ -539,3 +539,44 @@ async fn real_models() -> Result<()> {
     assert_eq!(left["models"], json!([]));
     Ok(())
 }
+
+#[tokio::test]
+async fn diagnostic_report_reads_only_safe_local_service_status() -> Result<()> {
+    let server = Server::start().await?;
+    let result = tokio::time::timeout(
+        Duration::from_secs(15),
+        Command::new(EXE)
+            .env("BURNCLOUD_HOST", &server.url)
+            .env(
+                "BURNCLOUD_MODELS",
+                server.root.path().join("diagnostic-must-not-create"),
+            )
+            .args(["diagnose", "--local-service"])
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await??;
+    ensure!(result.status.success() && result.stderr.is_empty());
+    let report: Value = serde_json::from_slice(&result.stdout)?;
+    let service = &report["local_service"];
+    assert_eq!(service["status"], "connected");
+    assert_eq!(service["same_client_version"], true);
+    assert_eq!(service["inference"], cfg!(feature = "inference"));
+    #[cfg(feature = "inference")]
+    {
+        assert_eq!(service["admission"]["accepting_new_work"], true);
+        assert_eq!(service["admission"]["active"], 0);
+        assert_eq!(service["admission"]["queued"], 0);
+    }
+    #[cfg(not(feature = "inference"))]
+    assert!(service["admission"].is_null());
+    assert!(
+        !server
+            .root
+            .path()
+            .join("diagnostic-must-not-create")
+            .exists()
+    );
+    assert!(!String::from_utf8_lossy(&result.stdout).contains(&server.url));
+    Ok(())
+}

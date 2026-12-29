@@ -72,6 +72,14 @@ burncloud quick-deploy embedding-small --file ./all-minilm.gguf --compute cpu --
 
 `auto` 只在实际启动的后端报告支持 GPU、单张可识别目标架构且估算内存充足时请求显式 GPU 层；否则保守使用 CPU。资源条件在下载后重新检查，变化时停止而非静默改变选择。输出 `ready` 需要真实固定文本/384维向量烟测及驻留摘要确认，`compute_requested` 只是请求后端；`actual_gpu_placement_verified` 为 false，真实 GPU 验收仍需单独物理遥测。这个小型目录不是完整模型市场，也不保证更大模型/业务负载的显存、磁盘、速度或 SLA。
 
+### 本机诊断报告
+
+`burncloud diagnose`（Windows: `.\burncloud.exe diagnose`）仅在本机生成
+精简 JSON；默认不访问服务或网络。已有本机 Node 时，可显式添加
+`--local-service`，仅通过回环地址读取运行时和推理队列计数。
+报告不会主动上传，不收集提示词、模型名、文件路径、网络地址、私密票据、
+凭据或原始错误内容；分享前请先检查。硬件观察不代表 GPU 实际推理通过。
+
 ### 本机所有者控制推理接入（候选）
 
 仅在已启用推理的本地服务上：

@@ -43,6 +43,12 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Print a privacy-limited support report as JSON; never uploads it
+    Diagnose {
+        /// Explicitly inspect an existing loopback Node via read-only status requests
+        #[arg(long)]
+        local_service: bool,
+    },
     /// Install, verify, preload and run a real smoke inference with a pinned starter
     QuickDeploy(deploy::QuickDeploy),
     /// Run or verify an explicitly authorized local, non-monetary sharing pilot
@@ -238,6 +244,13 @@ pub async fn run() -> Result<()> {
         );
         return Ok(());
     }
+    if let Command::Diagnose { local_service } = command {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&crate::diagnostics::report(local_service).await)?
+        );
+        return Ok(());
+    }
     if let Command::Hardware { json } = command {
         let report = crate::hardware::snapshot(None).await;
         if json {
@@ -331,7 +344,11 @@ async fn dispatch(client: &Client, command: Command) -> Result<()> {
         Command::Infer(_) => unreachable!(),
         #[cfg(all(windows, feature = "inference"))]
         Command::WorkerKeyInit { .. } => unreachable!(),
-        Command::Serve | Command::CheckCpu | Command::Hardware { .. } | Command::Pilot(_) => {
+        Command::Serve
+        | Command::CheckCpu
+        | Command::Hardware { .. }
+        | Command::Diagnose { .. }
+        | Command::Pilot(_) => {
             unreachable!()
         }
         Command::Create { model, file } => create(client, &model, &file).await?,

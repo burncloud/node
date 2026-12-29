@@ -2,7 +2,7 @@
 
 [简体中文](README.md) · [P2P details (Chinese)](docs/p2p.md) · [Candidate acceptance (Chinese)](docs/release.md)
 
-BurnCloud Node is an independent open-source Rust runtime for local GGUF
+BurnCloud Node is an independent, publicly developed Rust runtime for local GGUF
 models, with an embedded browser interface, verified model imports,
 owner-controlled inference admission and permissioned multi-source model
 transfer. It does not require an Ollama service. The inference engine uses
@@ -135,6 +135,14 @@ erase that data. Keep any weights you intend to reuse.
 - For an embedding workflow, can you retrieve the expected documents without
   silent truncation? For shared compute, what explicit owner controls and
   metering evidence would you need?
+
+To collect a limited machine support report, run `burncloud diagnose`
+(or `.\burncloud.exe diagnose` on Windows). It is read-only and offline by
+default. With an explicitly running local Node, add `--local-service` to
+include the runtime and aggregate admission status from loopback GET requests.
+It prints JSON locally; nothing is uploaded. It excludes prompts, model
+names, paths, addresses, account credentials, raw errors and peer tickets.
+Review it before sharing; hardware observations are not physical GPU proof.
 
 Submit sanitized feedback as an [issue](https://github.com/burncloud/node/issues).
 Include the exact version, package digest, platform, the steps that failed
