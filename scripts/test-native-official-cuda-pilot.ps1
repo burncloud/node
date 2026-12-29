@@ -26,6 +26,27 @@ function Exact-File([string]$Path, [string]$Pin) {
     Require ((Get-FileHash -LiteralPath $item.FullName -Algorithm SHA256).Hash.ToLowerInvariant() -ceq $Pin) 'File SHA-256 mismatch'
     $item.FullName
 }
+# Start-Process keeps its redirect writer open on Windows PowerShell 5.1.
+# A reader must explicitly share write access, including while the child writes.
+function Read-StartupLog([string]$Path) {
+    $stream=$null; $reader=$null
+    try {
+        $stream=[IO.File]::Open($Path,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::ReadWrite)
+        $reader=[IO.StreamReader]::new($stream,[Text.Encoding]::UTF8,$true)
+        return $reader.ReadToEnd()
+    } catch {
+        # PowerShell wraps .NET method exceptions. A transient missing file /
+        # sharing violation may be retried by the existing bounded poll only.
+        $cause=$_.Exception
+        while ($null -ne $cause.InnerException) { $cause=$cause.InnerException }
+        if ($cause -is [IO.FileNotFoundException] -or
+            ($cause -is [IO.IOException] -and (($cause.HResult -band 0xffff) -in @(32,33)))) { return '' }
+        throw
+    } finally {
+        if ($null -ne $reader) { $reader.Dispose() }
+        if ($null -ne $stream) { $stream.Dispose() }
+    }
+}
 function Device {
     $out = & $script:smi --query-gpu=index,name,driver_version,compute_cap,memory.total,memory.used --format=csv,noheader,nounits
     Require ($LASTEXITCODE -eq 0) 'NVIDIA GPU query failed'
@@ -218,7 +239,7 @@ try {
     $base=''
     while ([DateTime]::UtcNow -lt $deadline) {
         Require (-not $node.HasExited) 'Isolated Node stopped before readiness'
-        $line=[IO.File]::ReadAllText($stdout)+[IO.File]::ReadAllText($stderr)
+        $line=(Read-StartupLog $stdout)+(Read-StartupLog $stderr)
         if ($line -match 'http://127\.0\.0\.1:[1-9][0-9]{0,4}') { $base=$Matches[0]; break }
         Start-Sleep -Milliseconds 200
     }

@@ -1,0 +1,20 @@
+name: Native Windows PowerShell 5.1 pilot log regression
+on:
+  pull_request:
+    paths:
+      - 'scripts/test-native-official-cuda-pilot.ps1'
+      - 'scripts/test-native-pilot-log-sharing.ps1'
+      - '.github/workflows/native-pilot-log-sharing.yml'
+permissions:
+  contents: read
+jobs:
+  live-log-sharing:
+    runs-on: windows-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Reproduce old sharing violation and verify live redirected logs
+        shell: powershell
+        run: |
+          & ./scripts/test-native-pilot-log-sharing.ps1
+          if (-not $?) { throw 'Windows PowerShell 5.1 regression failed' }
