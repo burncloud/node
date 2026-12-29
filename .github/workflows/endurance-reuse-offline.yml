@@ -1,0 +1,24 @@
+name: CPU endurance reuse offline controls
+on:
+  pull_request:
+    paths:
+      - 'scripts/reuse-endurance-evidence.py'
+      - 'scripts/test-reuse-endurance-evidence.py'
+      - 'scripts/select-endurance-artifact.py'
+      - 'scripts/test-select-endurance-artifact.py'
+      - '.github/workflows/main-candidate-endurance.yml'
+      - '.github/workflows/endurance-reuse-offline.yml'
+permissions:
+  contents: read
+jobs:
+  strict-source-binding:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Offline exact source, original artifact and reuse controls
+        run: |
+          python3 scripts/test-reuse-endurance-evidence.py
+          python3 scripts/test-select-endurance-artifact.py

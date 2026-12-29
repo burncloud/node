@@ -110,6 +110,53 @@ class Reuse(unittest.TestCase):
             bad=copy.deepcopy(artifact);bad["workflow_run"]["head_repository_id"]=100
             with self.assertRaises(ValueError):execute([run(42)],bad)
 
+    def test_automatic_wrapper_head_can_advance_only_with_verified_original_source(self):
+        old,report,current=fixture()
+        source=old["candidate"]["source_sha"];wrapper=current["candidate"]["source_sha"]
+        run={"event":"workflow_run","head_sha":wrapper,"repository":{"id":99}}
+        source_run={"id":11,"name":"Rust","path":".github/workflows/check.yml","event":"push",
+                    "status":"completed","conclusion":"success","head_branch":"main","head_sha":source,
+                    "run_attempt":1,"repository":{"id":99,"full_name":"burncloud/node"},
+                    "head_repository":{"id":99,"full_name":"burncloud/node"}}
+        artifact={"id":42,"name":"burncloud-node-linux-x86_64","expired":False,
+                  "digest":"sha256:"+old["artifact_sha256"],
+                  "workflow_run":{"id":11,"head_sha":source,"head_branch":"main",
+                                  "repository_id":99,"head_repository_id":99}}
+        bind=m["bind_prior_source"];g=bind.__globals__
+        real_run_path=runpy.run_path
+
+        def execute(outer=run, metadata=source_run, asset=artifact, *, ancestry=0, original=None):
+            def api(repo,suffix,token,helper):
+                if suffix=="actions/runs/11":return metadata
+                if suffix.startswith("actions/runs/11/artifacts?"):return {"total_count":1,"artifacts":[asset]}
+                raise AssertionError("unexpected API")
+            def fetch(endpoint,token,aid,rid,digest,target):
+                self.assertEqual((aid,rid,digest),("42","11",old["artifact_sha256"]))
+                target.write_bytes(b"synthetic exact candidate")
+            def load(path):
+                if Path(path).name=="verify-release-candidate.py":
+                    return {"verify_artifact":lambda *args: old["candidate"] if original is None else original}
+                return real_run_path(path)
+            with mock.patch.dict(g,{"api":api}),mock.patch.object(
+                    subprocess,"run",return_value=mock.Mock(returncode=ancestry)),mock.patch.object(
+                    runpy,"run_path",side_effect=load):
+                return bind(outer,old,"burncloud/node","mock-token",{"fetch_exact":fetch})
+
+        self.assertEqual(execute(),"triggering_rust_artifact_independently_rebound")
+        self.assertEqual(execute(outer={**run,"head_sha":source}),"wrapper_head_matches_candidate")
+        for altered in ({**run,"event":"workflow_dispatch"},{**run,"head_sha":"bad"}):
+            with self.assertRaises(ValueError):execute(outer=altered)
+        with self.assertRaises(ValueError):execute(ancestry=1)
+        for key,v in (("head_sha","0"*40),("id",12),("event","pull_request"),("conclusion","failure"),
+                      ("run_attempt",2),("repository",{"id":5,"full_name":"burncloud/node"})):
+            with self.subTest(key=key),self.assertRaises(ValueError):
+                execute(metadata={**source_run,key:v})
+        for mutated in ({**artifact,"id":43},{**artifact,"digest":"sha256:"+"0"*64},
+                        {**artifact,"workflow_run":{**artifact["workflow_run"],"head_sha":wrapper}},
+                        {**artifact,"workflow_run":{**artifact["workflow_run"],"repository_id":100,"head_repository_id":100}}):
+            with self.assertRaises(ValueError):execute(asset=mutated)
+        with self.assertRaises(ValueError):execute(original={**old["candidate"],"binary_sha256":"0"*64})
+
     def test_audited_ci_transition_is_exact_and_not_generic_exemption(self):
         validate=m["audited_transition"];g=validate.__globals__
         base=m["AUDITED_TRANSITION_BASE"];new="9"*40
