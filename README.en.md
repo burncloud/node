@@ -136,7 +136,11 @@ erase that data. Keep any weights you intend to reuse.
   silent truncation? For shared compute, what explicit owner controls and
   metering evidence would you need?
 
-To collect a limited machine support report, run `burncloud diagnose`
+In the browser, open **Manage models → Local diagnostics → Generate report**.
+Review the result, then explicitly copy it if you want to share it. Opening
+the model manager does not generate a report; closing it clears the preview.
+
+To collect the corresponding limited machine support report in a terminal, run `burncloud diagnose`
 (or `.\burncloud.exe diagnose` on Windows). It is read-only and offline by
 default. With an explicitly running local Node, add `--local-service` to
 include the runtime and aggregate admission status from loopback GET requests.

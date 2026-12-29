@@ -154,6 +154,17 @@ async fn local_service(raw: &str) -> Value {
     })
 }
 
+fn report_value(hardware: &crate::hardware::Hardware, service: Value) -> Value {
+    json!({
+        "schema":1,
+        "product":"BurnCloud Node",
+        "client_version":env!("CARGO_PKG_VERSION"),
+        "scope":"read-only local support data; no upload; observed hardware is not proof of GPU inference",
+        "hardware":hardware_summary(hardware),
+        "local_service":service
+    })
+}
+
 pub async fn report(include_service: bool) -> Value {
     let hardware = crate::hardware::snapshot(None).await.hardware;
     let service = if include_service {
@@ -161,14 +172,23 @@ pub async fn report(include_service: bool) -> Value {
     } else {
         json!({"status":"not-requested"})
     };
-    json!({
-        "schema":1,
-        "product":"BurnCloud Node",
-        "client_version":env!("CARGO_PKG_VERSION"),
-        "scope":"read-only local support data; no upload; observed hardware is not proof of GPU inference",
-        "hardware":hardware_summary(&hardware),
-        "local_service":service
-    })
+    report_value(&hardware, service)
+}
+
+/// Explicit local UI request: use the server's own typed status without
+/// making a second HTTP request or exposing additional store information.
+pub async fn server_report(gpu_offload_supported: bool, admission: Option<Value>) -> Value {
+    let hardware = crate::hardware::snapshot(Some(gpu_offload_supported))
+        .await
+        .hardware;
+    let service = json!({
+        "status":"connected",
+        "same_client_version":true,
+        "inference":cfg!(feature="inference"),
+        "gpu_offload_supported":gpu_offload_supported,
+        "admission":admission.as_ref().and_then(admission_summary)
+    });
+    report_value(&hardware, service)
 }
 
 #[cfg(test)]

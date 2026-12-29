@@ -55,6 +55,7 @@ pub fn router(
             "/api/recommendations",
             get(move || async move { Json(crate::hardware::snapshot(Some(gpu_offload_supported)).await) }),
         )
+        .route("/api/diagnostics", get(diagnostic_status))
         .route("/api/tags", get(list))
         .route("/api/ps", get(ps))
         .route(
@@ -162,6 +163,20 @@ async fn ui() -> impl IntoResponse {
         ],
         Html(include_str!("index.html")),
     )
+}
+
+async fn diagnostic_status(State(app): State<App>) -> Json<Value> {
+    #[cfg(feature = "inference")]
+    let (gpu, admission) = (
+        app.engine.supports_gpu_offload(),
+        Some(admission_json(app.engine.admission().snapshot())),
+    );
+    #[cfg(not(feature = "inference"))]
+    let (gpu, admission) = {
+        let _ = app;
+        (false, None)
+    };
+    Json(crate::diagnostics::server_report(gpu, admission).await)
 }
 
 #[cfg(feature = "inference")]
