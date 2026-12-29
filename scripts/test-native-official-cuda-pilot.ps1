@@ -12,12 +12,18 @@ param(
     [Parameter(Mandatory=$true)][string]$WorkParent,
     [string]$ExpectedGpuName = 'NVIDIA GeForce RTX 3060',
     [ValidateSet('cuda13','vulkan')][string]$Backend = 'cuda13',
-    [switch]$StartupDiagnosticOnly
+    [switch]$StartupDiagnosticOnly,
+    [ValidateSet('smollm2-135m','qwen3-4b-q4km')][string]$ChatProfile='smollm2-135m',
+    [ValidateRange(0,86400)][int]$EnduranceSeconds=0
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $chatPin = 'f535f83ec568d040f88ddc04a199fa6da90923bbb41d4dcaed02caa924d6ef57'
 $embedPin = '797b70c4edf85907fe0a49eb85811256f65fa0f7bf52166b147fd16be2be4662'
+# Official Qwen/Qwen3-4B-GGUF Q4_K_M content pin; no download by this script.
+if ($ChatProfile -eq 'qwen3-4b-q4km') { $chatPin='7485fe6f11af29433bc51cab58009521f205840f5b4ae3a32fa7f92e8534fdf5' }
+if ($EnduranceSeconds -gt 0 -and $EnduranceSeconds -lt 60) { throw 'Endurance must run at least 60 seconds' }
+if ($StartupDiagnosticOnly -and $EnduranceSeconds -gt 0) { throw 'Startup diagnostic is not endurance' }
 function Require([bool]$Condition, [string]$Message) {
     if (-not $Condition) { throw $Message }
 }
@@ -318,6 +324,105 @@ function Probe-CudaStartup([string]$Model,[string]$Work) {
     }
     $diagnostic
 }
+# Long-running two-model physical acceptance is deliberately isolated and
+# uses the same exact original engine, weights and fail-closed GPU proof.
+function Check-EmbeddingResult([object]$Embedding) {
+    Require (@($Embedding.embeddings).Count -eq 2) 'Wrong actual vector count'
+    foreach ($v in $Embedding.embeddings) {
+        Require (@($v).Count -eq 384) 'Wrong actual vector dimensions'
+        $norm=0.0
+        foreach ($value in $v) {
+            $n=[double]$value
+            Require (-not [double]::IsNaN($n) -and -not [double]::IsInfinity($n)) 'Non-finite actual vector'
+            $norm+=$n*$n
+        }
+        Require ([Math]::Abs($norm-1.0) -lt 0.001) 'Unexpected vector norm'
+    }
+    Require ($Embedding.prompt_eval_count -gt 0) 'Actual embedding token count missing'
+}
+function P95([double[]]$Values) {
+    Require ($Values.Count -gt 0) 'No measured latency values'
+    $ordered=@($Values | Sort-Object)
+    [Math]::Round([double]$ordered[[int][Math]::Ceiling(0.95*$ordered.Count)-1],3)
+}
+function Check-ContinuousWindow([double]$Elapsed,[double]$WallElapsed,[double]$Previous,[double]$MaxGap) {
+    Require ($Elapsed -ge $Previous -and ($Elapsed-$Previous) -le $MaxGap) 'Continuous GPU acceptance timing gap or clock regression'
+    Require ([Math]::Abs($WallElapsed-$Elapsed) -le 2.0) 'Wall/monotonic divergence: sleep or clock adjustment invalidates endurance'
+}
+function Check-Resident([string]$Name,[string]$Pin,[int]$Layers) {
+    $resident=@((Json-Api '/api/ps').models | Where-Object {$_.name -eq ($Name+':latest')})
+    Require ($resident.Count -eq 1) 'GPU endurance model not resident'
+    $entry=$resident[0]
+    Require ($entry.digest -ceq $Pin -and $entry.engine_gpu_layers -eq $Layers -and $entry.engine_total_layers -eq $Layers -and $Layers -gt 0) 'GPU endurance residency/placement drift'
+}
+function Run-GpuEndurance([string]$ChatAlias,[string]$EmbedAlias,[int]$Seconds) {
+    $chatPid=[int]$script:report.chat.process_id
+    $embedPid=[int]$script:report.embedding.process_id
+    Require ($chatPid -ne $embedPid) 'Distinct GPU processes required'
+    $clock=[Diagnostics.Stopwatch]::StartNew()
+    $wall=[DateTime]::UtcNow
+    $last=0.0; $cycle=0; $tokens=0L; $evalNs=0.0; $embedTokens=0L; $samples=0
+    $chatLatencies=New-Object 'System.Collections.Generic.List[double]'
+    $embedLatencies=New-Object 'System.Collections.Generic.List[double]'
+    $maxDevice=0L; $minChat=[long]::MaxValue; $minEmbed=[long]::MaxValue
+    $nextSample=0.0
+    $script:report.endurance=[ordered]@{result='incomplete';requested_seconds=$Seconds;completed_cycles=0;start_utc=$wall.ToString('o');scope='continuous isolated physical GPU test; sequential text/embedding, not concurrent production SLA'}
+    do {
+        $cycle++
+        $t=[Diagnostics.Stopwatch]::StartNew()
+        $chatResult=Json-Api '/api/generate' @{model=$ChatAlias;prompt="Summarize practical ways to keep computers cool. Test sequence $cycle.";stream=$false;keep_alive='5m';options=@{num_gpu=-1;num_predict=64;temperature=0;seed=0;num_ctx=1024}}
+        $t.Stop()
+        Require ($chatResult.done -eq $true -and -not [string]::IsNullOrWhiteSpace($chatResult.response) -and $chatResult.eval_count -gt 0 -and $chatResult.eval_duration -gt 0 -and $chatResult.prompt_eval_count -gt 0) 'GPU endurance text/token timing missing'
+        $chatLatencies.Add($t.Elapsed.TotalMilliseconds)
+        $tokens+=[long]$chatResult.eval_count; $evalNs+=[double]$chatResult.eval_duration
+        Check-ContinuousWindow $clock.Elapsed.TotalSeconds (([DateTime]::UtcNow-$wall).TotalSeconds) $last 60
+        $last=$clock.Elapsed.TotalSeconds
+
+        $t.Restart()
+        $vectorResult=Json-Api '/api/embed' @{model=$EmbedAlias;input=@("Local GPU endurance sequence $cycle","Fixed vector test $cycle");truncate=$false;keep_alive='5m';options=@{num_gpu=-1;num_ctx=1024}}
+        $t.Stop()
+        Check-EmbeddingResult $vectorResult
+        $embedLatencies.Add($t.Elapsed.TotalMilliseconds)
+        $embedTokens+=[long]$vectorResult.prompt_eval_count
+        Check-ContinuousWindow $clock.Elapsed.TotalSeconds (([DateTime]::UtcNow-$wall).TotalSeconds) $last 60
+        $last=$clock.Elapsed.TotalSeconds
+
+        # Every cycle verifies actual model identity/full GPU layers and both
+        # original owned process IDs. Periodically re-measure independent VRAM.
+        Check-Resident $ChatAlias $script:chatPin ([int]$script:report.chat.gpu_layers)
+        Check-Resident $EmbedAlias $script:embedPin ([int]$script:report.embedding.gpu_layers)
+        $children=@(Children)
+        Require ($children.Count -eq 2 -and $chatPid -in $children -and $embedPid -in $children) 'GPU endurance owned process continuity lost'
+        if ($clock.Elapsed.TotalSeconds -ge $nextSample -or $clock.Elapsed.TotalSeconds -ge $Seconds) {
+            $chatMemory=GpuMemory $chatPid; $embedMemory=GpuMemory $embedPid; $device=Device
+            $minChat=[Math]::Min($minChat,[long]$chatMemory.dedicated_bytes);$minEmbed=[Math]::Min($minEmbed,[long]$embedMemory.dedicated_bytes)
+            $maxDevice=[Math]::Max($maxDevice,[long]$device.used_mib); $samples++
+            $nextSample=$clock.Elapsed.TotalSeconds+15
+        }
+        Check-ContinuousWindow $clock.Elapsed.TotalSeconds (([DateTime]::UtcNow-$wall).TotalSeconds) $last 60
+        $last=$clock.Elapsed.TotalSeconds
+        $script:report.endurance.completed_cycles=$cycle
+        $script:report.endurance.elapsed_seconds=[Math]::Round($last,3)
+        $script:report.endurance.output_tokens=$tokens
+        $script:report.endurance.embedding_tokens=$embedTokens
+        if ($clock.Elapsed.TotalSeconds -lt $Seconds) { Start-Sleep -Milliseconds 200 }
+    } while ($last -lt $Seconds)
+    Require ($cycle -gt 0 -and $samples -gt 0 -and $last -ge $Seconds) 'Incomplete GPU endurance'
+    $clock.Stop()
+    $script:report.endurance.result='pass'
+    $script:report.endurance.wall_seconds=[Math]::Round(([DateTime]::UtcNow-$wall).TotalSeconds,3)
+    $script:report.endurance.chat_requests=$cycle
+    $script:report.endurance.embedding_requests=$cycle
+    $script:report.endurance.embedding_vectors=2*$cycle
+    $script:report.endurance.chat_latency_p95_ms=P95 ($chatLatencies.ToArray())
+    $script:report.endurance.embedding_latency_p95_ms=P95 ($embedLatencies.ToArray())
+    $script:report.endurance.chat_decode_tokens_per_second=[Math]::Round($tokens*1e9/$evalNs,3)
+    $script:report.endurance.device_peak_mib=$maxDevice
+    $script:report.endurance.chat_min_dedicated_bytes=$minChat
+    $script:report.endurance.embed_min_dedicated_bytes=$minEmbed
+    $script:report.endurance.gpu_samples=$samples
+    $script:report.endurance.unload_pending=$true
+}
 function Install-Model([string]$Name,[string]$File,[string]$Pin) {
     $modelfile=Join-Path $script:work ($Name+'.Modelfile')
     [IO.File]::WriteAllText($modelfile, ("FROM "+($File | ConvertTo-Json -Compress)+"`nPARAMETER num_thread 1`n"), (New-Object Text.UTF8Encoding($false)))
@@ -426,22 +531,16 @@ try {
     $before=@(Children)
     $stage='physical-embedding'
     $embedding=Json-Api '/api/embed' @{model=$embedAlias;input=@('hello world','local GPU pilot');truncate=$false;keep_alive='5m';options=@{num_gpu=-1;num_ctx=1024}}
-    Require (@($embedding.embeddings).Count -eq 2) 'Wrong actual vector count'
-    foreach ($v in $embedding.embeddings) {
-        Require (@($v).Count -eq 384) 'Wrong actual vector dimensions'
-        $norm=0.0
-        foreach ($value in $v) {
-            $n=[double]$value
-            Require (-not [double]::IsNaN($n) -and -not [double]::IsInfinity($n)) 'Non-finite actual vector'
-            $norm+=$n*$n
-        }
-        Require ([Math]::Abs($norm-1.0) -lt 0.001) 'Unexpected vector norm'
-    }
-    Require ($embedding.prompt_eval_count -gt 0) 'Actual embedding token count missing'
+    Check-EmbeddingResult $embedding
     $report.embedding=Model-Placement $embedAlias $embedPin $before
     $report.embedding.vectors=2
     $report.embedding.dimensions=384
     $report.embedding.input_tokens=[int]$embedding.prompt_eval_count
+    $report.chat_profile=$ChatProfile
+    if ($EnduranceSeconds -gt 0) {
+        $stage='physical-gpu-endurance'
+        Run-GpuEndurance $chatAlias $embedAlias $EnduranceSeconds
+    }
     $stage='owned-unload'
     $ids=@(Children)
     foreach ($alias in @($chatAlias,$embedAlias)) {
@@ -459,6 +558,10 @@ try {
     }
     $report.device_after=Device
     $report.unload_proven=$true
+    if ($EnduranceSeconds -gt 0) {
+        $report.endurance.unload_pending=$false
+        $report.endurance.unload_proven=$true
+    }
     $report.result='pass'
 } catch {
     $report.failure_stage=$stage

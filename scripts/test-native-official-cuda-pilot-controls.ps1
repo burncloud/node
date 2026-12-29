@@ -8,7 +8,7 @@ $ast=[Management.Automation.Language.Parser]::ParseFile($pilot,[ref]$tokens,[ref
 if ($errors.Count -ne 0) { throw ($errors | Out-String) }
 # Load only the known top-level functions from our own test script; never run
 # its Windows/physical entry point. Substitute read-only synthetic observations.
-$wanted=@('Require','Exact-File','Device','Format-NodeApiFailure','Json-Api','Canonical-ChildPath','Classify-Child','Children','GpuMemory','Model-Placement','Vulkan-Identity','Probe-CudaStartup')
+$wanted=@('Require','Exact-File','Device','Format-NodeApiFailure','Json-Api','Canonical-ChildPath','Classify-Child','Children','GpuMemory','Model-Placement','Vulkan-Identity','Probe-CudaStartup','Check-EmbeddingResult','P95','Check-ContinuousWindow','Check-Resident')
 $defs=@($ast.EndBlock.Statements | Where-Object {$_ -is [Management.Automation.Language.FunctionDefinitionAst] -and $_.Name -in $wanted})
 if ($defs.Count -ne $wanted.Count) { throw 'Pilot control function missing' }
 . ([ScriptBlock]::Create(($defs | ForEach-Object {$_.Extent.Text}) -join "`n"))
@@ -149,6 +149,25 @@ try {
     $script:computeRows=@('111, N/A')
     $script:counterRows=@()
     Expect-Failure { Model-Placement 'pilot' $hash @() } 'No positive dedicated GPU memory'
+    # Endurance checks must reject missing residency, invalid vectors and
+    # timing discontinuity. These are synthetic controls, never GPU proof.
+    Require ((P95 @(1.0,2.0,3.0,4.0,99.0)) -eq 99) 'P95 calculation mismatch'
+    $passes++
+    Expect-Failure { P95 @() } 'No measured latency'
+    Check-ContinuousWindow 20 20.1 19 60
+    $passes++
+    Expect-Failure { Check-ContinuousWindow 90 90 10 60 } 'timing gap'
+    Expect-Failure { Check-ContinuousWindow 10 10 11 60 } 'clock regression'
+    Expect-Failure { Check-ContinuousWindow 10 30 9 60 } 'divergence'
+    $vector=New-Object double[] 384
+    $vector[0]=1.0
+    $vectors=@(,$vector)+@(,$vector)
+    Check-EmbeddingResult ([pscustomobject]@{embeddings=$vectors;prompt_eval_count=2})
+    $passes++
+    Expect-Failure { Check-EmbeddingResult ([pscustomobject]@{embeddings=@(,@(1.0));prompt_eval_count=2}) } 'Wrong actual vector count'
+    Check-Resident 'pilot' $hash 4
+    $passes++
+    Expect-Failure { Check-Resident 'pilot' $hash 3 } 'placement drift'
     # Exercise diagnostic-only subprocess/ACL/redirect paths with the local
     # PowerShell executable, which rejects the official llama-server flags.
     # This checks actual process logging and cleanup, not a GPU or upstream.
