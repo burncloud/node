@@ -2,7 +2,7 @@
 
 此包仅包含 BurnCloud Node 原生可执行文件、用户服务安装脚本、示例和第三方许可说明；不包含 Python、Node.js、模型权重、验收工具、构建工具，也不是正式上线或 GPU 验收声明。
 
-BurnCloud Node 的 Rust 控制面不编译、不链接 llama.cpp。另行获取、校验并解压对应平台的官方 llama.cpp 预编译引擎。当前迁移候选固定 b13799。最短路径：`burncloud engine serve --backend cpu` 一次启动已验证的外部引擎和本机服务；支持 `--backend cuda13` 和 `--archive-dir`。Windows x64 另有显式 `--backend vulkan`（31,226,193 字节官方单包，仅在确认真实设备及实际 GPU 卸载后才能承接 GPU 请求；并非 CUDA 验收）。已有用户配置冲突时拒绝，不擅自修改环境变量或启动第二个服务。先配置授权私有 P2P 来源，再执行 `burncloud engine install --backend cpu` 下载并核验；没有来源则明确失败，不访问 HTTP 源站；或者指定 `--archive-dir` 从原始官方包离线安装。见 [官方 Release](https://github.com/ggml-org/llama.cpp/releases/tag/b13799)。默认安装目录可由 Node 自动识别；自定义目录设置 `BURNCLOUD_LLAMA_ENGINE_DIR` 为其绝对路径，`BURNCLOUD_LLAMA_BACKEND=cpu`。Node 在运行前验证全部文件。Windows CUDA 13.5 需匹配的官方运行库，RTX 3060 原生 CUDA13 小模型短测已通过，长期稳定性和 4B 验收仍待完成。
+BurnCloud Node 的 Rust 控制面不编译、不链接 llama.cpp。另行获取、校验并解压对应平台的官方 llama.cpp 预编译引擎。当前迁移候选固定 b13799。最短路径：`burncloud engine serve --backend cpu` 一次启动已验证的外部引擎和本机服务；支持 `--backend cuda13` 和 `--archive-dir`。Windows x64 另有显式 `--backend vulkan`（31,226,193 字节官方单包，仅在确认真实设备及实际 GPU 卸载后才能承接 GPU 请求；并非 CUDA 验收）。已有用户配置冲突时拒绝，不擅自修改环境变量或启动第二个服务。先运行 `burncloud engine peer-source-register --backend cpu` 从 stdin 注册已授权小票据（或配置私有来源文件），再执行 `burncloud engine install --backend cpu` 下载并核验；没有来源则明确失败，不访问 HTTP 源站；或者指定 `--archive-dir` 从原始官方包离线安装。见 [官方 Release](https://github.com/ggml-org/llama.cpp/releases/tag/b13799)。默认安装目录可由 Node 自动识别；自定义目录设置 `BURNCLOUD_LLAMA_ENGINE_DIR` 为其绝对路径，`BURNCLOUD_LLAMA_BACKEND=cpu`。Node 在运行前验证全部文件。Windows CUDA 13.5 需匹配的官方运行库，RTX 3060 原生 CUDA13 小模型短测已通过，长期稳定性和 4B 验收仍待完成。
 
 ## 校验与启动
 

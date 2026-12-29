@@ -159,6 +159,12 @@ enum PeerCommand {
         /// Replace an existing model, including its local settings
         #[arg(long)]
         replace: bool,
+        /// Independent trusted SHA-256, required together with --bytes
+        #[arg(long, value_name = "HEX", requires = "bytes")]
+        sha256: Option<String>,
+        /// Independent trusted file length in bytes, required together with --sha256
+        #[arg(long, value_name = "BYTES", requires = "sha256")]
+        bytes: Option<u64>,
         #[arg(required = true, value_name = "TICKET")]
         tickets: Vec<String>,
     },
@@ -655,14 +661,26 @@ async fn peer_command(client: &Client, action: PeerCommand) -> Result<()> {
             model,
             tickets,
             replace,
+            sha256,
+            bytes,
         } => {
             let tickets = read_tickets(tickets, io::stdin().lock())?;
-            return transfer(
-                client,
-                "p2p/fetch",
-                json!({"model":model,"tickets":tickets,"replace":replace}),
-            )
-            .await;
+            let mut body = json!({"model":model,"tickets":tickets,"replace":replace});
+            if let (Some(sha256), Some(bytes)) = (sha256, bytes) {
+                let value = sha256.strip_prefix("sha256:").unwrap_or(&sha256);
+                let digest = format!("sha256:{}", value.to_ascii_lowercase());
+                ensure!(
+                    is_digest(&digest),
+                    "expected 64 hexadecimal digits in --sha256"
+                );
+                ensure!(
+                    (24..=1 << 40).contains(&bytes),
+                    "invalid expected GGUF size"
+                );
+                body["expected_digest"] = json!(digest);
+                body["expected_bytes"] = json!(bytes);
+            }
+            return transfer(client, "p2p/fetch", body).await;
         }
     };
     let reply = send_json(client.post(url(path)).json(&body)).await?;
@@ -1383,6 +1401,23 @@ mod tests {
         );
         assert!(
             Cli::try_parse_from(["burncloud", "engine", "serve", "--backend", "cuda13"]).is_ok()
+        );
+    }
+
+    #[test]
+    fn peer_fetch_independent_pins_are_paired() {
+        let hash = "a".repeat(64);
+        let prefix = ["burncloud", "p2p", "fetch", "demo", "-"];
+        assert!(Cli::try_parse_from(prefix).is_ok());
+        assert!(Cli::try_parse_from(prefix.into_iter().chain(["--sha256", &hash])).is_err());
+        assert!(Cli::try_parse_from(prefix.into_iter().chain(["--bytes", "24"])).is_err());
+        assert!(
+            Cli::try_parse_from(
+                prefix
+                    .into_iter()
+                    .chain(["--sha256", &hash, "--bytes", "24"])
+            )
+            .is_ok()
         );
     }
 
