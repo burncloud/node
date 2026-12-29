@@ -32,6 +32,13 @@ use tokio::{
 };
 
 const CHAT: &str = "/v1/chat/completions";
+const EMBEDDINGS: &str = "/v1/embeddings";
+const PROFILE_PIN_HEADER: &str = "x-burncloud-serving-profile-sha256";
+
+enum Mode {
+    Chat,
+    Embedding { dimensions: u64, profile: String },
+}
 
 struct Config {
     port: u16,
@@ -40,6 +47,7 @@ struct Config {
     key_hash: [u8; 32],
     key_path: std::path::PathBuf,
     max_tokens: u64,
+    mode: Mode,
 }
 
 fn config_value(name: &str) -> Result<Option<String>> {
@@ -126,9 +134,60 @@ impl Config {
         let digest = config_value("BURNCLOUD_WORKER_SHA256")?;
         let key = config_value("BURNCLOUD_WORKER_KEY_FILE")?;
         let max = config_value("BURNCLOUD_WORKER_MAX_TOKENS")?;
-        if port.is_none() && model.is_none() && digest.is_none() && key.is_none() && max.is_none() {
+        let mode = config_value("BURNCLOUD_WORKER_MODE")?;
+        let dimensions = config_value("BURNCLOUD_WORKER_EMBED_DIMENSIONS")?;
+        let profile = config_value("BURNCLOUD_WORKER_EMBED_PROFILE_SHA256")?;
+        if port.is_none()
+            && model.is_none()
+            && digest.is_none()
+            && key.is_none()
+            && max.is_none()
+            && mode.is_none()
+            && dimensions.is_none()
+            && profile.is_none()
+        {
             return Ok(None);
         }
+        let mode = match mode.as_deref().unwrap_or("chat") {
+            "chat" => {
+                ensure!(
+                    dimensions.is_none() && profile.is_none(),
+                    "embedding settings require explicit Worker embedding mode"
+                );
+                Mode::Chat
+            }
+            "embedding" => {
+                ensure!(
+                    max.is_some(),
+                    "embedding Worker requires explicit aggregate input token cap"
+                );
+                let dimensions: u64 = dimensions
+                    .context("embedding Worker requires a fixed dimension")?
+                    .parse()
+                    .context("invalid embedding dimension")?;
+                ensure!(
+                    (1..=4096).contains(&dimensions),
+                    "embedding dimension outside 1..4096"
+                );
+                let profile = profile.context(
+                    "embedding Worker requires an explicitly authorized serving profile SHA-256",
+                )?;
+                ensure!(
+                    canonical_pin(&profile),
+                    "invalid embedding serving profile SHA-256"
+                );
+                Mode::Embedding {
+                    dimensions,
+                    profile,
+                }
+            }
+            _ => bail!("unsupported Worker mode"),
+        };
+        #[cfg(not(target_os = "linux"))]
+        ensure!(
+            matches!(&mode, Mode::Chat),
+            "shared embedding Worker is an experimental Linux-only pilot pending native platform acceptance"
+        );
         #[cfg(windows)]
         ensure!(
             port.is_some() && model.is_some() && digest.is_some() && key.is_some(),
@@ -163,6 +222,10 @@ impl Config {
             (1..=4096).contains(&max_tokens),
             "Worker token cap outside 1..4096"
         );
+        ensure!(
+            matches!(&mode, Mode::Chat) || max_tokens >= 16,
+            "embedding input cap must be at least 16"
+        );
         Ok(Some(Self {
             port,
             model,
@@ -170,6 +233,7 @@ impl Config {
             key_hash,
             key_path: key.into(),
             max_tokens,
+            mode,
         }))
     }
 }
@@ -274,9 +338,12 @@ impl Worker {
         )))
     }
     pub fn router(&self) -> Router {
-        Router::new()
-            .route("/v1/models", get(models))
-            .route(CHAT, post(chat))
+        let router = Router::new().route("/v1/models", get(models));
+        let router = match &self.0.config.mode {
+            Mode::Chat => router.route(CHAT, post(chat)),
+            Mode::Embedding { .. } => router.route(EMBEDDINGS, post(embedding)),
+        };
+        router
             .fallback(|| async { error(StatusCode::NOT_FOUND, "unknown Worker endpoint") })
             .layer(DefaultBodyLimit::max(1024 * 1024))
             .layer(middleware::from_fn_with_state(self.clone(), authenticate))
@@ -393,14 +460,27 @@ impl Worker {
             "Worker model hash changed or invalid"
         );
         // Real bounded local warm-up, not a fabricated readiness flag.
-        let mut out = self.0.engine.submit_activation(
-            m.clone(),
-            load_path,
-            json!({"messages":[{"role":"user","content":"Say hello."}],
-                    "options":{"num_predict":4},"keep_alive":"30m"}),
-            epoch,
-            hold,
-        )?;
+        let mut out = match &self.0.config.mode {
+            Mode::Chat => self.0.engine.submit_activation(
+                m.clone(),
+                load_path,
+                json!({"messages":[{"role":"user","content":"Say hello."}],
+                        "options":{"num_predict":4},"keep_alive":"30m"}),
+                epoch,
+                hold,
+            )?,
+            Mode::Embedding { dimensions, .. } => {
+                ensure!(
+                    crate::prompt::embedding_only(&m),
+                    "embedding Worker needs an embedding-only model"
+                );
+                self.0.engine.submit_embedding_activation(
+                    m.clone(), load_path,
+                    json!({"input":"search_query: hello world","dimensions":dimensions,"truncate":false,"keep_alive":"30m"}),
+                    epoch, self.0.config.max_tokens, hold,
+                )?
+            }
+        };
         let done = tokio::time::timeout(Duration::from_secs(120), async {
             while let Some(event) = out.recv().await {
                 match event {
@@ -414,10 +494,24 @@ impl Worker {
         .await
         .context("Worker warm-up timed out")??;
         ensure!(
-            done["prompt_eval_count"].as_u64().unwrap_or(0) > 0
-                && done["eval_count"].as_u64().unwrap_or(0) > 0,
-            "Worker warm-up did not generate"
+            done["prompt_eval_count"].as_u64().unwrap_or(0) > 0,
+            "Worker warm-up missing usage"
         );
+        match &self.0.config.mode {
+            Mode::Chat => ensure!(
+                done["eval_count"].as_u64().unwrap_or(0) > 0,
+                "Worker warm-up did not generate"
+            ),
+            Mode::Embedding { dimensions, .. } => {
+                let vectors = done["embeddings"]
+                    .as_array()
+                    .context("Worker warm-up did not embed")?;
+                ensure!(
+                    vectors.len() == 1 && verified_vector(&vectors[0], *dimensions),
+                    "Worker warm-up invalid embedding"
+                );
+            }
+        }
         let current = self.0.store.get(&m.name).await?;
         ensure!(
             serde_json::to_vec(&current)? == serde_json::to_vec(&m)?
@@ -441,9 +535,22 @@ impl Worker {
     pub async fn owner_status(&self) -> Value {
         let _ = self.verify_key().await;
         let ready = self.current().await.is_ok();
-        json!({"accepting_shared_work":self.0.engine.admission().snapshot().accepting_shared_work,
+        let mut status = json!({"accepting_shared_work":self.0.engine.admission().snapshot().accepting_shared_work,
                "ready":ready,"model":self.0.config.model,
-               "scope":"authenticated loopback Worker only; closed on restart or local owner pause"})
+               "scope":"authenticated loopback Worker only; closed on restart or local owner pause"});
+        match &self.0.config.mode {
+            Mode::Chat => status["modality"] = json!("chat"),
+            Mode::Embedding {
+                dimensions,
+                profile,
+            } => {
+                status["modality"] = json!("embedding");
+                status["embedding_dimensions"] = json!(dimensions);
+                status["embedding_input_token_cap"] = json!(self.0.config.max_tokens);
+                status["serving_profile_sha256"] = json!(profile);
+            }
+        }
+        status
     }
     pub async fn owner_set(&self, accept: bool) -> Response {
         if accept {
@@ -492,12 +599,7 @@ fn check_model_pin(headers: &HeaderMap, expected: &str) -> Result<(), StatusCode
         return Err(StatusCode::BAD_REQUEST);
     }
     let value = value.to_str().map_err(|_| StatusCode::BAD_REQUEST)?;
-    if !value.strip_prefix("sha256:").is_some_and(|hex| {
-        hex.len() == 64
-            && hex
-                .bytes()
-                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
-    }) {
+    if !canonical_pin(value) {
         return Err(StatusCode::BAD_REQUEST);
     }
     if value != expected {
@@ -506,20 +608,43 @@ fn check_model_pin(headers: &HeaderMap, expected: &str) -> Result<(), StatusCode
     Ok(())
 }
 
+fn canonical_pin(value: &str) -> bool {
+    value.strip_prefix("sha256:").is_some_and(|hex| {
+        hex.len() == 64
+            && hex
+                .bytes()
+                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+    })
+}
+
+fn verified_vector(v: &Value, dimensions: u64) -> bool {
+    let Some(values) = v.as_array() else {
+        return false;
+    };
+    if values.len() as u64 != dimensions {
+        return false;
+    }
+    let norm: Option<f64> = values
+        .iter()
+        .map(|x| x.as_f64().filter(|a| a.is_finite()).map(|a| a * a))
+        .sum();
+    norm.is_some_and(|n| n.is_finite() && (n - 1.).abs() < 1e-4)
+}
+
 async fn models(State(worker): State<Worker>) -> Json<Value> {
     let active = worker.current().await.ok();
     let ready = active.is_some();
-    let data = active.map_or_else(
-        || json!([]),
-        |a| {
-            json!([{
-                "id": a.model.name,
-                "object": "model",
-                "burncloud_model_sha256": a.model.digest
-            }])
-        },
-    );
-    Json(json!({"object":"list","ready":ready,"burncloud_readiness_schema":1,"data":data}))
+    let (schema, data) = match &worker.0.config.mode {
+        Mode::Chat => (1, active.map_or_else(|| json!([]), |a| json!([{
+            "id":a.model.name,"object":"model","burncloud_model_sha256":a.model.digest
+        }]))),
+        Mode::Embedding { dimensions, profile } => (2, active.map_or_else(|| json!([]), |a| json!([{
+            "id":a.model.name,"object":"model","burncloud_model_sha256":a.model.digest,
+            "burncloud_modality":"embedding","burncloud_embedding_dimensions":dimensions,
+            "burncloud_serving_profile_sha256":profile
+        }]))),
+    };
+    Json(json!({"object":"list","ready":ready,"burncloud_readiness_schema":schema,"data":data}))
 }
 fn checked_request(mut b: Value, model: &str, cap: u64) -> Result<Value> {
     let obj = b.as_object().context("expected JSON object")?;
@@ -650,6 +775,138 @@ async fn chat(State(worker): State<Worker>, headers: HeaderMap, raw: Bytes) -> R
         .await
         .unwrap_or_else(|e| api::failure(CHAT, e))
 }
+fn checked_embedding_request(mut b: Value, model: &str, dimensions: u64) -> Result<Value> {
+    let obj = b.as_object().context("expected JSON object")?;
+    ensure!(
+        obj.keys().all(|k| matches!(
+            k.as_str(),
+            "model" | "input" | "dimensions" | "encoding_format" | "truncate"
+        )),
+        "unsupported Worker embedding field"
+    );
+    ensure!(
+        b["model"].as_str() == Some(model),
+        "unexpected Worker alias"
+    );
+    ensure!(
+        b["dimensions"].is_null() || b["dimensions"].as_u64() == Some(dimensions),
+        "Worker embedding dimension differs from profile"
+    );
+    ensure!(
+        b["encoding_format"].is_null() || b["encoding_format"] == "float",
+        "Worker embedding supports float vectors only"
+    );
+    ensure!(
+        b["truncate"].is_null() || b["truncate"] == false,
+        "Worker embedding must not truncate"
+    );
+    let valid = |v: &Value| v.as_str().is_some_and(|s| !s.trim().is_empty());
+    ensure!(
+        valid(&b["input"])
+            || b["input"]
+                .as_array()
+                .is_some_and(|a| (1..=96).contains(&a.len()) && a.iter().all(valid)),
+        "Worker embedding requires 1 to 96 nonempty strings"
+    );
+    b["dimensions"] = json!(dimensions);
+    b["truncate"] = json!(false);
+    b["keep_alive"] = json!("30m");
+    Ok(b)
+}
+
+fn embedding_pin_error(status: StatusCode, code: &str, message: &str) -> Response {
+    // Only these authenticated pin errors are guaranteed pre-admission.
+    (
+        status,
+        Json(json!({"error":{"message":message,"type":"invalid_request_error","code":code}})),
+    )
+        .into_response()
+}
+
+async fn embedding(State(worker): State<Worker>, headers: HeaderMap, raw: Bytes) -> Response {
+    let Mode::Embedding {
+        dimensions,
+        profile,
+    } = &worker.0.config.mode
+    else {
+        return error(StatusCode::NOT_FOUND, "unknown Worker endpoint");
+    };
+    // Both exact pins are mandatory for the new modality; no legacy alias
+    // fallback. The profile is owner-configured, not remote attestation.
+    if !headers.contains_key(MODEL_PIN_HEADER) {
+        return embedding_pin_error(
+            StatusCode::BAD_REQUEST,
+            "worker_artifact_pin_required",
+            "Worker embedding model pin required",
+        );
+    }
+    if let Err(status) = check_model_pin(&headers, &worker.0.config.digest) {
+        let code = if status == StatusCode::CONFLICT {
+            "worker_artifact_pin_mismatch"
+        } else {
+            "worker_artifact_pin_invalid"
+        };
+        return embedding_pin_error(
+            status,
+            code,
+            "Worker embedding model pin invalid or mismatched",
+        );
+    }
+    let mut pins = headers.get_all(PROFILE_PIN_HEADER).iter();
+    let Some(raw_pin) = pins.next() else {
+        return embedding_pin_error(
+            StatusCode::BAD_REQUEST,
+            "worker_serving_profile_pin_required",
+            "Worker embedding profile pin required",
+        );
+    };
+    let value = raw_pin.to_str().ok();
+    if pins.next().is_some() || !value.is_some_and(canonical_pin) {
+        return embedding_pin_error(
+            StatusCode::BAD_REQUEST,
+            "worker_serving_profile_pin_invalid",
+            "invalid or duplicate Worker embedding profile pin",
+        );
+    }
+    if value != Some(profile.as_str()) {
+        return embedding_pin_error(
+            StatusCode::CONFLICT,
+            "worker_serving_profile_pin_mismatch",
+            "Worker embedding profile pin mismatch",
+        );
+    }
+    let b = match serde_json::from_slice(&raw)
+        .ok()
+        .and_then(|b| checked_embedding_request(b, &worker.0.config.model, *dimensions).ok())
+    {
+        Some(b) => b,
+        None => {
+            return error(
+                StatusCode::BAD_REQUEST,
+                "invalid or unsupported Worker embedding request",
+            );
+        }
+    };
+    let Ok(a) = worker.current().await else {
+        return unavailable();
+    };
+    let app = App {
+        store: worker.0.store.clone(),
+        engine: worker.0.engine.clone(),
+        worker: None,
+    };
+    crate::protocol::infer_shared_embedding(
+        app,
+        a.model,
+        b,
+        &worker.0.config.model,
+        a.epoch,
+        worker.0.config.max_tokens,
+    )
+    .await
+    .unwrap_or_else(|e| api::failure(EMBEDDINGS, e))
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Consent {
@@ -659,6 +916,32 @@ pub struct Consent {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explicit_embedding_profile_is_bounded_and_strict() {
+        let model = "worker:latest";
+        let good = json!({"model":model,"input":["text","other"],"dimensions":384});
+        let checked = checked_embedding_request(good.clone(), model, 384).unwrap();
+        assert_eq!(checked["truncate"], false);
+        assert_eq!(checked["dimensions"], 384);
+        for bad in [
+            json!({"model":model,"input":["text",7]}),
+            json!({"model":model,"input":["text"," "]}),
+            json!({"model":model,"input":vec!["x";97]}),
+            json!({"model":model,"input":"text","dimensions":256}),
+            json!({"model":model,"input":"text","truncate":true}),
+            json!({"model":model,"input":"text","options":{"num_gpu":10000}}),
+            json!({"model":model,"input":"text","stream":true}),
+            json!({"model":"wrong","input":"text"}),
+        ] {
+            assert!(checked_embedding_request(bad, model, 384).is_err());
+        }
+        assert!(verified_vector(&json!([1., 0.]), 2));
+        assert!(!verified_vector(&json!([0., 0.]), 2));
+        assert!(!verified_vector(&json!([1.]), 2));
+        assert!(canonical_pin(&format!("sha256:{}", "a".repeat(64))));
+        assert!(!canonical_pin(&format!("sha256:{}", "A".repeat(64))));
+    }
 
     #[test]
     fn model_pin_is_optional_but_canonical_unique_and_exact_when_present() {

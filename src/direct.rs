@@ -22,6 +22,9 @@ pub struct Infer {
     /// Generate a normalized embedding instead of text
     #[arg(long, conflicts_with_all = ["raw", "system", "num_predict", "temperature"])]
     embed: bool,
+    /// Explicitly allow clipping an embedding input to the model context
+    #[arg(long, requires = "embed")]
+    truncate: bool,
     /// Use the exact prompt, without a chat template
     #[arg(long, conflicts_with = "system")]
     raw: bool,
@@ -81,7 +84,7 @@ impl Infer {
             ..Model::default()
         };
         let body = if self.embed {
-            json!({"input":text,"keep_alive":0})
+            json!({"input":text,"keep_alive":0,"truncate":self.truncate})
         } else {
             let temperature = self.temperature.unwrap_or(0.0);
             let num_predict = self.num_predict.unwrap_or(128);

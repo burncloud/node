@@ -69,6 +69,9 @@ enum Command {
         /// Import a local GGUF without contacting the registry
         #[arg(short, long, value_name = "GGUF")]
         file: Option<PathBuf>,
+        /// Explicitly allow clipping text to the model context
+        #[arg(long)]
+        truncate: bool,
         input: Vec<String>,
     },
     /// Unload a running model
@@ -200,6 +203,9 @@ struct Run {
     /// Maximum tokens per answer
     #[arg(long, allow_negative_numbers = true)]
     num_predict: Option<i64>,
+    /// Explicitly permit truncation when running an embedding model
+    #[arg(long)]
+    truncate_embedding: bool,
     /// Override the model's system prompt
     #[arg(long, conflicts_with = "raw")]
     system: Option<String>,
@@ -332,12 +338,17 @@ async fn dispatch(client: &Client, command: Command) -> Result<()> {
         Command::Run(args) => run_model(client, args).await?,
         Command::Deploy(args) => args.execute(client).await?,
         Command::QuickDeploy(args) => args.execute(client).await?,
-        Command::Embed { model, file, input } => {
+        Command::Embed {
+            model,
+            file,
+            input,
+            truncate,
+        } => {
             let text = prompt(&input)?;
             ensure!(!text.is_empty(), "supply text as an argument or on stdin");
             let mut body = json!({"model":model});
             deploy::prepare_input(client, &model, file.as_deref(), &mut body).await?;
-            embed(client, &body, &text).await?;
+            embed(client, &body, &text, truncate).await?;
         }
         Command::Stop { model } => {
             let reply = send_json(client.post(url("generate")).json(&json!({
@@ -988,9 +999,10 @@ fn metric_line(v: &Value) {
     }
 }
 
-async fn embed(client: &Client, request: &Value, input: &str) -> Result<()> {
+async fn embed(client: &Client, request: &Value, input: &str, truncate: bool) -> Result<()> {
     let mut body = request.clone();
     body["input"] = json!(input);
+    body["truncate"] = json!(truncate);
     let result = send_json(client.post(url("embed")).json(&body)).await?;
     let first = result["embeddings"][0]
         .as_array()
@@ -1084,7 +1096,7 @@ async fn run_model(client: &Client, args: Run) -> Result<()> {
     let mut info =
         deploy::prepare_input(client, &args.model, args.file.as_deref(), &mut body).await?;
     if embedding_only(&info) && !interactive {
-        return embed(client, &body, &input).await;
+        return embed(client, &body, &input, args.truncate_embedding).await;
     }
     body["stream"] = json!(true);
     if args.raw || (!interactive && input.is_empty()) {
@@ -1155,7 +1167,14 @@ async fn run_model(client: &Client, args: Run) -> Result<()> {
             input.clone()
         };
         if embedding_only(&info) {
-            embed(client, &body, &message).await?;
+            if let Err(err) = embed(client, &body, &message, args.truncate_embedding).await {
+                if !interactive {
+                    return Err(err);
+                }
+                // An invalid embedding input must not end the interactive
+                // session; let the owner shorten or split it and retry.
+                eprintln!("Error: {err:#}");
+            }
             continue;
         }
         let mut messages = Vec::new();
@@ -1257,6 +1276,8 @@ mod tests {
             "burncloud deploy demo --file local.gguf --offline",
             "burncloud run local --file local.gguf hello",
             "burncloud embed vector -f embed.gguf hello",
+            "burncloud embed vector --truncate hello",
+            "burncloud run vector --truncate-embedding hello",
             "burncloud deploy demo --keep-alive -1 --json",
             "burncloud deploy local --offline --verify-only",
             "burncloud deploy local --peers-only --peer -",

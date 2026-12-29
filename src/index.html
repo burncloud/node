@@ -301,7 +301,7 @@ dialog footer{margin-top:20px}
    <form id="composer" hidden>
     <textarea id="prompt" aria-label="Message" rows="1" data-placeholder="发送消息…|Send a message…" data-label="消息|Message"></textarea>
     <div class="row between">
-     <div class="muted" id="vectorLabel" hidden data-t="文本向量|Text embedding"></div>
+     <div class="muted" id="vectorLabel" hidden data-t="文本向量 · 超长输入不截断|Text embedding · No silent truncation"></div>
      <button type="button" class="row muted" id="system" data-icon="sliders"><span data-t="系统提示词|System prompt"></span></button>
      <button type="submit" class="primary square" id="send"></button>
     </div>
@@ -855,6 +855,7 @@ function showSmart(plan) {
   for(const p of (Array.isArray(plan.profiles)?plan.profiles:[]).filter(validStarter)) {
     const row=el('div','row between modelRow'), info=el('div','grow');
     info.append(el('div','name',p.model),el('div','muted details',[p.parameter_size,p.quantization,size(p.bytes),p.purpose==='chat'?t('文本|Text'):t('向量|Embedding')].join(' · ')));
+    if(p.id==='embedding-small') info.append(el('div','muted details',t('轻量英文起步模型；中文或多语言检索需另行验证模型质量。|Lightweight English starter; validate a dedicated model for Chinese or multilingual retrieval.')));
     const eligible=p.cpu_eligible===true;
     info.append(el('div','muted details',!eligible?t('资源或推理能力不足/未知|Insufficient or unknown resources'):p.gpu_eligible?t('预计可请求 GPU，实际卸载尚未验证|GPU request estimated; placement not proven'):t('建议 CPU|CPU recommended')));
     const button=el('button','load',t('一键部署|Deploy starter'));
@@ -936,7 +937,7 @@ async function deployStarter(pin) {
        if(generated.done!==true||!(generated.eval_count>0)||typeof generated.response!=='string'||!generated.response.includes('Paris'))
           throw new Error(t('固定文字推理测试失败|Pinned text smoke test failed'));
     }else if(p.purpose==='embedding'){
-       const embedded=await (await api('embed',{...base,input:'hello world'},undefined,signal)).json();
+       const embedded=await (await api('embed',{...base,input:'hello world',truncate:false},undefined,signal)).json();
        const vector=embedded.embeddings?.[0];
        if(!Array.isArray(vector)||vector.length!==384||!vector.every(Number.isFinite))
           throw new Error(t('固定向量推理测试失败|Pinned embedding smoke test failed'));
@@ -1778,7 +1779,9 @@ async function send(retry) {
     vector = embedding(chat.model);
     chat.messages.at(-1).vector = vector;
     if (vector) {
-      const result = await api('embed',{model:chat.model,input:inputText,keep_alive:settings.keep_alive ?? '5m'},'POST',controller.signal);
+      const context = settings.options?.num_ctx;
+      const options = context === undefined ? {} : {num_ctx:context};
+      const result = await api('embed',{model:chat.model,input:inputText,truncate:false,options,keep_alive:settings.keep_alive ?? '5m'},'POST',controller.signal);
       const values = (await result.json()).embeddings?.[0];
       if (!Array.isArray(values)) throw new Error(t('模型未返回向量。|Missing embedding.'));
       dimensions = values.length;
@@ -1802,7 +1805,9 @@ async function send(retry) {
     if (!done) throw new Error(t('回复中断。|Response interrupted.'));
     if (!content) throw new Error(t('模型未返回文字，请调整提示词或参数。|No text returned. Try another prompt or settings.'));
   } catch(e) {
-    if (!controller.signal.aborted) error(e.message);
+    if (!controller.signal.aborted) error(vector && e.message==='input exceeds context length'
+      ? t('输入超过上下文长度，请缩短或分段；未生成向量。|Input exceeds context length. Shorten or split the text; no vector was produced.')
+      : e.message);
   } finally {
     if (working === controller) {
       if (content) chat.messages.push({role:'assistant',content,model:chat.model,tokens,vector,dimensions});
