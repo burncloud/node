@@ -48,7 +48,12 @@ on:
       - 'src/p2p/once.rs'
       - 'src/transport.rs'
       - 'scripts/test-native-engine-one-shot-source.py'
+      - 'scripts/test-native-one-shot-seed.py'
       - 'src/p2p/download.rs'
+      - 'src/store/download.rs'
+      - 'src/store/download/**'
+      - 'src/store/direct.rs'
+      - 'src/store/direct/**'
       - 'tests/peer_transfer.rs'
       - 'scripts/test-worker-embedding-recovery.py'
       - 'scripts/windows-notices.py'
@@ -175,6 +180,18 @@ jobs:
           # P2P integration test; the native unit, CPU/GUI/Worker gates continue.
           $gpuCatalog = (& $runtimeBinary engine catalog --backend cuda13 | ConvertFrom-Json)
           if ($LASTEXITCODE -ne 0 -or $gpuCatalog.archives.Count -ne 2 -or $gpuCatalog.tag -ne 'b13799') { throw 'native CUDA external archive plan failed' }
+      - name: Regress native HTTP partial reset and verified publication
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_EVENT_NAME -eq 'pull_request') {
+            $changed = @(git diff --name-only HEAD^1 HEAD)
+            if ($LASTEXITCODE -ne 0) { throw 'cannot check HTTP download changed paths' }
+            if (@($changed | Where-Object { $_ -match '^(src/store/(download|direct)(\.rs$|/)|\.github/workflows/native-windows-cpu\.yml$)' }).Count -eq 0) { Write-Output 'HTTP download implementation unchanged; dedicated regression not required'; exit 0 }
+          }
+          cargo test --locked --release store::download::tests::range_ignored_or_rejected_restarts_once_without_appending -- --exact
+          if ($LASTEXITCODE -ne 0) { throw 'native HTTP partial reset regression failed' }
+          cargo test --locked --release store::download::tests::wrong_digest_resets_partial_and_never_publishes -- --exact
+          if ($LASTEXITCODE -ne 0) { throw 'native HTTP checksum reset regression failed' }
       - name: Verify exact native short-lived private P2P source
         shell: pwsh
         timeout-minutes: 4
@@ -182,7 +199,16 @@ jobs:
           $binary = Join-Path $env:RUNNER_TEMP 'BurnCloud Native 模型 Runtime\burncloud.exe'
           $receipt = Join-Path $env:RUNNER_TEMP 'native-windows-runtime\runtime-verification.json'
           $report = Join-Path $env:RUNNER_TEMP 'native-one-shot-seed.json'
-          python scripts/test-native-one-shot-seed.py --binary $binary --receipt $receipt --report $report
+          # The extended model relay chain only runs when its implementation
+          # or test changed, or on an explicitly frozen native candidate.
+          $follow = @()
+          if ($env:GITHUB_EVENT_NAME -ne 'pull_request') { $follow = @('--follow-on') }
+          else {
+            $changed = @(git diff --name-only HEAD^1 HEAD)
+            if ($LASTEXITCODE -ne 0) { throw 'cannot check model source changed paths' }
+            if (@($changed | Where-Object { $_ -match '^(src/cli\.rs$|src/cli/|src/p2p/|src/transport\.rs$|src/store\.rs$|src/store/|src/api\.rs$|src/api/|scripts/test-native-one-shot-seed\.py$|\.github/workflows/native-windows-cpu\.yml$)' }).Count -gt 0) { $follow=@('--follow-on') }
+          }
+          python scripts/test-native-one-shot-seed.py --binary $binary --receipt $receipt --report $report @follow
           if ($LASTEXITCODE -ne 0) { throw 'native bounded one-shot seed validation failed' }
       - name: Publish redacted native one-shot sender evidence
         uses: actions/upload-artifact@v4
@@ -308,6 +334,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'native mirror export interruption recovery failed' }
           cargo test --locked --release p2p::once::workspace_tests::work_capacity_counts_pinned_bytes_and_tables_without_allocating -- --exact
           if ($LASTEXITCODE -ne 0) { throw 'native leased source workspace capacity controls failed' }
+          cargo test --locked --release p2p::once::workspace_tests::follow_on_seed_endpoint_requires_literal_plain_loopback -- --exact
+          if ($LASTEXITCODE -ne 0) { throw 'native leased model endpoint policy controls failed' }
           cargo test --locked --release external_engine::install::peer::tests::engine_ticket_file_requires_protected_owner_access -- --exact
           if ($LASTEXITCODE -ne 0) { throw 'native engine ticket ACL controls failed' }
           cargo test --locked --release external_engine::install::peer::tests::import_tickets_requires_exact_pins_and_never_overwrites -- --exact
