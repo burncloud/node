@@ -107,7 +107,7 @@ def transport(value):
 
 
 def observation(state, expected_policy="public", expected_upload_limit=8*1024**2):
-    need(expected_policy in ("public","custom"), "invalid expected seed relay policy")
+    need(expected_policy in ("public","custom","disabled"), "invalid expected seed relay policy")
     need(state["enabled"] is True and state["relay_policy"] == expected_policy
          and state["receive_only"] is False and state["source_file"] is False
          and integer(state["upload_limit_bps"]) == expected_upload_limit,
