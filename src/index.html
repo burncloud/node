@@ -1186,7 +1186,47 @@ function peerFetchError(message,mode) {
   const retry=t('未找到可访问的已授权来源。请确认分享端在线，重新获取模型凭证后再试。|No authorized source was reachable. Check that the source is online, obtain fresh tickets, and try again.');
   return mode==='direct' ? retry+' '+t('当前传输仅允许直连。若所有设备拥有者及网络策略允许，可由双方手动配置受信任的中继，重新获取凭证；中继可能暴露连接元数据。不会自动切换。|This transfer allowed direct connections only. If all device owners and network policies permit it, manually configure a trusted relay on both sides and obtain fresh tickets; relays may expose connection metadata. No automatic switch.') : retry;
 }
+// Estimate from the verified payload average, excluding reused cache and
+// partial unverified reads. This is an estimate, not a deadline guarantee.
+function peerRemaining(p) {
+  const {total,completed,peer_bytes,origin_bytes,reused_bytes,speed_bps,elapsed_ms}=p;
+  if(![total,completed,peer_bytes,origin_bytes,reused_bytes,speed_bps,elapsed_ms].every(n=>Number.isSafeInteger(n)&&n>=0) ||
+    !['downloading verified pieces','retrying interrupted peer stream serially','retrying piece on another source'].includes(p.status) ||
+    total<=completed || peer_bytes+origin_bytes===0 || peer_bytes+origin_bytes+reused_bytes!==completed ||
+    speed_bps<=0 || elapsed_ms<=0) return null;
+  const seconds=Math.ceil((total-completed)/speed_bps);
+  if(!Number.isSafeInteger(seconds)||seconds<=0) return null;
+  let duration;
+  if(seconds>=7*86400) duration=t('7 天以上|7+ days');
+  else if(seconds>=3600) duration=Math.ceil(seconds/3600)+t(' 小时| h');
+  else if(seconds>=60) duration=Math.ceil(seconds/60)+t(' 分钟| min');
+  else duration=seconds+t(' 秒| s');
+  return {seconds,text:t('按已验证平均速度估计剩余 |Estimated remaining at verified average: ')+duration};
+}
+function peerPhaseText(p) {
+  const q=p.phases;
+  if(!q || !Number.isSafeInteger(q.observed_elapsed_ms)||q.observed_elapsed_ms<0 ||
+     !Number.isSafeInteger(q.verified_table_sources)||q.verified_table_sources<0||q.verified_table_sources>32) return '';
+  const keys=['first_handshake_ms','first_verified_table_ms','cache_scan_complete_ms','first_peer_payload_ms','first_verified_peer_piece_ms'];
+  if(!keys.every(k=>q[k]===null||(Number.isSafeInteger(q[k])&&q[k]>=0&&q[k]<=q.observed_elapsed_ms))) return '';
+  const [h,table,cache,payload,verified]=keys.map(k=>q[k]);
+  if((q.verified_table_sources>0)!==(table!==null) ||
+     (table!==null&&(h===null||h>table)) ||
+     (payload!==null&&(table===null||payload<table||cache===null||payload<cache)) ||
+     (verified!==null&&(payload===null||payload>verified||!(p.peer_bytes>0))) ||
+     (verified===null&&p.peer_bytes>0)) return '';
+  const parts=[];
+  const label=(v,word)=>{if(v!==null) parts.push(t(word)+Math.round(v/100)/10+'s');};
+  label(h,'身份握手 |Handshake ');
+  label(table,'已验证分片表 |Verified table ');
+  label(cache,'缓存检查 |Cache scan ');
+  label(payload,'首个未校验数据 |First unverified payload ');
+  label(verified,'首个已校验分片 |First verified piece ');
+  if(payload!==null&&verified===null) parts.push(t('等待完整校验分片|Waiting for a complete verified piece'));
+  return parts.join(' · ');
+}
 function peerStats(p) {
+  const estimate=peerRemaining(p);
   return [
     size(p.speed_bps || 0)+'/s',
     (p.peers || 0)+t(p.peers===1?' 个已贡献节点| contributing peer':' 个已贡献节点| contributing peers'),
@@ -1195,7 +1235,8 @@ function peerStats(p) {
     'P2P '+size(p.peer_bytes || 0),
     t('仓库 |Registry ')+size(p.origin_bytes || 0),
     t('复用 |Reused ')+size(p.reused_bytes || 0),
-    t('重试 |Retries ')+(p.retries || 0)
+    t('重试 |Retries ')+(p.retries || 0),
+    ...(estimate?[estimate.text]:[])
   ].join(' · ');
 }
 const transferLabels=new Map([
@@ -1363,6 +1404,11 @@ function renderPeerStatus(state) {
     const bar=el('progress');
     showMeter(bar,p);
     meter.append(top,bar,el('div','muted',peerStats(p)));
+    const phase=peerPhaseText(p);
+    if(phase) meter.append(el('div','muted',phase));
+    const estimate=peerRemaining(p);
+    if(estimate&&estimate.seconds>=3600)
+      meter.append(el('div','warn',t('预计仍需一小时以上。可暂停并保留已校验缓存，换用其他获授权的可达来源。|Estimated time exceeds one hour. You can stop, retain verified cache, and try another authorized reachable source.')));
     if (p.sources?.length) {
       const details=el('details');
       details.dataset.digest=p.digest;
@@ -1528,7 +1574,7 @@ $('peerForm').onsubmit=async event=>{
       if(success && pin.expected_digest &&
         (p.independent_pin_verified!==true || p.digest!==pin.expected_digest || p.bytes!==pin.expected_bytes))
         throw new Error(t('未收到与独立校验值一致的完成证明；请勿将此次下载视为通过独立校验。|Completion proof did not match the independent pins. Do not treat this download as independently verified.'));
-      $('peerProgress').textContent=[transferLabel(p.status),progressText(p)].filter(Boolean).join(' · ');
+      $('peerProgress').textContent=[transferLabel(p.status),progressText(p),peerRemaining(p)?.text,peerPhaseText(p)].filter(Boolean).join(' · ');
       showMeter($('peerBar'),p);
     },receiving.signal);
     if(!success) throw new Error(t('传输中断，请重试。|Transfer interrupted. Try again.'));

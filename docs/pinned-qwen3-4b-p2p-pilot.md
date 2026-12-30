@@ -43,6 +43,51 @@ channel. Do not expose a running seed automatically. When the authorized test
 ends, revoke this model share through the same Node. Do not delete model files
 or other users' shares.
 
+### Bounded, measured LAN source when the exact GGUF is already available
+
+For a previously authorized existing Linux host, use the verified full candidate
+package (not the runtime-only archive) and its bundled test-only sender helper.
+The source host may retrieve the official file using the preceding pinned
+procedure; the Windows receiver must not download it from the origin. Preserve
+the exact verified file and allow enough temporary space for the isolated source
+store. Confirm that the approved network already permits the required UDP path;
+do not change firewall rules or expose the management port.
+
+```sh
+# Set NODE and GGUF to the verified executable and exact local file.
+# BIN_SHA is the independently verified SHA from the actual candidate manifest.
+# IFACE is an already-approved Linux interface (optional host TX sampling).
+set -euo pipefail
+: "${NODE:?verified Node executable required}" "${GGUF:?exact GGUF required}" "${BIN_SHA:?independent executable digest required}"
+test "$(stat -c %s -- "$GGUF")" = 2497280256
+printf '%s  %s\n' 7485fe6f11af29433bc51cab58009521f205840f5b4ae3a32fa7f92e8534fdf5 "$GGUF" | sha256sum -c -
+umask 077
+PRIVATE=$(mktemp -d -p "$HOME" burncloud-qwen4b-seed.XXXXXXXX)
+python3 /path/to/verified-candidate/scripts/benchmark-peer-sender.py \
+  --binary "$NODE" --binary-sha256 "$BIN_SHA" \
+  --fixture "$GGUF" --sha256 7485fe6f11af29433bc51cab58009521f205840f5b4ae3a32fa7f92e8534fdf5 \
+  --mode direct --hold-seconds 1200 --upload-bps 8388608 \
+  --ticket-file "$PRIVATE/qwen3-4b-lan.ticket" --report "$PRIVATE/sender.json" \
+  --sample-interval-seconds 5 --observe-interface "$IFACE"
+```
+
+The 20-minute hold and 8 MiB/s application upload cap above are examples,
+not new authorization or promised throughput. Use a smaller approved cap or
+shorter session if required; omit `--observe-interface` if only prepared-byte
+samples are desired. The sender shares only the pinned model in an isolated
+temporary directory, publishes a private 0600 ticket, revokes it on normal
+stop, and writes numerical diagnostics. Preserve the verified input GGUF.
+Transfer only the small ticket through an authorized private channel. An
+existing receiver cache with the same exact file and table can be independently
+rehashed and resumed; the Windows physical helper accepts the new ticket without
+a new model directory. Try a brief direct-only timed probe first, compare actual
+verified goodput and phase timing, and stop if the authorized hold window
+cannot accommodate the remaining bytes plus verification. No automatic
+public-relay or HTTP fallback, no new seed created by these instructions.
+Application prepared bytes and host interface TX are not receiver ACKs or
+proof of the actual limiting link. Use an independently allowed, pinned
+owned relay configuration on both ends only for a separate approved contrast.
+
 ## Approved receiving Windows Node
 
 Use the verified native client with independent-pin support and an isolated
