@@ -120,6 +120,50 @@ fn open_source(path: &Path, expected: u64) -> Result<fs::File> {
     Ok(file)
 }
 
+// One additional full archive copy plus exact SHA table sizes and a bounded
+// metadata allowance. This is a lower-bound planning check, not a guarantee
+// of later allocation (quota/space may change after the check).
+const WORK_METADATA_ALLOWANCE: u64 = 16 * 1024 * 1024;
+
+fn required_workspace_bytes(pins: &[SourcePin]) -> Result<u64> {
+    pins.iter().try_fold(WORK_METADATA_ALLOWANCE, |total, pin| {
+        let table = pin
+            .bytes
+            .div_ceil(super::PIECE)
+            .checked_mul(32)
+            .context("source table size overflow")?;
+        total
+            .checked_add(pin.bytes)
+            .and_then(|n| n.checked_add(table))
+            .context("source work size overflow")
+    })
+}
+
+fn available_workspace_bytes(parent: &Path) -> Result<u64> {
+    // Use caller-available bytes, not volume-wide bytes. On Windows fs4
+    // 1.1.1 calls GetDiskFreeSpaceExW through a safe API and distinguishes
+    // the caller-scoped quota from the volume-wide unallocated space.
+    #[cfg(windows)]
+    {
+        Ok(fs4::available_space(parent)?)
+    }
+    #[cfg(unix)]
+    {
+        let stat = rustix::fs::statvfs(parent)?;
+        stat.f_bavail
+            .checked_mul(stat.f_frsize)
+            .context("source work available space overflow")
+    }
+}
+
+fn check_workspace_capacity(required: u64, available: u64) -> Result<()> {
+    ensure!(
+        available >= required,
+        "insufficient leased source workspace: requires at least {required} additional bytes, {available} available to caller; use another private work directory"
+    );
+    Ok(())
+}
+
 struct WorkRoot {
     path: PathBuf,
     #[cfg(windows)]
@@ -262,6 +306,15 @@ pub(crate) async fn run_leased_seed(
         );
         opened.push(open_source(&pin.file, pin.bytes)?);
     }
+    // Check the destination filesystem independently, after acquisition if
+    // invoked from peer-fetch/mirror-fetch, and before creating any scratch.
+    local_absolute(&work_dir)?;
+    let parent = work_dir.parent().context("work directory parent missing")?;
+    ancestors(parent)?;
+    let required = required_workspace_bytes(&pins)?;
+    let available = available_workspace_bytes(parent)
+        .context("cannot determine caller-available source workspace space")?;
+    check_workspace_capacity(required, available)?;
     let work = WorkRoot::create(&work_dir)?;
     let ready = AtomicBool::new(false);
     let task = async {
@@ -345,6 +398,8 @@ pub(crate) async fn run_leased_seed(
         let mut receipt = json!({"seed_ready":true,"ticket_file":path,"ticket_count":tickets.len(),
             "relay_only":relay,"process_limit_seconds":seconds,"elapsed_ms":started.elapsed().as_millis(),
             "remaining_lease_ms":remaining.as_millis(),"minimum_ready_seconds":min_ready_seconds,
+            "workspace_required_bytes":required,"workspace_available_bytes_at_preflight":available,
+            "workspace_space_is_snapshot":true,
             "scope":if gguf {"owner one-shot process-local GGUF seed; stop invalidates only this grant"} else {"owner one-shot process-local catalog-pinned original archive seed; stop invalidates all grants"}});
         if gguf {
             receipt["sha256"] = json!(pins[0].digest);
@@ -374,4 +429,30 @@ pub(crate) async fn run_leased_seed(
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod workspace_tests {
+    use super::*;
+
+    #[test]
+    fn work_capacity_counts_pinned_bytes_and_tables_without_allocating() -> Result<()> {
+        let pin = |bytes| SourcePin {
+            file: PathBuf::new(),
+            digest: String::new(),
+            bytes,
+        };
+        let required = required_workspace_bytes(&[pin(230_873_930), pin(426_314_199)])?;
+        assert_eq!(
+            required,
+            657_188_129 + (56 + 102) * 32 + WORK_METADATA_ALLOWANCE
+        );
+        assert!(check_workspace_capacity(required, required - 1).is_err());
+        check_workspace_capacity(required, required)?;
+        assert!(required_workspace_bytes(&[pin(u64::MAX)]).is_err());
+        // A real small filesystem query must work on the native CI machine.
+        let dir = tempfile::tempdir()?;
+        assert!(available_workspace_bytes(dir.path())? >= WORK_METADATA_ALLOWANCE);
+        Ok(())
+    }
 }

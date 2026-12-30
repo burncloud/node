@@ -817,23 +817,39 @@ struct ArchiveLease {
 }
 impl ArchiveLease {
     async fn start(self, selection: Selection, archives: PathBuf, cache_dir: &Path) -> Result<()> {
-        // Keep the fresh source outside the existing receiver cache. The
-        // canonical cache path returned by the receiver may use a verbatim drive prefix.
-        let parent = fs::canonicalize(self.work_dir.parent().context("seed work parent missing")?)?;
-        ensure!(
-            !parent.starts_with(fs::canonicalize(cache_dir)?),
-            "leased source must not be inside receiver cache"
-        );
-        peer::seed_once_archives(
-            selection,
-            archives,
-            self.work_dir,
-            self.bind_ip,
-            self.relay,
-            self.seconds,
-            self.min_ready_seconds,
-        )
-        .await
+        // Acquisition already emitted its independently verified receipt.
+        // A later source failure must not be confused with failed download.
+        let result = async {
+            // The canonical receiver path can use a verbatim drive prefix.
+            let parent =
+                fs::canonicalize(self.work_dir.parent().context("seed work parent missing")?)?;
+            ensure!(
+                !parent.starts_with(fs::canonicalize(cache_dir)?),
+                "leased source must not be inside receiver cache"
+            );
+            peer::seed_once_archives(
+                selection,
+                archives.clone(),
+                self.work_dir,
+                self.bind_ip,
+                self.relay,
+                self.seconds,
+                self.min_ready_seconds,
+            )
+            .await
+        }
+        .await;
+        if result.is_err() {
+            // Do not claim whether readiness was ever reached: the seed
+            // could also fail after reporting ready. Preserve the acquisition
+            // receipt, redact grant details, and describe offline recovery.
+            println!(
+                "{}",
+                json!({"archive_verified":true,"seed_session":"failed",
+                "archive_dir":archives,"recovery":"engine seed-once with a fresh private work directory; reverify retained original archives; no redownload required"})
+            );
+        }
+        result.context("leased seed session failed after verified archive acquisition")
     }
 }
 impl NativeArchiveSeedOptions {

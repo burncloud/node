@@ -46,6 +46,7 @@ def start(command,root,e,label,work):
             time.sleep(.15)
         need(ready and receipt and ticket.exists(),'missing ready/receipt '+label)
         need(ready['ticket_count']==1 and ready['relay_only'] is False and ready['remaining_lease_ms']>=20000 and ready['archives']==[{'digest':'sha256:'+PIN,'bytes':SIZE}],'source scope '+label)
+        required=SIZE+((SIZE+4*1024**2-1)//(4*1024**2))*32+16*1024**2;need(ready.get('workspace_required_bytes')==required and ready.get('workspace_available_bytes_at_preflight',0)>=required and ready.get('workspace_space_is_snapshot') is True,'source workspace preflight '+label)
         # Only a synthetic capability minted by a local test fixture.
         raw=ticket.read_text().strip().split('_',1)[1];cap=json.loads(base64.urlsafe_b64decode(raw+'='*(-len(raw)%4)));addr=cap['addr']['addrs'];need(len(addr)==1 and 'Ip' in addr[0] and re.fullmatch(r'127\.0\.0\.1:[1-9][0-9]{0,4}',addr[0]['Ip']),'unexpected route '+label)
         return p,out,err,ticket,receipt,ready
@@ -103,7 +104,32 @@ def run(binary,archive,receipt,report):
             # Existing native mirror cache still reusable, without HTTP.
             q=subprocess.run([str(binary),'engine','mirror-fetch',*common,'--mirror-map',str(mapfile),'--cache-dir',str(ca)],env=e,cwd=root,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,timeout=20)
             need(q.returncode==0,'verified mirror cache not reusable');r=json.loads(q.stdout);need(r['verified'] is True and r['transfers'][0]['reused_bytes']==SIZE and r['transfers'][0]['origin_bytes']==0,'mirror cache reuse accounting')
-            report.write_text(json.dumps({'result':'pass','scope':'actual native loopback original official Vulkan archive; no CUDA or WAN claim','source_sha':m['source_sha'],'binary_sha256':m['binary_sha256'],'archive_sha256':PIN,'archive_bytes':SIZE,'mirror_origin_bytes':SIZE,'b_peer_bytes':SIZE,'c_peer_bytes':SIZE,'b_origin_bytes':0,'c_origin_bytes':0,'independent_full_sha256':True,'a_remaining_lease_ms':ready_a['remaining_lease_ms'],'b_remaining_lease_ms':ready_b['remaining_lease_ms'],'native_protected_map_import':True,'invalid_map_refused_before_files':True,'map_overwrite_refused':True,'wrong_hash_refused':True,'incomplete_catalog_refused':True,'implicit_seed_flag_refused':True,'mirror_stopped_before_b':True,'a_stopped_before_c':True,'expired_ticket_refused':True,'owned_scratch_removed':True,'mirror_offline_reuse':True,'original_preserved':True,'no_token_in_logs':True},indent=2))
+            # Native Windows interrupted export: only our exact protected
+            # marker allows offline recovery from the already verified blob.
+            # All mutations below are inside this synthetic owned test cache.
+            native_export_recovery=None
+            if os.name=='nt':
+                exported=Path(r['archive_dir'])/NAME;blob=ca/'blobs'/('sha256-'+PIN);marker=blob.with_suffix('.export.state')
+                need(sha(blob)==PIN and marker.is_file(),'native export ownership evidence missing');saved_marker=marker.read_bytes()
+                with exported.open('r+b') as f:f.truncate(1024)
+                partial=exported.read_bytes();marker.write_bytes(b'wrong synthetic marker')
+                cmd=[str(binary),'engine','mirror-fetch',*common,'--mirror-map',str(mapfile),'--cache-dir',str(ca)]
+                refused=subprocess.run(cmd,env=e,cwd=root,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=20)
+                need(refused.returncode!=0 and exported.read_bytes()==partial and marker.read_bytes()==b'wrong synthetic marker' and sha(blob)==PIN,'wrong export marker not preserved')
+                marker.write_bytes(saved_marker)
+                recovered=subprocess.run(cmd,env=e,cwd=root,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,timeout=20)
+                need(recovered.returncode==0,'marked partial mirror export did not recover offline');restored=json.loads(recovered.stdout)
+                need(restored['verified'] is True and restored['transfers'][0]['reused_bytes']==SIZE and restored['transfers'][0]['origin_bytes']==0 and sha(exported)==PIN and sha(blob)==PIN,'local export recovery identity or provenance mismatch')
+                native_export_recovery=True
+            # Verified offline archive stays usable even when explicitly requested
+            # follow-on source cannot authenticate. Nonexistent synthetic auth file
+            # prevents endpoint startup; no real relay or ticket is used.
+            failwork=root/'source-refused';missing_auth=root/'absent-auth';badenv=dict(e,BURNCLOUD_P2P_RELAY_URLS='https://127.0.0.1:1/',BURNCLOUD_P2P_RELAY_AUTH_FILE=str(missing_auth))
+            q=subprocess.run([str(binary),'engine','mirror-fetch',*common,'--mirror-map',str(mapfile),'--cache-dir',str(ca),'--seed-once-work-dir',str(failwork),'--seed-via-relay','--seed-seconds','60','--seed-min-ready-seconds','20'],env=badenv,cwd=root,stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=25)
+            lines=[json.loads(line) for line in q.stdout.splitlines()];need(q.returncode!=0 and len(lines)==2,'missing leased failure receipt');acquired,failed=lines
+            need(acquired.get('verified') is True and acquired['transfers'][0]['origin_bytes']==0 and acquired['transfers'][0]['reused_bytes']==SIZE,'verified cache confused with denied seed');need(failed.get('archive_verified') is True and failed.get('seed_session')=='failed' and failed.get('archive_dir')==acquired['archive_dir'] and 'engine seed-once' in failed.get('recovery',''),'offline recovery receipt missing')
+            need(not (failwork/'ticket.private').exists() and not list(failwork.glob('seed-scratch-*')) and sha(Path(acquired['archive_dir'])/NAME)==PIN,'rejected source changed retained archive or left published grant/scratch');need(b'burncloud1_' not in q.stdout+q.stderr,'capability in failure logs')
+            report.write_text(json.dumps({'result':'pass','scope':'actual native loopback original official Vulkan archive; no CUDA or WAN claim','source_sha':m['source_sha'],'binary_sha256':m['binary_sha256'],'archive_sha256':PIN,'archive_bytes':SIZE,'mirror_origin_bytes':SIZE,'b_peer_bytes':SIZE,'c_peer_bytes':SIZE,'b_origin_bytes':0,'c_origin_bytes':0,'independent_full_sha256':True,'a_remaining_lease_ms':ready_a['remaining_lease_ms'],'b_remaining_lease_ms':ready_b['remaining_lease_ms'],'native_protected_map_import':True,'invalid_map_refused_before_files':True,'map_overwrite_refused':True,'wrong_hash_refused':True,'incomplete_catalog_refused':True,'implicit_seed_flag_refused':True,'mirror_stopped_before_b':True,'a_stopped_before_c':True,'expired_ticket_refused':True,'owned_scratch_removed':True,'mirror_offline_reuse':True,'verified_cache_seed_failure_recovery':True,'workspace_preflight_a_b':True,'native_windows_mirror_export_recovered':native_export_recovery,'original_preserved':True,'no_token_in_logs':True},indent=2))
             print('Native official Vulkan mirror -> A -> B -> C: exact original SHA, no downstream origin, expiry, offline reuse and cleanup passed')
         finally:
             if not mirror_stopped:server.shutdown();server.server_close();thread.join(timeout=3)
