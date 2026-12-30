@@ -188,6 +188,10 @@ jobs:
             if ($LASTEXITCODE -ne 0) { throw 'cannot check HTTP download changed paths' }
             if (@($changed | Where-Object { $_ -match '^(src/store/(download|direct)(\.rs$|/)|\.github/workflows/native-windows-cpu\.yml$)' }).Count -eq 0) { Write-Output 'HTTP download implementation unchanged; dedicated regression not required'; exit 0 }
           }
+          cargo test --locked --release store::capacity::tests::cold_model_capacity_uses_actual_filesystem_without_allocating -- --exact
+          if ($LASTEXITCODE -ne 0) { throw 'native cold model storage capacity regression failed' }
+          cargo test --locked --release store::capacity::tests::existing_checkpoint_capacity_does_not_claim_allocation_or_mutate_bytes -- --exact
+          if ($LASTEXITCODE -ne 0) { throw 'native resumable model storage preservation regression failed' }
           cargo test --locked --release store::download::tests::range_ignored_or_rejected_restarts_once_without_appending -- --exact
           if ($LASTEXITCODE -ne 0) { throw 'native HTTP partial reset regression failed' }
           cargo test --locked --release store::download::tests::wrong_digest_resets_partial_and_never_publishes -- --exact

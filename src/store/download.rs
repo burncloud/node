@@ -306,6 +306,9 @@ impl Store {
                 reused_bytes: layer.size,
             });
         }
+        let capacity = super::capacity::preflight(&path, "partial", layer.size, 0)?;
+        tx.send(json!({"status":"model cache space checked","cache_capacity":capacity}))
+            .await?;
         let part = path.with_extension("partial");
         // Windows append-only access need not grant FILE_WRITE_DATA, which
         // truncation of a rejected prefix requires. The caller's per-digest
