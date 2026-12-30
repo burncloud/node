@@ -487,6 +487,14 @@ fn generation_path(root: &Path, generation: u64, suffix: &str) -> PathBuf {
 }
 
 fn registry_generations(root: &Path) -> Result<(u64, Option<u64>)> {
+    committed_generations(root, "source-", "tickets")
+}
+
+fn committed_generations(
+    root: &Path,
+    prefix: &str,
+    record_suffix: &str,
+) -> Result<(u64, Option<u64>)> {
     let mut highest = 0;
     let mut committed = None::<u64>;
     for (index, entry) in fs::read_dir(root)?.enumerate() {
@@ -495,13 +503,13 @@ fn registry_generations(root: &Path) -> Result<(u64, Option<u64>)> {
         let name = entry.file_name();
         let name = name.to_str().context("invalid registered source name")?;
         let (number, suffix) = name
-            .strip_prefix("source-")
+            .strip_prefix(prefix)
             .and_then(|s| s.split_once('.'))
             .context("unknown registered source entry")?;
         ensure!(
             number.len() == 20
                 && number.bytes().all(|b| b.is_ascii_digit())
-                && matches!(suffix, "tickets" | "commit"),
+                && (suffix == record_suffix || suffix == "commit"),
             "invalid registered source entry"
         );
         let generation: u64 = number.parse()?;
@@ -584,6 +592,94 @@ pub(super) fn register_source(
         "concurrent registration changed active source; inspect status before retrying"
     );
     Ok((generation, links.len()))
+}
+
+// Next-start selection is deliberately separate from the bearer-ticket
+// registry. A record contains only canonical fixed catalog metadata.
+fn selection_path(root: &Path, generation: u64, suffix: &str) -> PathBuf {
+    root.join(format!("choice-{generation:020}.{suffix}"))
+}
+
+fn selection_bytes(label: &str) -> Vec<u8> {
+    format!(
+        "burncloud-engine-selection-v1\nb13799\n{}\n{}\n{label}\n",
+        std::env::consts::OS,
+        std::env::consts::ARCH
+    )
+    .into_bytes()
+}
+
+fn selection_from_guard(guard: &PrivateDir) -> Result<Option<(u64, String)>> {
+    let (_, Some(generation)) = committed_generations(&guard.path, "choice-", "record")? else {
+        return Ok(None);
+    };
+    let mut bytes = Vec::new();
+    open_private_file(&selection_path(&guard.path, generation, "record"))?
+        .take(257)
+        .read_to_end(&mut bytes)?;
+    let label = ["default", "cpu", "cuda13", "vulkan"]
+        .into_iter()
+        .find(|label| selection_bytes(label) == bytes)
+        .context("invalid engine startup selection")?;
+    let mut marker = String::new();
+    open_private_file(&selection_path(&guard.path, generation, "commit"))?
+        .take(66)
+        .read_to_string(&mut marker)?;
+    ensure!(
+        marker == format!("{:x}\n", Sha256::digest(&bytes)),
+        "engine startup selection integrity mismatch"
+    );
+    Ok(Some((generation, label.to_owned())))
+}
+
+pub(super) fn startup_selection(root: &Path) -> Result<Option<(u64, String)>> {
+    match fs::symlink_metadata(root) {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    }
+    let guard = open_private_dir(root, false)?;
+    selection_from_guard(&guard)
+}
+
+pub(super) fn save_startup_selection(root: &Path, label: &str) -> Result<u64> {
+    ensure!(
+        matches!(label, "default" | "cpu" | "cuda13" | "vulkan"),
+        "unknown startup backend"
+    );
+    let guard = private_dir(root)?;
+    let (highest, _) = committed_generations(&guard.path, "choice-", "record")?;
+    match selection_from_guard(&guard) {
+        Ok(Some((generation, current))) if current == label => return Ok(generation),
+        Ok(_) => {}
+        // Explicit reset can recover a damaged committed record without
+        // deleting it. Unknown entries/reparse points/ACL errors are still
+        // rejected by the separate inventory and private-directory checks.
+        Err(_) if label == "default" => {}
+        Err(error) => return Err(error),
+    }
+    ensure!(
+        highest < 1024,
+        "engine startup selection generation limit reached"
+    );
+    let generation = highest + 1;
+    let bytes = selection_bytes(label);
+    let record = selection_path(&guard.path, generation, "record");
+    write_private_new(&record, &bytes)?;
+    let mut reloaded = Vec::new();
+    open_private_file(&record)?
+        .take(257)
+        .read_to_end(&mut reloaded)?;
+    ensure!(reloaded == bytes, "startup selection readback mismatch");
+    write_private_new(
+        &selection_path(&guard.path, generation, "commit"),
+        format!("{:x}\n", Sha256::digest(&bytes)).as_bytes(),
+    )?;
+    ensure!(
+        selection_from_guard(&guard)? == Some((generation, label.to_owned())),
+        "concurrent startup selection changed; inspect status"
+    );
+    Ok(generation)
 }
 
 pub(super) async fn seed(
@@ -790,6 +886,34 @@ pub(super) async fn receive_links_observed(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn startup_preference_is_private_committed_and_never_falls_back_on_corruption() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("preferences");
+        assert_eq!(startup_selection(&root)?, None);
+        assert!(!root.exists());
+        assert_eq!(save_startup_selection(&root, "cpu")?, 1);
+        assert_eq!(save_startup_selection(&root, "cpu")?, 1);
+        assert_eq!(save_startup_selection(&root, "default")?, 2);
+        assert_eq!(startup_selection(&root)?, Some((2, "default".into())));
+        // Incomplete generation is not committed.
+        let guard = open_private_dir(&root, false)?;
+        write_private_new(
+            &selection_path(&guard.path, 3, "record"),
+            &selection_bytes("cuda13"),
+        )?;
+        drop(guard);
+        assert_eq!(startup_selection(&root)?, Some((2, "default".into())));
+        let guard = open_private_dir(&root, false)?;
+        write_private_new(&selection_path(&guard.path, 3, "commit"), b"invalid\n")?;
+        drop(guard);
+        assert!(startup_selection(&root).is_err());
+        assert!(save_startup_selection(&root, "cpu").is_err());
+        assert_eq!(save_startup_selection(&root, "default")?, 4);
+        assert_eq!(startup_selection(&root)?, Some((4, "default".into())));
+        Ok(())
+    }
+
     #[test]
     fn engine_cache_is_separate_and_identity_bound() -> Result<()> {
         let parent = tempfile::tempdir()?;

@@ -217,6 +217,25 @@ def test(args, base, runtime, capture_dir=None):
             expect(row.locator('[data-engine-install]')).to_have_count(0)
             passed('explicit graphical installation action refused by disabled P2P, no job or launch')
 
+            # Synthetic plan exposes the preference control, but the real
+            # explicit CPU engine configuration must refuse persistence.
+            selection_plan = api(base, '/api/recommendations')
+            selection_plan['official_engine_plan']['startup_selection_allowed'] = True
+            for choice in selection_plan['official_engine_plan']['choices']:
+                choice['startup_installed_candidate'] = True
+            page.route(plan_url, lambda route: route.fulfill(json=selection_plan))
+            page.locator('#smartRefresh').click()
+            button = row.locator('[data-engine-startup="cpu"]')
+            expect(button).to_be_visible()
+            page.once('dialog', lambda dialog: dialog.accept())
+            with page.expect_response(lambda response: response.url == base + '/api/engine/startup-select') as response:
+                button.click()
+            assert response.value.status == 400, 'explicit owner configuration allowed startup preference mutation'
+            page.unroute(plan_url)
+            page.locator('#smartRefresh').click()
+            expect(row.locator('[data-engine-startup]')).to_have_count(0)
+            passed('explicit graphical next-start selection refused by owner configuration')
+
             choose_model(args.embed, 'ui-embed', EMBED_SHA)
             page.locator('#startImport').click()
             waitflag(page, '#importDialog', False)

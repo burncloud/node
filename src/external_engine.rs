@@ -71,31 +71,44 @@ pub(crate) struct VerifiedBundle {
     record: BundleRecord,
 }
 impl VerifiedBundle {
-    pub(crate) fn configured_root() -> Result<Option<PathBuf>> {
+    fn configured_selection() -> Result<Option<(PathBuf, install::Backend)>> {
         if let Some(root) = crate::config::var_os("BURNCLOUD_LLAMA_ENGINE_DIR") {
             ensure!(!root.is_empty(), "empty BURNCLOUD_LLAMA_ENGINE_DIR");
             if root == "off" {
                 return Ok(None);
             }
-            return Ok(Some(PathBuf::from(root)));
+            return Ok(Some((PathBuf::from(root), install::configured_backend()?)));
         }
         let Some(home) = std::env::home_dir() else {
             return Ok(None);
         };
-        let backend = install::configured_backend()?;
+        // Read the backend preference once: path and backend must refer to
+        // the same committed selection even if another request updates it.
+        let preferred = install::preferred_backend(&home)?;
+        let backend = match preferred {
+            Some(b) => b,
+            None => install::configured_backend()?,
+        };
         let root = install::default_directory(&home, backend);
         if root.try_exists()? || std::fs::symlink_metadata(&root).is_ok() {
-            Ok(Some(root))
+            Ok(Some((root, backend)))
         } else {
+            ensure!(
+                preferred.is_none(),
+                "selected official engine is missing; reinstall it or explicitly reset engine selection"
+            );
             Ok(None)
         }
     }
 
+    pub(crate) fn configured_root() -> Result<Option<PathBuf>> {
+        Ok(Self::configured_selection()?.map(|(root, _)| root))
+    }
+
     pub(crate) fn configured() -> Result<Option<Self>> {
-        let Some(root) = Self::configured_root()? else {
+        let Some((root, backend)) = Self::configured_selection()? else {
             return Ok(None);
         };
-        let backend = install::configured_backend()?;
         let selection = install::Selection::current(backend)?;
         Self::verify(&root, selection.record, backend).map(Some)
     }

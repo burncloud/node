@@ -1027,6 +1027,7 @@ function appendEngineInstall(row,choice) {
       const status=await request;
       if(!status)throw new Error('refused');
       ++engineInstallRevision;renderEngineInstall(status);
+      if(status.phase==='complete'&&status.receipt?.verified===true&&$('manager').open)await refreshSmart();
     } catch {
       toast(t('安装请求被拒绝或结果不明，请刷新核对。|Install request refused or uncertain; refresh to check.'));
     } finally {
@@ -1034,6 +1035,32 @@ function appendEngineInstall(row,choice) {
       await refreshEngineInstall();
     }
   };
+}
+let startupSelectionBusy=false;
+function appendStartupSelection(row,choice,plan) {
+  if(plan.startup_selection_allowed!==true||choice.startup_installed_candidate!==true)return;
+  const button=el('button','',t('下次启动使用此引擎|Use this engine next start'));button.type='button';button.dataset.engineStartup=choice.backend;
+  button.disabled=startupSelectionBusy;
+  const status=el('div','muted');row.append(button,status);
+  button.onclick=()=>chooseStartupBackend(choice.backend,status);
+}
+async function chooseStartupBackend(backend,status) {
+  if(startupSelectionBusy)return;
+  if(!confirm(backend==='default'?t('恢复普通启动的默认选择？不会停止当前 Node。|Restore the ordinary startup default? The current Node will not stop.'):
+    t('核验已安装官方包并保存下次启动选择？不下载、不停止当前 Node，GPU 在启动时仍须真实枚举。|Verify the installed official bundle and save it for next start? No download or stop; GPU must still enumerate on startup.')))return;
+  startupSelectionBusy=true;
+  document.querySelectorAll('[data-engine-startup]').forEach(b=>b.disabled=true);
+  try {
+    const receipt=await (await api('engine/startup-select',{backend,owner_confirmed:true})).json();
+    if(receipt.saved!==true||receipt.backend!==backend||!Number.isSafeInteger(receipt.generation)||receipt.generation<1)throw new Error('invalid selection');
+    status.textContent=t('已保存，当前服务未改变。|Saved; current service unchanged.');
+    if($('manager').open)await refreshSmart();
+  } catch {
+    status.textContent=t('选择被拒绝，或结果不明；检查已安装包并刷新。|Selection refused or uncertain; check the installed bundle and refresh.');
+  } finally {
+    startupSelectionBusy=false;
+    document.querySelectorAll('[data-engine-startup]').forEach(b=>b.disabled=false);
+  }
 }
 function showEnginePlan(plan) {
   const state=$('enginePlanState'),rows=$('enginePlanRows');
@@ -1066,6 +1093,15 @@ function showEnginePlan(plan) {
     ' '+t('尚未配置 P2P 官方包来源：首次安装须先注册授权种子票据，不自动访问源站。|No P2P official archive source configured: first install requires registered authorized seed tickets, without origin fallback.'))+
     (plan.owner_locked?' '+t('遵循所有者配置。|Owner configuration respected.'):'')+
     ' '+t('运行复制的启动命令前，请先退出当前 Node。|Stop the current Node before running a copied launch command.');
+  if(plan.startup_selection_invalid===true) {
+    state.textContent+=' '+t('下次启动选择损坏；不会回退，请检查本机配置。|Startup selection invalid; no fallback. Check local configuration.');
+  } else if(plan.startup_selection_allowed===true) {
+    const preferred=typeof plan.startup_backend==='string'&&Object.hasOwn(officialBackendLabels,plan.startup_backend)?officialBackendLabels[plan.startup_backend]:t('默认|Default');
+    const info=el('div','muted',t('下次普通启动|Next ordinary start')+' · '+preferred+' · '+t('须先退出当前 Node，再从普通应用入口启动。|Stop the current Node before starting from the ordinary app entry.'));
+    const reset=el('button','',t('恢复默认启动|Restore startup default'));reset.type='button';reset.dataset.engineStartup='default';reset.disabled=startupSelectionBusy;
+    const status=el('div','muted');reset.onclick=()=>chooseStartupBackend('default',status);
+    rows.append(info,reset,status);
+  }
   for(const choice of plan.choices) {
     const row=el('div','engineRow');row.dataset.engineBackend=choice.backend;
     const isCurrent=choice.backend===plan.running_backend;
@@ -1086,6 +1122,7 @@ function showEnginePlan(plan) {
       appendEngineRegistration(row,choice);
       appendEngineInstall(row,choice);
     }
+    appendStartupSelection(row,choice,plan);
     rows.append(row);
   }
   installButtons();

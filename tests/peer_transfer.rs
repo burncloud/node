@@ -1298,6 +1298,45 @@ async fn receive_native_engine_archive(relay: Option<iroh::RelayUrl>) -> Result<
                 "verified-install"
             );
             assert_eq!(repeat["receipt"]["acquisition"]["transfers"], json!([]));
+            let select_endpoint = format!("{url}/api/engine/startup-select");
+            for (origin, backend, confirmed) in [
+                (None, "vulkan", true),
+                (Some("https://untrusted.invalid"), "vulkan", true),
+                (Some(url.as_str()), "vulkan", false),
+                (Some(url.as_str()), "cpu", true),
+            ] {
+                let mut request = client
+                    .post(&select_endpoint)
+                    .json(&json!({"backend":backend,"owner_confirmed":confirmed}));
+                if let Some(origin) = origin {
+                    request = request.header("Origin", origin);
+                }
+                assert!(!request.send().await?.status().is_success());
+            }
+            let selection: Value = client
+                .post(&select_endpoint)
+                .header("Origin", url.as_str())
+                .json(&json!({"backend":"vulkan","owner_confirmed":true}))
+                .send()
+                .await?
+                .json()
+                .await?;
+            assert_eq!(selection["saved"], true);
+            assert_eq!(selection["backend"], "vulkan");
+            let plan: Value = client
+                .get(format!("{url}/api/recommendations"))
+                .send()
+                .await?
+                .json()
+                .await?;
+            assert_eq!(plan["official_engine_plan"]["startup_backend"], "vulkan");
+            let runtime: Value = client
+                .get(format!("{url}/api/runtime"))
+                .send()
+                .await?
+                .json()
+                .await?;
+            assert_eq!(runtime["inference"], false);
             gui_report = Some(receipt);
             eprintln!(
                 "Native GUI official engine installation: cancelled after verified progress, resumed exact generation, zero origin, offline verification/reuse and no engine launch."
@@ -1330,6 +1369,48 @@ async fn receive_native_engine_archive(relay: Option<iroh::RelayUrl>) -> Result<
         assert_eq!(
             serde_json::from_slice::<Value>(&cpu_status.stdout)?["registered"],
             false
+        );
+        // The ordinary launcher receives the saved Vulkan selection without
+        // a command-line backend. This hosted CPU-only machine must refuse
+        // actual GPU activation rather than silently start CPU or fetch.
+        let selected = timeout(
+            TIMEOUT,
+            home_command()
+                .env_remove("BURNCLOUD_LLAMA_ENGINE_DIR")
+                .env_remove("BURNCLOUD_LLAMA_BACKEND")
+                .env("BURNCLOUD_MODELS", profile.join("selected-start-models"))
+                .env("BURNCLOUD_HOST", "127.0.0.1:0")
+                .env("BURNCLOUD_REGISTRY", "off")
+                .arg("serve")
+                .output(),
+        )
+        .await??;
+        assert!(
+            !selected.status.success(),
+            "unexpected GPU startup on CPU fixture"
+        );
+        let stderr = String::from_utf8_lossy(&selected.stderr);
+        ensure!(
+            stderr.contains("official GPU") || stderr.contains("enumerate official GPU"),
+            "startup did not fail at actual GPU enumeration"
+        );
+        assert!(!stderr.contains("P2P source required"));
+        let reset = timeout(
+            TIMEOUT,
+            home_command()
+                .env_remove("BURNCLOUD_LLAMA_ENGINE_DIR")
+                .env_remove("BURNCLOUD_LLAMA_BACKEND")
+                .args(["engine", "select", "--backend", "default"])
+                .output(),
+        )
+        .await??;
+        assert!(reset.status.success());
+        assert_eq!(
+            serde_json::from_slice::<Value>(&reset.stdout)?["backend"],
+            "default"
+        );
+        eprintln!(
+            "Native ordinary startup used saved exact Vulkan selection, refused GPU activation without fallback, explicit reset passed."
         );
         // Keep the existing CLI entry point's installed cache reuse coverage.
         let mut cmd = home_command();

@@ -193,6 +193,50 @@ async fn engine_source_register(
     }
 }
 
+#[cfg(feature = "inference")]
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EngineStartupSelection {
+    backend: String,
+    owner_confirmed: bool,
+}
+
+#[cfg(feature = "inference")]
+async fn engine_startup_select(State(app): State<App>, headers: HeaderMap, raw: Bytes) -> Response {
+    let refused = || {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error":"official engine startup selection refused"})),
+        )
+            .into_response()
+    };
+    if app.worker.is_some()
+        || headers.get_all(header::ORIGIN).iter().count() != 1
+        || headers.get_all(header::CONTENT_TYPE).iter().count() != 1
+        || headers
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            != Some("application/json")
+        || raw.len() > 1024
+    {
+        return refused();
+    }
+    let Ok(request) = serde_json::from_slice::<EngineStartupSelection>(&raw) else {
+        return refused();
+    };
+    if !request.owner_confirmed {
+        return refused();
+    }
+    match tokio::task::spawn_blocking(move || {
+        crate::external_engine::install::save_preferred_backend(&request.backend)
+    })
+    .await
+    {
+        Ok(Ok(receipt)) => Json(receipt).into_response(),
+        _ => refused(),
+    }
+}
+
 pub fn router(
     store: Store,
     #[cfg(feature = "inference")] engine: Engine,
@@ -291,6 +335,7 @@ pub fn router(
         app = app
             .route("/api/admission", get(admission_status).post(admission_set))
             .route("/api/engine/source-register", post(engine_source_register))
+            .route("/api/engine/startup-select", post(engine_startup_select))
             .route(
                 "/api/engine/install",
                 get(engine_install::status).post(engine_install::install),
