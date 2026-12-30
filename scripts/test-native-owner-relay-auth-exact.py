@@ -118,6 +118,7 @@ def main():
     parser.add_argument("--binary", type=Path, required=True)
     parser.add_argument("--fixture", type=Path, required=True)
     parser.add_argument("--broad-parent-file", type=Path, required=True)
+    parser.add_argument("--sealed-auth-file", type=Path, required=True)
     parser.add_argument("--report", type=Path, required=True)
     a = parser.parse_args()
     binary = a.binary.resolve(strict=True)
@@ -128,6 +129,7 @@ def main():
         root = Path(tmp)
         cases = {}
         cases["private_file_accepted"] = run_ok(binary, root/"private", fixture/"good.json", True)
+        cases["sealed_private_auth_accepted"] = run_ok(binary, root/"sealed", a.sealed_auth_file, True)
         cases["no_auth_backward_compatible"] = run_ok(binary, root/"no-auth", None, False)
         for name, auth, message, relay, mode in (
             ("broad_file_refused", fixture/"broad.json", "relay authorization file must be owner-private", True, "receive-relay"),
@@ -143,7 +145,7 @@ def main():
                   "binary_sha256": PIN, "cases": cases, "no_peer_transfer": True,
                   "synthetic_marker_absent_from_status_and_process_logs": True}
     a.report.write_text(json.dumps(report, indent=2)+"\n", encoding="utf-8")
-    print("Exact native relay ACL and configuration: all nine synthetic controls passed")
+    print("Exact native relay ACL and configuration: all ten synthetic controls passed")
 
 
 if __name__ == "__main__":

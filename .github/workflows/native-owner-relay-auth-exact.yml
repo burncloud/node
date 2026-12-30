@@ -5,6 +5,8 @@ on:
       - '.github/workflows/native-owner-relay-auth-exact.yml'
       - 'scripts/test-native-owner-relay-auth-exact.py'
       - 'scripts/test-native-owner-relay-auth-exact.ps1'
+      - 'scripts/prepare-native-owner-relay-auth.ps1'
+      - 'scripts/prepare-native-p2p-recipient.ps1'
 permissions:
   contents: read
   actions: read
