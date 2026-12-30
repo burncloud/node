@@ -271,6 +271,125 @@ pub(crate) fn register_browser_source(backend: &str, tickets: &str) -> Result<se
     }))
 }
 
+/// A GUI install is explicitly bound to the displayed private registry
+/// generation. It never discovers or uses an origin, overrides owner policy,
+/// or starts an engine. Preparation has no network or filesystem writes.
+pub(crate) struct BrowserInstall {
+    backend: Backend,
+    selection: Selection,
+    destination: PathBuf,
+    source: PeerSource,
+    registered: peer::RegisteredSource,
+}
+
+pub(crate) struct BrowserArchives(Option<peer::ReceiveResult>);
+
+pub(crate) fn prepare_browser_install(backend: &str, generation: u64) -> Result<BrowserInstall> {
+    let backend = match backend {
+        "cpu" => Backend::Cpu,
+        "cuda13" => Backend::Cuda13,
+        "vulkan" => Backend::Vulkan,
+        _ => anyhow::bail!("unsupported engine backend"),
+    };
+    ensure!(
+        browser_registration_allowed(
+            plan_owner()?,
+            backend,
+            crate::config::var_os("BURNCLOUD_ENGINE_PEER_SOURCE_FILE").is_some(),
+        ),
+        "owner engine source settings do not allow graphical installation"
+    );
+    let selection = Selection::current(backend)?;
+    let destination = serve_destination(None, backend)?;
+    let registered = registered_for(backend)?.context("no registered official engine source")?;
+    ensure!(
+        registered.generation == generation,
+        "registered source changed"
+    );
+    let source = resolve_peer_source(
+        PeerOptions::default(),
+        None,
+        backend,
+        Some(registered.path.clone().into_os_string()),
+        crate::config::var_os("BURNCLOUD_ENGINE_PEER_CACHE_DIR"),
+        crate::config::var_os("BURNCLOUD_ENGINE_PEER_POLICY"),
+    )?
+    .context("registered source required")?;
+    Ok(BrowserInstall {
+        backend,
+        selection,
+        destination,
+        source,
+        registered,
+    })
+}
+
+impl BrowserInstall {
+    /// The caller owns the future, so cancellation drops all transfer work
+    /// before the separate, non-cancellable atomic installation stage.
+    pub(crate) async fn acquire(
+        &self,
+        progress: &(dyn Fn(&serde_json::Value) + Send + Sync),
+    ) -> Result<BrowserArchives> {
+        match fs::symlink_metadata(&self.destination) {
+            Ok(_) => return Ok(BrowserArchives(None)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+        let receipt = peer::receive_links_observed(
+            &self.selection,
+            self.registered.links.clone(),
+            &self.source.cache_dir,
+            self.source.relay,
+            progress,
+        )
+        .await?;
+        Ok(BrowserArchives(Some(receipt)))
+    }
+
+    pub(crate) fn finish(self, acquired: BrowserArchives) -> Result<serde_json::Value> {
+        let archive_dir = acquired
+            .0
+            .as_ref()
+            .map(|receipt| receipt.archives.as_path());
+        let (_, reused) = ensure_installed(self.backend, &self.destination, archive_dir)?;
+        let transfers: Vec<_> = acquired.0.as_ref().map_or_else(Vec::new, |receipt| {
+            receipt.transfers.iter().map(public_transfer).collect()
+        });
+        Ok(json!({
+            "verified":true,"backend":self.backend.label(),"tag":"b13799",
+            "already_verified":reused,"acquisition":{
+                "source":if acquired.0.is_some() {"p2p"} else {"verified-install"},
+                "registered_generation":self.registered.generation,"transfers":transfers},
+            "scope":"package identity only; no launch, model execution or GPU proof"
+        }))
+    }
+}
+
+/// Status is limited to public counters, never raw source identities, tokens,
+/// paths, arbitrary messages or error strings.
+pub(crate) fn public_transfer(value: &serde_json::Value) -> serde_json::Value {
+    let mut routes = [0u64; 3];
+    if let Some(sources) = value["sources"].as_array() {
+        for source in sources {
+            for (count, key) in routes.iter_mut().zip(["direct", "relay", "unknown"]) {
+                *count =
+                    count.saturating_add(source["sampled_route_bytes"][key].as_u64().unwrap_or(0));
+            }
+        }
+    }
+    json!({
+        "total":value["total"].as_u64().unwrap_or(0),
+        "completed":value["completed"].as_u64().unwrap_or(0),
+        "peer_bytes":value["peer_bytes"].as_u64().unwrap_or(0),
+        "origin_bytes":value["origin_bytes"].as_u64().unwrap_or(0),
+        "reused_bytes":value["reused_bytes"].as_u64().unwrap_or(0),
+        "speed_bps":value["speed_bps"].as_u64().unwrap_or(0),
+        "peers":value["peers"].as_u64().unwrap_or(0),
+        "sampled_route_bytes":{"direct":routes[0],"relay":routes[1],"unknown":routes[2]}
+    })
+}
+
 /// The browser uses the same immutable catalog and hardware estimate as the
 /// CLI. Only read-only plan metadata is returned; no owner path, execution,
 /// download, model compatibility or actual GPU proof.
@@ -317,7 +436,23 @@ pub(crate) fn ui_plan(
                 Ok(None)
             };
             choice["source_registered"] = json!(source.as_ref().is_ok_and(Option::is_some));
+            choice["source_generation"] = json!(
+                source
+                    .as_ref()
+                    .ok()
+                    .and_then(|s| s.as_ref())
+                    .map(|s| s.generation)
+            );
             choice["source_registry_invalid"] = json!(source.is_err());
+            choice["install_peer_policy"] =
+                json!(
+                    match crate::config::var_os("BURNCLOUD_ENGINE_PEER_POLICY").as_deref() {
+                        None => Some("direct"),
+                        Some(v) if v == "direct" => Some("direct"),
+                        Some(v) if v == "relay" => Some("relay"),
+                        _ => None,
+                    }
+                );
             choice["source_registration_allowed"] = json!(
                 allow_persistent_sources
                     && local_platform

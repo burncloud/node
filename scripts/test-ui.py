@@ -191,6 +191,32 @@ def test(args, base, runtime, capture_dir=None):
             expect(row.locator('[data-engine-register]')).to_have_count(0)
             passed('explicit private engine source UI, real disabled-mode refusal, cleared transient credential')
 
+            # A synthetic registered plan exposes the install control; the
+            # actual disabled-P2P service must reject the mutation.
+            install_plan = api(base, '/api/recommendations')
+            install_plan['official_engine_plan']['running_backend'] = None
+            for choice in install_plan['official_engine_plan']['choices']:
+                choice.update(source_registration_allowed=True, source_registered=True,
+                              source_registry_invalid=False, source_generation=1,
+                              install_peer_policy='direct')
+            page.route(plan_url, lambda route: route.fulfill(json=install_plan))
+            page.locator('#smartRefresh').click()
+            install_button = row.locator('[data-engine-install="cpu"]')
+            expect(install_button).to_be_visible()
+            page.once('dialog', lambda dialog: dialog.dismiss())
+            install_button.click()
+            expect(install_button).to_be_enabled()
+            page.once('dialog', lambda dialog: dialog.accept())
+            with page.expect_response(lambda response: response.url == base + '/api/engine/install' and response.request.method == 'POST') as response:
+                install_button.click()
+            assert response.value.status == 400, 'disabled P2P allowed engine install'
+            assert api(base, '/api/engine/install')['phase'] == 'idle'
+            page.unroute(plan_url)
+            page.locator('#smartRefresh').click()
+            expect(row).to_contain_text('Current verified external engine')
+            expect(row.locator('[data-engine-install]')).to_have_count(0)
+            passed('explicit graphical installation action refused by disabled P2P, no job or launch')
+
             choose_model(args.embed, 'ui-embed', EMBED_SHA)
             page.locator('#startImport').click()
             waitflag(page, '#importDialog', False)

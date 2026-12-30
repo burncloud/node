@@ -151,7 +151,7 @@ dialog footer{margin-top:20px}
 #deployStatus.ready{color:var(--online)}
 #smartPanel{margin:12px 0;padding:12px;border:1px solid var(--line);border-radius:12px;background:var(--side)}
 #smartPanel h3{margin:0;font-size:14px}
-#smartHardware,#smartStatus,#enginePlanState{font-size:12px;line-height:1.6;overflow-wrap:anywhere}
+#smartHardware,#smartStatus,#enginePlanState,#engineInstallState{font-size:12px;line-height:1.6;overflow-wrap:anywhere}
 #enginePlan{margin:10px 0;padding:9px;border:1px solid var(--line);border-radius:9px}
 #enginePlan summary{cursor:pointer;font-size:13px;font-weight:600}
 #enginePlanRows .engineRow{border-top:1px solid var(--line);padding:8px 0;font-size:12px;overflow-wrap:anywhere}
@@ -341,6 +341,8 @@ dialog footer{margin-top:20px}
    <summary data-t="官方推理引擎 · 安装方案|Official engine · installation plan"></summary>
    <p id="enginePlanState" class="muted" role="status" aria-live="polite" data-t="尚未检测|Not checked"></p>
    <div id="enginePlanRows"></div>
+   <div class="row between"><p id="engineInstallState" role="status" aria-live="polite" class="muted"></p>
+    <button id="engineInstallCancel" hidden type="button" data-t="取消引擎下载|Cancel engine download"></button></div>
   </details>
   <div id="smartRows"></div>
   <div class="row between"><p id="smartStatus" role="status" aria-live="polite"></p>
@@ -948,6 +950,91 @@ function appendEngineRegistration(row,choice) {
     }
   };
 }
+let engineInstallBusy=false,engineInstallTimer=null,engineInstallRevision=0;
+let engineInstallPhase='idle';
+function installButtons() {
+  const blocked=engineInstallBusy||['acquiring','cancelling','finalizing'].includes(engineInstallPhase);
+  document.querySelectorAll('[data-engine-install]').forEach(b=>{b.disabled=blocked;});
+}
+function renderEngineInstall(status) {
+  const state=$('engineInstallState'),cancel=$('engineInstallCancel');
+  cancel.hidden=true;cancel.onclick=null;
+  if(!status||!['idle','acquiring','cancelling','finalizing','cancelled','timed_out','failed','interrupted','complete'].includes(status.phase)) {
+    engineInstallPhase='unknown';state.textContent=t('安装状态不明，请刷新。|Install state unknown; refresh before retrying.');
+    installButtons();return;
+  }
+  engineInstallPhase=status.phase;
+  if(status.phase==='idle') {state.textContent='';installButtons();return;}
+  const label=Object.hasOwn(officialBackendLabels,status.backend)?officialBackendLabels[status.backend]:'';
+  const message={
+    acquiring:'正在通过已授权 P2P 来源接收并校验官方包。|Receiving and verifying official archives from authorized P2P sources.',
+    cancelling:'正在取消；已校验缓存保留。|Cancelling; verified cache is retained.',
+    finalizing:'正在离线校验并原子安装，暂不可取消。|Verifying and atomically installing offline; cancellation unavailable.',
+    cancelled:'已取消，保留已校验缓存。|Cancelled; verified cache retained.',
+    timed_out:'达到下载时限，保留缓存；检查来源。|Download deadline reached; cache retained. Check the source.',
+    failed:'安装失败，保留缓存；核对来源与本机目录。|Installation failed; cache retained. Check the source and local directory.',
+    interrupted:'请求中断；请刷新状态后再尝试。|Request interrupted; refresh before retrying.',
+    complete:'官方引擎已校验安装，未启动。请退出当前 Node 后执行启动命令；GPU 仍需验证。|Official engine verified and installed, not started. Stop Node before running the launch command; GPU still needs validation.'
+  };
+  state.textContent=label+' · '+t(message[status.phase]);
+  if(status.phase==='complete'&&(!status.receipt||status.receipt.verified!==true||status.receipt.backend!==status.backend||status.receipt.tag!=='b13799')) {
+    state.textContent=t('安装回执不完整，请检查并刷新。|Incomplete installation receipt; check and refresh.');
+  }
+  const v=status.transfer;
+  if(status.phase==='acquiring'&&v&&[v.completed,v.total,v.reused_bytes,v.speed_bps,v.peers].every(n=>Number.isSafeInteger(n)&&n>=0)&&v.completed<=v.total) {
+    state.textContent+=' '+t('当前压缩包|Current archive')+' '+size(v.completed)+' / '+size(v.total)+' · '+size(v.speed_bps)+'/s · '+t('复用|Reused')+' '+size(v.reused_bytes)+' · '+t('来源|Peers')+' '+v.peers;
+  }
+  if(status.phase==='acquiring'&&Number.isSafeInteger(status.job_id)&&status.job_id>0) {
+    cancel.hidden=false;cancel.disabled=false;
+    cancel.onclick=async()=>{
+      if(!confirm(t('取消当前引擎下载并保留缓存？|Cancel this engine download and retain the cache?')))return;
+      cancel.disabled=true;
+      try {await api('engine/install-cancel',{job_id:status.job_id,owner_confirmed:true});}
+      catch {toast(t('取消未确认；请检查当前阶段。|Cancellation not confirmed; check current stage.'));}
+      await refreshEngineInstall();
+    };
+  }
+  installButtons();
+}
+async function refreshEngineInstall() {
+  const version=++engineInstallRevision;
+  clearTimeout(engineInstallTimer);engineInstallTimer=null;
+  try {
+    const status=await (await api('engine/install')).json();
+    if(version!==engineInstallRevision)return;
+    renderEngineInstall(status);
+  } catch {
+    if(version!==engineInstallRevision)return;
+    renderEngineInstall(null);
+  }
+  if($('manager').open&&(engineInstallBusy||['acquiring','cancelling','finalizing'].includes(engineInstallPhase))) {
+    engineInstallTimer=setTimeout(refreshEngineInstall,1000);
+  }
+}
+function appendEngineInstall(row,choice) {
+  if(choice.source_registration_allowed!==true||choice.source_registered!==true||choice.source_registry_invalid!==false||
+     !Number.isSafeInteger(choice.source_generation)||choice.source_generation<1||!['direct','relay'].includes(choice.install_peer_policy))return;
+  const policy=choice.install_peer_policy==='relay'?t('所有者已允许中继|Owner permits relay'):t('仅直连|Direct only');
+  const button=el('button','',t('P2P 下载并安装|Install via P2P'));button.type='button';button.dataset.engineInstall=choice.backend;
+  row.append(el('div','muted',policy+' · '+t('来源代次|Source generation')+' '+choice.source_generation),button);
+  button.onclick=async()=>{
+    if(engineInstallBusy||['acquiring','cancelling','finalizing'].includes(engineInstallPhase))return;
+    if(!confirm(t('使用已登记的确切官方包来源，下载并校验安装？不会启动引擎或回退源站。|Download, verify and install from this exact registered official source? No engine launch or origin fallback.')+' '+policy+' · '+choice.source_generation))return;
+    engineInstallBusy=true;installButtons();
+    const request=api('engine/install',{backend:choice.backend,generation:choice.source_generation,owner_confirmed:true}).then(response=>response.json(),()=>null);
+    void refreshEngineInstall();
+    try {
+      const status=await request;
+      if(!status)throw new Error('refused');
+      ++engineInstallRevision;renderEngineInstall(status);
+    } catch {
+      toast(t('安装请求被拒绝或结果不明，请刷新核对。|Install request refused or uncertain; refresh to check.'));
+    } finally {
+      engineInstallBusy=false;
+      await refreshEngineInstall();
+    }
+  };
+}
 function showEnginePlan(plan) {
   const state=$('enginePlanState'),rows=$('enginePlanRows');
   rows.replaceChildren();
@@ -997,9 +1084,12 @@ function showEnginePlan(plan) {
       copy.onclick=async()=>{try {await navigator.clipboard.writeText(command);toast(t('已复制，尚未执行。|Copied, not executed.'));} catch {toast(t('请手动复制命令。|Copy the command manually.'));}};
       row.append(copy);
       appendEngineRegistration(row,choice);
+      appendEngineInstall(row,choice);
     }
     rows.append(row);
   }
+  installButtons();
+  void refreshEngineInstall();
 }
 function showSmart(plan) {
   smartPlan=plan;
@@ -1202,6 +1292,7 @@ function manager() {
 }
 $('manager').onclose = () => {
   clearEngineSourceInputs();
+  clearTimeout(engineInstallTimer);engineInstallTimer=null;
   clearSupport();
   stopOwner();
   $('introPull').append($('pullPanel'));

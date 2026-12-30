@@ -1023,14 +1023,20 @@ async fn receive_native_engine_archive(relay: Option<iroh::RelayUrl>) -> Result<
         "isolated archive left an unnecessary saved table"
     );
     #[cfg(windows)]
-    let installed = temp.path().join("installed engine");
+    let profile = temp.path().join("profile");
     #[cfg(windows)]
-    let result = {
+    let installed = profile
+        .join(".burncloud")
+        .join("engines")
+        .join("b13799")
+        .join("windows-x86_64-vulkan");
+    #[cfg(windows)]
+    let report = {
         // Register the already authorized small ticket in an isolated profile.
         // Resume through normal install without any source path or environment
         // file override; this proves local backend-specific discovery.
-        let profile = temp.path().join("profile");
         std::fs::create_dir(&profile)?;
+        let mut gui_report = None;
         let home_command = || {
             let mut cmd = Daemon::command();
             cmd.env("USERPROFILE", &profile).env("HOME", &profile);
@@ -1051,11 +1057,20 @@ async fn receive_native_engine_archive(relay: Option<iroh::RelayUrl>) -> Result<
                 )
                 .env("BURNCLOUD_HOST", "127.0.0.1:0")
                 .env("BURNCLOUD_REGISTRY", "off")
+                .env("BURNCLOUD_ENGINE_PEER_CACHE_DIR", &cache)
+                .env(
+                    "BURNCLOUD_ENGINE_PEER_POLICY",
+                    if relay.is_some() { "relay" } else { "direct" },
+                )
+                .env("BURNCLOUD_P2P_DOWNLOAD_BPS", (2 * MIB).to_string())
                 .arg("serve")
                 .stdin(Stdio::null())
                 .stderr(Stdio::piped());
             if let Some(mode) = mode {
                 command.env("BURNCLOUD_P2P", mode);
+            }
+            if let Some(url) = &relay {
+                command.env("BURNCLOUD_P2P_RELAY_URLS", url.to_string());
             }
             let mut process = command.spawn()?;
             let mut logs =
@@ -1082,6 +1097,17 @@ async fn receive_native_engine_archive(relay: Option<iroh::RelayUrl>) -> Result<
             let client = Client::builder().no_proxy().timeout(TIMEOUT).build()?;
             let endpoint = format!("{url}/api/engine/source-register");
             let request = |backend: &str, confirmed: bool| json!({"backend":backend,"tickets":ticket,"owner_confirmed":confirmed});
+            let install_endpoint = format!("{url}/api/engine/install");
+            let cancel_endpoint = format!("{url}/api/engine/install-cancel");
+            let install_body = |generation: u64, confirmed: bool| json!({"backend":"vulkan","generation":generation,"owner_confirmed":confirmed});
+            let denied = client
+                .post(&install_endpoint)
+                .header("Origin", url.as_str())
+                .json(&install_body(1, true))
+                .send()
+                .await?;
+            assert_eq!(denied.status(), StatusCode::BAD_REQUEST);
+            assert!(!installed.exists());
             if mode.is_some() {
                 let denied = client
                     .post(&endpoint)
@@ -1135,6 +1161,149 @@ async fn receive_native_engine_archive(relay: Option<iroh::RelayUrl>) -> Result<
             assert_eq!(state["node_id"], "");
             assert_eq!(state["downloaded"], 0);
             assert_eq!(state["uploaded"], 0);
+            // Install is a separate owner action, bound to the displayed generation.
+            for (origin, body) in [
+                (None, install_body(1, true)),
+                (Some("https://untrusted.invalid"), install_body(1, true)),
+                (Some(url.as_str()), install_body(2, true)),
+                (Some(url.as_str()), install_body(1, false)),
+            ] {
+                let mut req = client.post(&install_endpoint).json(&body);
+                if let Some(origin) = origin {
+                    req = req.header("Origin", origin);
+                }
+                let denied = req.send().await?;
+                assert!(!denied.status().is_success());
+            }
+            assert!(!installed.exists());
+            let install = {
+                let client = client.clone();
+                let endpoint = install_endpoint.clone();
+                let origin = url.clone();
+                tokio::spawn(async move {
+                    client
+                        .post(endpoint)
+                        .header("Origin", origin)
+                        .json(&json!({"backend":"vulkan","generation":1,"owner_confirmed":true}))
+                        .send()
+                        .await?
+                        .json::<Value>()
+                        .await
+                })
+            };
+            let id = timeout(TIMEOUT, async {
+                loop {
+                    let status: Value = client.get(&install_endpoint).send().await?.json().await?;
+                    if status["phase"] == "acquiring" {
+                        return Ok::<_, anyhow::Error>(
+                            status["job_id"].as_u64().context("job id")?,
+                        );
+                    }
+                    ensure!(
+                        status["phase"] == "idle",
+                        "unexpected initial installation phase"
+                    );
+                    sleep(Duration::from_millis(25)).await;
+                }
+            })
+            .await??;
+            let duplicate = client
+                .post(&install_endpoint)
+                .header("Origin", url.as_str())
+                .json(&install_body(1, true))
+                .send()
+                .await?;
+            assert_eq!(duplicate.status(), StatusCode::CONFLICT);
+            let stale = client
+                .post(&cancel_endpoint)
+                .header("Origin", url.as_str())
+                .json(&json!({"job_id":id+1,"owner_confirmed":true}))
+                .send()
+                .await?;
+            assert_eq!(stale.status(), StatusCode::CONFLICT);
+            let progress_after = timeout(TIMEOUT, async {
+                loop {
+                    let status: Value = client.get(&install_endpoint).send().await?.json().await?;
+                    ensure!(
+                        status["phase"] == "acquiring",
+                        "transfer completed before cancellation control"
+                    );
+                    let completed = status["transfer"]["completed"].as_u64().unwrap_or(0);
+                    if completed > (bits * 4 * MIB) as u64 && completed < SIZE as u64 {
+                        return Ok::<_, anyhow::Error>(completed);
+                    }
+                    sleep(Duration::from_millis(25)).await;
+                }
+            })
+            .await??;
+            let cancel = client
+                .post(&cancel_endpoint)
+                .header("Origin", url.as_str())
+                .json(&json!({"job_id":id,"owner_confirmed":true}))
+                .send()
+                .await?;
+            assert!(cancel.status().is_success());
+            let cancelled = timeout(TIMEOUT, install).await???;
+            assert_eq!(cancelled["phase"], "cancelled");
+            assert!(
+                !installed.exists() && !exported.exists(),
+                "cancelled transfer published install"
+            );
+            let response = client
+                .post(&install_endpoint)
+                .header("Origin", url.as_str())
+                .json(&install_body(1, true))
+                .send()
+                .await?;
+            assert!(response.status().is_success());
+            let response = response.text().await?;
+            assert!(!response.contains(&ticket) && !response.contains(&cap));
+            let completed: Value = serde_json::from_str(&response)?;
+            assert_eq!(completed["phase"], "complete");
+            let receipt = completed["receipt"].clone();
+            assert_eq!(receipt["verified"], true);
+            assert!(
+                receipt["acquisition"]["transfers"][0]["reused_bytes"]
+                    .as_u64()
+                    .context("GUI resume bytes")?
+                    >= progress_after
+            );
+            let state: Value = client
+                .get(format!("{url}/api/p2p"))
+                .send()
+                .await?
+                .json()
+                .await?;
+            assert_eq!(state["enabled"], false);
+            assert_eq!(state["node_id"], "");
+            assert_eq!(state["downloaded"], 0);
+            let runtime: Value = client
+                .get(format!("{url}/api/runtime"))
+                .send()
+                .await?
+                .json()
+                .await?;
+            assert_eq!(runtime["inference"], false);
+            // Repeating the explicit request performs local verification only.
+            let repeat: Value = client
+                .post(&install_endpoint)
+                .header("Origin", url.as_str())
+                .json(&install_body(1, true))
+                .send()
+                .await?
+                .json()
+                .await?;
+            assert_eq!(repeat["phase"], "complete");
+            assert_eq!(repeat["receipt"]["already_verified"], true);
+            assert_eq!(
+                repeat["receipt"]["acquisition"]["source"],
+                "verified-install"
+            );
+            assert_eq!(repeat["receipt"]["acquisition"]["transfers"], json!([]));
+            gui_report = Some(receipt);
+            eprintln!(
+                "Native GUI official engine installation: cancelled after verified progress, resumed exact generation, zero origin, offline verification/reuse and no engine launch."
+            );
             process.kill().await?;
         }
         eprintln!(
@@ -1164,6 +1333,7 @@ async fn receive_native_engine_archive(relay: Option<iroh::RelayUrl>) -> Result<
             serde_json::from_slice::<Value>(&cpu_status.stdout)?["registered"],
             false
         );
+        // Keep the existing CLI entry point's installed cache reuse coverage.
         let mut cmd = home_command();
         cmd.args(["engine", "install", "--backend", "vulkan"])
             .arg("--peer-cache-dir")
@@ -1174,16 +1344,24 @@ async fn receive_native_engine_archive(relay: Option<iroh::RelayUrl>) -> Result<
             cmd.arg("--peer-relay")
                 .env("BURNCLOUD_P2P_RELAY_URLS", url.to_string());
         }
-        timeout(TIMEOUT, cmd.output()).await??
+        let reused = timeout(TIMEOUT, cmd.output()).await??;
+        assert!(reused.status.success());
+        assert_eq!(
+            serde_json::from_slice::<Value>(&reused.stdout)?["already_verified"],
+            true
+        );
+        gui_report.context("missing native GUI installation receipt")?
     };
     #[cfg(not(windows))]
-    let result = timeout(TIMEOUT, fetch().output()).await??;
-    ensure!(
-        result.status.success(),
-        "native official archive resume failed: {}",
-        String::from_utf8_lossy(&result.stderr)
-    );
-    let report: Value = serde_json::from_slice(&result.stdout)?;
+    let report: Value = {
+        let result = timeout(TIMEOUT, fetch().output()).await??;
+        ensure!(
+            result.status.success(),
+            "native official archive resume failed: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        serde_json::from_slice(&result.stdout)?
+    };
     #[cfg(windows)]
     let progress = {
         assert_eq!(report["acquisition"]["source"], "p2p");
@@ -1215,12 +1393,14 @@ async fn receive_native_engine_archive(relay: Option<iroh::RelayUrl>) -> Result<
         progress["peer_bytes"].as_u64().unwrap() + reused,
         SIZE as u64
     );
-    let source = &progress["sources"][0];
+    #[cfg(windows)]
+    let routes = &progress["sampled_route_bytes"];
+    #[cfg(not(windows))]
+    let routes = &progress["sources"][0]["sampled_route_bytes"];
     if relay.is_some() {
-        assert_eq!(source["route"], "relay");
-        assert_eq!(source["sampled_route_bytes"]["relay"], source["bytes"]);
+        assert_eq!(routes["relay"], progress["peer_bytes"]);
     } else {
-        assert_eq!(source["sampled_route_bytes"]["relay"], 0);
+        assert_eq!(routes["relay"], 0);
     }
     assert_eq!(digest(&std::fs::read(&exported)?), PIN);
     assert_no_test_capability(&cache, &ticket, &cap)?;

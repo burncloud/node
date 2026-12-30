@@ -664,6 +664,16 @@ pub(super) async fn receive_links(
     cache_dir: &Path,
     relay: bool,
 ) -> Result<ReceiveResult> {
+    receive_links_observed(selection, links, cache_dir, relay, &|_| {}).await
+}
+
+pub(super) async fn receive_links_observed(
+    selection: &Selection,
+    links: Vec<String>,
+    cache_dir: &Path,
+    relay: bool,
+    observe: &(dyn Fn(&serde_json::Value) + Send + Sync),
+) -> Result<ReceiveResult> {
     let pins: Vec<_> = selection.assets.iter().map(pin).collect();
     let groups = crate::p2p::Network::engine_ticket_groups(&links, &pins)?;
     let cache = Cache::open(cache_dir, selection, relay)?;
@@ -726,6 +736,7 @@ pub(super) async fn receive_links(
             let mut last_report = None::<std::time::Instant>;
             let mut last_status = String::new();
             while let Some(progress) = rx.recv().await {
+                observe(&progress);
                 // Stderr is only progress, stdout is the terminal JSON receipt.
                 // Do not print secret capabilities, endpoint addresses or IDs.
                 if let Some(status) = progress["status"].as_str() {
@@ -764,6 +775,7 @@ pub(super) async fn receive_links(
                 && progress["completed"] == size,
             "archive transfer receipt mismatch"
         );
+        observe(&progress);
         transfers.push(progress);
         drop(verified_archive(&completed, a)?);
         cache.export(a, &completed, &exported)?;
