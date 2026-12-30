@@ -1,0 +1,111 @@
+name: Native exact next-start Setup and ordinary-user uninstall (no rebuild)
+on:
+  pull_request:
+    paths:
+      - 'scripts/build-next-start-setup-pilot.py'
+      - 'scripts/prepare-packaged-startup-pilot.py'
+      - 'scripts/next-start-shortcut-pilot-pins.json'
+      - 'scripts/test-packaged-startup-selection.py'
+      - 'scripts/test-hosted-next-start-shortcut-pilot.ps1'
+      - '.github/workflows/next-start-setup-pilot.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+jobs:
+  exact-setup:
+    if: github.repository == 'burncloud/node' && (github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify native originals and extract exact six runtime files
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir "$RUNNER_TEMP/next-start-setup"
+          python3 scripts/prepare-packaged-startup-pilot.py --pins scripts/next-start-shortcut-pilot-pins.json --originals "$RUNNER_TEMP/next-start-setup-originals" --payload "$RUNNER_TEMP/next-start-setup/payload"
+      - name: Fetch exact existing NSIS packaging tools without global installation
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib, os, pathlib, runpy, subprocess
+          b=runpy.run_path('scripts/build-next-start-setup-pilot.py')
+          root=pathlib.Path(os.environ['RUNNER_TEMP'])/'next-start-setup-debs'
+          root.mkdir()
+          for name,(path,size,pin) in b['DEBS'].items():
+              dest=root/name
+              subprocess.run(['curl','--fail','--silent','--show-error','--location','--max-time','60',
+                              'https://deb.debian.org/debian/'+path,'-o',str(dest)],check=True)
+              data=dest.read_bytes()
+              assert len(data)==size and hashlib.sha256(data).hexdigest()==pin
+          PY
+      - name: Deterministic pinned unsigned Setup with independently extracted payload
+        run: |
+          set -euo pipefail
+          python3 scripts/build-next-start-setup-pilot.py --payload "$RUNNER_TEMP/next-start-setup/payload" --debs "$RUNNER_TEMP/next-start-setup-debs" --output "$RUNNER_TEMP/next-start-setup/setup"
+          python3 - <<'PY'
+          import os,pathlib,shutil,subprocess,sys
+          root=pathlib.Path(os.environ['RUNNER_TEMP'])
+          bad=root/'next-start-setup-altered-payload'
+          shutil.copytree(root/'next-start-setup/payload',bad)
+          with (bad/'README.txt').open('ab') as f:f.write(b'altered test fixture')
+          out=root/'next-start-setup-rejected'
+          p=subprocess.run([sys.executable,'scripts/build-next-start-setup-pilot.py','--payload',str(bad),
+                           '--debs',str(root/'next-start-setup-debs'),'--output',str(out)],
+                           capture_output=True,text=True)
+          assert p.returncode != 0 and 'unexpected runtime payload digest' in p.stderr and not out.exists()
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: burncloud-native-next-start-unsigned-setup-and-payload
+          path: ${{ runner.temp }}/next-start-setup
+          if-no-files-found: error
+          retention-days: 7
+  actual-installed-shortcut-standard-user:
+    needs: exact-setup
+    runs-on: windows-2025
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          architecture: x64
+      - uses: actions/download-artifact@v4
+        with:
+          name: burncloud-native-next-start-unsigned-setup-and-payload
+          path: ${{ runner.temp }}/next-start-setup
+      - name: Actual standard-user unsigned Setup, installed shell shortcut, GUI first chat and uninstall preservation
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $pins=Get-Content -LiteralPath scripts/next-start-shortcut-pilot-pins.json -Raw | ConvertFrom-Json
+          $root=Join-Path $env:RUNNER_TEMP 'next-start-setup'
+          $setup=Join-Path $root 'setup/burncloud-next-start-setup-pilot-c1dc92d6cf3c.exe'
+          $build=Get-Content -LiteralPath (Join-Path $root 'setup/setup-build-report.json') -Raw | ConvertFrom-Json
+          if ($build.result -ne 'unsigned-next-start-setup-pilot-built-and-payload-verified' -or
+              $build.setup_sha256 -ne '4da10cd4d19bdb8eb453855c9e637ae094dfa3149bf2b7b1c4637f7d017d5c08' -or
+              $build.setup_bytes -ne 8417463 -or $build.pe.signed -or $build.pe.execution_level -ne 'asInvoker' -or
+              $build.installer_runtime_verified -or $build.launch_args.Count -ne 1 -or $build.launch_args[0] -ne 'serve') {throw 'Wrong exact unsigned build report'}
+          $archive=Join-Path $env:RUNNER_TEMP 'llama-b13799-bin-win-cpu-x64.zip'
+          curl.exe -fLsS --retry 2 --max-time 120 'https://github.com/ggml-org/llama.cpp/releases/download/b13799/llama-b13799-bin-win-cpu-x64.zip' -o $archive
+          if ($LASTEXITCODE -ne 0) {throw 'CPU archive failed'}
+          $chat=Join-Path $env:RUNNER_TEMP 'next-start-chat.gguf'
+          curl.exe -fLsS --retry 2 --max-time 300 'https://registry.ollama.ai/v2/library/smollm2/blobs/sha256:f535f83ec568d040f88ddc04a199fa6da90923bbb41d4dcaed02caa924d6ef57' -o $chat
+          if ($LASTEXITCODE -ne 0) {throw 'Chat fixture failed'}
+          & scripts/test-hosted-next-start-shortcut-pilot.ps1 -Payload (Join-Path $root 'payload') -Archive $archive -Chat $chat -ReportDir (Join-Path $env:RUNNER_TEMP 'next-start-setup-proof') -SourceSha $pins.pilot.source_sha -RunId $pins.pilot.run_id -BinarySha $pins.pilot.binary_sha256 -SetupFile $setup
+      - uses: actions/upload-artifact@v4
+        with:
+          name: burncloud-native-next-start-installed-setup-evidence
+          path: ${{ runner.temp }}/next-start-setup-proof
+          if-no-files-found: error
+          retention-days: 7
