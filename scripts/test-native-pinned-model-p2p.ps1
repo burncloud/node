@@ -33,13 +33,14 @@ function Check-ModelProof([object]$Proof,[string]$Name,[string]$Hash,[long]$Leng
     Require ($Proof.verified -is [bool] -and $Proof.verified -and $Proof.model -ceq $Name) 'Exact local model proof absent'
     Require ($Proof.digest -ceq ('sha256:'+$Hash) -and (Count-Exact $Proof.size) -eq $Length) 'Independent model identity mismatch'
 }
-function Transfer-Receipt([object]$Last,[string]$Name,[string]$Hash,[long]$Length) {
-    Require ($Last.status -ceq 'success' -and $Last.model -ceq $Name -and $Last.digest -ceq ('sha256:'+$Hash)) 'Exact completed transfer absent'
-    Require ((Count-Exact $Last.total) -eq $Length -and (Count-Exact $Last.completed) -eq $Length) 'Transfer length mismatch'
+function Transfer-Totals([object]$Last,[string]$Name,[string]$Hash,[long]$Length) {
+    Require ($Last.model -ceq $Name -and $Last.digest -ceq ('sha256:'+$Hash)) 'Transfer model identity mismatch'
+    $completed=Count-Exact $Last.completed
+    Require ((Count-Exact $Last.total) -eq $Length -and $completed -le $Length) 'Transfer length mismatch'
     $peer=Count-Exact $Last.peer_bytes
     $reused=Count-Exact $Last.reused_bytes
     $origin=Count-Exact $Last.origin_bytes
-    Require ($origin -eq 0 -and $peer -le $Length -and $reused -le $Length -and $peer+$reused -eq $Length) 'Non-peer origin or incomplete byte accounting'
+    Require ($origin -eq 0 -and $peer -le $Length -and $reused -le $Length -and $peer+$reused -eq $completed) 'Non-peer origin or incomplete byte accounting'
     $direct=0L; $relayBytes=0L; $unknown=0L
     foreach ($source in @($Last.sources)) {
         $d=Count-Exact $source.sampled_route_bytes.direct
@@ -55,6 +56,36 @@ function Transfer-Receipt([object]$Last,[string]$Name,[string]$Hash,[long]$Lengt
     [ordered]@{peer_bytes=$peer;reused_bytes=$reused;origin_bytes=$origin;direct_bytes=$direct;relay_bytes=$relayBytes;unknown_bytes=$unknown;
         peers=(Count-Exact $Last.peers);elapsed_ms=(Count-Exact $Last.elapsed_ms);speed_bps=(Count-Exact $Last.speed_bps);
         retries=(Count-Exact $Last.retries);hedges=(Count-Exact $Last.hedges)}
+}
+function Transfer-Receipt([object]$Last,[string]$Name,[string]$Hash,[long]$Length) {
+    Require ($Last.status -ceq 'success' -and $Last.model -ceq $Name -and $Last.digest -ceq ('sha256:'+$Hash)) 'Exact completed transfer absent'
+    Require ((Count-Exact $Last.completed) -eq $Length) 'Transfer length mismatch'
+    Transfer-Totals $Last $Name $Hash $Length
+}
+function Partial-Observation([object]$State,[string]$Name,[string]$Hash,[long]$Length,[bool]$AllowRelay) {
+    Check-ReceiverStatus $State $AllowRelay
+    $active=@($State.active)
+    Require ($active.Count -le 1) 'Ambiguous isolated receiver transfer'
+    if ($active.Count -eq 1) {
+        $snapshot=$active[0];$where='active'
+    } else {
+        $snapshot=$State.last;$where='last'
+    }
+    Require ($null -ne $snapshot) 'No transfer observation'
+    $allowed=@('finding peers','verified piece table','checking saved pieces','downloading verified pieces',
+        'retrying interrupted peer stream serially','retrying piece on another source','using verified local weight',
+        'verifying sha256 digest','writing manifest','interrupted','success')
+    Require ($snapshot.status -is [string] -and $snapshot.status -cin $allowed) 'Unknown transfer snapshot status'
+    $totals=Transfer-Totals $snapshot $Name $Hash $Length
+    Require ($AllowRelay -or $totals.relay_bytes -eq 0L) 'Unexpected relay bytes'
+    # Observed progress is not a completed model or final disk identity proof.
+    # Count only the Node's previously verified pieces, not sparse file length.
+    [ordered]@{scope='sampled verified piece accounting; NOT final model verification';snapshot=$where;
+        status=$snapshot.status;completed_bytes=(Count-Exact $snapshot.completed);total_bytes=$Length;
+        peer_bytes=$totals.peer_bytes;reused_bytes=$totals.reused_bytes;origin_bytes=$totals.origin_bytes;
+        direct_bytes=$totals.direct_bytes;relay_bytes=$totals.relay_bytes;unknown_bytes=$totals.unknown_bytes;
+        peers=$totals.peers;sample_elapsed_ms=$totals.elapsed_ms;sample_speed_bps=$totals.speed_bps;
+        retries=$totals.retries;hedges=$totals.hedges}
 }
 function Local-Directory([string]$Path) {
     $item=Get-Item -LiteralPath $Path
@@ -87,11 +118,16 @@ function Read-StartupLog([string]$Path) {
         if ($null -ne $stream) { $stream.Dispose() }
     }
 }
-function Local-Json([string]$Path,[object]$Body=$null) {
+function Local-Json([string]$Path,[object]$Body=$null,[int]$TimeoutMs=0) {
     Require ($script:base -match '^http://127\.0\.0\.1:[1-9][0-9]{0,4}$' -and $Path -in @('/api/runtime','/api/p2p','/api/tags','/api/verify')) 'Unexpected loopback API'
-    $response=$null;$content=$null
+    $response=$null;$content=$null;$cancel=$null
     try {
-        if ($null -eq $Body) { $response=$script:http.GetAsync($script:base+$Path).GetAwaiter().GetResult() }
+        if ($TimeoutMs -gt 0) {
+            Require ($null -eq $Body -and $TimeoutMs -le 5000) 'Unexpected bounded diagnostic request'
+            $cancel=New-Object System.Threading.CancellationTokenSource
+            $cancel.CancelAfter($TimeoutMs)
+            $response=$script:http.GetAsync($script:base+$Path,$cancel.Token).GetAwaiter().GetResult()
+        } elseif ($null -eq $Body) { $response=$script:http.GetAsync($script:base+$Path).GetAwaiter().GetResult() }
         else {
             $content=New-Object System.Net.Http.StringContent(($Body | ConvertTo-Json -Compress),[Text.Encoding]::UTF8,'application/json')
             $response=$script:http.PostAsync($script:base+$Path,$content).GetAwaiter().GetResult()
@@ -103,6 +139,7 @@ function Local-Json([string]$Path,[object]$Body=$null) {
     } finally {
         if ($null -ne $content) { $content.Dispose() }
         if ($null -ne $response) { $response.Dispose() }
+        if ($null -ne $cancel) { $cancel.Dispose() }
     }
 }
 Require ($env:OS -eq 'Windows_NT' -and [Environment]::Is64BitOperatingSystem) 'Native x64 Windows required'
@@ -186,7 +223,9 @@ try {
         # shell history, report, or any copy to the model cache.
         $reader=[IO.File]::Open($ticket.FullName,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read)
         try { $reader.CopyTo($fetch.StandardInput.BaseStream);$fetch.StandardInput.Close() } finally { $reader.Dispose() }
-        Require ($fetch.WaitForExit($MaxTransferSeconds*1000)) 'P2P transfer timed out; rerun the same dedicated cache to resume'
+        $exited=$fetch.WaitForExit($MaxTransferSeconds*1000)
+        if (-not $exited) { $report.transfer_timeout=$true }
+        Require $exited 'P2P transfer timed out; rerun the same dedicated cache to resume'
         Require ($fetch.ExitCode -eq 0 -and -not $node.HasExited) 'P2P fetch failed; no origin fallback'
         $state=Local-Json '/api/p2p'
         Check-ReceiverStatus $state ([bool]$Relay)
@@ -206,6 +245,18 @@ try {
 } catch {
     $report.failure_stage=$stage
     $report.failure_type=$_.Exception.GetType().Name
+    if ($stage -ceq 'model-acquisition' -and $null -ne $http -and $null -ne $node -and -not $node.HasExited) {
+        # Snapshot only the isolated Node while it is still alive. A timed
+        # probe may still be active; this is read-only and time-bounded.
+        try {
+            $state=Local-Json '/api/p2p' $null 3000
+            $report.partial_observation=Partial-Observation $state $model $pin $bytes ([bool]$Relay)
+            $report.partial_observation_status='available'
+        } catch {
+            # Never save raw exceptions, local paths, identities or tickets.
+            $report.partial_observation_status='unavailable-or-rejected'
+        }
+    }
     [Console]::Error.WriteLine("Pinned model acquisition failed at $stage. Preserve the cache and check the approved seed.")
 } finally {
     if ($null -ne $fetch) {
