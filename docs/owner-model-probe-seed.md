@@ -110,3 +110,27 @@ storage policy. Do not modify an existing user's folder ACL or change
 the firewall. Create a new dedicated folder and locally provision it
 through approved owner access. This stricter relay credential ACL is
 separate from the existing CMS recipient directory policy.
+
+## Owner-authorized direct-only single-source test
+
+The offline preflight and bounded one-shot source also accept `--direct-only`
+with an explicit, dedicated owner-approved `--udp-port` (1024–65535), instead
+of all relay arguments. Run only in a newly isolated non-root Linux account
+or VM with no existing service/data mounts. This mode refuses relay options
+and does not change firewall rules or attempt to bypass network restrictions.
+The Node admin API remains loopback-only, the source upload cap stays 2 MiB/s,
+and the same independent file pin, CMS envelope, first-prepared window,
+expiry, revocation and own scratch cleanup are preserved. Qualify the actual
+already-approved listener and return path before publishing a real grant.
+
+On the receiver, decrypt the single CMS privately and run the pinned warm
+300-second probe without `-Relay`, `-RelayOnly` or `-RequireTwoRelayEndpoints`.
+Preserve every existing acceptance gate: zero origin, independent expected
+size/SHA, at least 64 MiB warm reuse, both rate windows and first/gap limits.
+The one-source controlled loopback proof is not proof of cross-border
+performance or a reason to retry a consumed, rejected or expired grant.
+
+Do not use this helper against an existing model store or shared services.
+Stop only the process created by this script and share only the redacted
+receipt or the intended recipient's sealed ticket, not a plaintext ticket or
+private key.

@@ -78,9 +78,17 @@ def preflight(a,model_pin=PIN,model_size=SIZE,allow_loopback=False):
     need(os.access(binary,os.X_OK) and sha(binary)==pin_string(a.binary_sha256),"exact owner binary mismatch")
     need(model.stat().st_size==model_size and sha(model)==pin_string(model_pin),"independent model pin mismatch")
     pem=public_certificate(a.recipient,a.recipient_sha256)
-    cfg=M["read_owned_relay_config"](str(regular(a.owned_relay_config)),pin_string(a.owned_relay_sha256))
-    count=verify_owner_urls(cfg,allow_loopback)
-    owner_auth_path(getattr(a,"owned_relay_auth_file",None))
+    direct=getattr(a,"direct_only",False)
+    if direct:
+        need(os.geteuid()!=0,"run in a dedicated non-root isolated test account")
+        need(a.owned_relay_config is None and a.owned_relay_sha256 is None and getattr(a,"owned_relay_auth_file",None) is None,"direct mode rejects relay settings")
+        need(type(getattr(a,"udp_port",None)) is int and 1024<=a.udp_port<=65535,"explicit owner-approved dedicated UDP port required")
+        cfg=None;count=0
+    else:
+        need(getattr(a,"udp_port",None) is None and a.owned_relay_config is not None and a.owned_relay_sha256 is not None,"explicit owner relay config or direct-only required")
+        cfg=M["read_owned_relay_config"](str(regular(a.owned_relay_config)),pin_string(a.owned_relay_sha256))
+        count=verify_owner_urls(cfg,allow_loopback)
+        owner_auth_path(getattr(a,"owned_relay_auth_file",None))
     pin_string(a.source_sha,40)
     out=Path(a.output_dir)
     need(out.is_absolute() and not out.exists() and not out.is_symlink() and out.parent.is_dir(),"new absolute output directory required")
@@ -126,10 +134,12 @@ def run(a,model_pin=PIN,model_size=SIZE,model_name=MODEL,allow_loopback=False,
         ready_seconds=IDLE_READY_SECONDS,hard_seconds=HARD_PROCESS_SECONDS,first_window=FIRST_WINDOW_MS,min_ready=3600):
     binary,model,pem,cfg,count=preflight(a,model_pin,model_size,allow_loopback)
     auth=owner_auth_path(getattr(a,"owned_relay_auth_file",None))
+    direct=getattr(a,"direct_only",False);policy="disabled" if direct else "custom"
     info={"scope":"local offline preflight; does not prove network readiness", "binary_sha256":a.binary_sha256,
           "source_sha":a.source_sha,"model_sha256":model_pin,"model_bytes":model_size,
           "recipient_public_sha256":a.recipient_sha256,"owned_relay_config_sha256":a.owned_relay_sha256,
           "owner_relay_count":count,"requested_relay_auth_configured":auth is not None,"upload_limit_bps":CAP,"result":"preflight-pass"}
+    if direct:info.update(relay_policy=policy,requested_udp_port=a.udp_port)
     if not a.serve_probe:
         print(json.dumps(info));return info
     out=Path(a.output_dir)
@@ -144,8 +154,10 @@ def run(a,model_pin=PIN,model_size=SIZE,model_name=MODEL,allow_loopback=False,
         env={"PATH":os.environ["PATH"],"HOME":str(home),"TOKIO_WORKER_THREADS":"2",
              "BURNCLOUD_HOST":"127.0.0.1:0","BURNCLOUD_MODELS":str(root/"models"),
              "BURNCLOUD_REGISTRY":"off","BURNCLOUD_LLAMA_ENGINE_DIR":"off",
-             "BURNCLOUD_P2P":"relay","BURNCLOUD_P2P_RELAY_URLS":cfg.decode("ascii"),
+             "BURNCLOUD_P2P":"direct" if direct else "relay",
              "BURNCLOUD_P2P_UPLOAD_BPS":str(CAP),"BURNCLOUD_P2P_PARALLELISM":"2"}
+        if direct:env["BURNCLOUD_P2P_PORT"]=str(a.udp_port)
+        else:env["BURNCLOUD_P2P_RELAY_URLS"]=cfg.decode("ascii")
         if auth is not None:env["BURNCLOUD_P2P_RELAY_AUTH_FILE"]=str(auth)
         private=root/"ticket.private"
         start=time.monotonic()
@@ -177,7 +189,7 @@ def run(a,model_pin=PIN,model_size=SIZE,model_name=MODEL,allow_loopback=False,
             need(len(state["shares"])==1 and state["shares"][0]["digest"]=="sha256:"+model_pin
                  and state["shares"][0]["size"]==model_size,"unexpected source share scope")
             check_auth_status(state,auth is not None)
-            snapshot=observation(state,"custom",CAP)
+            snapshot=observation(state,policy,CAP)
             # Never open, read, decode, or log the actual source grant.
             cipher_tmp=root/"sealed.cms";seal(private,cert,cipher_tmp);private.unlink()
             remaining=min(ready_seconds,hard_seconds-int(time.monotonic()-start)-60)
@@ -188,6 +200,7 @@ def run(a,model_pin=PIN,model_size=SIZE,model_name=MODEL,allow_loopback=False,
             identity={"cipher_sha256":sha(cipher),"model_sha256":model_pin,"model_bytes":model_size,
                       "recipient_public_sha256":a.recipient_sha256,"owned_relay_config_sha256":a.owned_relay_sha256,
                       "seed_binary_sha256":a.binary_sha256,"first_probe_stop_ms":first_window}
+            if direct:identity["relay_policy"]=policy
             write_status(out/"status.json",status_value(identity,expires,0,None,0,"awaiting-first-payload",0))
             write_json(out/"receipt.json",{**info,**identity,"scope":"owner one-shot probe seed only; no WAN/data proof",
                        "result":"ready","expires_at_utc":expires,"initial_observation":snapshot,
@@ -197,7 +210,7 @@ def run(a,model_pin=PIN,model_size=SIZE,model_name=MODEL,allow_loopback=False,
             while p.poll() is None and time.monotonic()-ready_at<remaining:
                 state=api(port,"p2p")
                 check_auth_status(state,auth is not None)
-                snap=observation(state,"custom",CAP)
+                snap=observation(state,policy,CAP)
                 ms=int((time.monotonic()-ready_at)*1000)
                 samples.append({"elapsed_ms":ms,**snap})
                 need(len(samples)<=800,"bounded source observations")
@@ -238,8 +251,12 @@ def run(a,model_pin=PIN,model_size=SIZE,model_name=MODEL,allow_loopback=False,
 
 if __name__=="__main__":
     p=argparse.ArgumentParser(description=__doc__)
-    for key in ("binary","model","recipient","owned-relay-config","output-dir"):p.add_argument("--"+key,type=Path,required=True)
-    for key in ("binary-sha256","source-sha","recipient-sha256","owned-relay-sha256"):p.add_argument("--"+key,required=True)
+    for key in ("binary","model","recipient","output-dir"):p.add_argument("--"+key,type=Path,required=True)
+    p.add_argument("--owned-relay-config",type=Path)
+    p.add_argument("--owned-relay-sha256")
+    p.add_argument("--direct-only",action="store_true",help="explicit direct source, no relay")
+    p.add_argument("--udp-port",type=int,help="owner-approved dedicated already reachable UDP port (no firewall modifications)")
+    for key in ("binary-sha256","source-sha","recipient-sha256"):p.add_argument("--"+key,required=True)
     p.add_argument("--owned-relay-auth-file",type=Path,help="owner-private local file path; never send or print its contents")
     p.add_argument("--serve-probe",action="store_true",help="explicitly start one owner-approved bounded private probe")
     a=p.parse_args()
