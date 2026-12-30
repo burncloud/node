@@ -5,7 +5,7 @@ $source=Join-Path $PSScriptRoot 'test-native-pinned-model-p2p.ps1'
 $tokens=$null;$errors=$null
 $ast=[Management.Automation.Language.Parser]::ParseFile($source,[ref]$tokens,[ref]$errors)
 if ($errors.Count -gt 0) { throw ($errors | Out-String) }
-$wanted=@('Require','Check-TicketEnvelope','Start-NoBomTicketChild','Count-Exact','Expected-RelayPolicy','Decode-OwnedRelayConfig','Check-ReceiverStatus','Local-Directory','Local-File','Resolve-OwnerRelayAuthPath','Read-OwnedRelayConfig','Check-ModelProof','Phase-Observation','Network-Observation','Transport-Observation','Probe-Receipt','Transfer-Totals','Transfer-Receipt','Partial-Observation','Check-ForcedRoute')
+$wanted=@('Require','Check-FollowOnOptIn','Check-TicketEnvelope','Start-NoBomTicketChild','Count-Exact','Expected-RelayPolicy','Decode-OwnedRelayConfig','Check-ReceiverStatus','Local-Directory','Local-File','Resolve-OwnerRelayAuthPath','Read-OwnedRelayConfig','Check-ModelProof','Phase-Observation','Network-Observation','Transport-Observation','Probe-Receipt','Transfer-Totals','Transfer-Receipt','Partial-Observation','Check-ForcedRoute')
 $defs=@($ast.EndBlock.Statements | Where-Object {$_ -is [Management.Automation.Language.FunctionDefinitionAst] -and $_.Name -in $wanted})
 if ($defs.Count -ne $wanted.Count) { throw 'Missing receipt functions' }
 . ([ScriptBlock]::Create(($defs | ForEach-Object {$_.Extent.Text}) -join "`n"))
@@ -19,6 +19,13 @@ function Expect-Failure([scriptblock]$Action,[string]$Message) {
     Require $failed "Expected refusal: $Message"
     $script:passed++
 }
+# A probe cannot opt into serving, nor can unrelated flags start a source.
+Check-FollowOnOptIn $false $true $false '' '' $false 900 420 $false;$passed++
+Check-FollowOnOptIn $true $false $true 'C:\isolated\source' '127.0.0.1' $false 900 420 $false;$passed++
+Expect-Failure {Check-FollowOnOptIn $true $true $true 'C:\isolated\source' '127.0.0.1' $false 900 420 $false} 'Bounded probe cannot start'
+Expect-Failure {Check-FollowOnOptIn $false $false $true '' '127.0.0.1' $false 900 420 $false} 'explicit SeedOnceAfterVerified'
+Expect-Failure {Check-FollowOnOptIn $true $false $true 'C:\isolated\source' '8.8.8.8' $false 900 420 $false} 'Public seed bind refused'
+Expect-Failure {Check-FollowOnOptIn $true $false $true 'C:\isolated\source' '' $true 900 420 $false} 'explicit owner relay'
 # Synthetic local ticket framing and real child-stdin bytes. No real token,
 # network, private file or model is used by this regression.
 function Test-EnvelopeBytes([byte[]]$Bytes) {

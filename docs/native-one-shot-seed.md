@@ -99,3 +99,38 @@ to that isolated child via `SSL_CERT_FILE`. It does not install a certificate
 or weaken server verification. After that mirror and its receiver daemon
 both stop, a fresh receive-only peer downloads the complete pinned model
 from the temporary source, with zero downstream origin traffic.
+
+## Native Windows PowerShell 5.1: pinned Qwen3-4B source
+
+The native pinned-model pilot remains receive-only by default. After a full
+verified Qwen3-4B acquisition (not a 300-second probe), an owner may run the
+separate helper; this does not require WSL, Bash input redirection, or a repeat
+model download. Example in PowerShell:
+
+    & .\start-native-pinned-model-seed.ps1 -Binary $exe -BinarySha256 $exeSha -SourceSha $sourceSha -ModelReport $completedReport -WorkDirectory $freshOwnerWork -BindIp $approvedPrivateIPv4 -UploadBps 2097152 -Seconds 900 -MinReadySeconds 420
+
+The work directory must be new, an absolute local path outside the receiver
+cache. For a separately authorized authenticated owner relay use
+-Relay -OwnedRelayConfig $relayMap -OwnedRelaySha256 $relayMapSha
+-OwnedRelayAuthFile $protectedAuth instead of -BindIp. Use only the approved
+owner relay; do not display authorization contents. The helper checks the
+acquisition report's exact model, size, pin, build SHA and full verification;
+the native source independently rehashes and validates the GGUF. It checks
+remaining lease and space, writes separate sanitized ready/end receipts and
+keeps the ticket in the private work directory. Do not upload the plaintext
+ticket or raw logs; use the approved recipient-encrypted handoff.
+
+Alternatively, append -SeedOnceAfterVerified -SeedWorkDirectory
+$freshOwnerWork -SeedBindIp $approvedPrivateIPv4 to the normal full
+test-native-pinned-model-p2p.ps1 invocation. The optional bounded parameters
+are -SeedUploadBps, -SeedSeconds and -SeedMinReadySeconds. The receiver is
+stopped and its acquisition report saved before the helper starts.
+Do not combine sharing with -ProbeOnly or timed GPU endurance acceptance:
+perform the 900-second GPU test without serving traffic, then separately
+start the authorized source for the reverse-direction test.
+
+The 2,497,280,256-byte model takes roughly 79 minutes at 0.5 MiB/s before
+overhead. A single 3600-second lease cannot cover that rate; use a sufficiently
+fast authorized source (target 2 MiB/s), or separately authorized source
+rotation with the same pinned hash and retained verified cache. Never
+implicitly extend an expired grant or erase the cache.
