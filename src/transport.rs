@@ -44,6 +44,44 @@ const MAX_UPLOADS: usize = 12;
 const PER_CONNECTION: usize = 16;
 const MAX_ADDRS: usize = 32;
 
+/// Only network/stream interruption is retryable; DENIED, invalid frames,
+/// oversized responses and checksum failures must not be retried as transient.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct RecoverablePeerStream;
+impl std::fmt::Display for RecoverablePeerStream {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("peer stream interrupted")
+    }
+}
+
+/// An unfinished NOQ SendStream normally emits FIN on Drop. That disguises
+/// partial writes as a successful EOF when a timeout cancels the task. Reset
+/// abandoned streams instead, including cancellation of the outer future.
+struct ResponseStream {
+    stream: SendStream,
+    finished: bool,
+}
+impl ResponseStream {
+    fn new(stream: SendStream) -> Self {
+        Self {
+            stream,
+            finished: false,
+        }
+    }
+    fn finish(&mut self) -> Result<()> {
+        self.stream.finish()?;
+        self.finished = true;
+        Ok(())
+    }
+}
+impl Drop for ResponseStream {
+    fn drop(&mut self) {
+        if !self.finished {
+            let _ = self.stream.reset(1u32.into());
+        }
+    }
+}
+
 fn response_limit(piece: Option<u32>) -> usize {
     if piece.is_some() { 4 << 20 } else { 32 << 20 }
 }
@@ -422,17 +460,28 @@ impl Peer {
     pub async fn get(&self, cap: &str, piece: Option<u32>) -> Result<Vec<u8>> {
         ensure!(valid_cap(cap), "invalid P2P capability");
         timeout(TRANSFER, async {
-            let connection = timeout(IDLE, self.connection()).await??;
-            let (mut send, recv) = timeout(IDLE, connection.open_bi()).await??;
-            send.write_all(cap.as_bytes()).await?;
+            let connection = timeout(IDLE, self.connection())
+                .await
+                .context(RecoverablePeerStream)?
+                .context(RecoverablePeerStream)?;
+            let (mut send, recv) = timeout(IDLE, connection.open_bi())
+                .await
+                .context(RecoverablePeerStream)?
+                .context(RecoverablePeerStream)?;
+            send.write_all(cap.as_bytes())
+                .await
+                .context(RecoverablePeerStream)?;
             if let Some(index) = piece {
-                send.write_all(&index.to_be_bytes()).await?;
+                send.write_all(&index.to_be_bytes())
+                    .await
+                    .context(RecoverablePeerStream)?;
             }
-            send.finish()?;
+            send.finish().context(RecoverablePeerStream)?;
             receive(recv, piece).await
         })
         .await
-        .context("peer response timed out")?
+        .context("peer response timed out")
+        .context(RecoverablePeerStream)?
     }
 }
 
@@ -442,7 +491,9 @@ async fn receive(mut recv: RecvStream, piece: Option<u32>) -> Result<Vec<u8>> {
         let mut status = [0];
         timeout(IDLE, recv.read_exact(&mut status))
             .await
-            .context("peer inactive")??;
+            .context("peer inactive")
+            .context(RecoverablePeerStream)?
+            .context(RecoverablePeerStream)?;
         match status[0] {
             READY => break,
             PENDING if remaining > 0 => remaining -= 1,
@@ -458,7 +509,9 @@ async fn receive(mut recv: RecvStream, piece: Option<u32>) -> Result<Vec<u8>> {
     let mut data = Vec::with_capacity(initial + 1);
     while timeout(IDLE, body.read_buf(&mut data))
         .await
-        .context("peer stalled")??
+        .context("peer stalled")
+        .context(RecoverablePeerStream)?
+        .context(RecoverablePeerStream)?
         != 0
     {
         ensure!(data.len() <= limit, "oversized peer response");
@@ -494,9 +547,10 @@ fn decode(request: &[u8]) -> Result<(&str, Option<u32>)> {
 async fn answer(
     service: Service,
     slots: Arc<Semaphore>,
-    mut send: SendStream,
+    send: SendStream,
     mut recv: RecvStream,
 ) -> Result<()> {
+    let mut response = ResponseStream::new(send);
     let request = timeout(Duration::from_secs(5), recv.read_to_end(CAP_LEN + 4)).await??;
     let (cap, piece) = decode(&request)?;
     // Admission and bandwidth pacing can take longer than the inactivity
@@ -508,7 +562,7 @@ async fn answer(
         ensure!(data.len() <= response_limit(piece), "oversized object");
         Ok::<_, anyhow::Error>((permit, data))
     };
-    let stopped = send.stopped();
+    let stopped = response.stream.stopped();
     tokio::pin!(prepare, stopped);
     let prepared = loop {
         tokio::select! {
@@ -516,22 +570,22 @@ async fn answer(
             _ = &mut stopped => return Ok(()),
             result = &mut prepare => break result,
             _ = tokio::time::sleep(HEARTBEAT) => {
-                timeout(IDLE, send.write_all(&[PENDING])).await??;
+                timeout(IDLE, response.stream.write_all(&[PENDING])).await??;
             }
         }
     };
     let Ok((_permit, data)) = prepared else {
-        timeout(IDLE, send.write_all(&[DENIED])).await??;
-        send.finish()?;
+        timeout(IDLE, response.stream.write_all(&[DENIED])).await??;
+        response.finish()?;
         return Ok(());
     };
-    timeout(IDLE, send.write_all(&[READY])).await??;
+    timeout(IDLE, response.stream.write_all(&[READY])).await??;
     // Ownership of the object moves to QUIC without copying the whole piece.
     let mut chunks = &mut [data.into()][..];
     while !chunks.is_empty() {
-        timeout(IDLE, send.write_many_chunks(&mut chunks)).await??;
+        timeout(IDLE, response.stream.write_many_chunks(&mut chunks)).await??;
     }
-    send.finish()?;
+    response.finish()?;
     // Keep the upload slot until the receiver acknowledges or cancels.
     timeout(IDLE, stopped).await??;
     Ok(())
@@ -633,6 +687,58 @@ mod tests {
                 .port(),
         ));
         assert!(outsider.connect(receiver_addr).await.is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn unfinished_response_resets_instead_of_clean_fin() -> Result<()> {
+        let seed = Endpoint::builder(presets::Minimal)
+            .alpns(vec![ALPN.to_vec()])
+            .relay_mode(RelayMode::Disabled)
+            .net_report_config(NetReportConfig::minimal())
+            .portmapper_config(PortmapperConfig::Disabled)
+            .clear_ip_transports()
+            .bind_addr((Ipv4Addr::LOCALHOST, 0))?
+            .bind()
+            .await?;
+        let target = EndpointAddr::new(seed.id()).with_ip_addr(
+            seed.bound_sockets()
+                .into_iter()
+                .find(SocketAddr::is_ipv4)
+                .context("seed socket")?,
+        );
+        let client = Node::bind_receive_only(RelayMode::Disabled).await?;
+        let (outbound, incoming) = tokio::join!(client.connect(target), async {
+            let attempt = timeout(HANDSHAKE, seed.accept())
+                .await?
+                .context("seed acceptance")?;
+            Ok::<_, anyhow::Error>(timeout(HANDSHAKE, attempt).await??)
+        });
+        let connection = outbound?.connection().await?;
+        let incoming = incoming?;
+        for abandoned in [true, false] {
+            let (mut request, mut recv) = connection.open_bi().await?;
+            request.write_all(b"fixture").await?;
+            request.finish()?;
+            let (send, mut r) = incoming.accept_bi().await?;
+            assert_eq!(r.read_to_end(16).await?, b"fixture");
+            {
+                let mut response = ResponseStream::new(send);
+                response.stream.write_all(b"partial").await?;
+                if !abandoned {
+                    response.finish()?;
+                }
+            }
+            let actual = timeout(IDLE, recv.read_to_end(16)).await?;
+            if abandoned {
+                assert!(
+                    actual.is_err(),
+                    "cancelled send must not appear as clean EOF"
+                );
+            } else {
+                assert_eq!(actual?, b"partial");
+            }
+        }
         Ok(())
     }
 

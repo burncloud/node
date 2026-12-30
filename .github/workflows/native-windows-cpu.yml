@@ -268,6 +268,10 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'full local API/CLI tests failed' }
           cargo test --locked --release --test peer_transfer receive_only_accepts_native_test_seed_without_saving_capabilities -- --test-threads=1
           if ($LASTEXITCODE -ne 0) { throw 'actual native receiver-only GGUF transfer failed' }
+          cargo test --locked --release --test peer_transfer single_seed_ -- --test-threads=1
+          if ($LASTEXITCODE -ne 0) { throw 'single seed interruption recovery or rejection failed' }
+          cargo test --locked --release transport::tests::unfinished_response_resets_instead_of_clean_fin -- --exact
+          if ($LASTEXITCODE -ne 0) { throw 'native unfinished QUIC stream reset failed' }
           cargo doc --locked --release --no-deps
           if ($LASTEXITCODE -ne 0) { throw 'doc failed' }
           $deps = cargo tree --locked -e normal,build
