@@ -198,7 +198,21 @@ def mirror_follow_source(root,binary,model,pin,size,follow_work):
             follow=subprocess.Popen([str(binary),"pull","mirror-copy","--url",url,"--sha256",pin,"--bytes",str(size),"--seed-once-work-dir",str(follow_work),"--seed-model-root",str(root/"models"),"--seed-bind-ip","127.0.0.1","--seed-seconds","100","--seed-min-ready-seconds","20"],cwd=root,env=e,stdin=subprocess.DEVNULL,stdout=stdout,stderr=stderr)
         deadline=time.monotonic()+45;ready=None
         while time.monotonic()<deadline:
-            need(follow.poll() is None,"HTTPS mirror follow-on source exited ("+str(follow.poll())+")")
+            if follow.poll() is not None:
+                # Pure synthetic fixture only: emit a bounded, redacted child
+                # diagnostic to distinguish HTTPS, publication and lease errors.
+                # Never print a grant, a URL, certificate/key or an owner path.
+                import re as _re
+                try:
+                    lines=err.read_text(errors="replace").splitlines()
+                    relevant=[line for line in lines if line.startswith(("Error:","Caused by:")) or "os error" in line]
+                    diagnostic=" | ".join(relevant[-4:])
+                    diagnostic=_re.sub(r"burncloud1_[A-Za-z0-9_-]+", "[grant redacted]",diagnostic)
+                    diagnostic=_re.sub(r"https?://[^\s]+","[URL redacted]",diagnostic)
+                    diagnostic=_re.sub(r"[A-Za-z]:[\\/][^\s]+","[path redacted]",diagnostic)
+                    print("Synthetic HTTPS child diagnostic:",diagnostic[:500] or "no error line",flush=True)
+                except OSError:pass
+                need(False,"HTTPS mirror follow-on source exited ("+str(follow.poll())+")")
             try:
                 ready=next((r for r in (json.loads(line) for line in out.read_text().splitlines()) if r.get("seed_ready") is True),None)
                 if ready and ticket.is_file():break

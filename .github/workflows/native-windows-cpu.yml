@@ -50,6 +50,10 @@ on:
       - 'scripts/test-native-engine-one-shot-source.py'
       - 'scripts/test-native-one-shot-seed.py'
       - 'src/p2p/download.rs'
+      - 'src/store/download.rs'
+      - 'src/store/download/**'
+      - 'src/store/direct.rs'
+      - 'src/store/direct/**'
       - 'tests/peer_transfer.rs'
       - 'scripts/test-worker-embedding-recovery.py'
       - 'scripts/windows-notices.py'
@@ -176,6 +180,18 @@ jobs:
           # P2P integration test; the native unit, CPU/GUI/Worker gates continue.
           $gpuCatalog = (& $runtimeBinary engine catalog --backend cuda13 | ConvertFrom-Json)
           if ($LASTEXITCODE -ne 0 -or $gpuCatalog.archives.Count -ne 2 -or $gpuCatalog.tag -ne 'b13799') { throw 'native CUDA external archive plan failed' }
+      - name: Regress native HTTP partial reset and verified publication
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_EVENT_NAME -eq 'pull_request') {
+            $changed = @(git diff --name-only HEAD^1 HEAD)
+            if ($LASTEXITCODE -ne 0) { throw 'cannot check HTTP download changed paths' }
+            if (@($changed | Where-Object { $_ -match '^(src/store/(download|direct)(\.rs$|/)|\.github/workflows/native-windows-cpu\.yml$)' }).Count -eq 0) { Write-Output 'HTTP download implementation unchanged; dedicated regression not required'; exit 0 }
+          }
+          cargo test --locked --release store::download::tests::range_ignored_or_rejected_restarts_once_without_appending -- --exact
+          if ($LASTEXITCODE -ne 0) { throw 'native HTTP partial reset regression failed' }
+          cargo test --locked --release store::download::tests::wrong_digest_resets_partial_and_never_publishes -- --exact
+          if ($LASTEXITCODE -ne 0) { throw 'native HTTP checksum reset regression failed' }
       - name: Verify exact native short-lived private P2P source
         shell: pwsh
         timeout-minutes: 4

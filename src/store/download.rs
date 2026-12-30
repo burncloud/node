@@ -9,7 +9,7 @@ use sha2::{Digest, Sha256};
 use std::{env, time::Duration};
 use tokio::{
     fs::{self, File},
-    io::{AsyncWriteExt, BufWriter},
+    io::{AsyncSeekExt, AsyncWriteExt, BufWriter, SeekFrom},
     sync::mpsc::Sender,
 };
 
@@ -146,7 +146,14 @@ async fn progress(tx: &Sender<Value>, layer: &Layer, done: u64, parallelism: usi
 
 impl Transfer<'_> {
     async fn reset(&mut self) -> Result<()> {
-        self.file.set_len(0).await?;
+        self.file
+            .set_len(0)
+            .await
+            .context("reset HTTP download partial")?;
+        self.file
+            .seek(SeekFrom::Start(0))
+            .await
+            .context("rewind HTTP download partial")?;
         self.done = 0;
         self.reused_prefix = 0;
         self.hash = Sha256::new();
@@ -300,19 +307,30 @@ impl Store {
             });
         }
         let part = path.with_extension("partial");
+        // Windows append-only access need not grant FILE_WRITE_DATA, which
+        // truncation of a rejected prefix requires. The caller's per-digest
+        // transfer lock and this per-part lock already serialize writers.
+        // Use full read/write access with explicit cursor positioning instead
+        // of depending on append semantics after an HTTP 200 reset.
         let raw = std::fs::OpenOptions::new()
             .read(true)
-            .append(true)
+            .write(true)
             .create(true)
-            .open(&part)?;
+            .truncate(false)
+            .open(&part)
+            .context("open HTTP download partial")?;
         raw.try_lock()
             .context("another download is already writing this layer")?;
         let mut file = File::from_std(raw);
         if file.metadata().await?.len() > layer.size {
-            file.set_len(0).await?;
+            file.set_len(0)
+                .await
+                .context("reset oversized HTTP download partial")?;
         }
         let done = file.metadata().await?.len();
+        file.seek(SeekFrom::Start(0)).await?;
         let hash = hash_file(&mut file).await?;
+        file.seek(SeekFrom::Start(done)).await?;
         let mut transfer = Transfer {
             store: self,
             layer,
@@ -341,10 +359,17 @@ impl Store {
         transfer.file.sync_all().await?;
         let _guard = self.writes.lock().await;
         self.require_worker_weight_mutable(&layer.digest)?;
-        fs::rename(part, path).await?;
+        let reused_prefix = transfer.reused_prefix;
+        // Release the verified part's open handle and byte-range lock before
+        // renaming it. Production callers still own the separate digest-wide
+        // transfer lock throughout publication, so Node writers cannot race.
+        drop(transfer);
+        fs::rename(part, path)
+            .await
+            .context("publish verified HTTP download")?;
         Ok(DownloadReceipt {
-            origin_bytes: layer.size - transfer.reused_prefix,
-            reused_bytes: transfer.reused_prefix,
+            origin_bytes: layer.size - reused_prefix,
+            reused_bytes: reused_prefix,
         })
     }
 }
