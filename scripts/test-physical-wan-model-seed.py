@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Offline redaction and exact one-shot validation. No actual ticket or network."""
 from pathlib import Path
+import base64
+import hashlib
 import json
 import os
 import runpy
@@ -67,4 +69,18 @@ with patch.dict(os.environ,req,clear=True):
     passed+=1
 with patch.dict(os.environ,{**req,"WAN_REQUEST_ID":"arbitrary"},clear=True):
     rejects(m["request"])
+# Synthetic framing only; openssl validates actual public X.509 at prepare.
+pem=b"-----BEGIN CERTIFICATE-----\nYQ==\n-----END CERTIFICATE-----\n"
+enc=base64.b64encode(pem).decode("ascii")
+digest=hashlib.sha256(pem).hexdigest()
+assert m["decode_public_certificate"](enc,digest)==pem
+passed+=1
+rejects(m["decode_public_certificate"],enc+"\n",digest)
+rejects(m["decode_public_certificate"],enc,"0"*64)
+rejects(m["decode_public_certificate"],"!"*10,digest)
+rejects(m["decode_public_certificate"],"A"*10925,digest)
+private_fixture=b"-----BEGIN PRIVATE KEY-----\nYQ==\n-----END PRIVATE KEY-----\n"
+rejects(m["decode_public_certificate"],base64.b64encode(private_fixture).decode(),hashlib.sha256(private_fixture).hexdigest())
+mixed=pem+pem
+rejects(m["decode_public_certificate"],base64.b64encode(mixed).decode(),hashlib.sha256(mixed).hexdigest())
 print(f"{passed} offline physical WAN seed controls passed; no live source or real credential.")

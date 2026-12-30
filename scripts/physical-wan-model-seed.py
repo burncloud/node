@@ -6,6 +6,8 @@ opaque recipient-encrypted ticket file and whitelisted numeric/bool receipts
 leave the disposable runner. No production use, arbitrary routes or fees.
 """
 from datetime import datetime, timezone
+import base64
+import binascii
 import hashlib
 import json
 import os
@@ -147,17 +149,33 @@ def request():
     return req
 
 
+def decode_public_certificate(encoded, expected_sha):
+    # Workflow dispatch string fields are single-line. Encode the original
+    # public PEM bytes, including LF, as canonical RFC 4648 base64.
+    need(isinstance(encoded, str) and 0 < len(encoded) <= 10924,
+         "invalid encoded public certificate size")
+    try:
+        pem = base64.b64decode(encoded, validate=True)
+    except (ValueError, binascii.Error):
+        raise ValueError("invalid encoded public certificate") from None
+    need(base64.b64encode(pem).decode("ascii") == encoded,
+         "noncanonical public certificate encoding")
+    need(0 < len(pem) <= 8192 and re.fullmatch(
+         rb"-----BEGIN CERTIFICATE-----\n(?:[A-Za-z0-9+/=]+\n)+-----END CERTIFICATE-----\n", pem) is not None,
+         "invalid recipient public certificate input")
+    need(hashlib.sha256(pem).hexdigest() == expected_sha,
+         "recipient public certificate digest mismatch")
+    return pem
+
+
 def prepare(root, req):
     issued=datetime.strptime(req["request_id"].removeprefix("wan-3060-"),"%Y%m%d-%H%M%S").replace(tzinfo=timezone.utc)
     age=(datetime.now(timezone.utc)-issued).total_seconds()
     need(-60<=age<=1200,"stale one-shot dispatch")
     root.mkdir(mode=0o700)
     cert = root/"recipient.pem"
-    pem = os.environ["WAN_CERTIFICATE_PEM"].encode("ascii")
-    need(0 < len(pem) <= 8192 and pem.startswith(b"-----BEGIN CERTIFICATE-----"),
-         "invalid recipient public certificate input")
+    pem = decode_public_certificate(os.environ["WAN_CERTIFICATE_BASE64"], req["certificate_sha"])
     cert.write_bytes(pem)
-    need(sha(cert) == req["certificate_sha"], "recipient public certificate digest mismatch")
     subprocess.run(["openssl","x509","-in",str(cert),"-checkend","7500","-noout"],
                    check=True,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=20)
     raw = root/"candidate.zip"
