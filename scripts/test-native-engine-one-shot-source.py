@@ -121,15 +121,32 @@ def run(binary,archive,receipt,report):
                 need(recovered.returncode==0,'marked partial mirror export did not recover offline');restored=json.loads(recovered.stdout)
                 need(restored['verified'] is True and restored['transfers'][0]['reused_bytes']==SIZE and restored['transfers'][0]['origin_bytes']==0 and sha(exported)==PIN and sha(blob)==PIN,'local export recovery identity or provenance mismatch')
                 native_export_recovery=True
-            # Verified offline archive stays usable even when explicitly requested
-            # follow-on source cannot authenticate. Nonexistent synthetic auth file
-            # prevents endpoint startup; no real relay or ticket is used.
-            failwork=root/'source-refused';missing_auth=root/'absent-auth';badenv=dict(e,BURNCLOUD_P2P_RELAY_URLS='https://127.0.0.1:1/',BURNCLOUD_P2P_RELAY_AUTH_FILE=str(missing_auth))
-            q=subprocess.run([str(binary),'engine','mirror-fetch',*common,'--mirror-map',str(mapfile),'--cache-dir',str(ca),'--seed-once-work-dir',str(failwork),'--seed-via-relay','--seed-seconds','60','--seed-min-ready-seconds','20'],env=badenv,cwd=root,stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=25)
-            lines=[json.loads(line) for line in q.stdout.splitlines()];need(q.returncode!=0 and len(lines)==2,'missing leased failure receipt');acquired,failed=lines
-            need(acquired.get('verified') is True and acquired['transfers'][0]['origin_bytes']==0 and acquired['transfers'][0]['reused_bytes']==SIZE,'verified cache confused with denied seed');need(failed.get('archive_verified') is True and failed.get('seed_session')=='failed' and failed.get('archive_dir')==acquired['archive_dir'] and 'engine seed-once' in failed.get('recovery',''),'offline recovery receipt missing')
-            need(not (failwork/'ticket.private').exists() and not list(failwork.glob('seed-scratch-*')) and sha(Path(acquired['archive_dir'])/NAME)==PIN,'rejected source changed retained archive or left published grant/scratch');need(b'burncloud1_' not in q.stdout+q.stderr,'capability in failure logs')
-            report.write_text(json.dumps({'result':'pass','scope':'actual native loopback original official Vulkan archive; no CUDA or WAN claim','source_sha':m['source_sha'],'binary_sha256':m['binary_sha256'],'archive_sha256':PIN,'archive_bytes':SIZE,'mirror_origin_bytes':SIZE,'b_peer_bytes':SIZE,'c_peer_bytes':SIZE,'b_origin_bytes':0,'c_origin_bytes':0,'independent_full_sha256':True,'a_remaining_lease_ms':ready_a['remaining_lease_ms'],'b_remaining_lease_ms':ready_b['remaining_lease_ms'],'native_protected_map_import':True,'invalid_map_refused_before_files':True,'map_overwrite_refused':True,'wrong_hash_refused':True,'incomplete_catalog_refused':True,'implicit_seed_flag_refused':True,'mirror_stopped_before_b':True,'a_stopped_before_c':True,'expired_ticket_refused':True,'owned_scratch_removed':True,'mirror_offline_reuse':True,'verified_cache_seed_failure_recovery':True,'workspace_preflight_a_b':True,'native_windows_mirror_export_recovered':native_export_recovery,'original_preserved':True,'no_token_in_logs':True},indent=2))
+            # An explicit seed must be able to fail AFTER successful archive
+            # acquisition. A second synthetic mirror creates an unrelated
+            # work directory once its GET begins (past option preflight).
+            # The receiver must retain its verified archive and not overwrite
+            # that ambiguous directory. No real relay/auth material is used.
+            failwork=root/'source-refused';failcache=root/'cache-refused';sentinel=failwork/'unrelated.txt'
+            class ConflictMirror(Mirror):
+                def do_GET(self):
+                    if self.path=='/'+NAME and not failwork.exists():
+                        failwork.mkdir();sentinel.write_bytes(b'unrelated synthetic work directory')
+                    super().do_GET()
+            failing_mirror=http.server.ThreadingHTTPServer(('127.0.0.1',0),ConflictMirror);failing_thread=threading.Thread(target=failing_mirror.serve_forever,daemon=True);failing_thread.start()
+            try:
+                failmap=protected_map(binary,root/'failure-map-dir',f'http://127.0.0.1:{failing_mirror.server_port}/{NAME}',e)
+                failbase=[str(binary),'engine','mirror-fetch',*common,'--mirror-map',str(failmap),'--cache-dir',str(failcache)]
+                q=subprocess.run(failbase+opts(failwork,60),env=e,cwd=root,stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=35)
+                lines=[json.loads(line) for line in q.stdout.splitlines()];need(q.returncode!=0 and len(lines)==2,'missing leased failure receipt');acquired,failed=lines
+                need(acquired.get('verified') is True and acquired['transfers'][0]['origin_bytes']==SIZE,'completed acquisition confused with denied seed');need(failed.get('archive_verified') is True and failed.get('seed_session')=='failed' and failed.get('archive_dir')==acquired['archive_dir'] and 'engine seed-once' in failed.get('recovery',''),'offline recovery receipt missing')
+                need(sentinel.read_bytes()==b'unrelated synthetic work directory' and not (failwork/'ticket.private').exists() and not list(failwork.glob('seed-scratch-*')) and sha(Path(acquired['archive_dir'])/NAME)==PIN,'rejected source changed retained archive or unrelated work or left published grant/scratch');need(b'burncloud1_' not in q.stdout+q.stderr,'capability in failure logs')
+            finally:failing_mirror.shutdown();failing_mirror.server_close();failing_thread.join(timeout=3)
+            # No source is available now. Recover the exact receipt offline
+            # without another download (or changing the unrelated work path).
+            q=subprocess.run(failbase,env=e,cwd=root,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,timeout=20)
+            need(q.returncode==0,'retained archive not reusable after source failure');r=json.loads(q.stdout)
+            need(r.get('verified') is True and r['transfers'][0]['origin_bytes']==0 and r['transfers'][0]['reused_bytes']==SIZE and sha(Path(r['archive_dir'])/NAME)==PIN,'source failure recovery triggered redownload or changed archive')
+            report.write_text(json.dumps({'result':'pass','scope':'actual native loopback original official Vulkan archive; no CUDA or WAN claim','source_sha':m['source_sha'],'binary_sha256':m['binary_sha256'],'archive_sha256':PIN,'archive_bytes':SIZE,'mirror_origin_bytes':SIZE,'b_peer_bytes':SIZE,'c_peer_bytes':SIZE,'b_origin_bytes':0,'c_origin_bytes':0,'independent_full_sha256':True,'a_remaining_lease_ms':ready_a['remaining_lease_ms'],'b_remaining_lease_ms':ready_b['remaining_lease_ms'],'native_protected_map_import':True,'invalid_map_refused_before_files':True,'map_overwrite_refused':True,'wrong_hash_refused':True,'incomplete_catalog_refused':True,'implicit_seed_flag_refused':True,'mirror_stopped_before_b':True,'a_stopped_before_c':True,'expired_ticket_refused':True,'owned_scratch_removed':True,'mirror_offline_reuse':True,'verified_cache_seed_failure_recovery':True,'unrelated_work_directory_preserved':True,'workspace_preflight_a_b':True,'native_windows_mirror_export_recovered':native_export_recovery,'original_preserved':True,'no_token_in_logs':True},indent=2))
             print('Native official Vulkan mirror -> A -> B -> C: exact original SHA, no downstream origin, expiry, offline reuse and cleanup passed')
         finally:
             if not mirror_stopped:server.shutdown();server.server_close();thread.join(timeout=3)
