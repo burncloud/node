@@ -1195,9 +1195,7 @@ async fn receive_native_engine_archive(relay: Option<iroh::RelayUrl>) -> Result<
                 loop {
                     let status: Value = client.get(&install_endpoint).send().await?.json().await?;
                     if status["phase"] == "acquiring" {
-                        return Ok::<_, anyhow::Error>(
-                            status["job_id"].as_u64().context("job id")?,
-                        );
+                        return status["job_id"].as_u64().context("job id");
                     }
                     ensure!(
                         status["phase"] == "idle",
