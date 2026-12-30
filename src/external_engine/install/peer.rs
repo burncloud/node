@@ -1153,6 +1153,67 @@ pub(super) async fn receive_links_observed(
 #[cfg(test)]
 mod tests {
     use super::*;
+    // Native fault controls for interruption boundaries. No model, real owner
+    // cache, network, or test credentials. An unmarked output is ambiguous,
+    // even if empty; never infer that it belongs to the interrupted copy.
+    #[cfg(windows)]
+    #[test]
+    fn mirror_native_copy_recovers_only_exact_marked_partial() -> Result<()> {
+        let parent = tempfile::tempdir()?;
+        let guarded = private_dir(&parent.path().join("private"))?;
+        let source = parent.path().join("source.zip");
+        let input = b"synthetic archive integrity only";
+        fs::write(&source, input)?;
+        let asset = super::super::Asset {
+            name: "test.zip".into(),
+            bytes: input.len() as u64,
+            sha256: hex::encode(Sha256::digest(input)),
+            url: "https://example.invalid/test.zip".into(),
+        };
+        let path = |name: &str| guarded.path.join(name);
+        let unmarked = path("unmarked.zip");
+        let unmarked_state = path("unmarked.state");
+        write_private_new(&unmarked, b"unrelated owner data")?;
+        assert!(copy_exact_windows(&asset, &source, &unmarked, &unmarked_state).is_err());
+        assert_eq!(fs::read(&unmarked)?, b"unrelated owner data");
+        assert!(!unmarked_state.exists());
+        let empty = path("empty.zip");
+        let empty_state = path("empty.state");
+        write_private_new(&empty, b"")?;
+        assert!(copy_exact_windows(&asset, &source, &empty, &empty_state).is_err());
+        assert!(empty.exists() && fs::metadata(&empty)?.len() == 0 && !empty_state.exists());
+        let wrong = path("wrong.zip");
+        let wrong_state = path("wrong.state");
+        write_private_new(&wrong, b"partial")?;
+        write_private_new(&wrong_state, b"not this asset")?;
+        assert!(copy_exact_windows(&asset, &source, &wrong, &wrong_state).is_err());
+        assert_eq!(fs::read(&wrong)?, b"partial");
+        assert_eq!(fs::read(&wrong_state)?, b"not this asset");
+        let partial = path("partial.zip");
+        let partial_state = path("partial.state");
+        write_private_new(&partial, &input[..5])?;
+        write_private_new(&partial_state, &export_marker(&asset)?)?;
+        assert!(verified_archive(&partial, &asset).is_err());
+        copy_exact_windows(&asset, &source, &partial, &partial_state)?;
+        drop(verified_archive(&partial, &asset)?);
+        drop(open_private_file(&partial)?);
+        assert_eq!(fs::read(&partial)?, input);
+        let original_state = fs::read(&partial_state)?;
+        copy_exact_windows(&asset, &source, &partial, &partial_state)?;
+        assert_eq!(fs::read(&partial_state)?, original_state);
+        let absent = path("absent.zip");
+        let absent_state = path("absent.state");
+        write_private_new(&absent_state, &export_marker(&asset)?)?;
+        copy_exact_windows(&asset, &source, &absent, &absent_state)?;
+        drop(verified_archive(&absent, &asset)?);
+        let bad_source = parent.path().join("corrupt-source.zip");
+        fs::write(&bad_source, b"wrong original")?;
+        assert!(copy_exact_windows(&asset, &bad_source, &partial, &partial_state).is_err());
+        assert_eq!(fs::read(&partial)?, input);
+        assert_eq!(fs::read(&source)?, input);
+        Ok(())
+    }
+
     #[test]
     fn mirror_map_is_exact_catalog_only_and_credential_free() -> Result<()> {
         let parent = tempfile::tempdir()?;

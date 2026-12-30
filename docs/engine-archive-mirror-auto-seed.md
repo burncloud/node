@@ -120,3 +120,17 @@ with the explicit approved JSON map on stdin. This validates all catalog names
 and URLs before creating an owner-protected file through the same checked
 native ACL API as private ticket registration. It refuses replacement, prints
 only the count, and performs no networking. No manual ACL scripting is needed.
+
+### Interrupted native export recovery
+
+An incomplete Windows export is eligible for local recovery only when the
+protected recovery record matches the exact catalog archive name, size and
+SHA-256. The independently verified original is retained and the interrupted
+copy is regenerated locally, without another mirror request. An unmarked
+existing output, even an empty file, or an incorrect marker is ambiguous:
+refuse it without modifying it. A crash between exclusive output creation
+and recovery-record creation may therefore require a fresh isolated cache
+directory; do not delete unrelated output or weaken the ownership check.
+A complete copy must still pass the full independent checksum before use.
+The native regression exercises both eligible recovery and refusal cases
+using only synthetic archive bytes.
