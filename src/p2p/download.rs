@@ -236,6 +236,10 @@ struct SenderSlot {
     epoch: u32,
     consecutive_interruptions: u8,
     total_interruptions: u8,
+    sampled_route: SampledRoute,
+    score_generation: u64,
+    verified_cost: Option<VerifiedCost>,
+    preference_bypasses: u8,
 }
 
 const MAX_CONSECUTIVE_INTERRUPTION_RETRIES: u8 = 3;
@@ -248,11 +252,42 @@ const MAX_TOTAL_INTERRUPTION_RETRIES: u8 = 24;
 const PIECE_RAMP_TIME: Duration = Duration::from_secs(20);
 const PIECE_BACKOFF_TIME: Duration = Duration::from_secs(60);
 
+// Full-piece application cost after pacing, never RTT, raw bytes or ACKs.
+// Only compare fresh measurements from the same sampled route generation.
+const SOURCE_SCORE_MAX_AGE: Duration = Duration::from_secs(120);
+const SOURCE_PREFERENCE_BYPASSES: u8 = 3;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SampledRoute {
+    Direct,
+    Relay,
+    Unknown,
+}
+
+impl SampledRoute {
+    fn from_sample(route: &str) -> Self {
+        match route {
+            "direct" => Self::Direct,
+            "relay" => Self::Relay,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct VerifiedCost {
+    mean_ms: u64,
+    observations: u8,
+    last: Instant,
+}
+
 #[derive(Clone, Copy)]
 struct CapacityProbe {
     generation: u64,
     limit: usize,
     allocated: Instant,
+    score_generation: u64,
+    wire_started: Option<Instant>,
 }
 
 impl SenderSlot {
@@ -270,6 +305,10 @@ impl SenderSlot {
             epoch: 0,
             consecutive_interruptions: 0,
             total_interruptions: 0,
+            sampled_route: SampledRoute::Unknown,
+            score_generation: 0,
+            verified_cost: None,
+            preference_bypasses: 0,
         }
     }
 
@@ -286,7 +325,12 @@ impl SenderSlot {
     }
 
     fn observe_route(&mut self, route: &str) {
-        let direct = route == "direct";
+        let sample = SampledRoute::from_sample(route);
+        if sample != self.sampled_route {
+            self.sampled_route = sample;
+            self.reset_score();
+        }
+        let direct = sample == SampledRoute::Direct;
         if !direct && self.direct_now {
             self.reset_capacity();
         }
@@ -301,6 +345,8 @@ impl SenderSlot {
             generation: self.capacity_generation,
             limit: self.capacity_limit,
             allocated: Instant::now(),
+            score_generation: self.score_generation,
+            wire_started: None,
         }
     }
 
@@ -335,6 +381,56 @@ impl SenderSlot {
         }
     }
 
+    fn reset_score(&mut self) {
+        self.verified_cost = None;
+        self.score_generation = self.score_generation.wrapping_add(1);
+        self.preference_bypasses = 0;
+    }
+
+    fn observe_verified_cost(
+        &mut self,
+        probe: CapacityProbe,
+        elapsed: Duration,
+        bytes: u64,
+        now: Instant,
+    ) {
+        if !self.seed
+            || self.bad
+            || self.sampled_route == SampledRoute::Unknown
+            || probe.score_generation != self.score_generation
+            || bytes != PIECE
+        {
+            return;
+        }
+        let ms = elapsed.as_millis().clamp(1, u64::MAX as u128) as u64;
+        self.verified_cost = Some(match self.verified_cost {
+            Some(old) if now.saturating_duration_since(old.last) <= SOURCE_SCORE_MAX_AGE => {
+                VerifiedCost {
+                    mean_ms: ((u128::from(old.mean_ms) * 3 + u128::from(ms)) / 4) as u64,
+                    observations: old.observations.saturating_add(1),
+                    last: now,
+                }
+            }
+            _ => VerifiedCost {
+                mean_ms: ms,
+                observations: 1,
+                last: now,
+            },
+        });
+    }
+
+    fn fresh_cost(&self, now: Instant) -> Option<u64> {
+        if !self.seed || self.bad || self.sampled_route == SampledRoute::Unknown {
+            return None;
+        }
+        self.verified_cost
+            .filter(|cost| {
+                cost.observations >= 2
+                    && now.saturating_duration_since(cost.last) <= SOURCE_SCORE_MAX_AGE
+            })
+            .map(|cost| cost.mean_ms)
+    }
+
     fn can_expand(&self) -> bool {
         self.seed
             && !self.bad
@@ -347,6 +443,7 @@ impl SenderSlot {
     fn start(&mut self) -> u32 {
         self.active += 1;
         self.attempted = true;
+        self.preference_bypasses = 0;
         self.epoch
     }
 
@@ -357,6 +454,9 @@ impl SenderSlot {
     }
 
     fn failure(&mut self, epoch: u32, recoverable: bool) {
+        // A failed observation or old epoch cannot preserve an attractive
+        // stale score; successful new pieces must earn it again.
+        self.reset_score();
         if self.bad || !self.seed || !recoverable {
             self.bad = true;
             return;
@@ -401,6 +501,39 @@ fn next_source(slots: &[SenderSlot], cursor: usize, allow_extra: bool) -> Option
         })
 }
 
+// Preserve the existing cold-source opportunity, registry behavior, global
+// stream cap, and direct-only expansion. Only prefer another idle, already
+// authorized peer when both have fresh full-piece observations and the
+// candidate is at least 1.5x faster. Bounded bypasses guarantee exploration.
+fn ranked_next_source(
+    slots: &mut [SenderSlot],
+    cursor: usize,
+    allow_extra: bool,
+    now: Instant,
+) -> Option<(usize, bool)> {
+    let fallback = next_source(slots, cursor, allow_extra)?;
+    let base = &slots[fallback];
+    if base.active != 0 || !base.attempted || base.preference_bypasses >= SOURCE_PREFERENCE_BYPASSES
+    {
+        return Some((fallback, false));
+    }
+    let Some(base_cost) = base.fresh_cost(now) else {
+        return Some((fallback, false));
+    };
+    let best = (0..slots.len())
+        .map(|offset| (cursor + offset) % slots.len())
+        .filter(|&i| i != fallback && slots[i].active == 0 && slots[i].attempted)
+        .filter_map(|i| slots[i].fresh_cost(now).map(|cost| (i, cost)))
+        .min_by_key(|&(_, cost)| cost);
+    if let Some((other, cost)) = best
+        && u128::from(cost) * 3 <= u128::from(base_cost) * 2
+    {
+        slots[fallback].preference_bypasses += 1;
+        return Some((other, true));
+    }
+    Some((fallback, false))
+}
+
 struct PieceJob<'a> {
     shared: &'a Shared,
     content: &'a Content,
@@ -416,11 +549,12 @@ impl PieceJob<'_> {
         epoch: u32,
         source: Arc<Source>,
         i: u32,
-        probe: CapacityProbe,
+        mut probe: CapacityProbe,
     ) -> (usize, u32, u32, CapacityProbe, Result<Vec<u8>>) {
         let task = async {
             let n = piece_len(self.content.size, i)?;
             self.shared.down.pace(n as u64).await;
+            probe.wire_started = Some(Instant::now());
             let _request = matches!(source.as_ref(), Source::Seed { .. })
                 .then(|| self.phases.begin_peer_piece(src));
             let data = source.read(i, n, self.phases).await?;
@@ -475,10 +609,15 @@ impl PieceJob<'_> {
                         slot.observe_route(&peer.route());
                     }
                 }
-                let Some(src) = next_source(&slots, cursor, allow_extra) else {
+                let Some((src, preferred)) =
+                    ranked_next_source(&mut slots, cursor, allow_extra, Instant::now())
+                else {
                     break;
                 };
                 if let Some(i) = tasks.pop_front() {
+                    if preferred {
+                        p.preferred_source_choices = p.preferred_source_choices.saturating_add(1);
+                    }
                     let epoch = slots[src].start();
                     cursor = (src + 1) % slots.len();
                     pending.insert(i, (src, Some(Instant::now() + Duration::from_secs(3)), 1u8));
@@ -583,6 +722,15 @@ impl PieceJob<'_> {
                                 n,
                                 parallel,
                             );
+                            if let Some(wire_started) = probe.wire_started {
+                                let now = Instant::now();
+                                slots[src].observe_verified_cost(
+                                    probe,
+                                    now.saturating_duration_since(wire_started),
+                                    n,
+                                    now,
+                                );
+                            }
                             p.record_peer(id.clone(), &route, n);
                         }
                         Source::Registry(_) => p.origin += n,
@@ -937,8 +1085,9 @@ mod tests {
 
 #[cfg(test)]
 mod sender_slots_tests {
-    use super::{PIECE, SenderSlot, next_source};
+    use super::{PIECE, SOURCE_PREFERENCE_BYPASSES, SenderSlot, next_source, ranked_next_source};
     use std::time::Duration;
+    use tokio::time::Instant;
 
     fn verify(slot: &mut SenderSlot, route: &str, secs: u64) {
         let probe = slot.capacity_probe();
@@ -1065,6 +1214,121 @@ mod sender_slots_tests {
         assert_eq!(slot.capacity_limit, 6);
         slot.active = 6;
         assert!(!slot.can_expand());
+    }
+
+    fn score(slot: &mut SenderSlot, route: &str, ms: u64, now: Instant) {
+        slot.observe_route(route);
+        slot.attempted = true;
+        let probe = slot.capacity_probe();
+        for _ in 0..2 {
+            slot.observe_verified_cost(probe, Duration::from_millis(ms), PIECE, now);
+        }
+    }
+
+    #[test]
+    fn ranked_source_requires_meaningful_fresh_verified_cost_and_bounded_exploration() {
+        let now = Instant::now();
+        let mut slots = vec![SenderSlot::new(true), SenderSlot::new(true)];
+        score(&mut slots[0], "relay", 80_000, now);
+        assert_eq!(
+            ranked_next_source(&mut slots, 0, true, now),
+            Some((1, false))
+        );
+        score(&mut slots[1], "direct", 5_000, now);
+        for _ in 0..SOURCE_PREFERENCE_BYPASSES {
+            assert_eq!(
+                ranked_next_source(&mut slots, 0, true, now),
+                Some((1, true))
+            );
+            slots[1].start();
+            slots[1].active -= 1;
+        }
+        assert_eq!(
+            ranked_next_source(&mut slots, 0, true, now),
+            Some((0, false))
+        );
+        slots[0].start();
+        slots[0].active -= 1;
+        let stale = now + Duration::from_secs(121);
+        assert_eq!(
+            ranked_next_source(&mut slots, 0, true, stale),
+            Some((0, false))
+        );
+        slots[1].observe_route("relay");
+        assert!(slots[1].fresh_cost(now).is_none());
+        assert_eq!(
+            ranked_next_source(&mut slots, 0, true, now),
+            Some((0, false))
+        );
+    }
+
+    #[test]
+    fn small_score_difference_active_or_unknown_alternative_keeps_existing_order() {
+        let now = Instant::now();
+        let mut slots = vec![SenderSlot::new(true), SenderSlot::new(true)];
+        score(&mut slots[0], "relay", 10_000, now);
+        score(&mut slots[1], "direct", 8_000, now);
+        assert_eq!(
+            ranked_next_source(&mut slots, 0, true, now),
+            Some((0, false))
+        );
+        slots[1].observe_route("relay");
+        score(&mut slots[1], "relay", 4_000, now);
+        slots[1].active = 1;
+        assert_eq!(
+            ranked_next_source(&mut slots, 0, true, now),
+            Some((0, false))
+        );
+        slots[1].active = 0;
+        slots[1].observe_route("unknown");
+        assert_eq!(
+            ranked_next_source(&mut slots, 0, true, now),
+            Some((0, false))
+        );
+    }
+
+    #[test]
+    fn stale_route_failure_and_partial_piece_cannot_reestablish_preference() {
+        let now = Instant::now();
+        let mut slot = SenderSlot::new(true);
+        score(&mut slot, "relay", 5_000, now);
+        let stale = slot.capacity_probe();
+        slot.observe_route("direct");
+        slot.observe_verified_cost(stale, Duration::from_millis(10), PIECE, now);
+        assert!(slot.fresh_cost(now).is_none());
+        let current = slot.capacity_probe();
+        for _ in 0..2 {
+            slot.observe_verified_cost(current, Duration::from_millis(10), 128, now);
+        }
+        assert!(slot.fresh_cost(now).is_none());
+        score(&mut slot, "direct", 6_000, now);
+        slot.failure(0, true);
+        assert!(slot.fresh_cost(now).is_none());
+        let mut slots = vec![SenderSlot::new(false), slot];
+        slots[0].attempted = true;
+        score(&mut slots[1], "direct", 5_000, now);
+        assert_eq!(
+            ranked_next_source(&mut slots, 0, true, now),
+            Some((0, false))
+        );
+        slots[1].bad = true;
+        assert_eq!(
+            ranked_next_source(&mut slots, 0, true, now),
+            Some((0, false))
+        );
+    }
+
+    #[test]
+    fn recent_recovery_can_be_remeasured_without_lifetime_stall_switch() {
+        let now = Instant::now();
+        let mut slot = SenderSlot::new(true);
+        score(&mut slot, "relay", 75_000, now);
+        let recent = now + Duration::from_secs(121);
+        // Old observation is no longer a live cost. After a fresh pair of
+        // verified pieces the recovered source is eligible again.
+        assert!(slot.fresh_cost(recent).is_none());
+        score(&mut slot, "relay", 4_000, recent);
+        assert_eq!(slot.fresh_cost(recent), Some(4_000));
     }
 
     #[test]

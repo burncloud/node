@@ -119,6 +119,7 @@ impl Stats {
             verified: VerifiedRouteWindow::default(),
             retries: 0,
             hedges: 0,
+            preferred_source_choices: 0,
             finished: false,
         };
         progress.update("finding peers");
@@ -275,6 +276,7 @@ pub(super) struct Progress {
     verified: VerifiedRouteWindow,
     pub retries: u32,
     pub hedges: u32,
+    pub preferred_source_choices: u32,
     pub finished: bool,
 }
 /// Relative monotonic observations, independent of verified-byte accounting.
@@ -591,6 +593,18 @@ impl VerifiedRouteWindow {
         } else {
             "observing"
         };
+        // Historical max gap remains a strict run gate; a recovered path
+        // can nevertheless have useful current goodput. Never use lifetime
+        // assessment as a realtime migration or retry trigger.
+        let current_assessment = if current_gap > ROUTE_GAP_MS {
+            "stalled"
+        } else if recent_ms == VERIFIED_WINDOW_MS && recent_bps < ROUTE_MIN_BPS {
+            "low-goodput"
+        } else if recent_ms == VERIFIED_WINDOW_MS && recent_bps >= ROUTE_MIN_BPS {
+            "recent-healthy"
+        } else {
+            "observing"
+        };
         json!({
             "scope":"conservative published verified peer bytes only; not release acceptance",
             "observed_elapsed_ms":elapsed,"recent_window_ms":recent_ms,
@@ -599,7 +613,7 @@ impl VerifiedRouteWindow {
             "first_verified_ms":self.first_ms,"last_verified_ms":self.last_ms,
             "current_gap_ms":current_gap,"max_gap_ms":max_gap,
             "recent_sampled_route_bytes":{"direct":recent.direct,"relay":recent.relay,"unknown":recent.unknown},
-            "assessment":assessment
+            "assessment":assessment,"current_assessment":current_assessment
         })
     }
 }
@@ -629,7 +643,7 @@ impl Progress {
         let elapsed_ms = self.start.elapsed().as_millis() as u64;
         let v = json!({"model":self.model,"digest":self.digest,"total":self.size,"completed":transfer+self.reused,
             "peer_bytes":peer_bytes,"origin_bytes":self.origin,"reused_bytes":self.reused,
-            "retries":self.retries,"hedges":self.hedges,"sources":sources,"peers":sources.len(),"speed_bps":(transfer as f64/elapsed) as u64,
+            "retries":self.retries,"hedges":self.hedges,"preferred_source_choices":self.preferred_source_choices,"sources":sources,"peers":sources.len(),"speed_bps":(transfer as f64/elapsed) as u64,
             "elapsed_ms":elapsed_ms,"status":status,"phases":self.phases.snapshot(),
             "verified_route_health":self.verified.snapshot(elapsed_ms)});
         self.history.lock().unwrap().active.insert(
@@ -677,6 +691,26 @@ mod tests {
         assert_eq!(stale["recent_bps"], 0);
         assert_eq!(stale["current_gap_ms"], 130_000);
         assert_eq!(stale["peer_bytes"], 300u64 * 1024 * 1024);
+    }
+
+    #[test]
+    fn current_health_recovers_but_lifetime_gap_remains_failed() {
+        let mut w = VerifiedRouteWindow::default();
+        let piece = 4 * 1024 * 1024;
+        w.record(7_000, "relay", piece);
+        w.record(82_000, "relay", piece);
+        for t in (86_000..=298_000).step_by(4_000) {
+            w.record(t, "relay", piece);
+        }
+        let recovered = w.snapshot(300_000);
+        assert_eq!(recovered["assessment"], "stalled");
+        assert_eq!(recovered["max_gap_ms"], 75_000);
+        assert_eq!(recovered["current_gap_ms"], 2000);
+        assert_eq!(recovered["current_assessment"], "recent-healthy");
+        // A fast burst cannot mask a current outage.
+        let stalled = w.snapshot(365_000);
+        assert_eq!(stalled["assessment"], "stalled");
+        assert_eq!(stalled["current_assessment"], "stalled");
     }
 
     #[test]
