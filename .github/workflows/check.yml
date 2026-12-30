@@ -420,6 +420,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          fetch-depth: 2
           persist-credentials: false
       - name: Provision exact official external Linux CPU engine (no native compilation)
         run: |
@@ -587,7 +588,7 @@ jobs:
         timeout-minutes: 3
         run: |
           set -euo pipefail
-          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]] && git rev-parse --verify HEAD^1 >/dev/null 2>&1; then
             changed="$(git diff --name-only HEAD^1 HEAD)"
             if ! grep -Eq '^(scripts/(test-)?physical-wan-model-receiver\.py|\.github/workflows/check\.yml)$' <<<"$changed"; then
               echo 'Reverse receiver unchanged; dedicated actual fixture not needed'
