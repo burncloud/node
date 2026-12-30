@@ -32,6 +32,8 @@ PIN = "7485fe6f11af29433bc51cab58009521f205840f5b4ae3a32fa7f92e8534fdf5"
 URL = ("https://huggingface.co/Qwen/Qwen3-4B-GGUF/resolve/"
        "bc640142c66e1fdd12af0bd68f40445458f3869b/Qwen3-4B-Q4_K_M.gguf")
 HOLD = 7200
+PUBLIC_AP_HOLD = 1800
+PUBLIC_AP_RELAY = b"https://aps1-1.relay.n0.iroh.link/"
 MIN_GOODPUT = 524288
 SCRIPT = Path(__file__).resolve().parent
 OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -95,11 +97,11 @@ def transport(value):
     return row
 
 
-def observation(state, expected_policy="public"):
+def observation(state, expected_policy="public", expected_upload_limit=8*1024**2):
     need(expected_policy in ("public","custom"), "invalid expected seed relay policy")
     need(state["enabled"] is True and state["relay_policy"] == expected_policy
          and state["receive_only"] is False and state["source_file"] is False
-         and integer(state["upload_limit_bps"]) == 8*1024**2,
+         and integer(state["upload_limit_bps"]) == expected_upload_limit,
          "unexpected seed mode")
     uploads = state["upload_observation"]
     active, closed = uploads["active"], uploads["recent_closed"]
@@ -154,10 +156,16 @@ def request():
     for k in ("zip_sha","archive_sha","binary_sha","certificate_sha"):
         need(re.fullmatch(r"[0-9a-f]{64}", req[k]) is not None, "invalid exact digest")
     need(re.fullmatch(r"[0-9a-f]{40}", req["source_sha"]) is not None, "invalid exact source")
+    profile=os.environ.get("WAN_PUBLIC_RELAY_PROFILE","public-default")
+    need(profile in ("public-default","public-ap-dev"),"unsupported explicitly selected public relay profile")
     have_file="WAN_OWNED_RELAY_CONFIG_FILE" in os.environ
     have_pin="WAN_OWNED_RELAY_CONFIG_SHA256" in os.environ
     need(have_file==have_pin, "owned relay configuration and digest must be paired")
-    if have_file:
+    if profile=="public-ap-dev":
+        need(not have_file,"public development profile cannot use a private config override")
+        req.update(relay_policy="custom",relay_profile=profile,
+                   owned_relay_config_sha256=hashlib.sha256(PUBLIC_AP_RELAY).hexdigest())
+    elif have_file:
         pin=os.environ["WAN_OWNED_RELAY_CONFIG_SHA256"]
         need(bool(os.environ["WAN_OWNED_RELAY_CONFIG_FILE"]) and re.fullmatch(r"[0-9a-f]{64}",pin) is not None,
              "invalid owned relay config reference")
@@ -202,13 +210,23 @@ def decode_public_certificate(encoded, expected_sha):
     return pem
 
 
+def hold_window(req):
+    return PUBLIC_AP_HOLD if req.get("relay_profile")=="public-ap-dev" else HOLD
+
+def upload_limit(req):
+    return 2*1024**2 if req.get("relay_profile")=="public-ap-dev" else 8*1024**2
+
 def prepare(root, req):
     issued=datetime.strptime(req["request_id"].removeprefix("wan-3060-"),"%Y%m%d-%H%M%S").replace(tzinfo=timezone.utc)
     age=(datetime.now(timezone.utc)-issued).total_seconds()
     need(-60<=age<=1200,"stale one-shot dispatch")
     root.mkdir(mode=0o700)
     if req.get("relay_policy")=="custom":
-        raw=read_owned_relay_config(os.environ["WAN_OWNED_RELAY_CONFIG_FILE"],req["owned_relay_config_sha256"])
+        if req.get("relay_profile")=="public-ap-dev":
+            raw=PUBLIC_AP_RELAY
+            need(hashlib.sha256(raw).hexdigest()==req["owned_relay_config_sha256"],"fixed development relay digest mismatch")
+        else:
+            raw=read_owned_relay_config(os.environ["WAN_OWNED_RELAY_CONFIG_FILE"],req["owned_relay_config_sha256"])
         with (root/"owned-relay.cfg").open("xb") as f:
             f.write(raw)
         (root/"owned-relay.cfg").chmod(0o600)
@@ -250,7 +268,7 @@ def seed_env(root, port, req=None):
     result={"PATH":os.environ["PATH"],"HOME":str(root),"TOKIO_WORKER_THREADS":"2",
             "BURNCLOUD_HOST":f"127.0.0.1:{port}","BURNCLOUD_MODELS":str(root/"models"),
             "BURNCLOUD_REGISTRY":"off","BURNCLOUD_LLAMA_ENGINE_DIR":"off",
-            "BURNCLOUD_P2P":"relay","BURNCLOUD_P2P_UPLOAD_BPS":str(8*1024**2),
+            "BURNCLOUD_P2P":"relay","BURNCLOUD_P2P_UPLOAD_BPS":str(upload_limit(req)),
             "BURNCLOUD_P2P_PARALLELISM":"1","RUNNER_TRACKING_ID":os.environ.get("RUNNER_TRACKING_ID","")}
     policy=req.get("relay_policy","public")
     need(policy in ("public","custom"),"invalid expected relay policy")
@@ -312,7 +330,7 @@ def start(root, req):
     env=seed_env(root,port,req)
     checkpoint(root,"launch")
     with (root/"seed.log").open("xb") as log:
-        p=subprocess.Popen(["timeout","--signal=TERM","--kill-after=30s",str(HOLD),str(binary),"serve"],
+        p=subprocess.Popen(["timeout","--signal=TERM","--kill-after=30s",str(hold_window(req)),str(binary),"serve"],
                            env=env,cwd=root,stdout=log,stderr=log,stdin=subprocess.DEVNULL,start_new_session=True)
     start_time=int(time.time())
     rec={"pid":p.pid,"start_tick":start_tick(p.pid),"started_utc":start_time,"port":port}
@@ -348,7 +366,7 @@ def start(root, req):
         need(len(state["shares"])==1 and state["shares"][0]["digest"]=="sha256:"+PIN
              and state["shares"][0]["size"]==SIZE,"unexpected seed share scope")
         checkpoint(root,"sender-observation")
-        initial=observation(state,req.get("relay_policy","public"))
+        initial=observation(state,req.get("relay_policy","public"),upload_limit(req))
         delivery=root/"delivery";delivery.mkdir(mode=0o700)
         cipher=delivery/"ticket.cms"
         checkpoint(root,"ticket-encryption")
@@ -359,7 +377,7 @@ def start(root, req):
                         "-in",str(private),"-out",str(cipher)],check=True,
                        stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=30)
         private.unlink()
-        receipt={"request_id":req["request_id"],"expires_at_utc":start_time+HOLD-120,
+        receipt={"request_id":req["request_id"],"expires_at_utc":start_time+hold_window(req)-120,
                  "model":MODEL,"weight_sha256":PIN,"weight_bytes":SIZE,
                  "seed_binary_sha256":req["binary_sha"],"cipher_sha256":sha(cipher),
                  "initial_observation":initial,
@@ -367,6 +385,10 @@ def start(root, req):
         if req.get("relay_policy")=="custom":
             receipt["relay_policy"]="custom"
             receipt["owned_relay_config_sha256"]=req["owned_relay_config_sha256"]
+            if req.get("relay_profile")=="public-ap-dev":
+                receipt["relay_profile"]="public-ap-dev"
+                receipt["probe_only_policy"]=True
+                receipt["upload_limit_bps"]=upload_limit(req)
         (delivery/"receipt.json").write_text(json.dumps(receipt,indent=2)+"\n")
         checkpoint(root,"receipt-ready")
         print("One opaque encrypted ticket and redacted receipt prepared.")
@@ -395,7 +417,7 @@ def alive(rec):
 
 def hold(root, req):
     rec=record(root);samples=[];reason="hard-deadline"
-    while alive(rec) and time.time()<rec["started_utc"]+HOLD-120:
+    while alive(rec) and time.time()<rec["started_utc"]+hold_window(req)-120:
         try:
             state=api(rec["port"],"p2p")
         except (OSError,ValueError):
@@ -406,15 +428,18 @@ def hold(root, req):
             continue
         # A malformed/unsanitary local report fails closed rather than being
         # silently classified as no progress (the cleanup step still runs).
-        snap=observation(state,req.get("relay_policy","public"))
+        snap=observation(state,req.get("relay_policy","public"),upload_limit(req))
         samples.append({"elapsed_ms":int((time.time()-rec["started_utc"])*1000),**snap})
         need(len(samples)<=800,"excessive observations")
         # Do not prolong a demonstrably unusable first transfer. Allow
         # a 6-minute window after the first prepared piece so the owner's
         # 5-minute bounded test can save its own final observation first.
         first=next((x for x in samples if x["prepared_total_bytes"]>0),None)
-        if first is not None and snap["transport_acked_observed_bytes"] < MIN_GOODPUT*300:
-            if samples[-1]["elapsed_ms"]-first["elapsed_ms"]>=360000:
+        if first is not None and samples[-1]["elapsed_ms"]-first["elapsed_ms"]>=360000:
+            if req.get("relay_profile")=="public-ap-dev":
+                reason="limited-public-development-probe-ended"
+                break
+            if snap["transport_acked_observed_bytes"] < MIN_GOODPUT*300:
                 reason="first-probe-transport-acked-goodput-too-low"
                 break
         time.sleep(10)
