@@ -1,5 +1,6 @@
 //! Standalone pinned GGUF downloads. The client for these requests never
 //! inherits registry authorization, even if a user supplies a same-host URL.
+mod range_probe;
 use super::{Layer, MAX_BLOB, Model, Origin, Source, Store, digest_hex, normalize};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use reqwest::{Client, Method, Response, StatusCode, Url, header};

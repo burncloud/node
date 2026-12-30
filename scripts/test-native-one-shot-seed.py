@@ -191,6 +191,13 @@ def mirror_follow_source(root,binary,model,pin,size,follow_work):
         need(probed.returncode==0,"HTTPS mirror metadata CLI did not succeed")
         probe=json.loads(probed.stdout);candidates=probe.get("candidates",[])
         need(probe.get("verified") is False and probe.get("payload_bytes")==0 and probe.get("origin_bytes")==0 and len(candidates)==2 and candidates[0].get("candidate_index")==1 and candidates[0].get("metadata_eligible") is True and candidates[1].get("candidate_index")==2 and candidates[1].get("metadata_eligible") is False and counter["requests"]==2 and counter["body"]==0 and not (root/"models").exists() and b"https://" not in probed.stdout,"metadata probe transferred a body, leaked URL or wrote cache")
+        # An explicitly requested origin sample is separate from the HEAD
+        # preflight and from all peer acquisition accounting.
+        sample=65536
+        sampled=subprocess.run([str(binary),"model-mirror-range-probe","--url",base_url+"/model.gguf","--sha256",pin,"--bytes",str(size),"--sample-bytes",str(sample)],cwd=root,env=e,stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,timeout=35)
+        need(sampled.returncode==0,"HTTPS bounded origin sample CLI did not succeed")
+        sample_report=json.loads(sampled.stdout);rows=sample_report.get("candidates",[])
+        need(sample_report.get("sample_complete") is True and sample_report.get("verified") is False and sample_report.get("origin_bytes")==sample and sample_report.get("payload_bytes")==sample and sample_report.get("peer_bytes")==0 and len(rows)==1 and rows[0].get("sample_complete") is True and rows[0].get("http_status")==206 and type(rows[0].get("first_payload_ms")) is int and counter["requests"]==3 and counter["body"]==sample and not (root/"models").exists() and b"https://" not in sampled.stdout,"bounded origin sample size/accounting/cache/URL policy failed")
         with log.open("wb") as out:
             daemon=subprocess.Popen([str(binary),"serve"],cwd=root,env=e,stdin=subprocess.DEVNULL,stdout=out,stderr=out)
         opener=urllib.request.build_opener(urllib.request.ProxyHandler({}));deadline=time.monotonic()+25;host=None
@@ -235,7 +242,7 @@ def mirror_follow_source(root,binary,model,pin,size,follow_work):
         need("model cache space checked (cold-caller-space:" in err.read_text(errors="replace"),"native cold HTTPS model capacity receipt absent")
         blob=root/"models"/"blobs"/("sha256-"+pin)
         with opener.open(host+"/api/p2p",timeout=4) as result:state=json.load(result)
-        need(state.get("receive_only") is True and not state.get("shares") and blob.stat().st_size==size and sha(blob)==pin and counter["body"]==size,"HTTPS mirror acquisition or isolated source mismatch")
+        need(state.get("receive_only") is True and not state.get("shares") and blob.stat().st_size==size and sha(blob)==pin and counter["body"]==size+sample,"HTTPS mirror acquisition or isolated source mismatch")
         handoff=True
         return follow,out,err,ticket,ready,counter
     finally:
@@ -350,6 +357,9 @@ def run(binary,receipt,report,follow_on=False):
                 "mirror_head_only_probe":True if follow_on else None,
                 "mirror_head_payload_bytes":0 if follow_on else None,
                 "mirror_head_mismatch_refused":True if follow_on else None,
+                "mirror_sample_range_proven":True if follow_on else None,
+                "mirror_sample_origin_bytes":65536 if follow_on else None,
+                "mirror_sample_peer_bytes":0 if follow_on else None,
                 "mirror_follow_on_origin_bytes":size if follow_on else None,
                 "mirror_follow_on_downstream_peer_bytes":size if follow_on else None,
                 "mirror_follow_on_downstream_origin_bytes":0 if follow_on else None,
