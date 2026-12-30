@@ -35,8 +35,8 @@ on:
         description: Exact Linux executable SHA-256
         required: true
         type: string
-      recipient_public_certificate:
-        description: Ephemeral public X.509 certificate PEM, never private key
+      recipient_public_certificate_base64:
+        description: Single-line base64 of exact public X.509 certificate PEM bytes (never private key)
         required: true
         type: string
       recipient_certificate_sha:
@@ -82,7 +82,7 @@ jobs:
       - name: Verify exact original CI seed and pinned public 4B model
         env:
           GH_TOKEN: ${{ github.token }}
-          WAN_CERTIFICATE_PEM: ${{ inputs.recipient_public_certificate }}
+          WAN_CERTIFICATE_BASE64: ${{ inputs.recipient_public_certificate_base64 }}
         run: python3 scripts/physical-wan-model-seed.py prepare
       - name: Create one bounded test share and encrypt opaque ticket
         run: python3 scripts/physical-wan-model-seed.py start
