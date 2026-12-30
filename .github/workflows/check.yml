@@ -541,6 +541,25 @@ jobs:
           package="$temporary/$(basename "$1" .tar.gz)"
           cmp "$package/burncloud" target/release/burncloud
           python3 scripts/test-benchmark-sender.py --binary "$package/burncloud" --sender "$package/scripts/benchmark-peer-sender.py" --receiver "$package/scripts/benchmark-peer-receiver.py" --fixture "$fixture" --sha256 "$pin"
+      - name: Actual verified cache auto-seed A-to-B-to-C (isolated synthetic only)
+        if: matrix.group == 'peer-systemd'
+        timeout-minutes: 4
+        run: |
+          set -euo pipefail
+          sudo unshare --net -- bash -c '
+            set -euo pipefail
+            ip link set lo up
+            [[ $(ip -o link show | wc -l) == 1 ]]
+            runuser -u "$1" -- python3 "$2" --binary "$3" --manifest "$4" --report "$5"
+          ' _ "$(id -un)" "$PWD/scripts/test-verified-cache-auto-seed.py" "$PWD/target/release/burncloud" "$PWD/dist/release-candidate.json" "$RUNNER_TEMP/verified-cache-auto-seed.json"
+      - name: Publish verified-cache auto-seed evidence
+        if: matrix.group == 'peer-systemd'
+        uses: actions/upload-artifact@v4
+        with:
+          name: burncloud-node-verified-cache-auto-seed-evidence
+          path: ${{ runner.temp }}/verified-cache-auto-seed.json
+          if-no-files-found: error
+          retention-days: 7
       - name: Publish exact UI evidence
         uses: actions/upload-artifact@v4
         if: matrix.group == 'browser'

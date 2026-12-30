@@ -672,10 +672,10 @@ impl Network {
         self.service
             .0
             .edit(|cfg| {
-                if let Some(grant) = cfg.shares.remove(&name) {
-                    if self.service.0.auto_seed.contains(&grant.content.digest) {
-                        cfg.auto_suppressed.insert(grant.content.digest);
-                    }
+                if let Some(grant) = cfg.shares.remove(&name)
+                    && self.service.0.auto_seed.contains(&grant.content.digest)
+                {
+                    cfg.auto_suppressed.insert(grant.content.digest);
                 }
                 Ok(())
             })
