@@ -572,8 +572,15 @@ async fn single_seed_recovers_short_fin_and_reset_without_accepting_bad_bytes() 
 
 #[tokio::test]
 async fn single_seed_repeated_short_fin_is_bounded_and_wrong_hash_never_retried() -> Result<()> {
-    for (fault, maximum) in [(SeedFault::AlwaysShort, 4), (SeedFault::WrongHash, 1)] {
-        let data = weights(5);
+    // Keep the original multi-piece fault cases and add single-piece
+    // variants, where no independent valid tail can complete.
+    for (fault, maximum, mib) in [
+        (SeedFault::AlwaysShort, 4, 5),
+        (SeedFault::WrongHash, 1, 5),
+        (SeedFault::AlwaysShort, 4, 3),
+        (SeedFault::WrongHash, 1, 3),
+    ] {
+        let data = weights(mib);
         let hash = digest(&data);
         let attempts = Arc::new(AtomicU64::new(0));
         let (_seed, ticket, cap, mut sessions) =
@@ -591,12 +598,33 @@ async fn single_seed_repeated_short_fin_is_bounded_and_wrong_hash_never_retried(
         assert_eq!(attempts.load(Ordering::Relaxed), maximum);
         let status = receiver.status().await?;
         let last = &status["last"];
-        assert_eq!(last["peer_bytes"], 0);
-        assert_eq!(last["peers"], 0);
+        // Only piece zero is intentionally corrupted. A different in-flight
+        // piece may legitimately complete before the sender is refused.
+        // Reconcile every marked piece against the exact original fixture.
+        let part = tokio::fs::read(receiver.blob(&hash).with_extension("swarm.part")).await?;
+        assert_eq!(map.len(), data.len().div_ceil(4 * MIB));
+        let mut verified_bytes = 0;
+        for (i, bit) in map.iter().copied().enumerate() {
+            assert!(bit <= 1);
+            if bit == 1 {
+                let start = i * 4 * MIB;
+                let end = (start + 4 * MIB).min(data.len());
+                assert_eq!(&part[start..end], &data[start..end]);
+                verified_bytes += end - start;
+            }
+        }
+        if mib == 3 {
+            assert_eq!(verified_bytes, 0);
+        }
+        assert_eq!(last["peer_bytes"], verified_bytes);
+        assert_eq!(last["peers"], u64::from(verified_bytes > 0));
         let phases = &last["phases"];
         assert_eq!(phases["verified_table_sources"], 1);
         assert!(phases["first_peer_payload_ms"].is_u64());
-        assert!(phases["first_verified_peer_piece_ms"].is_null());
+        assert_eq!(
+            phases["first_verified_peer_piece_ms"].is_u64(),
+            verified_bytes > 0
+        );
         receiver.kill().await?;
         assert_no_test_capability(tmp.path(), &ticket, &cap)?;
         sessions.abort_all();
