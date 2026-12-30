@@ -5,7 +5,7 @@ $scriptPath=Join-Path $PSScriptRoot 'test-native-qwen4b-p2p-gpu.ps1'
 $tokens=$null;$errors=$null
 $ast=[Management.Automation.Language.Parser]::ParseFile($scriptPath,[ref]$tokens,[ref]$errors)
 if ($errors.Count -gt 0) {throw ($errors | Out-String)}
-$wanted=@('Require','Count-Exact','True-Flag','False-Flag','Positive-Number','Local-Directory','Local-File','Hold-VerifiedFile','Assert-EngineProof','Preflight-Engine','Read-Receipt','Child-Directories','New-ReceiptPath','Utc-Stamp','Assert-Binding','Assert-ModelReceipt','Assert-GpuReceipt','Assert-ProductReceipt')
+$wanted=@('Require','Count-Exact','True-Flag','False-Flag','Positive-Number','Local-Directory','Local-File','Hold-VerifiedFile','Assert-EngineProof','Preflight-Engine','Read-Receipt','Child-Directories','New-ReceiptPath','Utc-Stamp','Assert-Binding','Assert-ModelReceipt','Check-WanOptions','Assert-RelayReceipt','Assert-WanProbe','Plan-WanTransfer','Assert-GpuReceipt','Assert-ProductReceipt')
 $defs=@($ast.EndBlock.Statements | Where-Object {$_ -is [Management.Automation.Language.FunctionDefinitionAst] -and $_.Name -in $wanted})
 if ($defs.Count -ne $wanted.Count) {throw 'Missing wrapper controls'}
 . ([ScriptBlock]::Create(($defs | ForEach-Object {$_.Extent.Text}) -join "`n"))
@@ -63,6 +63,79 @@ $model.PSObject.Properties.Remove('transfer')
 $m=Assert-ModelReceipt $model $pin 1000 $true $false
 Require (-not $m.new_peer_transfer -and $m.reused_bytes -eq 1000) 'Local-only receipt must not claim new transfer';$passed++
 Expect-Failure {Assert-ModelReceipt $model $pin 1000 $true $true} 'Fresh verified peer bytes required'
+# A WAN branch requires an explicitly approved remaining lease and gates both
+# the full acquisition and GPU; these are synthetic receipts, not WAN evidence.
+Check-WanOptions $true $true $true $false $false $false $false $false 900 'NVIDIA GeForce RTX 3060';$passed++
+Check-WanOptions $true $true $true $true $true $true $true $true 900 'NVIDIA GeForce RTX 3060';$passed++
+Check-WanOptions $false $false $false $false $false $false $false $false 60 'fixture';$passed++
+Expect-Failure {Check-WanOptions $true $false $true $false $false $false $false $false 900 'NVIDIA GeForce RTX 3060'} 'Source lease remaining'
+Expect-Failure {Check-WanOptions $false $true $false $false $false $false $false $false 60 'fixture'} 'Source lease remaining'
+Expect-Failure {Check-WanOptions $true $true $false $false $false $false $false $false 900 'NVIDIA GeForce RTX 3060'} 'fresh approved ticket'
+Expect-Failure {Check-WanOptions $true $true $true $false $false $false $false $false 899 'NVIDIA GeForce RTX 3060'} 'RTX 3060 endurance'
+Expect-Failure {Check-WanOptions $true $true $true $false $false $false $false $false 900 'different GPU'} 'RTX 3060 endurance'
+Expect-Failure {Check-WanOptions $true $true $true $true $false $false $false $false 900 'NVIDIA GeForce RTX 3060'} 'only explicitly authorized owner relays'
+Expect-Failure {Check-WanOptions $true $true $true $true $true $true $true $false 900 'NVIDIA GeForce RTX 3060'} 'only explicitly authorized owner relays'
+Expect-Failure {Check-WanOptions $false $false $true $false $true $true $true $true 900 'fixture'} 'requires explicit Relay'
+$relay=[pscustomobject]@{relay_allowed=$false;requested_relay_policy='disabled';confirmed_relay_policy='disabled';requested_relay_only=$false;confirmed_relay_only=$false;requested_relay_auth_configured=$false;confirmed_relay_auth_configured=$false;relay_only_route_proven=$false;owned_relay_config_sha256=$pin}
+Assert-RelayReceipt $relay $false $false 'disabled' '' $false $true;$passed++
+$relay.confirmed_relay_policy='public'
+Expect-Failure {Assert-RelayReceipt $relay $false $false 'disabled' '' $false $true} 'Actual relay policy mismatch'
+$relay.confirmed_relay_policy='disabled';$relay.confirmed_relay_auth_configured=$null
+Assert-RelayReceipt $relay $false $false 'disabled' '' $false $false;$passed++
+Expect-Failure {Assert-RelayReceipt $relay $false $false 'disabled' '' $false $true} 'Actual owned relay authorization mismatch'
+$relay.relay_allowed=$true;$relay.requested_relay_policy='custom';$relay.confirmed_relay_policy='custom';$relay.requested_relay_only=$true;$relay.confirmed_relay_only=$true;$relay.requested_relay_auth_configured=$true;$relay.confirmed_relay_auth_configured=$true
+Expect-Failure {Assert-RelayReceipt $relay $true $true 'custom' $pin $true $true} 'Forced relay route proof missing'
+$relay.relay_only_route_proven=$true
+Assert-RelayReceipt $relay $true $true 'custom' $pin $true $true;$passed++
+Expect-Failure {Assert-RelayReceipt $relay $true $true 'custom' ('f'*64) $true $true} 'Owned relay pin mismatch'
+$length=2497280256L;$samples=@()
+for ($i=0;$i -le 20;$i++) {
+    $received=[long]$i*33554432L
+    $samples+=,[pscustomobject]@{elapsed_ms=[long]$i*15000L;peer_bytes=$received;reused_bytes=79691776L;origin_bytes=0L;direct_bytes=$received;relay_bytes=0L;unknown_bytes=0L}
+}
+$peer=$samples[-1].peer_bytes;$reuse=$samples[-1].reused_bytes
+$rate=[long][Math]::Floor($peer*1000.0/300000L);$recent=[long][Math]::Floor(($peer-$samples[12].peer_bytes)*1000.0/120000L)
+$probe=[pscustomobject]@{result='pass';profile='Resume';network_result='pass';resume_result='pass';cache_profile_result='pass';elapsed_ms=300000L;peer_bytes=$peer;reused_bytes=$reuse;origin_bytes=0L;verified_goodput_bps=$rate;recent_window_ms=120000L;recent_verified_goodput_bps=$recent;first_verified_progress_ms=15000L;max_sampled_progress_gap_ms=15000L;remaining_bytes=$length-$peer-$reuse;samples=$samples}
+$wan=[pscustomobject]@{result='probe-pass';verified=$false;model='qwen3-4b-pilot:q4_k_m';sha256=$pin;bytes=$length;probe_profile='Resume';probe=$probe}
+$passedProbe=Assert-WanProbe $wan $pin $length $false $false
+Require ($passedProbe.network_result -ceq 'pass' -and $passedProbe.verified_cache_bytes -eq ($peer+$reuse) -and $passedProbe.origin_bytes -eq 0L -and $passedProbe.direct_bytes -eq $peer -and $passedProbe.relay_bytes -eq 0L) 'Expected independently bound sample gate';$passed++
+$plan=Plan-WanTransfer $passedProbe 1800 320000L 7200
+Require ($plan.transfer_timeout_seconds -eq 1360L -and $plan.estimated_remaining_seconds -lt $plan.transfer_timeout_seconds) 'Measured remaining lease cap mismatch';$passed++
+Expect-Failure {Plan-WanTransfer $passedProbe 600 320000L 7200} 'Authorized source lease too short'
+Expect-Failure {Plan-WanTransfer $passedProbe 1800 320000L 300} 'Authorized source lease too short'
+$slowPlan=[pscustomobject]@{remaining_bytes=$passedProbe.remaining_bytes;verified_goodput_bps=$rate;recent_verified_goodput_bps=524288L}
+Expect-Failure {Plan-WanTransfer $slowPlan 3600 320000L 7200} 'Authorized source lease too short'
+
+$wan.result='probe-fail'
+Expect-Failure {Assert-WanProbe $wan $pin $length $false $false} 'Passing bounded warm-cache probe'
+$wan.result='probe-pass';$wan.verified=$true
+Expect-Failure {Assert-WanProbe $wan $pin $length $false $false} 'Passing bounded warm-cache probe'
+$wan.verified=$false;$samples[4].origin_bytes=1L
+Expect-Failure {Assert-WanProbe $wan $pin $length $false $false} 'Invalid bounded WAN sample accounting'
+$samples[4].origin_bytes=0L;$probe.recent_verified_goodput_bps=$recent+1
+Expect-Failure {Assert-WanProbe $wan $pin $length $false $false} 'WAN aggregate does not match sampled proof'
+$probe.recent_verified_goodput_bps=$recent;$probe.elapsed_ms=299000L
+Expect-Failure {Assert-WanProbe $wan $pin $length $false $false} 'WAN aggregate does not match sampled proof'
+$probe.elapsed_ms=300000L;$samples[20].elapsed_ms=299999L
+Expect-Failure {Assert-WanProbe $wan $pin $length $false $false} 'full 300 seconds'
+$samples[20].elapsed_ms=300000L
+Expect-Failure {Assert-WanProbe $wan $pin $length $true $true} 'Forced relay sample used a direct or unknown route'
+foreach ($sample in $samples) {$sample.relay_bytes=$sample.peer_bytes;$sample.direct_bytes=0L}
+$null=Assert-WanProbe $wan $pin $length $true $true;$passed++
+Expect-Failure {Assert-WanProbe $wan $pin $length $false $false} 'Direct-only probe used relay'
+foreach ($sample in $samples) {$sample.reused_bytes=0L}
+Expect-Failure {Assert-WanProbe $wan $pin $length $true $true} 'WAN throughput, resume, first-piece or stagnation gate failed'
+for ($i=0;$i -lt $samples.Count;$i++) {
+    $samples[$i].reused_bytes=$reuse
+    $samples[$i].peer_bytes=[long]$i*4194304L
+    $samples[$i].relay_bytes=$samples[$i].peer_bytes
+}
+Expect-Failure {Assert-WanProbe $wan $pin $length $true $true} 'WAN throughput, resume, first-piece or stagnation gate failed'
+for ($i=0;$i -lt $samples.Count;$i++) {
+    $samples[$i].peer_bytes=if ($i -lt 5) {0L} else {[long]$i*33554432L}
+    $samples[$i].relay_bytes=$samples[$i].peer_bytes
+}
+Expect-Failure {Assert-WanProbe $wan $pin $length $true $true} 'WAN throughput, resume, first-piece or stagnation gate failed'
 $chat=[pscustomobject]@{weight_sha256=$pin;gpu_layers=36;total_layers=36;process_id=101;gpu_memory=[pscustomobject]@{dedicated_bytes=3000000000L};output_tokens=16;tokens_per_second=41.5}
 $vector=[pscustomobject]@{weight_sha256=$embed;gpu_layers=7;total_layers=7;process_id=102;gpu_memory=[pscustomobject]@{dedicated_bytes=100000000L};dimensions=384;vectors=2}
 $endurance=[pscustomobject]@{result='pass';unload_pending=$false;unload_proven=$true;requested_seconds=900;elapsed_seconds=900.5;completed_cycles=80;chat_requests=80;embedding_requests=80;embedding_vectors=160;output_tokens=5120;embedding_tokens=800;chat_decode_tokens_per_second=41.5;gpu_samples=60;chat_min_dedicated_bytes=3000000000L;embed_min_dedicated_bytes=100000000L}
