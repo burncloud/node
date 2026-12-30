@@ -1,0 +1,89 @@
+name: Hostile network sender congestion A/B (test-only)
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/hostile-congestion-matrix.yml'
+      - 'scripts/test-wan-hostile-matrix.py'
+permissions:
+  contents: read
+  actions: read
+jobs:
+  congestion-300s:
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        case: [rtt200-loss5, rtt300-loss10, rtt400-loss15]
+        cc: [cubic, bbr3]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Offline controls including verified health invariants
+        run: python3 scripts/test-wan-hostile-matrix.py --self-test
+      - name: Verify identical stored telemetry candidate for both algorithms
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib,io,os,pathlib,runpy,tarfile,zipfile
+          d=pathlib.Path(os.environ["RUNNER_TEMP"])/"hostile-cc-candidate"
+          d.mkdir(mode=0o700);artifact=d/"candidate.zip"
+          raw="4ec62241b5e1c283f9ad7a4a9931cc4819d5feb7578a2c1ada9bf4b75a5bf803"
+          source="e294f4885ff9dbe5f9e2822bf9dee0a9170cd889"
+          archive="f58b836ebbc8aa7ce626faf79061526678b56796593f2a4881737c148b2aa59b"
+          binary="397599fb2dcaa78e96ed315ceb2dba08870a7fa952f181a94488ab7a79641f1e"
+          fetch=runpy.run_path("scripts/verify-uploaded-candidate.py")["fetch_exact"]
+          fetch("https://api.github.com/repos/burncloud/node/actions/artifacts/18233405594",
+                os.environ["GH_TOKEN"],"18233405594","52731510366",raw,artifact,
+                artifact_name="burncloud-node-linux-x86_64")
+          verify=runpy.run_path("scripts/verify-release-candidate.py")["verify_artifact"]
+          m=verify(artifact,raw,source,"0.3.2",archive,"52731510366")
+          assert m["binary_sha256"]==binary
+          with zipfile.ZipFile(artifact) as z:
+              with tarfile.open(fileobj=io.BytesIO(z.read("burncloud-node-0.3.2-linux-x86_64.tar.gz"))) as t:
+                  exe=d/"burncloud";exe.write_bytes(t.extractfile("burncloud-node-0.3.2-linux-x86_64/burncloud").read())
+                  assert hashlib.sha256(exe.read_bytes()).hexdigest()==binary;exe.chmod(0o700)
+          print("Identical exact verified candidate; no duplicate Node build.")
+          PY
+      - name: Real 300-second direct goodput case and health proof
+        env:
+          CASE: ${{ matrix.case }}
+          CC: ${{ matrix.cc }}
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/hostile-cc-results"
+          mkdir -m 700 "$out"
+          python3 scripts/test-wan-hostile-matrix.py --case "$CASE" --cc "$CC" --seed 3060 \
+            --binary "$RUNNER_TEMP/hostile-cc-candidate/burncloud" \
+            --binary-sha256 397599fb2dcaa78e96ed315ceb2dba08870a7fa952f181a94488ab7a79641f1e \
+            --report "$out/result.json"
+          python3 - "$out/result.json" "$CASE" "$CC" <<'PY'
+          import json,pathlib,sys
+          p=pathlib.Path(sys.argv[1]);r=json.loads(p.read_text())
+          assert r["case"]==sys.argv[2] and r["algorithm"]==sys.argv[3] and r["seed"]==3060
+          assert r["elapsed_ms"]>=300000 and r["origin_bytes"]==0 and r["reused_bytes"]==0
+          assert r["disk_verified_bytes"]>=r["peer_bytes"]
+          assert r["sources"] and all(s["proxy_evidence"] and s["revoked"] for s in r["sources"])
+          observed=[s["verified_route_health"] for s in r["samples"] if s.get("verified_route_health") is not None]
+          assert observed, "exact candidate did not publish verified route health"
+          assert r["samples"][-1]["verified_route_health"] is not None
+          assert all(h["recent_peer_bytes"]<=h["peer_bytes"] for h in observed)
+          out={"scope":"controlled synthetic single-source direct comparison, not WAN",
+               "case":r["case"],"algorithm":r["algorithm"],"proof":True,
+               "elapsed_ms":r["elapsed_ms"],"peer_bytes":r["peer_bytes"],
+               "gate":r["gate"],"health_frames":len(observed),"last_health":observed[-1]}
+          p.with_name("summary.json").write_text(json.dumps(out,indent=2))
+          print("Valid 300s measurement (gate may pass or fail):",r["gate"])
+          PY
+      - name: Publish redacted actual receipts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: burncloud-hostile-cc-${{ matrix.case }}-${{ matrix.cc }}
+          path: ${{ runner.temp }}/hostile-cc-results/
+          if-no-files-found: warn
+          retention-days: 7
