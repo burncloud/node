@@ -888,6 +888,29 @@ pub(crate) enum EngineCommand {
         cache_dir: PathBuf,
         #[arg(long)]
         relay: bool,
+        /// Explicit Linux owner opt-in: on full verified acquisition, seed
+        /// these exact archives and write new protected local ticket file.
+        #[arg(long)]
+        seed_ticket_output: Option<PathBuf>,
+    },
+    /// Explicit owner mirror acquisition into catalog-pinned private cache.
+    /// Never installs/executes or falls back from a peer-only request.
+    MirrorFetch {
+        #[arg(long, value_enum)]
+        backend: Backend,
+        #[arg(long, value_enum)]
+        target_os: Option<peer::TargetOs>,
+        /// Local owner-private JSON name/URL map for exactly the selected assets.
+        #[arg(long)]
+        mirror_map: PathBuf,
+        #[arg(long)]
+        cache_dir: PathBuf,
+        /// Permit the explicitly configured owner relay for optional seeding.
+        #[arg(long)]
+        relay: bool,
+        /// Explicit opt-in; new private local file, no plaintext stdout.
+        #[arg(long)]
+        seed_ticket_output: Option<PathBuf>,
     },
     /// Receive and verify exact archives over P2P, then install them offline.
     PeerInstall {
@@ -993,6 +1016,7 @@ impl EngineCommand {
                     archive_dir.as_deref(),
                     work_dir.as_deref(),
                     relay,
+                    None,
                 )
                 .await?;
             }
@@ -1042,14 +1066,59 @@ impl EngineCommand {
                 ticket_file,
                 cache_dir,
                 relay,
+                seed_ticket_output,
             } => {
                 let os = target_os.map_or(std::env::consts::OS, peer::TargetOs::label);
                 let selection = Selection::for_platform(os, "x86_64", backend)?;
+                if let Some(output) = &seed_ticket_output {
+                    peer::check_auto_seed_output(output, relay)?;
+                }
                 let receipt = peer::receive(&selection, &ticket_file, &cache_dir, relay).await?;
                 println!(
                     "{}",
                     json!({"verified":true,"archive_dir":receipt.archives,"transfers":receipt.transfers,"source":"p2p","scope":"archive identity only; no installation or GPU execution"})
                 );
+                if let Some(output) = seed_ticket_output {
+                    peer::seed(
+                        selection,
+                        Some(&receipt.archives),
+                        None,
+                        relay,
+                        Some(&output),
+                    )
+                    .await?;
+                }
+            }
+            Self::MirrorFetch {
+                backend,
+                target_os,
+                mirror_map,
+                cache_dir,
+                relay,
+                seed_ticket_output,
+            } => {
+                let os = target_os.map_or(std::env::consts::OS, peer::TargetOs::label);
+                let selection = Selection::for_platform(os, "x86_64", backend)?;
+                if let Some(output) = &seed_ticket_output {
+                    peer::check_auto_seed_output(output, relay)?;
+                }
+                let receipt =
+                    peer::mirror_receive(&selection, &mirror_map, &cache_dir, relay).await?;
+                println!(
+                    "{}",
+                    json!({"verified":true,"archive_dir":receipt.archives,"transfers":receipt.transfers,
+                        "source":"explicit-mirror","scope":"original catalog-pinned archive identity only; no installation or GPU execution"})
+                );
+                if let Some(output) = seed_ticket_output {
+                    peer::seed(
+                        selection,
+                        Some(&receipt.archives),
+                        None,
+                        relay,
+                        Some(&output),
+                    )
+                    .await?;
+                }
             }
             Self::PeerInstall {
                 backend,
@@ -1252,6 +1321,77 @@ async fn fetch(asset: &Asset, path: &Path) -> Result<()> {
         .send()
         .await
         .map_err(|_| anyhow::anyhow!("official archive download failed"))?;
+    receive_exact_archive(asset, path, r, false).await
+}
+
+// Owner explicitly chooses a public mirror URL. The embedded official catalog
+// still supplies all asset identities, not the mirror map. HTTP is permitted
+// only for numeric local loopback fixtures; redirects never leave the approved
+// origin, and no credential/query/fragment is accepted.
+fn checked_mirror_url(input: &str) -> Result<Url> {
+    let url = Url::parse(input).map_err(|_| anyhow::anyhow!("invalid engine mirror URL"))?;
+    let loopback =
+        url.scheme() == "http" && url.host_str() == Some("127.0.0.1") && url.port().is_some();
+    ensure!(
+        (url.scheme() == "https" || loopback)
+            && url.host_str().is_some()
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.query().is_none()
+            && url.fragment().is_none(),
+        "engine mirror must be an explicit public HTTPS URL or numeric loopback HTTP"
+    );
+    Ok(url)
+}
+
+async fn fetch_mirror(asset: &Asset, path: &Path, input: &str) -> Result<()> {
+    let url = checked_mirror_url(input)?;
+    let origin = url.origin();
+    let mut builder = Client::builder()
+        .referer(false)
+        .connect_timeout(Duration::from_secs(20))
+        .timeout(Duration::from_secs(600))
+        .redirect(reqwest::redirect::Policy::custom(move |a| {
+            if a.previous().len() < 5
+                && a.url().origin() == origin
+                && checked_mirror_url(a.url().as_str()).is_ok()
+            {
+                a.follow()
+            } else {
+                a.error("engine mirror redirect outside approved origin")
+            }
+        }));
+    if url.scheme() == "http" {
+        builder = builder.no_proxy();
+    }
+    let response = builder
+        .build()?
+        .get(url)
+        .header(reqwest::header::ACCEPT_ENCODING, "identity")
+        .send()
+        .await
+        .map_err(|_| anyhow::anyhow!("engine mirror archive download failed"))?;
+    ensure!(
+        response.status() == reqwest::StatusCode::OK,
+        "engine mirror did not return a full archive"
+    );
+    ensure!(
+        response
+            .headers()
+            .get_all(reqwest::header::CONTENT_ENCODING)
+            .iter()
+            .all(|v| v.as_bytes().eq_ignore_ascii_case(b"identity")),
+        "encoded engine mirror response refused"
+    );
+    receive_exact_archive(asset, path, response, true).await
+}
+
+async fn receive_exact_archive(
+    asset: &Asset,
+    path: &Path,
+    r: reqwest::Response,
+    mirror: bool,
+) -> Result<()> {
     ensure!(
         r.status().is_success(),
         "official archive download failed: HTTP {}",
@@ -1271,7 +1411,12 @@ async fn fetch(asset: &Asset, path: &Path) -> Result<()> {
     let started = Instant::now();
     let mut last = started;
     eprintln!(
-        "Fetching official {} ({} MiB)",
+        "Fetching {} {} ({} MiB)",
+        if mirror {
+            "catalog-pinned mirror"
+        } else {
+            "official"
+        },
         asset.name,
         asset.bytes / (1024 * 1024)
     );

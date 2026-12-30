@@ -1,0 +1,63 @@
+# Owner-opted original engine archive mirror/cache and seed chain
+
+The embedded immutable official llama.cpp release catalog is the authority
+for all CUDA, CPU and Vulkan archive names, exact sizes and SHA-256 digests.
+A mirror may supply bytes for the selected original asset, but cannot change
+its name, pin, target platform, or inventory. No arbitrary executable URL,
+no implicit origin fallback from a peer-only transfer, no installation or
+execution in this acquisition path.
+
+`engine mirror-fetch` is an explicit operator action, with an owner-private
+local JSON file mapping exactly one URL to each selected asset name. The map
+must contain exactly the selected catalog entries, no duplicates or unknown
+assets. URLs must be public HTTPS without credentials, queries or fragments
+(or numeric loopback HTTP for owned local fixtures); redirects cannot escape
+their approved origin. The payload is first staged privately and checked
+against independent catalog size and whole SHA; corrupt data never enters
+the pinned cache/export. Existing verified archives or cache are reused
+offline, unmarked/corrupt existing content is refused rather than overwritten.
+
+Example for an owner-approved mirror of Windows CUDA 13.5 assets, on a Linux
+first node (example URLs are placeholders, not verified mirror addresses):
+```json
+[
+  {"name":"llama-b13799-bin-win-cuda-13.5-x64.zip","url":"https://owner-approved.example/llama-b13799-bin-win-cuda-13.5-x64.zip"},
+  {"name":"cudart-llama-bin-win-cuda-13.5-x64.zip","url":"https://owner-approved.example/cudart-llama-bin-win-cuda-13.5-x64.zip"}
+]
+```
+
+Use an absolute new owner-private file and cache directory:
+```sh
+umask 077
+burncloud engine mirror-fetch --backend cuda13 --target-os windows \
+  --mirror-map "$OWNER_PRIVATE_PUBLIC_MIRROR_MAP" --cache-dir "$CACHE"
+```
+
+To explicitly become a new source automatically after **all** selected
+archives are independently verified, on a currently supported Linux sender:
+```sh
+BURNCLOUD_P2P_UPLOAD_BPS=2097152 burncloud engine mirror-fetch \
+  --backend cuda13 --target-os windows --mirror-map "$OWNER_PRIVATE_PUBLIC_MIRROR_MAP" \
+  --cache-dir "$CACHE" --seed-ticket-output "$NEW_PRIVATE_TICKET_FILE"
+```
+An existing P2P receiver may likewise append `--seed-ticket-output` to
+`engine peer-fetch`. No new public endpoint/discovery is created; direct
+is the default and relay auto-seeding requires an explicit custom authenticated
+owner relay. A nonzero upload cap is mandatory. The Linux process prepares
+a new private ephemeral isolated seed store from the verified original
+archive(s), creates the new local owner-only file only after all selected
+grants are ready, and stays active until stopped. Acquisition and seed-ready
+JSON report status and file path only; do not send private ticket contents,
+keys or tokens. Stopping the process invalidates tickets and removes the
+ephemeral seed scratch; the verified archive cache remains reusable. The
+private ticket file is not overwritten or automatically distributed/deleted.
+
+Archive mirror receipt counts verified accepted HTTP origin bytes separately
+from verified reused cache bytes and peer bytes (zero). Subsequent explicit
+peer fetch must report zero origin. Windows remains receiver-only; native
+safe sender support is a separate verified stage, not a relaxation of the
+existing Windows guard. The actual controlled archive acceptance reuses the
+same already-downloaded, officially pinned Windows Vulkan original archive
+for mirror A→B→C, without a second upstream download and without GPU/CUDA
+compilation. This is not a claim about real WAN speeds or commercial mirrors.
+

@@ -524,6 +524,27 @@ jobs:
           path: ${{ runner.temp }}/official-engine-peer-evidence.json
           if-no-files-found: error
           retention-days: 7
+      - name: Actual catalog-bound mirror and automatic engine archive seeding
+        if: matrix.group == 'peer-systemd'
+        timeout-minutes: 4
+        run: |
+          set -euo pipefail
+          file="$RUNNER_TEMP/official-peer-archive/llama-b13799-bin-win-vulkan-x64.zip"
+          printf '%s  %s\n' 'beb10e8a3fc3319606796edf76b3d0798a97619b5e78a48014bd33037d1eec5b' "$file" | sha256sum -c -
+          sudo unshare --net -- bash -c '
+            set -euo pipefail
+            ip link set lo up
+            [[ $(ip -o link show | wc -l) == 1 ]]
+            runuser -u "$1" -- python3 "$2" --binary "$3" --archive "$4" --manifest "$5" --report "$6"
+          ' _ "$(id -un)" "$PWD/scripts/test-engine-mirror-auto-seed.py" "$PWD/target/release/burncloud" "$file" "$PWD/dist/release-candidate.json" "$RUNNER_TEMP/engine-mirror-auto-seed.json"
+      - name: Publish verified engine mirror auto-seed evidence
+        if: matrix.group == 'peer-systemd'
+        uses: actions/upload-artifact@v4
+        with:
+          name: burncloud-node-engine-mirror-auto-seed-evidence
+          path: ${{ runner.temp }}/engine-mirror-auto-seed.json
+          if-no-files-found: error
+          retention-days: 7
       - name: Real loopback peer benchmark and isolated source lifecycle
         if: matrix.group == 'peer-systemd'
         timeout-minutes: 7
@@ -668,3 +689,4 @@ jobs:
             flags+=(--frozen-transition)
           fi
           python3 scripts/ci-acceptance-gate.py --jobs "$jobs" --run "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT" --head "$EXPECTED_JOB_HEAD" "${flags[@]}"
+
