@@ -107,6 +107,9 @@ enum Command {
         /// Download from the registry alone
         #[arg(long)]
         no_p2p: bool,
+        #[cfg(feature = "inference")]
+        #[command(flatten)]
+        native_seed: crate::p2p::once::ModelSeedOptions,
     },
     /// Share and download GGUF weights with trusted peers
     #[command(name = "p2p", subcommand)]
@@ -173,6 +176,9 @@ enum PeerCommand {
         bytes: Option<u64>,
         #[arg(required = true, value_name = "TICKET")]
         tickets: Vec<String>,
+        #[cfg(feature = "inference")]
+        #[command(flatten)]
+        native_seed: crate::p2p::once::ModelSeedOptions,
     },
 }
 
@@ -408,6 +414,8 @@ async fn dispatch(client: &Client, command: Command) -> Result<()> {
             source_url,
             sha256,
             bytes,
+            #[cfg(feature = "inference")]
+            native_seed,
         } => {
             let body = if let Some(source) = source_url {
                 let mut body =
@@ -423,7 +431,14 @@ async fn dispatch(client: &Client, command: Command) -> Result<()> {
             } else {
                 download_request(&model, peer, no_p2p)?
             };
+            #[cfg(feature = "inference")]
+            let lease =
+                native_seed.checked(body["digest"].as_str(), body["expected_bytes"].as_u64())?;
             transfer(client, "pull", body).await?;
+            #[cfg(feature = "inference")]
+            if let Some(lease) = lease {
+                lease.start().await?;
+            }
         }
         Command::P2p(action) => peer_command(client, action).await?,
         Command::Push { model } => transfer(client, "push", json!({"model":model})).await?,
@@ -688,6 +703,8 @@ async fn peer_command(client: &Client, action: PeerCommand) -> Result<()> {
             replace,
             sha256,
             bytes,
+            #[cfg(feature = "inference")]
+            native_seed,
         } => {
             let tickets = read_tickets(tickets, io::stdin().lock())?;
             let mut body = json!({"model":model,"tickets":tickets,"replace":replace});
@@ -705,7 +722,17 @@ async fn peer_command(client: &Client, action: PeerCommand) -> Result<()> {
                 body["expected_digest"] = json!(digest);
                 body["expected_bytes"] = json!(bytes);
             }
-            return transfer(client, "p2p/fetch", body).await;
+            #[cfg(feature = "inference")]
+            let lease = native_seed.checked(
+                body["expected_digest"].as_str(),
+                body["expected_bytes"].as_u64(),
+            )?;
+            transfer(client, "p2p/fetch", body).await?;
+            #[cfg(feature = "inference")]
+            if let Some(lease) = lease {
+                lease.start().await?;
+            }
+            return Ok(());
         }
     };
     let reply = send_json(client.post(url(path)).json(&body)).await?;

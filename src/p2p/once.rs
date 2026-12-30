@@ -44,6 +44,173 @@ pub(crate) struct SeedOnce {
     min_ready_seconds: u64,
 }
 
+/// Explicit follow-on source lease for a pinned local model acquisition.
+/// A receiving daemon stays receive-only; this separate foreground CLI
+/// owns the one-shot source, not the daemon or any persistent share state.
+#[derive(Args)]
+pub(crate) struct ModelSeedOptions {
+    /// Opt in to serving the exact verified local model with a fresh private work directory.
+    #[arg(long)]
+    seed_once_work_dir: Option<PathBuf>,
+    /// Explicit local daemon's configured model store; no remote paths accepted.
+    #[arg(long)]
+    seed_model_root: Option<PathBuf>,
+    /// Dedicated private IPv4 or loopback for the foreground lease.
+    #[arg(long)]
+    seed_bind_ip: Option<Ipv4Addr>,
+    /// Use only an explicitly authorized private relay for the foreground lease.
+    #[arg(long)]
+    seed_via_relay: bool,
+    /// Total source lease including verification (seconds).
+    #[arg(long, value_parser = clap::value_parser!(u64).range(60..=3600))]
+    seed_seconds: Option<u64>,
+    /// Minimum remaining time that must be available before a grant is published.
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..=3599))]
+    seed_min_ready_seconds: Option<u64>,
+}
+
+pub(crate) struct ModelSeedLease {
+    source: SourcePin,
+    work_dir: PathBuf,
+    bind_ip: Option<Ipv4Addr>,
+    relay: bool,
+    seconds: u64,
+    min_ready_seconds: u64,
+}
+
+fn validate_model_seed_endpoint(endpoint: &str) -> Result<()> {
+    let url = reqwest::Url::parse(endpoint).context("invalid local Node endpoint")?;
+    let loopback = url
+        .host_str()
+        .and_then(|s| s.trim_matches(['[', ']']).parse::<std::net::IpAddr>().ok())
+        .is_some_and(|ip| ip.is_loopback());
+    ensure!(
+        url.scheme() == "http"
+            && loopback
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.path() == "/"
+            && url.query().is_none()
+            && url.fragment().is_none(),
+        "model follow-on seed requires a literal local loopback Node HTTP endpoint"
+    );
+    Ok(())
+}
+
+impl ModelSeedOptions {
+    pub(crate) fn checked(
+        self,
+        digest: Option<&str>,
+        bytes: Option<u64>,
+    ) -> Result<Option<ModelSeedLease>> {
+        let Some(work_dir) = self.seed_once_work_dir else {
+            ensure!(
+                self.seed_model_root.is_none()
+                    && self.seed_bind_ip.is_none()
+                    && !self.seed_via_relay
+                    && self.seed_seconds.is_none()
+                    && self.seed_min_ready_seconds.is_none(),
+                "model seed options require an explicit seed-once work directory"
+            );
+            return Ok(None);
+        };
+        let digest = digest.context("follow-on model seed requires independent SHA-256")?;
+        let raw = super::raw(digest)?;
+        let bytes = bytes
+            .filter(|n| (24..=1 << 40).contains(n))
+            .context("follow-on model seed requires independent exact bytes")?;
+        validate_model_seed_endpoint(&crate::base_url())?;
+        let requested = self
+            .seed_model_root
+            .context("follow-on model seed requires an explicit local model root")?;
+        local_absolute(&requested)?;
+        ancestors(&requested)?;
+        let root = fs::canonicalize(&requested)?;
+        ensure!(
+            root == fs::canonicalize(crate::config::models()?)?,
+            "seed model root must match this local Node model store"
+        );
+        local_absolute(&work_dir)?;
+        let parent = work_dir.parent().context("seed work parent missing")?;
+        ancestors(parent)?;
+        ensure!(
+            !work_dir.try_exists()?
+                && !fs::canonicalize(parent)?.starts_with(&root)
+                && !root.starts_with(&work_dir),
+            "new seed work directory must be outside the local model store"
+        );
+        ensure!(
+            self.seed_via_relay != self.seed_bind_ip.is_some(),
+            "choose exactly one private bind or authenticated owner relay"
+        );
+        if let Some(ip) = self.seed_bind_ip {
+            ensure!(
+                ip.is_private() || ip.is_loopback(),
+                "one-shot sender requires private IPv4"
+            );
+        }
+        let seconds = self.seed_seconds.unwrap_or(900);
+        let min = self.seed_min_ready_seconds.unwrap_or(15);
+        ensure!(
+            min < seconds,
+            "minimum ready window must be less than total lease"
+        );
+        ensure!(
+            std::env::var("BURNCLOUD_P2P_UPLOAD_BPS")
+                .ok()
+                .and_then(|x| x.parse::<u64>().ok())
+                .is_some_and(|x| (16384..=(1 << 40)).contains(&x)),
+            "leased model seed requires explicit capped upload rate"
+        );
+        if self.seed_via_relay {
+            ensure!(
+                crate::config::var_os("BURNCLOUD_P2P_RELAY_URLS").is_some()
+                    && std::env::var_os("BURNCLOUD_P2P_RELAY_AUTH_FILE").is_some(),
+                "leased relay requires explicit private owner authorization"
+            );
+        }
+        Ok(Some(ModelSeedLease {
+            source: SourcePin {
+                file: root.join("blobs").join(format!("sha256-{raw}")),
+                digest: digest.to_owned(),
+                bytes,
+            },
+            work_dir,
+            bind_ip: self.seed_bind_ip,
+            relay: self.seed_via_relay,
+            seconds,
+            min_ready_seconds: min,
+        }))
+    }
+}
+impl ModelSeedLease {
+    pub(crate) async fn start(self) -> Result<()> {
+        let file = self.source.file.clone();
+        let digest = self.source.digest.clone();
+        let bytes = self.source.bytes;
+        // The download transaction already completed; the source still
+        // performs independent full pin and GGUF validation before listening.
+        let result = run_leased_seed(
+            vec![self.source],
+            true,
+            self.work_dir,
+            self.bind_ip,
+            self.relay,
+            self.seconds,
+            self.min_ready_seconds,
+        )
+        .await;
+        if result.is_err() {
+            println!(
+                "{}",
+                json!({"acquisition_status":"success","seed_session":"failed","local_file":file,"sha256":digest,"bytes":bytes,"recovery":"seed-once using the independently pinned local blob and a fresh work directory; reverify before sharing"})
+            );
+        }
+        result
+            .context("leased source session failed after model acquisition; retain the local model")
+    }
+}
+
 fn local_absolute(path: &Path) -> Result<()> {
     ensure!(
         path.is_absolute()
@@ -434,6 +601,25 @@ pub(crate) async fn run_leased_seed(
 #[cfg(test)]
 mod workspace_tests {
     use super::*;
+
+    #[test]
+    fn follow_on_seed_endpoint_requires_literal_plain_loopback() -> Result<()> {
+        for allowed in ["http://127.0.0.1:1234", "http://[::1]:1234/"] {
+            validate_model_seed_endpoint(allowed)?;
+        }
+        for denied in [
+            "https://127.0.0.1:1234",
+            "http://localhost:1234",
+            "http://192.168.1.2:1234",
+            "http://127.0.0.1:1234/path",
+            "http://127.0.0.1:1234/?q=1",
+            "http://127.0.0.1:1234/#x",
+            "http://owner@127.0.0.1:1234/",
+        ] {
+            assert!(validate_model_seed_endpoint(denied).is_err());
+        }
+        Ok(())
+    }
 
     #[test]
     fn work_capacity_counts_pinned_bytes_and_tables_without_allocating() -> Result<()> {
