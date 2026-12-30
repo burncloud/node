@@ -1,0 +1,194 @@
+#!/usr/bin/env python3
+"""Offline preflight / explicitly started one-shot owner Linux source.
+No GitHub token, origin download, public discovery, automated external message,
+or credential inspection. Existing exact binary, public model and recipient
+certificate supplied on the owner host. Only encrypted CMS and redacted receipts.
+"""
+import argparse,base64,hashlib,json,os,re,runpy,shutil,signal,stat,subprocess,tempfile,time
+from pathlib import Path
+from urllib.parse import urlsplit
+
+M=runpy.run_path(str(Path(__file__).with_name("physical-wan-model-seed.py")))
+need,sha,api,observation=M["need"],M["sha"],M["api"],M["observation"]
+MODEL=M["MODEL"];PIN=M["PIN"];SIZE=M["SIZE"]
+CAP=2*1024**2
+IDLE_READY_SECONDS=4500
+HARD_PROCESS_SECONDS=4800
+FIRST_WINDOW_MS=360000
+
+def regular(path):
+    path=Path(path)
+    need(path.is_absolute() and not path.is_symlink() and path.is_file(),"absolute existing regular file required")
+    path=path.resolve(strict=True)
+    need(path.is_file() and not any(c in str(path) for c in ("\n","\r","\0")),"invalid local path")
+    return path
+
+def pin_string(value,n=64):
+    need(isinstance(value,str) and re.fullmatch(r"[0-9a-f]{"+str(n)+r"}",value) is not None,"invalid public digest")
+    return value
+
+def verify_owner_urls(raw,allow_loopback=False):
+    # Reject implicit public discovery and any URL containing credentials,
+    # parameters, or non-root path. Node validates the final allowlist again.
+    urls=raw.decode("ascii").split(",")
+    need(1<=len(urls)<=8 and len(set(urls))==len(urls),"invalid owner relay allowlist")
+    for u in urls:
+        p=urlsplit(u)
+        loop=p.scheme=="http" and p.hostname=="127.0.0.1" and allow_loopback
+        need((p.scheme=="https" or loop) and p.hostname and not p.username and not p.password
+             and p.path in ("","/") and not p.query and not p.fragment and (p.port is None or 1<=p.port<=65535)
+             and all(33<=ord(c)<=126 for c in u),"owner relay HTTPS root URL required")
+        need(not p.hostname.lower().endswith(".iroh.link") and p.hostname.lower()!="iroh.link","public development relay not an owner path")
+    return len(urls)
+
+def public_certificate(path,pin):
+    path=regular(path)
+    need(0<path.stat().st_size<=8192,"public certificate size")
+    raw=path.read_bytes()
+    pem=M["decode_public_certificate"](base64.b64encode(raw).decode("ascii"),pin_string(pin))
+    with tempfile.TemporaryDirectory(prefix="bc-owner-cert-check-") as tmp:
+        p=Path(tmp)/"public.pem";p.write_bytes(pem)
+        subprocess.run(["openssl","x509","-in",str(p),"-checkend","7500","-noout"],
+                       stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,check=True,timeout=20)
+    return pem
+
+def preflight(a,model_pin=PIN,model_size=SIZE,allow_loopback=False):
+    need(os.name=="posix" and Path("/proc/self").is_dir(),"Linux owner source required")
+    binary,model=regular(a.binary),regular(a.model)
+    need(os.access(binary,os.X_OK) and sha(binary)==pin_string(a.binary_sha256),"exact owner binary mismatch")
+    need(model.stat().st_size==model_size and sha(model)==pin_string(model_pin),"independent model pin mismatch")
+    pem=public_certificate(a.recipient,a.recipient_sha256)
+    cfg=M["read_owned_relay_config"](str(regular(a.owned_relay_config)),pin_string(a.owned_relay_sha256))
+    count=verify_owner_urls(cfg,allow_loopback)
+    pin_string(a.source_sha,40)
+    out=Path(a.output_dir)
+    need(out.is_absolute() and not out.exists() and not out.is_symlink() and out.parent.is_dir(),"new absolute output directory required")
+    need(shutil.disk_usage(out.parent).free>=model_size+512*1024**2,"insufficient local disk for isolated model import")
+    return binary,model,pem,cfg,count
+
+def seal(opaque,pem,cipher):
+    need(opaque.stat().st_size>0 and opaque.stat().st_size<=1048576,"invalid opaque grant length")
+    subprocess.run(["openssl","cms","-encrypt","-binary","-aes-256-gcm","-outform","DER","-recip",str(pem),
+                    "-keyopt","rsa_padding_mode:oaep","-keyopt","rsa_oaep_md:sha256","-keyopt","rsa_mgf1_md:sha256",
+                    "-in",str(opaque),"-out",str(cipher)],check=True,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=30)
+
+def write_json(path,value):
+    with path.open("x") as f:json.dump(value,f,indent=2);f.write("\n")
+
+def stop_process(p):
+    if p.poll() is None:
+        p.terminate()
+        try:p.wait(timeout=25)
+        except subprocess.TimeoutExpired:
+            os.killpg(p.pid,signal.SIGKILL)
+            p.wait(timeout=10)
+    return p.poll() is not None
+
+def run(a,model_pin=PIN,model_size=SIZE,model_name=MODEL,allow_loopback=False,
+        ready_seconds=IDLE_READY_SECONDS,hard_seconds=HARD_PROCESS_SECONDS,first_window=FIRST_WINDOW_MS,min_ready=3600):
+    binary,model,pem,cfg,count=preflight(a,model_pin,model_size,allow_loopback)
+    info={"scope":"local offline preflight; does not prove network readiness", "binary_sha256":a.binary_sha256,
+          "source_sha":a.source_sha,"model_sha256":model_pin,"model_bytes":model_size,
+          "recipient_public_sha256":a.recipient_sha256,"owned_relay_config_sha256":a.owned_relay_sha256,
+          "owner_relay_count":count,"upload_limit_bps":CAP,"result":"preflight-pass"}
+    if not a.serve_probe:
+        print(json.dumps(info));return info
+    out=Path(a.output_dir)
+    out.mkdir(mode=0o700)
+    p=None;port=None;revoked=False;reason="setup-failed";samples=[];stopped=False;armed=False
+    # Work directory is new and ephemeral; never touch existing owner model
+    # configuration, state, credentials, or any prior source process.
+    with tempfile.TemporaryDirectory(prefix="bc-owner-source-",dir=out.parent) as tmp:
+        root=Path(tmp);cert=root/"recipient.pem";cert.write_bytes(pem)
+        home=root/"home";home.mkdir(mode=0o700)
+        env={"PATH":os.environ["PATH"],"HOME":str(home),"TOKIO_WORKER_THREADS":"2",
+             "BURNCLOUD_HOST":"127.0.0.1:0","BURNCLOUD_MODELS":str(root/"models"),
+             "BURNCLOUD_REGISTRY":"off","BURNCLOUD_LLAMA_ENGINE_DIR":"off",
+             "BURNCLOUD_P2P":"relay","BURNCLOUD_P2P_RELAY_URLS":cfg.decode("ascii"),
+             "BURNCLOUD_P2P_UPLOAD_BPS":str(CAP),"BURNCLOUD_P2P_PARALLELISM":"2"}
+        private=root/"ticket.private"
+        start=time.monotonic()
+        try:
+            need(sha(binary)==a.binary_sha256,"binary changed after preflight")
+            with (root/"seed.log").open("xb") as log:
+                p=subprocess.Popen(["timeout","--signal=TERM","--kill-after=20s",str(hard_seconds),str(binary),"serve"],
+                                   env=env,cwd=root,stdin=subprocess.DEVNULL,stdout=log,stderr=log,start_new_session=True)
+            while time.monotonic()-start<45:
+                need(p.poll() is None,"owner source not running")
+                match=re.search(r"http://127\.0\.0\.1:([0-9]+)",(root/"seed.log").read_text(errors="replace"))
+                if match:
+                    port=int(match.group(1));env["BURNCLOUD_HOST"]=f"http://127.0.0.1:{port}"
+                    try:
+                        runtime=api(port,"runtime")
+                        if runtime.get("runtime")=="burncloud-node" and runtime.get("inference") is False:break
+                    except (OSError,ValueError):pass
+                time.sleep(.2)
+            else:raise ValueError("owner source readiness timeout")
+            mf=root/"Modelfile";mf.write_text("FROM "+str(model)+"\n")
+            subprocess.run([str(binary),"create",model_name,"-f",str(mf)],env=env,cwd=root,stdin=subprocess.DEVNULL,
+                           stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,check=True,timeout=180)
+            M["verify_model_receipt"](api(port,"verify",{"model":model_name},timeout=60),model_pin,model_size)
+            with private.open("xb") as opaque:
+                subprocess.run([str(binary),"p2p","share",model_name],env=env,cwd=root,stdin=subprocess.DEVNULL,
+                               stdout=opaque,stderr=subprocess.DEVNULL,check=True,timeout=60)
+            state=api(port,"p2p")
+            need(len(state["shares"])==1 and state["shares"][0]["digest"]=="sha256:"+model_pin
+                 and state["shares"][0]["size"]==model_size,"unexpected source share scope")
+            snapshot=observation(state,"custom",CAP)
+            # Never open, read, decode, or log the actual source grant.
+            cipher_tmp=root/"sealed.cms";seal(private,cert,cipher_tmp);private.unlink()
+            remaining=min(ready_seconds,hard_seconds-int(time.monotonic()-start)-60)
+            need(remaining>=min_ready,"insufficient bounded idle credential lifetime")
+            ready_at=time.monotonic();expires=int(time.time())+remaining
+            cipher=out/"ticket.cms";os.replace(cipher_tmp,cipher)
+            write_json(out/"receipt.json",{**info,"scope":"owner one-shot probe seed only; no WAN/data proof",
+                       "result":"ready","expires_at_utc":expires,"cipher_sha256":sha(cipher),
+                       "first_probe_stop_ms":first_window,"initial_observation":snapshot})
+            armed=True;reason="hard-deadline";first=None
+            print("Owner probe ready; encrypted ticket and redacted receipt only.",flush=True)
+            while p.poll() is None and time.monotonic()-ready_at<remaining:
+                snap=observation(api(port,"p2p"),"custom",CAP)
+                ms=int((time.monotonic()-ready_at)*1000)
+                samples.append({"elapsed_ms":ms,**snap})
+                need(len(samples)<=800,"bounded source observations")
+                if first is None and snap["prepared_total_bytes"]>0:first=ms
+                # Individual source goodput is NOT the aggregate gate. End the
+                # one-shot after a bounded window irrespective of its speed.
+                if first is not None and ms-first>=first_window:
+                    reason="one-shot-probe-window-ended";break
+                time.sleep(10 if not allow_loopback else .25)
+            if p.poll() is not None:reason="seed-ended"
+        finally:
+            private.unlink(missing_ok=True)
+            if p is not None and p.poll() is None and port is not None:
+                try:
+                    subprocess.run([str(binary),"p2p","unshare",model_name],env=env,cwd=root,stdin=subprocess.DEVNULL,
+                                   stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,check=True,timeout=15)
+                    revoked=api(port,"p2p").get("shares")==[]
+                except Exception:pass
+            if p is not None:
+                stopped=stop_process(p)
+                if port is not None:
+                    try:api(port,"runtime",timeout=1)
+                    except (OSError,ValueError):pass
+                    else:stopped=False
+            else:stopped=True
+            write_json(out/"stop-receipt.json",{"scope":"one owned probe source, no network acceptance",
+                       "reason":reason,"armed":armed,"grant_revoked":revoked,
+                       "owned_process_stopped":stopped,"sample_count":len(samples),"samples":samples})
+    need(stopped,"owned probe process failed to stop")
+    need(armed and revoked,"owner probe did not finish with explicit revocation")
+    return {"result":"probe-source-stopped","reason":reason,"grant_revoked":revoked,"owned_process_stopped":stopped}
+
+if __name__=="__main__":
+    p=argparse.ArgumentParser(description=__doc__)
+    for key in ("binary","model","recipient","owned-relay-config","output-dir"):p.add_argument("--"+key,type=Path,required=True)
+    for key in ("binary-sha256","source-sha","recipient-sha256","owned-relay-sha256"):p.add_argument("--"+key,required=True)
+    p.add_argument("--serve-probe",action="store_true",help="explicitly start one owner-approved bounded private probe")
+    a=p.parse_args()
+    os.umask(0o077)
+    def interrupted(*_):raise KeyboardInterrupt
+    signal.signal(signal.SIGTERM,interrupted)
+    try:run(a)
+    except KeyboardInterrupt:raise SystemExit("Owner probe interrupted; cleanup attempted") from None
+    except Exception as e:raise SystemExit("Owner probe stopped: "+type(e).__name__) from None
