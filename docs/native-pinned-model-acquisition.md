@@ -39,6 +39,19 @@ byte progress frame may be older. The helper strictly validates time bounds
 and consistency with sampled verified-byte accounting. Older candidates
 remain compatible but report phase observations as unavailable.
 
+Newer runtime phases may include a separate `peer_payload_observation`:
+raw body bytes delivered to the application reader (including rejected,
+duplicated and retried pieces), time of the latest positive read, current
+and peak outstanding peer-piece requests, peak requests for any one source
+(no source identity), and typed body-deadline count. These numbers never
+increase verified byte totals. Compare last payload time with the live
+observation clock: recent raw progress but no verified piece suggests
+trickle/competition, while an old last payload suggests inactivity. Active
+requests include sender admission, not just body streams. The counters
+are application samples, not packet-level telemetry, acknowledgements or
+proof of a specific relay's rate limiter. Older clients lack this observation;
+the helper does not fabricate it.
+
 Example (PowerShell 5.1 or later):
 
 ```powershell

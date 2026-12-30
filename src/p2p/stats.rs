@@ -116,10 +116,38 @@ struct PhaseTimes {
     cache_scan_complete_ms: Option<u64>,
     first_peer_payload_ms: Option<u64>,
     first_verified_peer_piece_ms: Option<u64>,
+    last_peer_payload_ms: Option<u64>,
+    raw_peer_body_bytes: u64,
+    active_peer_piece_requests: u64,
+    peak_peer_piece_requests: u64,
+    peak_peer_piece_requests_per_source: u64,
+    active_by_source: BTreeMap<usize, u64>,
+    peer_piece_body_deadlines: u64,
 }
 pub(super) struct TransferPhases {
     start: Instant,
     times: Mutex<PhaseTimes>,
+}
+
+/// Count outstanding requests, including sender admission and body reads,
+/// but not local receiver pacing. Drop also covers cancellation.
+pub(super) struct PeerPieceRequest<'a> {
+    phases: &'a TransferPhases,
+    source: usize,
+}
+impl Drop for PeerPieceRequest<'_> {
+    fn drop(&mut self) {
+        let mut times = self.phases.times.lock().unwrap();
+        let remaining = times
+            .active_by_source
+            .get_mut(&self.source)
+            .expect("peer request guard missing");
+        *remaining -= 1;
+        if *remaining == 0 {
+            times.active_by_source.remove(&self.source);
+        }
+        times.active_peer_piece_requests -= 1;
+    }
 }
 impl TransferPhases {
     fn new(start: Instant) -> Self {
@@ -150,8 +178,43 @@ impl TransferPhases {
     pub fn cache_scan_complete(&self) {
         self.mark(|t| &mut t.cache_scan_complete_ms);
     }
-    pub fn peer_payload(&self) {
-        self.mark(|t| &mut t.first_peer_payload_ms);
+    pub fn peer_payload(&self, bytes: usize) {
+        if bytes == 0 {
+            return;
+        }
+        let elapsed = self.start.elapsed().as_millis() as u64;
+        let mut times = self.times.lock().unwrap();
+        times.first_peer_payload_ms = Some(
+            times
+                .first_peer_payload_ms
+                .map_or(elapsed, |old| old.min(elapsed)),
+        );
+        times.last_peer_payload_ms = Some(
+            times
+                .last_peer_payload_ms
+                .map_or(elapsed, |old| old.max(elapsed)),
+        );
+        times.raw_peer_body_bytes = times.raw_peer_body_bytes.saturating_add(bytes as u64);
+    }
+    pub fn begin_peer_piece(&self, source: usize) -> PeerPieceRequest<'_> {
+        let mut times = self.times.lock().unwrap();
+        let active = times.active_by_source.entry(source).or_default();
+        *active += 1;
+        let source_active = *active;
+        times.peak_peer_piece_requests_per_source =
+            times.peak_peer_piece_requests_per_source.max(source_active);
+        times.active_peer_piece_requests += 1;
+        times.peak_peer_piece_requests = times
+            .peak_peer_piece_requests
+            .max(times.active_peer_piece_requests);
+        PeerPieceRequest {
+            phases: self,
+            source,
+        }
+    }
+    pub fn peer_piece_body_deadline(&self) {
+        let mut times = self.times.lock().unwrap();
+        times.peer_piece_body_deadlines = times.peer_piece_body_deadlines.saturating_add(1);
     }
     fn verified_peer_piece(&self) {
         self.mark(|t| &mut t.first_verified_peer_piece_ms);
@@ -166,6 +229,14 @@ impl TransferPhases {
             "cache_scan_complete_ms": t.cache_scan_complete_ms,
             "first_peer_payload_ms": t.first_peer_payload_ms,
             "first_verified_peer_piece_ms": t.first_verified_peer_piece_ms,
+            "peer_payload_observation": {
+                "raw_body_bytes": t.raw_peer_body_bytes,
+                "last_payload_ms": t.last_peer_payload_ms,
+                "active_piece_requests": t.active_peer_piece_requests,
+                "peak_piece_requests": t.peak_peer_piece_requests,
+                "peak_piece_requests_per_source": t.peak_peer_piece_requests_per_source,
+                "body_deadlines": t.peer_piece_body_deadlines,
+            },
         })
     }
 }
@@ -270,7 +341,13 @@ mod tests {
         phases.handshake();
         phases.verified_table();
         phases.cache_scan_complete();
-        phases.peer_payload();
+        let a = phases.begin_peer_piece(0);
+        let b = phases.begin_peer_piece(0);
+        let c = phases.begin_peer_piece(1);
+        phases.peer_payload(5);
+        phases.peer_payload(17);
+        phases.peer_piece_body_deadline();
+        drop(b);
         // No progress frame or complete piece since the handshake; polling the
         // active snapshot still observes phases without counting payload bytes.
         let (active, _) = stats.snapshots();
@@ -282,6 +359,15 @@ mod tests {
         assert!(t["first_handshake_ms"].is_u64());
         assert!(t["first_peer_payload_ms"].is_u64());
         assert!(t["first_verified_peer_piece_ms"].is_null());
+        let raw = &t["peer_payload_observation"];
+        assert_eq!(raw["raw_body_bytes"], 22);
+        assert_eq!(raw["active_piece_requests"], 2);
+        assert_eq!(raw["peak_piece_requests"], 3);
+        assert_eq!(raw["peak_piece_requests_per_source"], 2);
+        assert_eq!(raw["body_deadlines"], 1);
+        assert!(raw["last_payload_ms"].as_u64() >= t["first_peer_payload_ms"].as_u64());
+        drop(a);
+        drop(c);
         assert!(t["first_handshake_ms"].as_u64() <= t["first_verified_table_ms"].as_u64());
         phases.verified_table();
         p.record_peer("a".into(), "relay", 10);
@@ -291,6 +377,14 @@ mod tests {
         let v = p.update("downloading");
         assert_eq!(v["peers"], 1);
         assert_eq!(v["phases"]["verified_table_sources"], 2);
+        assert_eq!(
+            v["phases"]["peer_payload_observation"]["active_piece_requests"],
+            0
+        );
+        assert_eq!(
+            v["phases"]["peer_payload_observation"]["raw_body_bytes"],
+            22
+        );
         assert!(
             v["phases"]["first_peer_payload_ms"].as_u64()
                 <= v["phases"]["first_verified_peer_piece_ms"].as_u64()
