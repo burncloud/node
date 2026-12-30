@@ -811,9 +811,15 @@ impl Network {
         self.run(store, &m, list, None, &tx).await?;
         crate::starter_notice::fill_if_empty(&mut m.license, &m.digest, m.size);
         tx.send(json!({"status":"writing manifest"})).await?;
+        let name = m.name.clone();
         store.put_checked(m, replace).await?;
+        let auto_seed = if pin.is_some() {
+            self.auto_seed_verified(store, &name, &c.digest).await
+        } else {
+            "not-independently-pinned"
+        };
         tx.send(json!({"status":"success","digest":c.digest,"bytes":c.size,
-            "independent_pin_verified":pin.is_some()}))
+            "independent_pin_verified":pin.is_some(),"auto_seed":auto_seed}))
             .await?;
         Ok(())
     }
