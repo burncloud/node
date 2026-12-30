@@ -18,9 +18,13 @@ M=runpy.run_path(str(Path(__file__).with_name("test-wan-congestion-ab.py")))
 PIN="7bf98eb00bf94b8df64cdd3d41f1f6037c42ed46fa070644fc9d7dec75b89ab7"
 
 
+class FixtureError(ValueError):
+    pass
+
+
 def need(ok,reason):
     if not ok:
-        raise ValueError(reason)
+        raise FixtureError(reason)
 
 
 class Node:
@@ -105,8 +109,10 @@ def run(binary,ps,report):
                   "-OpaqueTicket",str(ticket),"-Model",name,"-Pin",pin,"-Bytes",str(size)]
             child=subprocess.run(args,env=rx.env,cwd=d,stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,
                                  stderr=subprocess.DEVNULL,timeout=150,text=True)
-            need(child.returncode==0 and "SYNTHETIC_CMS_EXACT_STDIN_PASS" in child.stdout,
-                 "native CMS transfer fixture failed")
+            if child.returncode!=0 or "SYNTHETIC_CMS_EXACT_STDIN_PASS" not in child.stdout:
+                stage=re.search(r"^SYNTHETIC_CMS_FIXTURE_PHASE=(prepare|encrypt|decrypt|framing|child-launch|child-transfer|cleanup)$",child.stdout,re.M)
+                if stage:print("Synthetic local PS phase:",stage.group(1),flush=True)
+                raise FixtureError("native CMS transfer fixture failed")
             proof=rx.api("/api/verify",{"model":name})
             last=rx.api("/api/p2p").get("last")or{}
             need(proof.get("verified") is True and proof.get("digest")=="sha256:"+pin
@@ -143,4 +149,5 @@ if __name__=="__main__":
     p.add_argument("--binary",type=Path,required=True);p.add_argument("--powershell",type=Path,required=True)
     p.add_argument("--report",type=Path,required=True);a=p.parse_args()
     try:run(a.binary.resolve(strict=True),a.powershell.resolve(strict=True),a.report)
+    except FixtureError as e:raise SystemExit("Native CMS fixed fixture check: "+str(e)) from None
     except Exception as e:raise SystemExit("Native CMS proof stopped: "+type(e).__name__) from None

@@ -28,6 +28,7 @@ Require (Test-Path -LiteralPath $ssl -PathType Leaf) 'OpenSSL fixture unavailabl
 $dir=$null;$proc=$null;$oldEncoding=[Console]::InputEncoding
 $work=Join-Path ([IO.Path]::GetTempPath()) ('bc-native-cms-synthetic-'+[Guid]::NewGuid().ToString('N'))
 $null=New-Item -ItemType Directory -Path $work
+$stage='prepare'
 try {
     # Only fixture-owned grant minted by the test runner, never user input.
     $prepare=@(& $recipient -Mode Prepare -OpenSsl $ssl)
@@ -35,10 +36,12 @@ try {
     Require ($dirLine.Count -eq 1) 'Synthetic recipient creation absent'
     $dir=$dirLine[0].Substring('Keep private recipient directory on this machine: '.Length)
     $pem=Join-Path $dir 'recipient-public.pem'
+    $stage='encrypt'
     $cipher=Join-Path $work 'fixture.cms'
     $rc=Invoke-OpenSsl $ssl @('cms','-encrypt','-binary','-aes-256-gcm','-outform','DER','-recip',$pem,'-keyopt','rsa_padding_mode:oaep','-keyopt','rsa_oaep_md:sha256','-keyopt','rsa_mgf1_md:sha256','-in',$OpaqueTicket,'-out',$cipher)
     Require ($rc -eq 0) 'Synthetic CLI envelope encryption failed'
     $digest=(Get-FileHash -LiteralPath $cipher -Algorithm SHA256).Hash.ToLowerInvariant()
+    $stage='decrypt'
     $dec=@(& $recipient -Mode Decrypt -OpenSsl $ssl -RecipientDirectory $dir -CipherFile $cipher -CipherSha256 $digest)
     $lines=@($dec|Where-Object {$_ -like 'Local private ticket file: *'})
     Require ($lines.Count -eq 1) 'Synthetic decrypt output absent'
@@ -54,14 +57,17 @@ try {
     $info.RedirectStandardError=$true
     $reader=[IO.File]::Open($ticket,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read)
     try {
+        $stage='framing'
         Check-TicketEnvelope $reader
         [Console]::InputEncoding=(New-Object Text.UTF8Encoding($true))
         $proc=New-Object Diagnostics.Process
         $proc.StartInfo=$info
+        $stage='child-launch'
         Start-NoBomTicketChild $proc
         Require ([Console]::InputEncoding.GetPreamble().Length -eq 3) 'Forced BOM encoding was not restored'
         $stdout=$proc.StandardOutput.ReadToEndAsync()
         $stderr=$proc.StandardError.ReadToEndAsync()
+        $stage='child-transfer'
         $reader.CopyTo($proc.StandardInput.BaseStream)
         $proc.StandardInput.Close()
         Require ($proc.WaitForExit(90000) -and $proc.ExitCode -eq 0) 'Actual native sealed ticket peer fetch failed'
@@ -69,6 +75,9 @@ try {
         $null=$stderr.GetAwaiter().GetResult()
     } finally {$reader.Dispose()}
     Write-Output 'SYNTHETIC_CMS_EXACT_STDIN_PASS'
+} catch {
+    Write-Output ('SYNTHETIC_CMS_FIXTURE_PHASE='+$stage)
+    throw 'Synthetic exact native fixture stopped'
 } finally {
     [Console]::InputEncoding=$oldEncoding
     if ($null -ne $proc) {
