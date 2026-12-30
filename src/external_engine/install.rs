@@ -893,6 +893,16 @@ pub(crate) enum EngineCommand {
         #[arg(long)]
         seed_ticket_output: Option<PathBuf>,
     },
+    /// Read only HTTP HEAD metadata for explicitly approved exact catalog mirror URLs.
+    /// No archives, cache, installation, or verified identity claim.
+    MirrorProbe {
+        #[arg(long, value_enum)]
+        backend: Backend,
+        #[arg(long, value_enum)]
+        target_os: Option<peer::TargetOs>,
+        #[arg(long)]
+        mirror_map: PathBuf,
+    },
     /// Explicit owner mirror acquisition into catalog-pinned private cache.
     /// Never installs/executes or falls back from a peer-only request.
     MirrorFetch {
@@ -1088,6 +1098,23 @@ impl EngineCommand {
                     )
                     .await?;
                 }
+            }
+            Self::MirrorProbe {
+                backend,
+                target_os,
+                mirror_map,
+            } => {
+                let os = target_os.map_or(std::env::consts::OS, peer::TargetOs::label);
+                let selection = Selection::for_platform(os, "x86_64", backend)?;
+                let results = peer::mirror_probe(&selection, &mirror_map).await?;
+                let passed = results.iter().all(|r| r["metadata_eligible"] == true);
+                println!(
+                    "{}",
+                    json!({"result":if passed {"metadata-eligible"} else {"metadata-refused"},
+                    "metadata_eligible":passed,"verified":false,"payload_bytes":0,"archives":results,
+                    "scope":"HEAD metadata only; archive SHA-256 and actual throughput are unverified"})
+                );
+                ensure!(passed, "one or more engine mirror metadata probes refused");
             }
             Self::MirrorFetch {
                 backend,
@@ -1344,13 +1371,13 @@ fn checked_mirror_url(input: &str) -> Result<Url> {
     Ok(url)
 }
 
-async fn fetch_mirror(asset: &Asset, path: &Path, input: &str) -> Result<()> {
+fn mirror_client(input: &str, timeout: Duration) -> Result<(Client, Url)> {
     let url = checked_mirror_url(input)?;
     let origin = url.origin();
     let mut builder = Client::builder()
         .referer(false)
         .connect_timeout(Duration::from_secs(20))
-        .timeout(Duration::from_secs(600))
+        .timeout(timeout)
         .redirect(reqwest::redirect::Policy::custom(move |a| {
             if a.previous().len() < 5
                 && a.url().origin() == origin
@@ -1364,8 +1391,58 @@ async fn fetch_mirror(asset: &Asset, path: &Path, input: &str) -> Result<()> {
     if url.scheme() == "http" {
         builder = builder.no_proxy();
     }
-    let response = builder
-        .build()?
+    Ok((builder.build()?, url))
+}
+
+// HEAD is only a route/length qualification. Never read a response body or
+// claim bytes, hash identity or throughput based on untrusted metadata.
+async fn probe_mirror(asset: &Asset, input: &str) -> serde_json::Value {
+    let started = Instant::now();
+    let mut status = None;
+    let mut bytes = None;
+    let result = async {
+        let (client, url) = mirror_client(input, Duration::from_secs(25))?;
+        let response = client
+            .head(url)
+            .header(reqwest::header::ACCEPT_ENCODING, "identity")
+            .send()
+            .await
+            .map_err(|_| anyhow::anyhow!("mirror HEAD route/redirect refused"))?;
+        status = Some(response.status().as_u16());
+        ensure!(
+            response.status() == reqwest::StatusCode::OK,
+            "mirror HEAD status refused"
+        );
+        ensure!(
+            response
+                .headers()
+                .get_all(reqwest::header::CONTENT_ENCODING)
+                .iter()
+                .all(|v| v.as_bytes().eq_ignore_ascii_case(b"identity")),
+            "encoded mirror HEAD refused"
+        );
+        let lengths_header = response.headers().get_all(reqwest::header::CONTENT_LENGTH);
+        let mut lengths = lengths_header.iter();
+        bytes = lengths
+            .next()
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse::<u64>().ok());
+        ensure!(
+            lengths.next().is_none() && bytes == Some(asset.bytes),
+            "mirror HEAD length missing or differs from catalog"
+        );
+        Ok::<(), anyhow::Error>(())
+    }
+    .await;
+    json!({"archive":asset.name,"expected_bytes":asset.bytes,"expected_sha256":asset.sha256,
+        "http_status":status,"advertised_bytes":bytes,"elapsed_ms":started.elapsed().as_millis(),
+        "metadata_eligible":result.is_ok(),"verified":false,
+        "reason":if result.is_ok() {"exact length metadata only"} else {"route, redirect, status, encoding or length refused"}})
+}
+
+async fn fetch_mirror(asset: &Asset, path: &Path, input: &str) -> Result<()> {
+    let (client, url) = mirror_client(input, Duration::from_secs(600))?;
+    let response = client
         .get(url)
         .header(reqwest::header::ACCEPT_ENCODING, "identity")
         .send()

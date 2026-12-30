@@ -61,3 +61,26 @@ same already-downloaded, officially pinned Windows Vulkan original archive
 for mirror A→B→C, without a second upstream download and without GPU/CUDA
 compilation. This is not a claim about real WAN speeds or commercial mirrors.
 
+
+## Metadata-only qualification before a large mirror download
+
+Run this command from the actual authorized first-node network, with a private
+map containing the exact selected official catalog asset names and approved
+stable mirror URLs (never credentials, signed URL queries, or fragments):
+
+```sh
+burncloud engine mirror-probe --target-os windows --backend cuda13 --mirror-map "$approved_map"
+```
+
+This sends bounded HTTP HEAD requests only, follows the same explicitly approved
+same-origin redirect policy as mirror-fetch, refuses non-200, nonidentity
+encoding or missing/incorrect advertised lengths. It prints per-archive metadata
+and latency without disclosing the URL. It neither opens nor creates a cache,
+reads archive bodies, publishes a seed, or verifies the actual digest. A pass
+therefore reports `metadata_eligible:true`, `verified:false`, `payload_bytes:0`.
+A refused HEAD is not permission to weaken the origin or hash policy. A mirror
+can advertise the correct length yet return corrupted data: follow only with
+explicitly authorized `engine mirror-fetch` and full independent catalog size and
+SHA verification before any publication. A HEAD pass is not bandwidth or
+cross-border acceptance. The synthetic test uses the two CUDA catalog sizes but
+no actual upstream archives, CUDA, or model execution.

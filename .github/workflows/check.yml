@@ -524,6 +524,25 @@ jobs:
           path: ${{ runner.temp }}/official-engine-peer-evidence.json
           if-no-files-found: error
           retention-days: 7
+      - name: Actual metadata-only CUDA mirror qualification (synthetic HEAD, no archive payload)
+        if: matrix.group == 'peer-systemd'
+        timeout-minutes: 3
+        run: |
+          set -euo pipefail
+          sudo unshare --net -- bash -c '
+            set -euo pipefail
+            ip link set lo up
+            [[ $(ip -o link show | wc -l) == 1 ]]
+            runuser -u "$1" -- python3 "$2" --binary "$3" --manifest "$4" --report "$5"
+          ' _ "$(id -un)" "$PWD/scripts/test-engine-mirror-probe.py" "$PWD/target/release/burncloud" "$PWD/dist/release-candidate.json" "$RUNNER_TEMP/engine-mirror-probe.json"
+      - name: Publish engine mirror metadata-only evidence
+        if: matrix.group == 'peer-systemd'
+        uses: actions/upload-artifact@v4
+        with:
+          name: burncloud-node-engine-mirror-probe-evidence
+          path: ${{ runner.temp }}/engine-mirror-probe.json
+          if-no-files-found: error
+          retention-days: 7
       - name: Actual catalog-bound mirror and automatic engine archive seeding
         if: matrix.group == 'peer-systemd'
         timeout-minutes: 4
