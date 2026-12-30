@@ -1,13 +1,17 @@
 //! Original upstream ZIP/TAR transport only. Official digest (not peer
 //! metadata) is the authority. Separate private cache; no model manifests,
-//! registry credentials, auto-seeding, external listener on Windows, code
+//! registry credentials, implicit seeding, external listener on Windows, code
 //! compilation, or silent direct-HTTP fallback.
-use super::{Selection, check_directory, fetch, prepare_parent, verified_archive};
+use super::{
+    Selection, check_directory, checked_mirror_url, fetch, fetch_mirror, prepare_parent,
+    verified_archive,
+};
 use anyhow::{Context, Result, ensure};
 use clap::ValueEnum;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::{
+    collections::BTreeMap,
     fs::{self, File, OpenOptions},
     io::{Read, Write},
     path::{Path, PathBuf},
@@ -682,16 +686,55 @@ pub(super) fn save_startup_selection(root: &Path, label: &str) -> Result<u64> {
     Ok(generation)
 }
 
+/// Auto-seeding is explicit and capped; no default public relay or Windows sender.
+pub(super) fn check_auto_seed_output(output: &Path, relay: bool) -> Result<()> {
+    ensure!(
+        !cfg!(windows),
+        "automatic archive seeding requires native Linux owner sender mode"
+    );
+    let rate = std::env::var("BURNCLOUD_P2P_UPLOAD_BPS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|n| (16384..=(1 << 40)).contains(n));
+    ensure!(
+        rate.is_some(),
+        "automatic archive seeding requires explicit capped upload rate"
+    );
+    if relay {
+        ensure!(
+            crate::config::var_os("BURNCLOUD_P2P_RELAY_URLS").is_some()
+                && std::env::var_os("BURNCLOUD_P2P_RELAY_AUTH_FILE").is_some(),
+            "automatic archive seeding requires a custom authenticated owner relay"
+        );
+    }
+    absolute(output)?;
+    let guard = private_dir(
+        output
+            .parent()
+            .context("ticket destination parent missing")?,
+    )?;
+    let name = output.file_name().context("ticket name missing")?;
+    ensure!(
+        !guard.path.join(name).try_exists()?,
+        "refusing to replace an existing ticket file"
+    );
+    Ok(())
+}
+
 pub(super) async fn seed(
     selection: Selection,
     archive_dir: Option<&Path>,
     work_dir: Option<&Path>,
     relay: bool,
+    seed_ticket_output: Option<&Path>,
 ) -> Result<()> {
     ensure!(
         !cfg!(windows),
         "official engine seeder requires the currently supported native Linux/Unix opt-in sharing mode"
     );
+    if let Some(output) = seed_ticket_output {
+        check_auto_seed_output(output, relay)?;
+    }
     if let Some(dir) = archive_dir {
         absolute(dir)?;
         check_directory(&fs::symlink_metadata(dir)?)?;
@@ -716,6 +759,14 @@ pub(super) async fn seed(
     };
     fs::create_dir(temp.path().join("blobs"))?;
     let store = crate::store::Store::new_engine_cache(temp.path().to_path_buf(), relay, false)?;
+    if seed_ticket_output.is_some() && relay {
+        let state = store.network.status();
+        ensure!(
+            state["relay_policy"] == "custom" && state["relay_auth_configured"] == true,
+            "actual owner relay authorization not configured"
+        );
+    }
+    let mut tickets = Vec::new();
     for a in &selection.assets {
         let (digest, size) = pin(a);
         let path = store.path(&digest)?;
@@ -730,7 +781,28 @@ pub(super) async fn seed(
             .share_engine_archive(&store, &digest, size)
             .await?;
         eprintln!("Pinned official {} ready; keep capability private", a.name);
-        println!("{ticket}");
+        if seed_ticket_output.is_some() {
+            tickets.push(ticket);
+        } else {
+            println!("{ticket}");
+        }
+    }
+    if let Some(output) = seed_ticket_output {
+        validate_links(&selection, &tickets)?;
+        let guard = private_dir(
+            output
+                .parent()
+                .context("ticket destination parent missing")?,
+        )?;
+        let dest = guard
+            .path
+            .join(output.file_name().context("ticket name missing")?);
+        write_private_new(&dest, &ticket_bytes(&tickets))?;
+        println!(
+            "{}",
+            json!({"seed_ready":true,"ticket_count":tickets.len(),"ticket_file":dest,
+            "scope":"explicit process-local owner archive seed; stop invalidates tickets"})
+        );
     }
     std::io::stdout().flush()?;
     eprintln!("Ephemeral official archive seed active; Ctrl-C stops all grants.");
@@ -745,6 +817,88 @@ pub(super) struct ReceiveResult {
     pub(super) archives: PathBuf,
     pub(super) transfers: Vec<serde_json::Value>,
 }
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MirrorEntry {
+    name: String,
+    url: String,
+}
+
+fn mirror_map(selection: &Selection, path: &Path) -> Result<BTreeMap<String, String>> {
+    let mut data = Vec::new();
+    open_private_file(path)?
+        .take(16385)
+        .read_to_end(&mut data)?;
+    ensure!(
+        !data.is_empty() && data.len() <= 16384,
+        "invalid engine mirror map size"
+    );
+    let entries: Vec<MirrorEntry> =
+        serde_json::from_slice(&data).map_err(|_| anyhow::anyhow!("invalid engine mirror map"))?;
+    ensure!(
+        entries.len() == selection.assets.len(),
+        "mirror map must cover exact official selection"
+    );
+    let mut urls = BTreeMap::new();
+    for entry in entries {
+        ensure!(
+            selection.assets.iter().any(|a| a.name == entry.name),
+            "unknown engine mirror asset"
+        );
+        checked_mirror_url(&entry.url)?;
+        ensure!(
+            urls.insert(entry.name, entry.url).is_none(),
+            "duplicate engine mirror asset"
+        );
+    }
+    Ok(urls)
+}
+
+/// New HTTP acquisition is explicit, never a fallback in the P2P receiver.
+/// Mirror bytes are catalog-bound before any cache publication.
+pub(super) async fn mirror_receive(
+    selection: &Selection,
+    map_path: &Path,
+    cache_dir: &Path,
+    relay: bool,
+) -> Result<ReceiveResult> {
+    let urls = mirror_map(selection, map_path)?;
+    let cache = Cache::open(cache_dir, selection, relay)?;
+    let mut transfers = Vec::new();
+    for a in &selection.assets {
+        let (digest, size) = pin(a);
+        let exported = cache.archives.join(&a.name);
+        let path = cache.store.path(&digest)?;
+        let mut origin = 0;
+        if exported.try_exists()? {
+            drop(verified_archive(&exported, a)?);
+        } else if path.try_exists()? {
+            drop(verified_archive(&path, a)?);
+            cache.export(a, &path, &exported)?;
+        } else {
+            // New private scratch only. Corrupt/incomplete mirror data is
+            // discarded by TempDir; existing cache files are never overwritten.
+            let temp = tempfile::tempdir()?;
+            let candidate = temp.path().join("official-archive");
+            fetch_mirror(a, &candidate, &urls[&a.name]).await?;
+            drop(verified_archive(&candidate, a)?);
+            copy_exact(a, &candidate, &path)?;
+            cache.export(a, &path, &exported)?;
+            origin = size;
+        }
+        drop(verified_archive(&exported, a)?);
+        transfers.push(
+            json!({"archive":a.name,"digest":digest,"total":size,"completed":size,
+            "origin_bytes":origin,"peer_bytes":0,"reused_bytes":size-origin,"status":"success",
+            "source":if origin == 0 {"verified-cache"} else {"explicit-mirror"}}),
+        );
+    }
+    Ok(ReceiveResult {
+        archives: cache.archives.clone(),
+        transfers,
+    })
+}
+
 pub(super) async fn receive(
     selection: &Selection,
     ticket_file: &Path,
@@ -886,6 +1040,39 @@ pub(super) async fn receive_links_observed(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn mirror_map_is_exact_catalog_only_and_credential_free() -> Result<()> {
+        let parent = tempfile::tempdir()?;
+        let guard = private_dir(&parent.path().join("private"))?;
+        let selection =
+            Selection::for_platform("windows", "x86_64", super::super::Backend::Cuda13)?;
+        let good: Vec<_> = selection
+            .assets
+            .iter()
+            .map(|a| {
+                json!({
+                    "name":a.name, "url":format!("https://mirror.example/{}", a.name)
+                })
+            })
+            .collect();
+        let path = guard.path.join("good.json");
+        write_private_new(&path, &serde_json::to_vec(&good)?)?;
+        assert_eq!(mirror_map(&selection, &path)?.len(), 2);
+        for (i, invalid) in [
+            json!([good[0].clone(), good[0].clone()]),
+            json!([good[0].clone()]),
+            json!([good[0].clone(), {"name":"unknown.zip","url":"https://mirror.example/unknown.zip"}]),
+            json!([good[0].clone(), {"name":selection.assets[1].name,"url":"https://user:pass@mirror.example/file"}]),
+            json!([good[0].clone(), {"name":selection.assets[1].name,"url":"http://remote.example/file"}]),
+            json!([good[0].clone(), {"name":selection.assets[1].name,"url":"https://mirror.example/file?secret=x"}]),
+        ].into_iter().enumerate() {
+            let path = guard.path.join(format!("invalid-{i}.json"));
+            write_private_new(&path, &serde_json::to_vec(&invalid)?)?;
+            assert!(mirror_map(&selection, &path).is_err());
+        }
+        Ok(())
+    }
+
     #[test]
     fn startup_preference_is_private_committed_and_never_falls_back_on_corruption() -> Result<()> {
         let temp = tempfile::tempdir()?;
