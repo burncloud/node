@@ -27,6 +27,18 @@ or attestation of network throughput; preserve the same cache for a later
 authorized attempt. An unavailable or inconsistent snapshot is explicitly
 marked, not fabricated. A timeout is marked `transfer_timeout: true`.
 
+A runtime that supplies `phases` additionally records relative monotonic
+observations for identity-authenticated handshake, first pinned verified piece
+table, saved-piece scan completion, first positive peer payload read (before
+verification), and first newly verified/persisted peer piece. The live
+`verified_table_sources` count is distinct from `peers`, which counts only
+positive verified contributors. A payload read is not a packet arrival,
+complete piece, or verified delivery. A phase value is null when unobserved.
+Live phase observations have their own `observed_elapsed_ms` because the
+byte progress frame may be older. The helper strictly validates time bounds
+and consistency with sampled verified-byte accounting. Older candidates
+remain compatible but report phase observations as unavailable.
+
 Example (PowerShell 5.1 or later):
 
 ```powershell

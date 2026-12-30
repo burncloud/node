@@ -5,7 +5,7 @@ $source=Join-Path $PSScriptRoot 'test-native-pinned-model-p2p.ps1'
 $tokens=$null;$errors=$null
 $ast=[Management.Automation.Language.Parser]::ParseFile($source,[ref]$tokens,[ref]$errors)
 if ($errors.Count -gt 0) { throw ($errors | Out-String) }
-$wanted=@('Require','Count-Exact','Expected-RelayPolicy','Decode-OwnedRelayConfig','Check-ReceiverStatus','Local-Directory','Local-File','Read-OwnedRelayConfig','Check-ModelProof','Transfer-Totals','Transfer-Receipt','Partial-Observation')
+$wanted=@('Require','Count-Exact','Expected-RelayPolicy','Decode-OwnedRelayConfig','Check-ReceiverStatus','Local-Directory','Local-File','Read-OwnedRelayConfig','Check-ModelProof','Phase-Observation','Transfer-Totals','Transfer-Receipt','Partial-Observation')
 $defs=@($ast.EndBlock.Statements | Where-Object {$_ -is [Management.Automation.Language.FunctionDefinitionAst] -and $_.Name -in $wanted})
 if ($defs.Count -ne $wanted.Count) { throw 'Missing receipt functions' }
 . ([ScriptBlock]::Create(($defs | ForEach-Object {$_.Extent.Text}) -join "`n"))
@@ -137,4 +137,25 @@ try {
     [IO.File]::WriteAllBytes($file,[Text.Encoding]::ASCII.GetBytes('https://different.example.test/'))
     Expect-Failure {Read-OwnedRelayConfig $file $configPin} 'SHA-256 mismatch'
 } finally { Remove-Item -LiteralPath $temp -Recurse -Force }
+# Actual new-runtime phase metrics are optional for old clients but strictly
+# typed and ordered when present. A first payload read is NOT verified bytes.
+Require ($null -eq (Phase-Observation $partial 600 2)) 'Legacy runtime fabricated phase metrics';$passed++
+$phases=[pscustomobject]@{observed_elapsed_ms=2000L;verified_table_sources=2L;first_handshake_ms=10L;
+    first_verified_table_ms=20L;cache_scan_complete_ms=30L;first_peer_payload_ms=40L;first_verified_peer_piece_ms=100L;private_identity='private-phase-fixture'}
+$partial | Add-Member -NotePropertyName phases -NotePropertyValue $phases
+$rt=Phase-Observation $partial 600 2
+Require ($rt.first_peer_payload_ms -eq 40 -and $rt.first_verified_peer_piece_ms -eq 100) 'Expected exact phase times'
+Require (($rt | ConvertTo-Json -Compress) -notmatch 'private-phase-fixture') 'Private phase field leaked';$passed++
+$phases.verified_table_sources=1L
+Expect-Failure {Phase-Observation $partial 600 2} 'Invalid phase source accounting'
+$phases.verified_table_sources=2L;$phases.first_handshake_ms=21L
+Expect-Failure {Phase-Observation $partial 600 2} 'Phase timing sequence mismatch'
+$phases.first_handshake_ms=10L;$phases.first_peer_payload_ms=3000L
+Expect-Failure {Phase-Observation $partial 600 2} 'Phase time exceeds sampled elapsed'
+$phases.first_peer_payload_ms=40L;$phases.first_verified_peer_piece_ms=$null
+Expect-Failure {Phase-Observation $partial 600 2} 'Verified piece phase/byte mismatch'
+$rt=Phase-Observation $partial 0 0
+Require ($rt.first_peer_payload_ms -eq 40 -and $null -eq $rt.first_verified_peer_piece_ms) 'Unverified payload misclassified';$passed++
+$phases.first_verified_peer_piece_ms=100L
+Expect-Failure {Phase-Observation $partial 0 0} 'Verified piece phase/byte mismatch'
 Write-Output "Native pinned model receipt parser and synthetic controls: $passed passed; no model/network/GPU."
