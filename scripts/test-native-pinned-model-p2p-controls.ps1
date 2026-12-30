@@ -5,7 +5,7 @@ $source=Join-Path $PSScriptRoot 'test-native-pinned-model-p2p.ps1'
 $tokens=$null;$errors=$null
 $ast=[Management.Automation.Language.Parser]::ParseFile($source,[ref]$tokens,[ref]$errors)
 if ($errors.Count -gt 0) { throw ($errors | Out-String) }
-$wanted=@('Require','Count-Exact','Expected-RelayPolicy','Decode-OwnedRelayConfig','Check-ReceiverStatus','Local-Directory','Local-File','Read-OwnedRelayConfig','Check-ModelProof','Phase-Observation','Network-Observation','Transport-Observation','Probe-Receipt','Transfer-Totals','Transfer-Receipt','Partial-Observation')
+$wanted=@('Require','Count-Exact','Expected-RelayPolicy','Decode-OwnedRelayConfig','Check-ReceiverStatus','Local-Directory','Local-File','Read-OwnedRelayConfig','Check-ModelProof','Phase-Observation','Network-Observation','Transport-Observation','Probe-Receipt','Transfer-Totals','Transfer-Receipt','Partial-Observation','Check-ForcedRoute')
 $defs=@($ast.EndBlock.Statements | Where-Object {$_ -is [Management.Automation.Language.FunctionDefinitionAst] -and $_.Name -in $wanted})
 if ($defs.Count -ne $wanted.Count) { throw 'Missing receipt functions' }
 . ([ScriptBlock]::Create(($defs | ForEach-Object {$_.Extent.Text}) -join "`n"))
@@ -222,4 +222,26 @@ $burst=Probe-Receipt $front 300
 Require ($burst.verified_goodput_bps -ge 524288L -and $burst.recent_verified_goodput_bps -lt 524288L -and $burst.result -ceq 'fail') 'Front loaded speed must not pass after sustained slowdown';$passed++
 $probe[-1].origin_bytes=1L
 Expect-Failure {Probe-Receipt $probe 300} 'Invalid monotonic probe accounting'
+# Force-relay is opt-in and must bind both owner config and actual receiver policy.
+Require ((Expected-RelayPolicy $true $true $true $true) -ceq 'custom') 'Force-relay custom policy mismatch';$passed++
+Expect-Failure {Expected-RelayPolicy $true $false $false $true} 'RelayOnly requires'
+Expect-Failure {Expected-RelayPolicy $false $true $true $true} 'requires explicit Relay'
+$forced=[pscustomobject]@{enabled=$true;receive_only=$true;relay=$true;relay_policy='custom';source_file=$false;uploaded=0L;shares=@();peers=@();network_observation=$null}
+Expect-Failure {Check-ReceiverStatus $forced $true 'custom' $true} 'Explicit relay-only mode'
+$forced|Add-Member -NotePropertyName relay_only -NotePropertyValue $true
+Check-ReceiverStatus $forced $true 'custom' $true;$passed++
+Expect-Failure {Check-ReceiverStatus $forced $true 'custom' $false} 'Unexpected relay-only mode'
+$goodRoute=[ordered]@{peer_bytes=600L;origin_bytes=0L;direct_bytes=0L;relay_bytes=600L;unknown_bytes=0L}
+Expect-Failure {Check-ForcedRoute $goodRoute $forced $true} 'no direct IP socket observation'
+$forced.network_observation=[pscustomobject]@{report_status='pending';bound_ipv4=$false;bound_ipv6=$false}
+Check-ReceiverStatus $forced $true 'custom' $true;Check-ForcedRoute $goodRoute $forced $true;$passed++
+$forced.network_observation.bound_ipv4=$true
+Expect-Failure {Check-ReceiverStatus $forced $true 'custom' $true} 'bound a direct IP socket'
+$forced.network_observation.bound_ipv4=$false
+$goodRoute.direct_bytes=1L;$goodRoute.relay_bytes=599L
+Expect-Failure {Check-ForcedRoute $goodRoute $forced $true} 'non-relay or unknown'
+$goodRoute.direct_bytes=0L;$goodRoute.unknown_bytes=1L
+Expect-Failure {Check-ForcedRoute $goodRoute $forced $true} 'non-relay or unknown'
+$goodRoute.unknown_bytes=0L;$goodRoute.relay_bytes=600L;$goodRoute.origin_bytes=1L
+Expect-Failure {Check-ForcedRoute $goodRoute $forced $true} 'non-relay or unknown'
 Write-Output "Bounded cross-border probe controls: $passed PASS total"
