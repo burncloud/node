@@ -96,3 +96,56 @@ No new official engine or model package is needed via manual transfer.
 The companion native PowerShell controls are synthetic receipt/case checks,
 not a physical download or GPU performance test. Actual receiver success
 and physical GPU acceptance require their respective original reports.
+
+## One-shot owner-operated 4B acquisition and native GPU acceptance
+
+For the actual RTX 3060 pilot, keep the already authorized cache and the
+already verified official CUDA engine. With the two existing pilot scripts
+and the new `test-native-qwen4b-p2p-gpu.ps1` in one local directory, independently
+verify the candidate ZIP and executable, all three script hashes, and the
+private ticket hash from the agreed transfer. The combined helper checks
+both child script hashes under read-only shared handles, binds the same
+candidate and new receipt times in both stages, and only starts the GPU
+test after exact pinned acquisition and independent disk proof pass.
+Before spending time on model acquisition, the exact candidate also
+runs a read-only official CUDA13/b13799 verification of a pre-existing
+engine. If none is installed, both original offline archive names, sizes
+and SHA-256 pins are independently checked without extraction. A missing
+or invalid engine/archive fails before peer acquisition. The GPU child
+still verifies/installs the official engine again at its original gate.
+
+Example, replacing the variables with the previously verified local paths
+and independently acquired pins. Use an acquisition duration that fits the
+already authorized source lifetime; this helper never starts or renews a
+seed. Do not rerun an unreachable old ticket.
+
+```powershell
+& .\test-native-qwen4b-p2p-gpu.ps1 `
+    -Binary $exe -BinarySha256 $exeSha -SourceSha $source `
+    -P2PScriptSha256 $p2pScriptSha -GpuScriptSha256 $gpuScriptSha `
+    -WorkParent $existingPilotRoot -TicketFile $privateTicket -TicketSha256 $ticketSha `
+    -MaxTransferSeconds $approvedRemainingSeconds -RequireNewPeerBytes `
+    -Embed $embed -EngineDirectory $engine -EnduranceSeconds 900
+```
+
+Use `-Relay` only if explicitly authorized; for an owner-provided trusted
+relay list supply both `-OwnedRelayConfig` and `-OwnedRelaySha256` as in the
+acquisition script. A direct failure does not automatically switch to relay
+or registry HTTP. If already installed and independently verified in the
+same cache, omit the ticket pair and `-RequireNewPeerBytes` to test GPU without
+redownloading; the combined receipt will explicitly record zero fresh peer
+bytes and no fresh P2P proof. If the engine is absent specify the already
+available, verified offline `-ArchiveDirectory`; no network download of
+official engines is added by this helper.
+
+The wrapper creates a new unique report directory, retains each original
+child report and cache, and writes a small combined receipt binding its
+child SHA-256 hashes. It will not mark a complete download or start GPU
+after a failed/ambiguous acquisition. Hardware/full layer, dedicated
+memory, 384-dimensional embedding, requested endurance and unload plus
+the separate visible JSON answer are required. A semantic answer failure
+is recorded separately from verified hardware performance. This is
+owner-operated physical acceptance only, not a public-network SLA,
+24-hour endurance (unless actually requested and passed), signed release
+or production approval. Never replace the existing cache or circumvent
+the native Windows no-WSL/no-origin policies.
