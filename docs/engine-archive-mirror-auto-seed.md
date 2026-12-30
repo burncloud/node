@@ -134,3 +134,43 @@ directory; do not delete unrelated output or weaken the ownership check.
 A complete copy must still pass the full independent checksum before use.
 The native regression exercises both eligible recovery and refusal cases
 using only synthetic archive bytes.
+
+### Keep a successful download when follow-on seeding fails
+
+Acquisition and the foreground seed session are different outcomes. If the
+original archive acquisition succeeds but the leased source fails later, the
+command exits unsuccessfully and emits a separate `archive_verified:true`,
+`seed_session:"failed"` receipt referencing the previously verified archive
+directory. Retain those original archives. After fixing the source condition,
+use `engine seed-once` with the same archive directory and a fresh private
+work directory; the source will verify all pins again before any listener or
+grants. The recovery does not require another mirror or peer download.
+
+### Source workspace space
+
+The lease needs a separate additional full copy of the selected originals,
+plus the exact 32-byte hash table entries per 4 MiB piece and a 16 MiB metadata
+allowance. The work directory's filesystem is checked after acquisition and
+before creating seed scratch, using caller-available space (Windows quota-aware
+space, Unix `f_bavail`), not the receiver cache volume or volume-wide free
+space. The ready receipt records the required and available bytes as a
+snapshot, not an allocation guarantee. A same-volume cold acquisition for
+the two catalog Windows CUDA13 originals can have three copies totaling
+1,971,564,387 bytes before tables and metadata (download blob, exported archive,
+leased work copy). With a warm verified cache, the separate leased work copy
+requires at least 657,188,129 bytes plus tables and metadata, not a new
+download. If the source workspace is insufficient, use the previously verified
+receipt and choose another private work directory.
+
+At 0.5 MiB/s, sending both CUDA archives alone takes at least 1,253.5 seconds;
+at 2 MiB/s at least 313.4 seconds. A 300-second route probe is not a full
+archive test. Select a bounded lease with enough remaining time for actual
+transfer and verification.
+
+A Windows interruption while exporting to `archives/` is treated the same by
+mirror and peer acquisition: a protected exact export record allows a partial
+owned export to be rebuilt from the independently verified local blob while
+the mirror is offline. Invalid or absent records still refuse replacement.
+The native end-to-end regression corrupts only its own synthetic test-cache
+export and marker, checks refusal and preservation, then restores the record
+and confirms the original official ZIP returns with zero source traffic.

@@ -12,7 +12,7 @@ path = "src/main.rs"
 
 [features]
 default = ["inference"]
-inference = ["dep:subtle", "dep:hol-cigar-windows-ipc", "dep:rustix", "dep:win32job", "dep:tar", "dep:flate2", "dep:zip"]
+inference = ["dep:subtle", "dep:hol-cigar-windows-ipc", "dep:rustix", "dep:win32job", "dep:tar", "dep:flate2", "dep:zip", "dep:fs4"]
 
 [dependencies]
 anyhow = "1"
@@ -43,6 +43,7 @@ tokio-util = { version = "0.7", features = ["io"] }
 rustix = { version = "=1.1.7", optional = true, features = ["fs", "process"] }
 
 [target.'cfg(windows)'.dependencies]
+fs4 = { version = "=1.1.1", optional = true, default-features = false }
 hol-cigar-windows-ipc = { version = "=0.9.4", optional = true, default-features = false }
 win32job = { version = "=2.1.0", optional = true }
 sysinfo = { version = "=0.38.4", default-features = false, features = ["system"] }

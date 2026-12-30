@@ -387,6 +387,30 @@ impl Cache {
         }
     }
 
+    // A completed export can be reused on either acquisition route. On
+    // Windows only a protected exact export receipt permits an interrupted
+    // owned output to be rebuilt; an unmarked output is never overwritten.
+    fn complete_export(&self, a: &super::Asset, path: &Path) -> Result<bool> {
+        if !path.try_exists()? {
+            return Ok(false);
+        }
+        match verified_archive(path, a) {
+            Ok(_) => Ok(true),
+            Err(_error) => {
+                #[cfg(windows)]
+                {
+                    verify_export_marker(a, &self.export_state(a)?)
+                        .context("refusing to overwrite an unmarked engine archive")?;
+                    Ok(false)
+                }
+                #[cfg(not(windows))]
+                {
+                    Err(_error)
+                }
+            }
+        }
+    }
+
     fn export(&self, a: &super::Asset, from: &Path, to: &Path) -> Result<()> {
         #[cfg(windows)]
         {
@@ -984,8 +1008,8 @@ pub(super) async fn mirror_receive(
         let exported = cache.archives.join(&a.name);
         let path = cache.store.path(&digest)?;
         let mut origin = 0;
-        if exported.try_exists()? {
-            drop(verified_archive(&exported, a)?);
+        if cache.complete_export(a, &exported)? {
+            // Exact exported original already verified above.
         } else if cache.complete_mirror_blob(a, &path)? {
             cache.export(a, &path, &exported)?;
         } else {
@@ -1044,18 +1068,10 @@ pub(super) async fn receive_links_observed(
     for (a, ((digest, size), tickets)) in selection.assets.iter().zip(pins.into_iter().zip(groups))
     {
         let exported = cache.archives.join(&a.name);
-        if exported.try_exists()? {
-            let verified = verified_archive(&exported, a);
-            if verified.is_ok() {
-                eprintln!("Reusing verified original {}", a.name);
-                transfers.push(json!({"archive":a.name,"digest":digest,"total":size,"completed":size,"origin_bytes":0,"peer_bytes":0,"reused_bytes":size,"speed_bps":0,"elapsed_ms":0,"status":"success","source":"verified-export"}));
-                continue;
-            }
-            #[cfg(windows)]
-            verify_export_marker(a, &cache.export_state(a)?)
-                .context("refusing to overwrite an unmarked engine archive")?;
-            #[cfg(not(windows))]
-            drop(verified?);
+        if cache.complete_export(a, &exported)? {
+            eprintln!("Reusing verified original {}", a.name);
+            transfers.push(json!({"archive":a.name,"digest":digest,"total":size,"completed":size,"origin_bytes":0,"peer_bytes":0,"reused_bytes":size,"speed_bps":0,"elapsed_ms":0,"status":"success","source":"verified-export"}));
+            continue;
         }
         let path = cache.store.path(&digest)?;
         let completed = if cfg!(windows) {
