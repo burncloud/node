@@ -5,7 +5,7 @@ $source=Join-Path $PSScriptRoot 'test-native-pinned-model-p2p.ps1'
 $tokens=$null;$errors=$null
 $ast=[Management.Automation.Language.Parser]::ParseFile($source,[ref]$tokens,[ref]$errors)
 if ($errors.Count -gt 0) { throw ($errors | Out-String) }
-$wanted=@('Require','Count-Exact','Check-ReceiverStatus','Check-ModelProof','Transfer-Totals','Transfer-Receipt','Partial-Observation')
+$wanted=@('Require','Count-Exact','Expected-RelayPolicy','Decode-OwnedRelayConfig','Check-ReceiverStatus','Local-Directory','Local-File','Read-OwnedRelayConfig','Check-ModelProof','Transfer-Totals','Transfer-Receipt','Partial-Observation')
 $defs=@($ast.EndBlock.Statements | Where-Object {$_ -is [Management.Automation.Language.FunctionDefinitionAst] -and $_.Name -in $wanted})
 if ($defs.Count -ne $wanted.Count) { throw 'Missing receipt functions' }
 . ([ScriptBlock]::Create(($defs | ForEach-Object {$_.Extent.Text}) -join "`n"))
@@ -20,17 +20,17 @@ function Expect-Failure([scriptblock]$Action,[string]$Message) {
     $script:passed++
 }
 $pin='a'*64;$name='qwen3-4b-pilot:q4_k_m';$len=[long]1000
-$state=[pscustomobject]@{enabled=$true;receive_only=$true;relay=$false;source_file=$false;uploaded=0L;shares=@();peers=@()}
-Check-ReceiverStatus $state $false;$passed++
-Expect-Failure {Check-ReceiverStatus $state $true} 'Unexpected relay policy'
+$state=[pscustomobject]@{enabled=$true;receive_only=$true;relay=$false;relay_policy='disabled';source_file=$false;uploaded=0L;shares=@();peers=@()}
+Check-ReceiverStatus $state $false 'disabled';$passed++
+Expect-Failure {Check-ReceiverStatus $state $true 'public'} 'Unexpected relay policy'
 $state.receive_only=$false
-Expect-Failure {Check-ReceiverStatus $state $false} 'Not receiver-only'
+Expect-Failure {Check-ReceiverStatus $state $false 'disabled'} 'Not receiver-only'
 $state.receive_only=$true;$state.uploaded=1
-Expect-Failure {Check-ReceiverStatus $state $false} 'Receiver shared data'
+Expect-Failure {Check-ReceiverStatus $state $false 'disabled'} 'Receiver shared data'
 $state.uploaded=0;$state.peers=@('private-sample')
-Expect-Failure {Check-ReceiverStatus $state $false} 'Receiver shared data'
+Expect-Failure {Check-ReceiverStatus $state $false 'disabled'} 'Receiver shared data'
 $state.peers=@();$state.source_file=$true
-Expect-Failure {Check-ReceiverStatus $state $false} 'Unexpected persisted source'
+Expect-Failure {Check-ReceiverStatus $state $false 'disabled'} 'Unexpected persisted source'
 $proof=[pscustomobject]@{verified=$true;model=$name;digest=('sha256:'+$pin);size=$len}
 Check-ModelProof $proof $name $pin $len;$passed++
 $proof.digest='sha256:'+('b'*64)
@@ -62,36 +62,79 @@ Require ($receipt.peer_bytes -eq 0 -and $receipt.reused_bytes -eq $len) 'Verifie
 $passed++
 # An interrupted/timed probe has useful verified-piece accounting but is
 # never a completed-model PASS. Use only redacted numeric route samples.
-$state.source_file=$false;$state.relay=$true
+$state.source_file=$false;$state.relay=$true;$state.relay_policy='public'
 $partial=[pscustomobject]@{status='retrying interrupted peer stream serially';model=$name;digest=('sha256:'+$pin);total=$len;completed=700L;peer_bytes=600L;reused_bytes=100L;origin_bytes=0L;peers=2;elapsed_ms=2000L;speed_bps=300L;retries=2;hedges=0;sources=@($sourceA,$sourceB)}
 $state | Add-Member -NotePropertyName active -NotePropertyValue @($partial)
 $state | Add-Member -NotePropertyName last -NotePropertyValue $null
-$observation=Partial-Observation $state $name $pin $len $true
+$observation=Partial-Observation $state $name $pin $len $true 'public'
 Require ($observation.snapshot -ceq 'active' -and $observation.completed_bytes -eq 700 -and $observation.relay_bytes -eq 100 -and $observation.sample_speed_bps -eq 300) 'Expected partial verified-piece accounting'
 Require (($observation | ConvertTo-Json -Compress) -notmatch 'private-node') 'Private node identity leaked'
 $passed++
 Expect-Failure {Transfer-Receipt $partial $name $pin $len} 'Exact completed transfer absent'
 $state.active=@();$state.last=$partial;$partial.status='interrupted'
-$observation=Partial-Observation $state $name $pin $len $true
+$observation=Partial-Observation $state $name $pin $len $true 'public'
 Require ($observation.snapshot -ceq 'last' -and $observation.status -ceq 'interrupted') 'Expected interrupted snapshot'
 $passed++
 $partial.origin_bytes=1L
-Expect-Failure {Partial-Observation $state $name $pin $len $true} 'Non-peer origin'
+Expect-Failure {Partial-Observation $state $name $pin $len $true 'public'} 'Non-peer origin'
 $partial.origin_bytes=0L;$partial.completed=701L
-Expect-Failure {Partial-Observation $state $name $pin $len $true} 'incomplete byte accounting'
+Expect-Failure {Partial-Observation $state $name $pin $len $true 'public'} 'incomplete byte accounting'
 $partial.completed=700L;$sourceA.sampled_route_bytes.direct=299L
-Expect-Failure {Partial-Observation $state $name $pin $len $true} 'Route contribution mismatch'
+Expect-Failure {Partial-Observation $state $name $pin $len $true 'public'} 'Route contribution mismatch'
 $sourceA.sampled_route_bytes.direct=300L;$partial.digest='sha256:'+('b'*64)
-Expect-Failure {Partial-Observation $state $name $pin $len $true} 'Transfer model identity mismatch'
+Expect-Failure {Partial-Observation $state $name $pin $len $true 'public'} 'Transfer model identity mismatch'
 $partial.digest='sha256:'+$pin;$partial.status='private-token-not-an-enum'
-Expect-Failure {Partial-Observation $state $name $pin $len $true} 'Unknown transfer snapshot status'
+Expect-Failure {Partial-Observation $state $name $pin $len $true 'public'} 'Unknown transfer snapshot status'
 $partial.status='interrupted';$state.active=@($partial,$partial)
-Expect-Failure {Partial-Observation $state $name $pin $len $true} 'Ambiguous isolated receiver'
-$state.active=@();$state.relay=$false
-Expect-Failure {Partial-Observation $state $name $pin $len $false} 'Unexpected relay bytes'
-$state.relay=$true;$state.last=$null
-Expect-Failure {Partial-Observation $state $name $pin $len $true} 'No transfer observation'
+Expect-Failure {Partial-Observation $state $name $pin $len $true 'public'} 'Ambiguous isolated receiver'
+$state.active=@();$state.relay=$false;$state.relay_policy='disabled'
+Expect-Failure {Partial-Observation $state $name $pin $len $false 'disabled'} 'Unexpected relay bytes'
+$state.relay=$true;$state.relay_policy='public';$state.last=$null
+Expect-Failure {Partial-Observation $state $name $pin $len $true 'public'} 'No transfer observation'
 $state.active=@($partial);$state.last=$partial;$partial.peer_bytes='600'
-Expect-Failure {Partial-Observation $state $name $pin $len $true} 'Expected integer'
+Expect-Failure {Partial-Observation $state $name $pin $len $true 'public'} 'Expected integer'
 $partial.peer_bytes=600L
+# The public/custom policy flag does not assert the observed route. It
+# binds the runtime's actual allowlist selection to owner-supplied exact bytes.
+Require ((Expected-RelayPolicy $false $false $false) -ceq 'disabled') 'Direct policy mismatch';$passed++
+Require ((Expected-RelayPolicy $true $false $false) -ceq 'public') 'Public policy mismatch';$passed++
+Require ((Expected-RelayPolicy $true $true $true) -ceq 'custom') 'Custom policy mismatch';$passed++
+Expect-Failure {Expected-RelayPolicy $true $true $false} 'supplied together'
+Expect-Failure {Expected-RelayPolicy $true $false $true} 'supplied together'
+Expect-Failure {Expected-RelayPolicy $false $true $true} 'requires explicit Relay'
+function Hash-Bytes([byte[]]$Raw) {
+    $sha=[Security.Cryptography.SHA256]::Create()
+    try { return ([BitConverter]::ToString($sha.ComputeHash($Raw))).Replace('-','').ToLowerInvariant() }
+    finally { $sha.Dispose() }
+}
+$raw=[Text.Encoding]::ASCII.GetBytes('https://relay.example.test/,https://relay2.example.test/')
+$configPin=Hash-Bytes $raw
+Require ((Decode-OwnedRelayConfig $raw $configPin) -ceq [Text.Encoding]::ASCII.GetString($raw)) 'Exact config bytes differ';$passed++
+Expect-Failure {Decode-OwnedRelayConfig $raw ('b'*64)} 'SHA-256 mismatch'
+Expect-Failure {Decode-OwnedRelayConfig $raw 'bad'} 'Invalid owned relay SHA-256'
+$bad=[Text.Encoding]::ASCII.GetBytes("https://relay.example.test/`n")
+Expect-Failure {Decode-OwnedRelayConfig $bad (Hash-Bytes $bad)} 'printable ASCII'
+$bad=[byte[]](0,65)
+Expect-Failure {Decode-OwnedRelayConfig $bad (Hash-Bytes $bad)} 'printable ASCII'
+$bad=[byte[]]::new(4097)
+Expect-Failure {Decode-OwnedRelayConfig $bad $configPin} 'configuration length'
+$bad=[byte[]]::new(0)
+Expect-Failure {Decode-OwnedRelayConfig $bad $configPin} 'configuration length'
+$state.relay=$true;$state.relay_policy='public'
+Expect-Failure {Check-ReceiverStatus $state $true 'custom'} 'Actual receiver relay policy differs'
+$state.relay_policy='custom'
+Check-ReceiverStatus $state $true 'custom';$passed++
+$observation=Partial-Observation $state $name $pin $len $true 'custom'
+Require ($observation.relay_bytes -eq 100 -and $observation.snapshot -ceq 'active') 'Custom policy partial observation mismatch';$passed++
+Expect-Failure {Check-ReceiverStatus $state $true 'public'} 'Actual receiver relay policy differs'
+# Also exercise the actual local read and digest binding without network.
+$temp=Join-Path ([IO.Path]::GetTempPath()) ('burncloud-config-controls-'+[Guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $temp | Out-Null
+try {
+    $file=Join-Path $temp 'relay-config.txt'
+    [IO.File]::WriteAllBytes($file,$raw)
+    Require ((Read-OwnedRelayConfig $file $configPin) -ceq [Text.Encoding]::ASCII.GetString($raw)) 'File config bytes differ';$passed++
+    [IO.File]::WriteAllBytes($file,[Text.Encoding]::ASCII.GetBytes('https://different.example.test/'))
+    Expect-Failure {Read-OwnedRelayConfig $file $configPin} 'SHA-256 mismatch'
+} finally { Remove-Item -LiteralPath $temp -Recurse -Force }
 Write-Output "Native pinned model receipt parser and synthetic controls: $passed passed; no model/network/GPU."
