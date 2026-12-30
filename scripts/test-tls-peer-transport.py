@@ -11,6 +11,7 @@ import json
 import os
 from pathlib import Path
 import secrets
+import select
 import socket
 import ssl
 import struct
@@ -33,15 +34,47 @@ def valid_claim(header,grant,pin,expiry,revoked):
     return (not revoked.is_set() and time.monotonic()<expiry
             and hmac.compare_digest(header,MAGIC+grant+pin))
 
+def wait_socket(sock,read,deadline):
+    remaining=deadline-time.monotonic()
+    if remaining<=0:raise TimeoutError("bounded socket deadline")
+    select.select([sock] if read else [],[] if read else [sock],[],min(.25,remaining))
+
 def exact(sock,n,deadline):
     b=bytearray()
     while len(b)<n:
         if time.monotonic()>=deadline:raise TimeoutError("bounded read deadline")
         try:part=sock.recv(min(n-len(b),65536))
         except TimeoutError:continue
+        except (ssl.SSLWantReadError,BlockingIOError):
+            wait_socket(sock,True,deadline);continue
+        except ssl.SSLWantWriteError:
+            wait_socket(sock,False,deadline);continue
         if not part:raise EOFError("peer closed")
         b.extend(part)
     return bytes(b)
+
+class WriteDeadline(TimeoutError):
+    pass
+
+def write_exact(sock,data,deadline,revoked):
+    # One elapsed deadline for the whole piece, not a 1s sendall deadline
+    # per chunk. Nonblocking SSL retry preserves the same buffer/offset until
+    # SSL confirms bytes written; no unsafe replay of unknown plaintext.
+    view=memoryview(data);offset=0
+    while offset<len(view):
+        if revoked.is_set():raise InterruptedError("fixture revoked")
+        if time.monotonic()>=deadline:raise WriteDeadline("bounded whole-piece write")
+        try:n=sock.send(view[offset:offset+65536])
+        except (ssl.SSLWantWriteError,BlockingIOError):
+            try:wait_socket(sock,False,deadline)
+            except TimeoutError as e:raise WriteDeadline("bounded whole-piece write") from e
+            continue
+        except ssl.SSLWantReadError:
+            try:wait_socket(sock,True,deadline)
+            except TimeoutError as e:raise WriteDeadline("bounded whole-piece write") from e
+            continue
+        if not n:raise EOFError("peer closed during write")
+        offset+=n
 
 def cert(root,name):
     crt=root/(name+".pem");key=root/(name+".key")
@@ -69,7 +102,7 @@ def serve(listener,ctx,client_pin,path,grant,pin,expiry,revoked,stats,errors,blo
                 raw.settimeout(4)
                 try:
                     with ctx.wrap_socket(raw,server_side=True) as sock,path.open("rb") as f:
-                        sock.settimeout(1)
+                        sock.setblocking(False)
                         need(hmac.compare_digest(sha(sock.getpeercert(binary_form=True)),client_pin),"peer certificate mismatch")
                         header=exact(sock,len(MAGIC)+64,min(expiry,time.monotonic()+10))
                         need(valid_claim(header,grant,pin,expiry,revoked),"invalid fixture grant")
@@ -79,13 +112,16 @@ def serve(listener,ctx,client_pin,path,grant,pin,expiry,revoked,stats,errors,blo
                             except EOFError:break
                             need(index<blocks,"invalid chunk index")
                             f.seek(index*block_size);data=f.read(block_size);need(len(data)==block_size,"source piece length")
-                            sock.sendall(struct.pack(">I",len(data)))
-                            for off in range(0,len(data),65536):
-                                if revoked.is_set():return
-                                sock.sendall(data[off:off+65536])
+                            write_end=min(expiry,time.monotonic()+180)
+                            write_exact(sock,struct.pack(">I",len(data)),write_end,revoked)
+                            write_exact(sock,data,write_end,revoked)
                             stats["fully_sent_bytes"]+=len(data)
+                except WriteDeadline:
+                    if not revoked.is_set():
+                        stats["whole_piece_write_deadlines"]+=1
+                        stats["bounded_connection_failures"]+=1
                 except (ssl.SSLError,OSError,EOFError,TimeoutError,ValueError):
-                    stats["bounded_connection_failures"]+=1
+                    if not revoked.is_set():stats["bounded_connection_failures"]+=1
     except Exception as e:errors.append(type(e).__name__)
 
 def run(port,report,block_size):
@@ -98,7 +134,7 @@ def run(port,report,block_size):
                 hashes.extend(sha(data[j:j+block_size]) for j in range(0,PIECE,block_size))
         pin=filehash.digest();server_ctx,client_ctx,server_pin,client_pin=contexts(root)
         grant=secrets.token_bytes(32);revoked=threading.Event();stop=threading.Event();errors=[]
-        server_stats={"authenticated_connections":0,"bounded_connection_failures":0,"fully_sent_bytes":0}
+        server_stats={"authenticated_connections":0,"bounded_connection_failures":0,"whole_piece_write_deadlines":0,"fully_sent_bytes":0}
         lock=threading.Lock();progress={"bytes":0,"raw_bytes":0,"first":None,"verified":0,"retries":0,"connect_ms":[]}
         listener=socket.socket();listener.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1);listener.bind(("127.0.0.1",port));listener.listen(2);listener.settimeout(.2)
         start=time.monotonic();deadline=start+DURATION
@@ -176,7 +212,20 @@ def self_test():
     revoked.set();need(not valid_claim(MAGIC+grant+pin,grant,pin,expiry,revoked),"revoked grant")
     with tempfile.TemporaryDirectory() as d:
         contexts(Path(d))
-    print("6 TLS comparator authorization/context controls passed")
+    a,b=socket.socketpair()
+    try:
+        a.setblocking(False);b.setblocking(False);revoked.clear()
+        write_exact(a,b"synthetic",time.monotonic()+1,revoked)
+        need(exact(b,9,time.monotonic()+1)==b"synthetic","nonblocking exact stream mismatch")
+        try:write_exact(a,b"x",time.monotonic()-1,revoked)
+        except WriteDeadline:pass
+        else:raise ValueError("write deadline not enforced")
+        revoked.set()
+        try:write_exact(a,b"x",time.monotonic()+1,revoked)
+        except InterruptedError:pass
+        else:raise ValueError("revoked write accepted")
+    finally:a.close();b.close()
+    print("9 TLS comparator authorization/context/whole-piece write controls passed")
 
 if __name__=="__main__":
     p=argparse.ArgumentParser(description=__doc__);p.add_argument("--port",type=int,default=PORT);p.add_argument("--report",type=Path);p.add_argument("--block-size",type=int,choices=(256*1024,PIECE),default=PIECE);p.add_argument("--self-test",action="store_true")
