@@ -222,6 +222,132 @@ pub fn configured_relay_mode(relay: bool, configured: Option<&str>) -> Result<Re
     Ok(RelayMode::custom(urls))
 }
 
+// Authorization belongs to the owner-configured relay, not to a model ticket.
+// Never use an environment variable containing the secret or a URL query.
+// Parse only an owner-private local file and match every prevalidated relay
+// URL exactly; errors and diagnostics must not contain token or file contents.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RelayAuthEntry {
+    url: String,
+    token: String,
+}
+
+pub fn configured_relay_mode_with_auth(
+    relay: bool,
+    configured: Option<&str>,
+    auth: Option<&[u8]>,
+) -> Result<RelayMode> {
+    let mode = configured_relay_mode(relay, configured)?;
+    let Some(auth) = auth else {
+        return Ok(mode);
+    };
+    let RelayMode::Custom(map) = mode else {
+        bail!("private relay authorization requires explicit owner relay URLs");
+    };
+    ensure!(
+        !auth.is_empty() && auth.len() <= 16384,
+        "invalid private relay authorization size"
+    );
+    let entries: Vec<RelayAuthEntry> = serde_json::from_slice(auth)
+        .map_err(|_| anyhow::anyhow!("invalid private relay authorization format"))?;
+    ensure!(
+        entries.len() == map.len() && entries.len() <= 8,
+        "private relay authorization must cover every configured relay exactly once"
+    );
+    let mut seen = BTreeSet::new();
+    let mut configs = Vec::new();
+    for entry in entries {
+        let url: RelayUrl = entry
+            .url
+            .parse()
+            .map_err(|_| anyhow::anyhow!("invalid private relay authorization URL"))?;
+        let original = map
+            .get(&url)
+            .context("private relay authorization URL is outside the owner allowlist")?;
+        ensure!(
+            seen.insert(url),
+            "duplicate private relay authorization URL"
+        );
+        ensure!(
+            (32..=256).contains(&entry.token.len())
+                && entry
+                    .token
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')),
+            "invalid private relay authorization token format"
+        );
+        // Preserve the existing URL and discovery configuration. Iroh sends
+        // its token in the native WebSocket Authorization header; no ticket,
+        // query string, JSON status, or persisted model state receives it.
+        configs.push(original.as_ref().clone().with_auth_token(entry.token));
+    }
+    Ok(RelayMode::Custom(configs.into_iter().collect()))
+}
+
+#[cfg(all(feature = "inference", any(unix, windows)))]
+pub fn read_owner_relay_auth(path: &Path) -> Result<Vec<u8>> {
+    use std::io::Read;
+    ensure!(
+        path.is_absolute() && path.file_name().is_some(),
+        "relay authorization requires an absolute owner-private file"
+    );
+    #[cfg(windows)]
+    let file = {
+        let parent = path
+            .parent()
+            .context("relay authorization parent missing")?;
+        let leaf = path
+            .file_name()
+            .context("relay authorization file missing")?;
+        let checked = cigar_windows_ipc::PrivateStorageDirectory::open(parent, false)
+            .map_err(|_| anyhow::anyhow!("relay authorization directory must be owner-private"))?;
+        checked
+            .verify()
+            .map_err(|_| anyhow::anyhow!("relay authorization directory must be owner-private"))?;
+        cigar_windows_ipc::open_owner_only_credential_file(&checked.path().join(leaf))
+            .map_err(|_| anyhow::anyhow!("relay authorization file must be owner-private"))?
+    };
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::MetadataExt;
+        let fd = rustix::fs::open(
+            path,
+            rustix::fs::OFlags::RDONLY
+                | rustix::fs::OFlags::NOFOLLOW
+                | rustix::fs::OFlags::NONBLOCK,
+            rustix::fs::Mode::empty(),
+        )
+        .map_err(|_| anyhow::anyhow!("cannot open owner-private relay authorization file"))?;
+        let file = fs::File::from(fd);
+        let m = file
+            .metadata()
+            .map_err(|_| anyhow::anyhow!("cannot verify relay authorization file"))?;
+        ensure!(
+            m.is_file()
+                && m.nlink() == 1
+                && m.uid() == rustix::process::getuid().as_raw()
+                && m.mode() & 0o077 == 0,
+            "relay authorization requires an owner-private regular file"
+        );
+        file
+    };
+    let mut raw = Vec::new();
+    file.take(16385)
+        .read_to_end(&mut raw)
+        .map_err(|_| anyhow::anyhow!("cannot read owner-private relay authorization file"))?;
+    ensure!(
+        !raw.is_empty() && raw.len() <= 16384,
+        "invalid private relay authorization size"
+    );
+    Ok(raw)
+}
+
+#[cfg(not(all(feature = "inference", any(unix, windows))))]
+pub fn read_owner_relay_auth(_path: &Path) -> Result<Vec<u8>> {
+    bail!("this build does not provide protected owner relay authorization files")
+}
+
 fn checked_destination(address: EndpointAddr, allowed: &RelayMap) -> Result<EndpointAddr> {
     checked_destination_with_policy(address, allowed, false)
 }
@@ -543,7 +669,7 @@ impl Node {
 
     async fn dial(&self, addr: &EndpointAddr) -> Result<Connection> {
         let options = ConnectOptions::new().with_additional_alpns(vec![LEGACY_ALPN.to_vec()]);
-        let connection = timeout(HANDSHAKE, async {
+        let result = timeout(HANDSHAKE, async {
             let connecting = self
                 .0
                 .endpoint
@@ -552,9 +678,27 @@ impl Node {
             Ok::<Connection, anyhow::Error>(connecting.await?)
         })
         .await
-        .context("peer handshake timed out")??;
+        .context("peer handshake timed out")
+        .and_then(|v| v);
+        let private_auth = self
+            .0
+            .allowed_relays
+            .relays::<Vec<_>>()
+            .iter()
+            .any(|r| r.auth_token.is_some());
+        let connection = redact_owner_relay_failure(result, private_auth)?;
         ensure!(connection.remote_id() == addr.id, "incorrect peer identity");
         Ok(connection)
+    }
+}
+
+// A relay's denial text is remote input. In private authorization mode,
+// discard the error chain rather than risk exposing reflected credentials.
+fn redact_owner_relay_failure<T>(result: Result<T>, private_auth: bool) -> Result<T> {
+    if private_auth {
+        result.map_err(|_| anyhow::anyhow!("owner relay peer connection failed"))
+    } else {
+        result
     }
 }
 
@@ -989,6 +1133,113 @@ mod tests {
         // No slot is an address; numbering has no cross-process meaning.
         let mut another_observer = RelayEndpointSlots::default();
         assert_eq!(another_observer.slot(&b), Some(0));
+        Ok(())
+    }
+
+    #[test]
+    fn private_relay_dial_errors_do_not_reflect_remote_text() {
+        let error = redact_owner_relay_failure::<()>(
+            Err(anyhow::anyhow!("synthetic-reflected-authorization")),
+            true,
+        )
+        .unwrap_err();
+        assert_eq!(format!("{error:#}"), "owner relay peer connection failed");
+        let ordinary =
+            redact_owner_relay_failure::<()>(Err(anyhow::anyhow!("ordinary-peer-error")), false)
+                .unwrap_err();
+        assert_eq!(format!("{ordinary:#}"), "ordinary-peer-error");
+    }
+
+    #[test]
+    fn private_relay_auth_is_exact_and_fail_closed() -> Result<()> {
+        let first = "https://owner-a.example/";
+        let second = "https://owner-b.example/";
+        let urls = format!("{first},{second}");
+        let a = "a".repeat(32);
+        let b = "b".repeat(32);
+        let good = serde_json::to_vec(&json!([
+            {"url": first, "token": a},
+            {"url": second, "token": b}
+        ]))?;
+        let RelayMode::Custom(map) =
+            configured_relay_mode_with_auth(true, Some(&urls), Some(&good))?
+        else {
+            panic!("expected custom mode");
+        };
+        assert!(map.len() == 2);
+        assert!(
+            map.get(&first.parse()?)
+                .and_then(|c| c.auth_token.clone())
+                .as_deref()
+                == Some(a.as_str())
+        );
+        assert!(
+            map.get(&second.parse()?)
+                .and_then(|c| c.auth_token.clone())
+                .as_deref()
+                == Some(b.as_str())
+        );
+        assert!(configured_relay_mode_with_auth(true, None, Some(&good)).is_err());
+        assert!(configured_relay_mode_with_auth(false, Some(&urls), Some(&good)).is_err());
+        for bad in [
+            json!([{"url": first, "token": a}]),
+            json!([{"url": first, "token": a}, {"url": first, "token": b}]),
+            json!([{"url": first, "token": a}, {"url": "https://outside.example/", "token": b}]),
+            json!([{"url": first, "token": "short"}, {"url": second, "token": b}]),
+            json!([{"url": first, "token": a, "unknown": true}, {"url": second, "token": b}]),
+        ] {
+            let raw = serde_json::to_vec(&bad)?;
+            assert!(configured_relay_mode_with_auth(true, Some(&urls), Some(&raw)).is_err());
+        }
+        let RelayMode::Custom(no_auth) = configured_relay_mode_with_auth(true, Some(&urls), None)?
+        else {
+            panic!("expected custom mode");
+        };
+        assert!(
+            no_auth
+                .relays::<Vec<_>>()
+                .iter()
+                .all(|c| c.auth_token.is_none())
+        );
+        Ok(())
+    }
+
+    #[cfg(all(unix, feature = "inference"))]
+    #[test]
+    fn private_relay_auth_file_refuses_public_and_alias_links() -> Result<()> {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt, symlink};
+        let root = tempfile::tempdir()?;
+        let auth = root.path().join("auth.json");
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&auth)?;
+        f.write_all(b"synthetic-only")?;
+        drop(f);
+        assert!(read_owner_relay_auth(&auth)? == b"synthetic-only");
+        fs::set_permissions(&auth, fs::Permissions::from_mode(0o644))?;
+        assert!(read_owner_relay_auth(&auth).is_err());
+        fs::set_permissions(&auth, fs::Permissions::from_mode(0o600))?;
+        let alias = root.path().join("alias");
+        symlink(&auth, &alias)?;
+        assert!(read_owner_relay_auth(&alias).is_err());
+        fs::hard_link(&auth, root.path().join("hard"))?;
+        assert!(read_owner_relay_auth(&auth).is_err());
+        Ok(())
+    }
+
+    #[cfg(all(windows, feature = "inference"))]
+    #[test]
+    fn private_relay_auth_file_uses_protected_native_handle() -> Result<()> {
+        let parent = tempfile::tempdir()?;
+        let root = parent.path().canonicalize()?.join("relay-auth");
+        let guard = cigar_windows_ipc::PrivateStorageDirectory::open(&root, true)?;
+        let file = guard.path().join("owner.json");
+        let mut handle = cigar_windows_ipc::create_owner_only_credential_file(&file)?;
+        handle.write_all(b"synthetic-only")?;
+        drop(handle);
+        assert!(read_owner_relay_auth(&file)? == b"synthetic-only");
         Ok(())
     }
 
