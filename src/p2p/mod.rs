@@ -15,7 +15,7 @@ use sha2::{Digest, Sha256};
 pub(crate) use stats::UploadSession;
 use stats::{Limits, Stats};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     io::Write,
     path::{Path, PathBuf},
     sync::{
@@ -137,11 +137,16 @@ struct Grant {
     content: Content,
     #[serde(skip)]
     sent: Arc<AtomicU64>,
+    // Automatic owner-opted grants live only for this process.
+    #[serde(skip)]
+    automatic: bool,
 }
 #[derive(Default, Clone, Serialize, Deserialize)]
 struct Config {
     shares: BTreeMap<String, Grant>,
     peers: BTreeMap<String, Ticket>,
+    #[serde(skip)]
+    auto_suppressed: BTreeSet<String>,
 }
 
 struct Shared {
@@ -152,6 +157,7 @@ struct Shared {
     relay: bool,
     relay_mode: iroh::RelayMode,
     relay_auth_configured: bool,
+    auto_seed: BTreeSet<String>,
     relay_only: bool,
     receive_only: bool,
     isolated_engine: bool,
@@ -179,6 +185,39 @@ fn number(key: &str, default: u64, min: u64, max: u64) -> Result<u64> {
     let n = v.parse().with_context(|| format!("invalid {key}"))?;
     ensure!((min..=max).contains(&n), "{key} must be in {min}..={max}");
     Ok(n)
+}
+
+// An exact independent digest allowlist is an owner instruction; no model
+// name, arbitrary URL, ticket-supplied setting, or global wildcard can opt in.
+fn auto_seed_policy(
+    value: Option<&str>,
+    sender_enabled: bool,
+    upload_limit: u64,
+) -> Result<BTreeSet<String>> {
+    let Some(value) = value else {
+        return Ok(BTreeSet::new());
+    };
+    ensure!(
+        sender_enabled && upload_limit >= 16384,
+        "automatic seeding requires explicit sender mode and nonzero upload limit"
+    );
+    ensure!(
+        !value.is_empty() && value.len() <= 8192,
+        "invalid auto-seed digest allowlist"
+    );
+    let mut pins = BTreeSet::new();
+    for pin in value.split(',') {
+        raw(pin)?;
+        ensure!(pins.insert(pin.to_owned()), "duplicate auto-seed digest");
+        ensure!(pins.len() <= MAX_PEERS, "too many auto-seed digests");
+    }
+    Ok(pins)
+}
+
+fn persistent_config(cfg: &Config) -> Config {
+    let mut saved = cfg.clone();
+    saved.shares.retain(|_, grant| !grant.automatic);
+    saved
 }
 
 async fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {
@@ -273,6 +312,12 @@ impl Shared {
     where
         F: FnOnce(&mut Config) -> Result<()>,
     {
+        self.edit_with_persistence(change, true).await
+    }
+    async fn edit_with_persistence<F>(&self, change: F, persist: bool) -> Result<()>
+    where
+        F: FnOnce(&mut Config) -> Result<()>,
+    {
         ensure!(
             !self.receive_only,
             "receiver-only P2P never saves capabilities"
@@ -285,11 +330,13 @@ impl Shared {
             "too many registered peers"
         );
         ensure!(cfg.shares.len() <= MAX_REGISTERED, "too many active shares");
-        atomic_write(
-            &self.root.join("p2p/state.json"),
-            &serde_json::to_vec(&cfg)?,
-        )
-        .await?;
+        if persist {
+            atomic_write(
+                &self.root.join("p2p/state.json"),
+                &serde_json::to_vec(&persistent_config(&cfg))?,
+            )
+            .await?;
+        }
         *self.config.write().unwrap() = cfg;
         Ok(())
     }
@@ -490,6 +537,28 @@ impl Network {
             );
             Ok(Limits::new(n))
         };
+        let up = rate("BURNCLOUD_P2P_UPLOAD_BPS")?;
+        let auto_seed = if isolated_engine {
+            BTreeSet::new()
+        } else {
+            let value = match std::env::var("BURNCLOUD_P2P_AUTO_SEED_DIGESTS") {
+                Ok(value) => Some(value),
+                Err(std::env::VarError::NotPresent) => None,
+                Err(std::env::VarError::NotUnicode(_)) => {
+                    anyhow::bail!("BURNCLOUD_P2P_AUTO_SEED_DIGESTS must be UTF-8")
+                }
+            };
+            auto_seed_policy(
+                value.as_deref(),
+                !cfg!(windows)
+                    && (mode == "direct"
+                        || (mode == "relay"
+                            && matches!(&relay_mode, iroh::RelayMode::Custom(_))
+                            && relay_auth_configured))
+                    && std::env::var("BURNCLOUD_P2P").is_ok_and(|v| v == mode),
+                up.rate,
+            )?
+        };
         let shared = Shared {
             root,
             config: RwLock::new(cfg),
@@ -498,13 +567,14 @@ impl Network {
             relay,
             relay_mode,
             relay_auth_configured,
+            auto_seed,
             relay_only,
             receive_only,
             isolated_engine,
             sources,
             parallelism: number("BURNCLOUD_P2P_PARALLELISM", 6, 1, 16)? as usize,
             stats: Stats::default(),
-            up: rate("BURNCLOUD_P2P_UPLOAD_BPS")?,
+            up,
             down: rate("BURNCLOUD_P2P_DOWNLOAD_BPS")?,
             slots: Semaphore::new(4),
             indexing: Semaphore::new(1),
@@ -549,7 +619,7 @@ impl Network {
         let s = &self.service.0;
         let cfg = s.config();
         let peers:Vec<_>=cfg.peers.iter().map(|(id,t)|json!({"id":id,"node_id":t.addr.id.to_string(),"digest":t.content.digest,"size":t.content.size})).collect();
-        let shares:Vec<_>=cfg.shares.iter().map(|(m,g)|json!({"model":m,"digest":g.content.digest,"size":g.content.size,"uploaded":g.sent.load(Ordering::Relaxed)})).collect();
+        let shares:Vec<_>=cfg.shares.iter().map(|(m,g)|json!({"model":m,"digest":g.content.digest,"size":g.content.size,"uploaded":g.sent.load(Ordering::Relaxed),"automatic":g.automatic})).collect();
         let (active, last) = s.stats.snapshots();
         let relay_policy = match &s.relay_mode {
             iroh::RelayMode::Disabled => "disabled",
@@ -560,7 +630,7 @@ impl Network {
             "network_observation":self.node.get().map(Node::network_observation),
             "upload_observation":s.stats.upload_observation(),
             "sender_congestion_control":self.node.get().and_then(Node::sender_congestion_control),
-            "parallelism":s.parallelism,"upload_limit_bps":s.up.rate,"download_limit_bps":s.down.rate,
+            "auto_seed_enabled":!s.auto_seed.is_empty(),"parallelism":s.parallelism,"upload_limit_bps":s.up.rate,"download_limit_bps":s.down.rate,
             "uploaded":s.stats.uploaded.load(Ordering::Relaxed),"downloaded":s.stats.downloaded.load(Ordering::Relaxed),
             "peers":peers,"shares":shares,"active":active,"last":last})
     }
@@ -602,7 +672,11 @@ impl Network {
         self.service
             .0
             .edit(|cfg| {
-                cfg.shares.remove(&name);
+                if let Some(grant) = cfg.shares.remove(&name) {
+                    if self.service.0.auto_seed.contains(&grant.content.digest) {
+                        cfg.auto_suppressed.insert(grant.content.digest);
+                    }
+                }
                 Ok(())
             })
             .await
@@ -658,6 +732,7 @@ impl Network {
             content: content.clone(),
             cap: hex::encode(key),
             sent: Arc::default(),
+            automatic: false,
         };
         {
             let mut cfg = s.config.write().unwrap();
@@ -712,7 +787,33 @@ impl Network {
         Ok(groups.into_iter().map(|g| json!(g)).collect())
     }
 
+    /// Only a completed independently pinned model fetch can call this.
+    /// The owner can inspect the status and explicitly obtain/share a ticket;
+    /// no capability is emitted into the download response or public discovery.
+    async fn auto_seed_verified(&self, store: &Store, name: &str, digest: &str) -> &'static str {
+        let s = &self.service.0;
+        if !s.auto_seed.contains(digest) {
+            return "not-authorized";
+        }
+        if s.config.read().unwrap().auto_suppressed.contains(digest) {
+            return "revoked";
+        }
+        match self.share_with_kind(store, name, Some(digest)).await {
+            Ok(_) => "ready",
+            Err(_) => "failed",
+        }
+    }
+
     pub async fn share(&self, store: &Store, name: &str) -> Result<Value> {
+        self.share_with_kind(store, name, None).await
+    }
+
+    async fn share_with_kind(
+        &self,
+        store: &Store,
+        name: &str,
+        automatic_pin: Option<&str>,
+    ) -> Result<Value> {
         let s = &self.service.0;
         s.require()?;
         ensure!(!s.receive_only, "receiver-only P2P does not share weights");
@@ -721,6 +822,12 @@ impl Network {
             .try_acquire()
             .context("another model is being indexed")?;
         let m = store.get(name).await?;
+        if let Some(pin) = automatic_pin {
+            ensure!(
+                m.digest == pin && s.auto_seed.contains(pin),
+                "automatic seed not independently authorized"
+            );
+        }
         let node = self.node().await?;
         let mut file = File::open(store.path(&m.digest)?).await?;
         ensure!(
@@ -759,14 +866,32 @@ impl Network {
             content: content.clone(),
             cap: hex::encode(key),
             sent: Arc::default(),
+            automatic: automatic_pin.is_some(),
         };
-        s.edit(|cfg| {
-            if let Some(old) = cfg.shares.get(&m.name).filter(|g| g.content == content) {
-                grant = old.clone();
-            }
-            cfg.shares.insert(m.name.clone(), grant.clone());
-            Ok(())
-        })
+        s.edit_with_persistence(
+            |cfg| {
+                if automatic_pin.is_some() {
+                    ensure!(
+                        !cfg.auto_suppressed.contains(&m.digest),
+                        "automatic seed revoked"
+                    );
+                    ensure!(
+                        cfg.shares
+                            .get(&m.name)
+                            .is_none_or(|old| old.content == content || old.automatic),
+                        "automatic seed cannot replace a manual grant"
+                    );
+                }
+                if let Some(old) = cfg.shares.get(&m.name).filter(|g| g.content == content) {
+                    grant = old.clone();
+                    // Explicit retrieval of an existing automatic grant
+                    // remains process-local; it must never silently persist.
+                }
+                cfg.shares.insert(m.name.clone(), grant.clone());
+                Ok(())
+            },
+            automatic_pin.is_none(),
+        )
         .await?;
         let t = Ticket {
             addr: node.address(),
@@ -828,6 +953,43 @@ mod engine_ticket_tests {
 #[cfg(test)]
 mod local_only_state_tests {
     use super::*;
+
+    #[test]
+    fn automatic_seed_allowlist_is_explicit_bounded_and_requires_sender_limit() -> Result<()> {
+        let pin = format!("sha256:{}", "a".repeat(64));
+        assert!(auto_seed_policy(None, false, 0)?.is_empty());
+        assert!(auto_seed_policy(Some(&pin), false, 16384).is_err());
+        assert!(auto_seed_policy(Some(&pin), true, 0).is_err());
+        assert!(auto_seed_policy(Some("*"), true, 16384).is_err());
+        assert!(auto_seed_policy(Some(&format!("{pin},{pin}")), true, 16384).is_err());
+        assert!(auto_seed_policy(Some(&pin), true, 16384)?.contains(&pin));
+        Ok(())
+    }
+
+    #[test]
+    fn automatic_seed_capabilities_never_persist_during_manual_edits() -> Result<()> {
+        let grant = Grant {
+            cap: "a".repeat(64),
+            content: Content {
+                digest: format!("sha256:{}", "b".repeat(64)),
+                size: 24,
+                index: format!("sha256:{}", "c".repeat(64)),
+            },
+            sent: Arc::default(),
+            automatic: true,
+        };
+        let mut cfg = Config::default();
+        cfg.shares.insert("auto:latest".into(), grant.clone());
+        let mut manual = grant;
+        manual.cap = "d".repeat(64);
+        manual.automatic = false;
+        cfg.shares.insert("manual:latest".into(), manual);
+        let saved = serde_json::to_string(&persistent_config(&cfg))?;
+        assert!(!saved.contains(&"a".repeat(64)));
+        assert!(saved.contains(&"d".repeat(64)));
+        assert_eq!(cfg.shares.len(), 2);
+        Ok(())
+    }
 
     #[test]
     fn forced_relay_requires_explicit_receiver_policy() -> Result<()> {
