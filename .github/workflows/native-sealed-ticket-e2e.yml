@@ -1,0 +1,73 @@
+name: Native exact sealed ticket strict parser proof (synthetic only)
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/native-sealed-ticket-e2e.yml'
+      - 'scripts/test-native-ticket-cms-e2e.py'
+      - 'scripts/test-native-ticket-cms-transfer.ps1'
+permissions:
+  contents: read
+  actions: read
+jobs:
+  exact-native-cms:
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: windows-2025
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify exact already-tested Windows runtime used by physical 3060
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import hashlib,io,json,os,pathlib,runpy,zipfile
+          d=pathlib.Path(os.environ["RUNNER_TEMP"])/"exact-native-cms"
+          d.mkdir(); artifact=d/"candidate.zip"
+          raw="8ab561cd817e78be2a60c6e558409aa01f8f2680c654e3f5c6d32e2dad188263"
+          archive="71ce7762eb5ed7f800c978e022bafff3aeb4aad976b2bde531d3df9695990fed"
+          binary="7bf98eb00bf94b8df64cdd3d41f1f6037c42ed46fa070644fc9d7dec75b89ab7"
+          fetch=runpy.run_path("scripts/verify-uploaded-candidate.py")["fetch_exact"]
+          fetch("https://api.github.com/repos/burncloud/node/actions/artifacts/18229568890",
+                os.environ["GH_TOKEN"],"18229568890","52722953473",raw,artifact,
+                artifact_name="burncloud-node-native-windows-x86_64-runtime")
+          assert hashlib.sha256(artifact.read_bytes()).hexdigest()==raw
+          with zipfile.ZipFile(artifact) as z:
+              receipt=json.loads(z.read("runtime-receipt.json"))
+              assert receipt["source_sha"]=="44655d45432becda345bfe00922f6e5f9adea722"
+              assert receipt["ci_run_id"]=="52722953473" and receipt["result"]=="native-cpu-portable-candidate-pass"
+              assert receipt["archive_sha256"]==archive and receipt["binary_sha256"]==binary
+              b=z.read("burncloud-node-0.3.2-windows-x86_64-runtime.zip")
+              assert hashlib.sha256(b).hexdigest()==archive and len(b)==8385771
+              with zipfile.ZipFile(io.BytesIO(b)) as inner:
+                  exe=inner.read("burncloud.exe")
+                  assert len(exe)==22364160 and hashlib.sha256(exe).hexdigest()==binary
+                  (d/"burncloud.exe").write_bytes(exe)
+          print("Exact original Windows runtime verified; no rebuild.")
+          PY
+      - name: Actual native PowerShell 5.1 sealed inert ticket and strict offline pin guard
+        shell: powershell
+        run: |
+          $root=Join-Path $env:RUNNER_TEMP 'exact-native-cms'
+          $out=Join-Path $env:RUNNER_TEMP 'native-sealed-evidence'
+          New-Item -ItemType Directory -Path $out -ErrorAction Stop | Out-Null
+          python scripts/test-native-ticket-cms-e2e.py --binary (Join-Path $root 'burncloud.exe') --powershell (Join-Path $PSHOME 'powershell.exe') --report (Join-Path $out 'ps51.json')
+          if ($LASTEXITCODE -ne 0) {throw 'Native 5.1 synthetic exact sealed parser proof failed'}
+      - name: Actual native PowerShell 7 sealed inert ticket and strict offline pin guard
+        shell: pwsh
+        run: |
+          $root=Join-Path $env:RUNNER_TEMP 'exact-native-cms'
+          $out=Join-Path $env:RUNNER_TEMP 'native-sealed-evidence'
+          python scripts/test-native-ticket-cms-e2e.py --binary (Join-Path $root 'burncloud.exe') --powershell (Join-Path $PSHOME 'pwsh.exe') --report (Join-Path $out 'ps7.json')
+          if ($LASTEXITCODE -ne 0) {throw 'Native 7 synthetic exact sealed parser proof failed'}
+      - name: Upload only redacted synthetic receipt (not ticket, key or ciphertext)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-exact-sealed-ticket-evidence
+          path: ${{ runner.temp }}/native-sealed-evidence/*.json
+          if-no-files-found: warn
+          retention-days: 7
