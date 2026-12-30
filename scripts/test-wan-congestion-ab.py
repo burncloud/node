@@ -106,6 +106,7 @@ def run_one(binary, root, model, sha, size, cc, seconds):
     receiver=None;proxy=None;worker=None
     done=threading.Event();result={}
     report={"algorithm":cc,"deadline_seconds":seconds,"scope":"isolated localhost direct synthetic only"}
+    phase="source-import"
     try:
         # Local test fixture only. Generated ticket never printed, stored or
         # transmitted outside this test. No externally supplied capabilities.
@@ -114,13 +115,16 @@ def run_one(binary, root, model, sha, size, cc, seconds):
         proof=src.api("/api/verify",{"model":"seed"})
         need(proof.get("verified") is True and proof.get("digest")=="sha256:"+sha and proof.get("size")==size,
              "source pin verification failed")
+        phase="source-share"
         ticket=src.cli("p2p","share","seed")
         need(src.status().get("sender_congestion_control")==cc,"sender profile mismatch")
         # The actual owned source ticket is rewritten only within the local
         # fault-injection harness; never use a real/user ticket.
-        upstream=rewrite(ticket,sha=sha,size=size)
+        phase="loopback-address-validation"
+        upstream=rewrite(ticket,sha=sha,size=size,allow_loopback_ipv6=True)
         proxy=Proxy(upstream,delay=DELAY,drop_every=DROP_EVERY,forward_only_loss=True)
-        forwarded=rewrite(ticket,proxy.address,sha=sha,size=size)
+        forwarded=rewrite(ticket,proxy.address,sha=sha,size=size,allow_loopback_ipv6=True)
+        phase="receiver-readiness"
         receiver=Node(root/"receiver",binary,"receive-direct")
         BASE["B"]["verify_status"](receiver.status())
         name="cc-probe:latest"
@@ -129,6 +133,7 @@ def run_one(binary, root, model, sha, size, cc, seconds):
                       {"model":name,"tickets":[forwarded],"stream":False},seconds+15)
             except Exception:result["failed"]=True
             finally:done.set()
+        phase="bounded-transfer"
         start=time.monotonic();worker=threading.Thread(target=fetch,daemon=True);worker.start()
         samples=[];last=None
         while time.monotonic()-start<seconds:
@@ -147,6 +152,7 @@ def run_one(binary, root, model, sha, size, cc, seconds):
         if last is None:last={}
         peer=int(last.get("peer_bytes",0));origin=int(last.get("origin_bytes",0));reused=int(last.get("reused_bytes",0))
         complete=(result.get("response",{}).get("status")=="success" and peer==size and origin==0 and reused==0)
+        phase="receiver-verify"
         if complete:
             proof=receiver.api("/api/verify",{"model":name})
             need(proof.get("verified") is True and proof.get("digest")=="sha256:"+sha and proof.get("size")==size,
@@ -158,6 +164,7 @@ def run_one(binary, root, model, sha, size, cc, seconds):
                       first_verified_peer_piece_ms=last.get("phases",{}).get("first_verified_peer_piece_ms"),
                       samples=samples,sender=sender_counts(src.status()))
         need(origin==0 and reused==0 and peer<=size,"unexpected source or reused bytes")
+        phase="proxy-receipt"
         receiver.stop()
         if worker:worker.join(5)
         proxy.stop()
@@ -165,9 +172,15 @@ def run_one(binary, root, model, sha, size, cc, seconds):
         report["proxy"]=receipt
         report["proxy_coverage_proven"]=peer>0 and receipt["directions"]["source_to_receiver"]["delivered_bytes"]>=peer and receipt["directions"]["source_to_receiver"]["intentionally_dropped"]>0
         # Sender report collected before teardown; cleanup does not overwrite it.
+        phase="revoke"
         src.api("/api/p2p/unshare",{"model":"seed"});need(src.status().get("shares")==[],"source not revoked")
         report["revoked"]=True
         return report
+    except Exception as e:
+        # Only fixed phases and exception types; no exception text, ticket,
+        # IP, or paths may appear even on setup or transfer failures.
+        print(f"local synthetic {cc} case failed at {phase} ({type(e).__name__})",flush=True)
+        raise
     finally:
         if receiver:receiver.stop()
         if worker:worker.join(5)

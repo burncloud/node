@@ -120,7 +120,7 @@ class Proxy:
                 "unexpected_datagrams": self.unexpected, "proxy_failure": self.failure}
 
 
-def rewrite_owned_ticket(ticket, proxy_address=None, *, sha=SHA, size=SIZE):
+def rewrite_owned_ticket(ticket, proxy_address=None, *, sha=SHA, size=SIZE, allow_loopback_ipv6=False):
     # The test source is owned by this harness. Only the local IP address
     # changes. The authenticated identity, capability and weight/piece pin stay
     # byte-for-byte equal. Never modify any externally supplied capability.
@@ -131,10 +131,24 @@ def rewrite_owned_ticket(ticket, proxy_address=None, *, sha=SHA, size=SIZE):
          re.fullmatch(r"[0-9a-f]{64}", obj["addr"]["id"]) and
          re.fullmatch(r"[0-9a-f]{64}", obj["cap"]), "unexpected owned ticket identity")
     addrs = obj["addr"]["addrs"]
-    need(len(addrs) == 1 and set(addrs[0]) == {"Ip"} and
-         re.fullmatch(r"127\.0\.0\.1:[0-9]{1,5}", addrs[0]["Ip"]), "test source not exact loopback")
-    source = ("127.0.0.1", int(addrs[0]["Ip"].split(":")[1]))
-    need(1 <= source[1] <= 65535, "wrong source port")
+    need(type(allow_loopback_ipv6) is bool and isinstance(addrs,list)
+         and 1<=len(addrs)<=(2 if allow_loopback_ipv6 else 1),
+         "test source not exact loopback")
+    v4=[];v6=[]
+    for item in addrs:
+        need(isinstance(item,dict) and set(item)=={"Ip"}
+             and isinstance(item["Ip"],str),"test source not exact loopback")
+        a=item["Ip"]
+        m=re.fullmatch(r"127\.0\.0\.1:([0-9]{1,5})",a)
+        if m:
+            v4.append(int(m.group(1)))
+        else:
+            m=re.fullmatch(r"\[::1\]:([0-9]{1,5})",a) if allow_loopback_ipv6 else None
+            need(m is not None,"test source not exact loopback")
+            v6.append(int(m.group(1)))
+    need(len(v4)==1 and len(v6)<=1 and all(1<=port<=65535 for port in v4+v6),
+         "wrong source port")
+    source=("127.0.0.1",v4[0])
     need(obj["content"]["digest"] == "sha256:"+sha and obj["content"]["size"] == size, "wrong weight pin")
     if proxy_address is None:
         return source
