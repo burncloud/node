@@ -5,7 +5,7 @@ $source=Join-Path $PSScriptRoot 'test-native-pinned-model-p2p.ps1'
 $tokens=$null;$errors=$null
 $ast=[Management.Automation.Language.Parser]::ParseFile($source,[ref]$tokens,[ref]$errors)
 if ($errors.Count -gt 0) { throw ($errors | Out-String) }
-$wanted=@('Require','Count-Exact','Expected-RelayPolicy','Decode-OwnedRelayConfig','Check-ReceiverStatus','Local-Directory','Local-File','Read-OwnedRelayConfig','Check-ModelProof','Phase-Observation','Transfer-Totals','Transfer-Receipt','Partial-Observation')
+$wanted=@('Require','Count-Exact','Expected-RelayPolicy','Decode-OwnedRelayConfig','Check-ReceiverStatus','Local-Directory','Local-File','Read-OwnedRelayConfig','Check-ModelProof','Phase-Observation','Network-Observation','Transport-Observation','Probe-Receipt','Transfer-Totals','Transfer-Receipt','Partial-Observation')
 $defs=@($ast.EndBlock.Statements | Where-Object {$_ -is [Management.Automation.Language.FunctionDefinitionAst] -and $_.Name -in $wanted})
 if ($defs.Count -ne $wanted.Count) { throw 'Missing receipt functions' }
 . ([ScriptBlock]::Create(($defs | ForEach-Object {$_.Extent.Text}) -join "`n"))
@@ -173,3 +173,42 @@ Expect-Failure {Phase-Observation $partial 0 0} 'Raw payload timing mismatch'
 $rawObservation.raw_body_bytes=200L;$phases.first_verified_peer_piece_ms=100L
 Expect-Failure {Phase-Observation $partial 600 2} 'Invalid peer payload observation accounting'
 Write-Output "Native pinned model receipt parser and synthetic controls: $passed passed; no model/network/GPU."
+
+# Redacted live WAN observation controls: no measurement becomes verified bytes.
+$state | Add-Member -NotePropertyName network_observation -NotePropertyValue ([pscustomobject]@{report_status='available';bound_ipv4=$true;bound_ipv6=$true;udp_ipv4_roundtrip=$false;udp_ipv6_roundtrip=$true;global_ipv4_observed=$false;global_ipv6_observed=$true;preferred_relay_observed=$true;mapping_varies_ipv4=$null;mapping_varies_ipv6=$false;https_relay_min_ms=200L;qad_ipv4_min_ms=$null;qad_ipv6_min_ms=180L;relay_url='private-example'})
+$net=Network-Observation $state
+Require ($net.report_status -ceq 'available' -and $net.udp_ipv6_roundtrip -and -not $net.Contains('relay_url')) 'Network observation redaction failed';$passed++
+$state.network_observation.udp_ipv4_roundtrip='private-value'
+Expect-Failure {Network-Observation $state} 'Invalid network observation boolean'
+$state.network_observation.udp_ipv4_roundtrip=$false
+$selected=[pscustomobject]@{kind='relay';rtt_ms=210L;cwnd_bytes=100000L;mtu_bytes=1200L;congestion_events=5L;sent_packets=100L;lost_packets=4L;quic_rx_bytes=2000L;quic_tx_bytes=100L;bandwidth_estimate_bps=$null;address='private-example'}
+$sample=[pscustomobject]@{direct_ipv4_paths=0L;direct_ipv6_paths=0L;relay_paths=1L;connection_quic_rx_bytes=2000L;connection_quic_tx_bytes=100L;connection_sent_packets=100L;connection_lost_packets=4L;selected=$selected}
+$transport=[pscustomobject]@{dial_attempts=2L;dial_failures=1L;table_failures=0L;peers=@([pscustomobject]@{attempt=0L;fresh=$true;sample_elapsed_ms=500L;observation=$sample;secret='private-example'})}
+$t=Transport-Observation $transport 1000L
+Require ($t.peers[0].observation.selected.kind -ceq 'relay' -and -not $t.peers[0].Contains('secret') -and -not $t.peers[0].observation.selected.Contains('address')) 'Transport observation redaction failed';$passed++
+$selected.kind='private-example'
+Expect-Failure {Transport-Observation $transport 1000L} 'Invalid sampled path kind'
+$selected.kind='relay'
+$transport.peers[0].sample_elapsed_ms=1001L
+Expect-Failure {Transport-Observation $transport 1000L} 'Invalid transport sample time'
+Write-Output "Redacted WAN telemetry synthetic controls including legacy cases: $passed PASS"
+
+$probe=@()
+for ($i=0;$i -le 20;$i++) {
+    $probe+= [ordered]@{elapsed_ms=[long]($i*15000);peer_bytes=[long]($i*8388608);reused_bytes=67108864L;origin_bytes=0L}
+}
+$good=Probe-Receipt $probe 300
+Require ($good.result -ceq 'pass' -and $good.verified_goodput_bps -ge 524288L) 'Useful verified speed must pass';$passed++
+$slow=@()
+for ($i=0;$i -le 20;$i++) {
+    $slow+= [ordered]@{elapsed_ms=[long]($i*15000);peer_bytes=[long]($i*700000);reused_bytes=67108864L;origin_bytes=0L}
+}
+Require ((Probe-Receipt $slow 300).result -ceq 'fail') 'Old 46 KB/s route must not pass';$passed++
+$stalled=@()
+for ($i=0;$i -le 20;$i++) {
+    $stalled+= [ordered]@{elapsed_ms=[long]($i*15000);peer_bytes=[long]($(if ($i -lt 6) {0} else {$i*8388608}));reused_bytes=67108864L;origin_bytes=0L}
+}
+Require ((Probe-Receipt $stalled 300).result -ceq 'fail') 'Long initial stall must not pass even with average speed';$passed++
+$probe[-1].origin_bytes=1L
+Expect-Failure {Probe-Receipt $probe 300} 'Invalid monotonic probe accounting'
+Write-Output "Bounded cross-border probe controls: $passed PASS total"

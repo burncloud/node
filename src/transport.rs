@@ -5,19 +5,20 @@ use crate::p2p::Service;
 use anyhow::{Context, Result, bail, ensure};
 use iroh::{
     Endpoint, EndpointAddr, NetReportConfig, RelayMap, RelayMode, RelayUrl, SecretKey,
-    TransportAddr,
+    TransportAddr, Watcher,
     endpoint::{
         BindOpts, ConnectOptions, Connection, PortmapperConfig, QuicTransportConfig, RecvStream,
         SendStream, presets,
     },
 };
+use serde_json::{Value, json};
 use std::{
     collections::BTreeSet,
     fs,
     io::{ErrorKind, Write},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     path::Path,
-    sync::Arc,
+    sync::{Arc, Weak},
     time::Duration,
 };
 use tempfile::NamedTempFile;
@@ -382,6 +383,43 @@ impl Node {
         })))
     }
 
+    /// Read the latest report produced by the existing owner-selected endpoint.
+    /// No new probes, network calls, relay URLs, IP addresses, or ports here.
+    /// A missing report or a direct-only endpoint is explicitly not evidence
+    /// that UDP, IPv6, or NAT traversal failed.
+    pub(crate) fn network_observation(&self) -> Value {
+        let sockets = self.0.endpoint.bound_sockets();
+        let (v4, v6) = (
+            sockets.iter().any(SocketAddr::is_ipv4),
+            sockets.iter().any(SocketAddr::is_ipv6),
+        );
+        if self.0.allowed_relays.is_empty() {
+            return json!({"report_status":"disabled","bound_ipv4":v4,"bound_ipv6":v6});
+        }
+        let Some(report) = self.0.endpoint.net_report().get() else {
+            return json!({"report_status":"pending","bound_ipv4":v4,"bound_ipv6":v6});
+        };
+        use iroh::unstable_net_report::Probe;
+        let minimum = |kind| {
+            report
+                .relay_latency
+                .iter()
+                .filter(|(probe, _, _)| *probe == kind)
+                .map(|(_, _, latency)| latency.as_millis() as u64)
+                .min()
+        };
+        json!({"report_status":"available","bound_ipv4":v4,"bound_ipv6":v6,
+            "udp_ipv4_roundtrip":report.udp_v4,"udp_ipv6_roundtrip":report.udp_v6,
+            "mapping_varies_ipv4":report.mapping_varies_by_dest_ipv4,
+            "mapping_varies_ipv6":report.mapping_varies_by_dest_ipv6,
+            "global_ipv4_observed":report.global_v4.is_some(),
+            "global_ipv6_observed":report.global_v6.is_some(),
+            "preferred_relay_observed":report.preferred_relay.is_some(),
+            "https_relay_min_ms":minimum(Probe::Https),
+            "qad_ipv4_min_ms":minimum(Probe::QadIpv4),
+            "qad_ipv6_min_ms":minimum(Probe::QadIpv6)})
+    }
+
     pub fn address(&self) -> EndpointAddr {
         let ep = &self.0.endpoint;
         let addr = ep.addr();
@@ -445,7 +483,57 @@ struct Session {
 #[derive(Clone)]
 pub struct Peer(Arc<Session>);
 
+pub(crate) struct PeerObservation(Weak<Session>);
+
+impl PeerObservation {
+    pub(crate) fn sample(&self) -> Option<Value> {
+        let session = self.0.upgrade()?;
+        let connection = session.connection.try_lock().ok()?;
+        let stats = connection.stats();
+        let paths = connection.paths();
+        let mut counts = [0u64; 3];
+        let mut selected = None;
+        for path in paths.iter() {
+            let kind = match path.remote_addr() {
+                TransportAddr::Ip(a) if a.is_ipv4() => {
+                    counts[0] += 1;
+                    "direct_ipv4"
+                }
+                TransportAddr::Ip(_) => {
+                    counts[1] += 1;
+                    "direct_ipv6"
+                }
+                TransportAddr::Relay(_) => {
+                    counts[2] += 1;
+                    "relay"
+                }
+                _ => "unknown",
+            };
+            if path.is_selected() {
+                let sample = path.stats();
+                selected = Some(json!({"kind":kind,"rtt_ms":sample.rtt.as_millis() as u64,
+                    "cwnd_bytes":sample.cwnd,"bandwidth_estimate_bps":sample.bandwidth_estimate,
+                    "mtu_bytes":sample.current_mtu,"congestion_events":sample.congestion_events,
+                    "sent_packets":sample.sent_packets,"lost_packets":sample.lost_packets,
+                    "quic_rx_bytes":sample.udp_rx.bytes,"quic_tx_bytes":sample.udp_tx.bytes}));
+            }
+        }
+        // Counts and QUIC datagram statistics are not verified payload bytes
+        // or physical wire bytes; the selected path may change or disappear.
+        Some(
+            json!({"direct_ipv4_paths":counts[0],"direct_ipv6_paths":counts[1],
+            "relay_paths":counts[2],"selected":selected,
+            "connection_quic_rx_bytes":stats.udp_rx.bytes,"connection_quic_tx_bytes":stats.udp_tx.bytes,
+            "connection_sent_packets":stats.sent_packets,"connection_lost_packets":stats.lost_packets}),
+        )
+    }
+}
+
 impl Peer {
+    pub(crate) fn observation(&self) -> PeerObservation {
+        PeerObservation(Arc::downgrade(&self.0))
+    }
+
     pub fn route(&self) -> String {
         let Ok(connection) = self.0.connection.try_lock() else {
             return "unknown".to_owned();
