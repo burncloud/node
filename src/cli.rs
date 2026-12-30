@@ -111,6 +111,18 @@ enum Command {
         #[command(flatten)]
         native_seed: crate::p2p::once::ModelSeedOptions,
     },
+    /// Check approved HTTPS model mirror metadata without downloading payloads.
+    ModelMirrorProbe {
+        /// One or more explicitly approved public mirror HTTPS URLs (max 8).
+        #[arg(long = "url", required = true, value_name = "HTTPS_URL")]
+        urls: Vec<String>,
+        /// Independently trusted exact file SHA-256 (not verified by HEAD).
+        #[arg(long, value_name = "HEX")]
+        sha256: String,
+        /// Independently trusted exact file length.
+        #[arg(long, value_parser = clap::value_parser!(u64).range(24..=1099511627776))]
+        bytes: u64,
+    },
     /// Share and download GGUF weights with trusted peers
     #[command(name = "p2p", subcommand)]
     P2p(PeerCommand),
@@ -244,6 +256,14 @@ pub async fn run() -> Result<()> {
         Cli::command().print_help()?;
         return Ok(());
     };
+    if let Command::ModelMirrorProbe {
+        urls,
+        sha256,
+        bytes,
+    } = command
+    {
+        return model_mirror_probe(urls, &sha256, bytes).await;
+    }
     #[cfg(feature = "inference")]
     if let Command::Infer(args) = command {
         return args.run().await;
@@ -375,6 +395,7 @@ async fn dispatch(client: &Client, command: Command) -> Result<()> {
         #[cfg(all(windows, feature = "inference"))]
         Command::WorkerKeyInit { .. } => unreachable!(),
         Command::Serve
+        | Command::ModelMirrorProbe { .. }
         | Command::CheckCpu
         | Command::Hardware { .. }
         | Command::Diagnose { .. }
@@ -501,6 +522,49 @@ async fn dispatch(client: &Client, command: Command) -> Result<()> {
             );
         }
     }
+    Ok(())
+}
+
+fn validate_model_mirror_probe(urls: &[String], sha256: &str, bytes: u64) -> Result<String> {
+    ensure!(
+        !urls.is_empty() && urls.len() <= 8,
+        "provide one to eight explicitly approved HTTPS mirror URLs"
+    );
+    ensure!(
+        (24..=1 << 40).contains(&bytes),
+        "invalid independent GGUF byte count"
+    );
+    // Reject every malformed or insecure candidate before any network access.
+    for url in urls {
+        direct_request("metadata-probe", url, sha256)?;
+    }
+    let raw = sha256.strip_prefix("sha256:").unwrap_or(sha256);
+    Ok(format!("sha256:{}", raw.to_ascii_lowercase()))
+}
+
+async fn model_mirror_probe(urls: Vec<String>, sha256: &str, bytes: u64) -> Result<()> {
+    use futures_util::{StreamExt, stream};
+    let digest = validate_model_mirror_probe(&urls, sha256, bytes)?;
+    let entries=stream::iter(urls.into_iter().enumerate()).map(|(index,url)|async move {
+        let mut result=match tokio::time::timeout(Duration::from_secs(15),crate::store::Store::probe_model_mirror_metadata(&url,bytes)).await {
+            Ok(Ok(v))=>v,
+            Ok(Err(_))=>json!({"metadata_eligible":false,"verified":false,"payload_bytes":0,"origin_bytes":0,"reason":"head-request-refused-or-failed"}),
+            Err(_)=>json!({"metadata_eligible":false,"verified":false,"payload_bytes":0,"origin_bytes":0,"reason":"head-request-timeout"}),
+        };
+        // Use only one-based positional labels. Never print URLs, query
+        // strings, redirect targets, request diagnostics, or grant material.
+        result["candidate_index"]=json!(index+1);
+        result
+    }).buffered(4).collect::<Vec<_>>().await;
+    let eligible = entries.iter().any(|r| r["metadata_eligible"] == true);
+    println!(
+        "{}",
+        json!({"metadata_eligible":eligible,"verified":false,"payload_bytes":0,"origin_bytes":0,"expected_sha256":digest,"expected_bytes":bytes,"candidates":entries,"scope":"HEAD metadata only; no model cache, payload, hash or throughput verification"})
+    );
+    ensure!(
+        eligible,
+        "no approved mirror advertised the independently expected model length"
+    );
     Ok(())
 }
 
@@ -1363,6 +1427,46 @@ fn read_message() -> Result<Option<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn model_mirror_probe_validates_every_candidate_before_network() -> Result<()> {
+        let pin = "a".repeat(64);
+        assert_eq!(
+            validate_model_mirror_probe(
+                &["https://example.invalid/public?revision=one".into()],
+                &pin,
+                24
+            )?,
+            format!("sha256:{pin}")
+        );
+        for denied in [
+            "http://127.0.0.1:1/model",
+            "https://owner:secret@example.invalid/model",
+            "https://example.invalid/model#fragment",
+        ] {
+            assert!(
+                validate_model_mirror_probe(
+                    &["https://example.invalid/good".into(), denied.into()],
+                    &pin,
+                    24
+                )
+                .is_err()
+            );
+        }
+        assert!(
+            validate_model_mirror_probe(&vec!["https://example.invalid/good".into(); 9], &pin, 24)
+                .is_err()
+        );
+        assert!(
+            validate_model_mirror_probe(&["https://example.invalid/good".into()], "wrong", 24)
+                .is_err()
+        );
+        assert!(
+            validate_model_mirror_probe(&["https://example.invalid/good".into()], &pin, 23)
+                .is_err()
+        );
+        Ok(())
+    }
 
     #[test]
     fn cli_contract() {

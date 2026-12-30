@@ -152,6 +152,58 @@ fn public_error(error: anyhow::Error) -> anyhow::Error {
 }
 
 impl Store {
+    /// Head-only model metadata qualification. No Store instance, files,
+    /// model manifest, payload read, persistent source or grant is created.
+    /// An advertised length is NOT evidence of the independent SHA-256.
+    pub(crate) async fn probe_model_mirror_metadata(
+        url: &str,
+        expected_size: u64,
+    ) -> Result<Value> {
+        checked_size(expected_size)?;
+        let url = parse(url)?;
+        let c = client(&url).map_err(public_error)?;
+        let started = std::time::Instant::now();
+        // Unlike acquisition probing, this command never falls back to a GET.
+        let response = request(&c, url.as_str(), Method::HEAD, 0, None)
+            .await
+            .map_err(public_error)?;
+        let headers = response.headers();
+        let mut lengths = headers.get_all(header::CONTENT_LENGTH).iter();
+        let advertised = lengths
+            .next()
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse::<u64>().ok());
+        let checks = [
+            ("http_200", response.status() == StatusCode::OK),
+            (
+                "single_content_length",
+                advertised.is_some() && lengths.next().is_none(),
+            ),
+            ("pinned_length_matches", advertised == Some(expected_size)),
+            (
+                "no_content_range",
+                !headers.contains_key(header::CONTENT_RANGE),
+            ),
+            (
+                "identity_content_encoding",
+                headers
+                    .get_all(header::CONTENT_ENCODING)
+                    .iter()
+                    .all(|v| v.as_bytes().eq_ignore_ascii_case(b"identity")),
+            ),
+        ];
+        let eligible = checks.iter().all(|(_, passed)| *passed);
+        // Safe boolean facts only: never expose the value of an arbitrary
+        // HTTP header (which might include opaque request data).
+        let failed_checks: Vec<_> = checks
+            .iter()
+            .filter_map(|(name, passed)| (!passed).then_some(*name))
+            .collect();
+        Ok(
+            json!({"metadata_eligible":eligible,"verified":false,"advertised_bytes":advertised,"http_status":response.status().as_u16(),"payload_bytes":0,"origin_bytes":0,"elapsed_ms":started.elapsed().as_millis(),"reason":if eligible {"length-matches"} else {"metadata-mismatch"},"failed_checks":failed_checks}),
+        )
+    }
+
     pub async fn pull_url(
         &self,
         name: &str,

@@ -59,3 +59,28 @@ HEAD-only candidate validation, without downloading model payload:
   https://huggingface.co/Qwen/Qwen3-4B-GGUF/resolve/bc640142c66e1fdd12af0bd68f40445458f3869b/Qwen3-4B-Q4_K_M.gguf
 These are observed publicly accessible metadata/HEAD endpoints, not measured
 download throughput; no signed redirect query or actual payload was retained.
+
+### Native HEAD-only model mirror qualification
+
+Owners can qualify up to eight explicitly approved public HTTPS mirrors
+without starting a Node daemon or creating a model cache. Supply independent
+SHA-256 and length first (obtained from the official pinned original).
+For example, substitute the exact two approved public URLs identified above:
+
+```sh
+burncloud model-mirror-probe --url "$APPROVED_MIRROR_A" --url "$APPROVED_MIRROR_B" --sha256 7485fe6f11af29433bc51cab58009521f205840f5b4ae3a32fa7f92e8534fdf5 --bytes 2497280256
+```
+
+All inputs are validated before any networking. Only HTTPS is accepted by
+the native CLI. Requests are bounded, at most four concurrent, HEAD-only
+(no GET fallback). Results are ordered by one-based input index, without
+printing URLs or redirect queries; an exact advertised length, HTTP 200,
+identity encoding and no range are required. Incorrect or missing metadata
+is refused; `failed_checks` contains only fixed diagnostic labels (never header
+values). `metadata_eligible:true` only means length metadata is eligible.
+`verified:false`, `payload_bytes:0` and `origin_bytes:0` are explicit in the
+report. Head latency is not throughput; the independent full digest cannot
+be proven by HEAD. A candidate must still undergo the pinned `pull` and
+full SHA-256 verification before any explicit owner source lease or P2P
+sharing. Use approved public URLs, never private credentials in command-line
+arguments. No model payload or protected cache is altered by the probe.
