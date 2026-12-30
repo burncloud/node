@@ -100,7 +100,16 @@ def sender_counts(state):
     return out
 
 
-def run_one(binary, root, model, sha, size, cc, seconds):
+def impairment_valid(report):
+    outbound=report["proxy"]["directions"]["source_to_receiver"]
+    p=report["sender"].get("path") or {}
+    peer=report["peer_bytes"]
+    return (p.get("kind")=="direct_ipv4" and 150<=p.get("rtt_ms",0)<=1000
+            and outbound["intentionally_dropped"]>0
+            and (peer==0 or report["proxy_coverage_proven"]))
+
+
+def run_one(binary, root, model, sha, size, cc, seconds, proxy_port=0):
     root.mkdir()
     src=Node(root/"source",binary,"direct",cc)
     receiver=None;proxy=None;worker=None
@@ -122,7 +131,7 @@ def run_one(binary, root, model, sha, size, cc, seconds):
         # fault-injection harness; never use a real/user ticket.
         phase="loopback-address-validation"
         upstream=rewrite(ticket,sha=sha,size=size,allow_loopback_ipv6=True)
-        proxy=Proxy(upstream,delay=DELAY,drop_every=DROP_EVERY,forward_only_loss=True)
+        proxy=Proxy(upstream,delay=DELAY,drop_every=DROP_EVERY,forward_only_loss=True,bind_port=proxy_port)
         forwarded=rewrite(ticket,proxy.address,sha=sha,size=size,allow_loopback_ipv6=True)
         phase="receiver-readiness"
         receiver=Node(root/"receiver",binary,"receive-direct")
@@ -170,7 +179,14 @@ def run_one(binary, root, model, sha, size, cc, seconds):
         proxy.stop()
         receipt=proxy.receipt()
         report["proxy"]=receipt
-        report["proxy_coverage_proven"]=peer>0 and receipt["directions"]["source_to_receiver"]["delivered_bytes"]>=peer and receipt["directions"]["source_to_receiver"]["intentionally_dropped"]>0
+        outbound=receipt["directions"]["source_to_receiver"]
+        report["proxy_coverage_proven"]=(peer>0 and outbound["delivered_bytes"]>=peer
+                                         and outbound["intentionally_dropped"]>0)
+        # Iroh can discover an unproxied local path through migration. The
+        # receipt must prove real impairment or the experiment is invalid.
+        # Zero verified bytes can be a legitimate measured failure only if
+        # the source selected the impaired path and actual drops occurred.
+        report["impairment_observed"]=impairment_valid(report)
         # Sender report collected before teardown; cleanup does not overwrite it.
         phase="revoke"
         src.api("/api/p2p/unshare",{"model":"seed"});need(src.status().get("shares")==[],"source not revoked")
@@ -193,25 +209,48 @@ def run_one(binary, root, model, sha, size, cc, seconds):
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--binary",required=True,type=Path)
-    p.add_argument("--binary-sha256",required=True)
-    p.add_argument("--report",required=True,type=Path)
+    p.add_argument("--self-test",action="store_true",help="offline policy controls only")
+    p.add_argument("--binary",type=Path)
+    p.add_argument("--binary-sha256")
+    p.add_argument("--report",type=Path)
     p.add_argument("--seconds",type=int,default=300)
+    p.add_argument("--proxy-port",type=int,default=0,help="optional fixed IPv4 loopback proxy port for an isolated test namespace")
     args=p.parse_args()
+    if args.self_test:
+        import copy
+        base={"peer_bytes":4194304,"proxy_coverage_proven":True,
+              "sender":{"path":{"kind":"direct_ipv4","rtt_ms":210}},
+              "proxy":{"directions":{"source_to_receiver":{"intentionally_dropped":10}}}}
+        need(impairment_valid(base),"positive impairment control failed")
+        for changes in ({"proxy_coverage_proven":False},{"sender":{"path":{"kind":"direct_ipv4","rtt_ms":0}}},
+                        {"proxy":{"directions":{"source_to_receiver":{"intentionally_dropped":0}}}},
+                        {"sender":{"path":{"kind":"relay","rtt_ms":210}}}):
+            bad=copy.deepcopy(base);bad.update(changes)
+            need(not impairment_valid(bad),"invalid impairment accepted")
+        # Zero verified bytes can still be an observed low-throughput failure.
+        zero=copy.deepcopy(base);zero.update(peer_bytes=0,proxy_coverage_proven=False)
+        need(impairment_valid(zero),"verified-zero impaired-path case not classified")
+        print("6 offline impairment proof controls passed")
+        return
+    need(args.binary is not None and args.binary_sha256 is not None and args.report is not None,
+         "binary, exact binary SHA-256 and report required")
     binary=args.binary.resolve(strict=True)
     need(re.fullmatch("[0-9a-f]{64}",args.binary_sha256) is not None and digest(binary)==args.binary_sha256,"binary identity mismatch")
     need(30<=args.seconds<=300,"deadline out of bounds")
+    need(args.proxy_port==0 or 1024<=args.proxy_port<=65535,"invalid proxy port")
     with tempfile.TemporaryDirectory(prefix="burncloud-cc-owned-") as td:
         root=Path(td);model=root/"synthetic.gguf";sha,size=fixture(model)
         # Separate clean paths, same fixture, order recorded. No WAN access.
-        rows=[run_one(binary,root/cc,model,sha,size,cc,args.seconds) for cc in ("cubic","bbr3")]
+        rows=[run_one(binary,root/cc,model,sha,size,cc,args.seconds,args.proxy_port) for cc in ("cubic","bbr3")]
         report={"scope":"controlled same-host UDP impairment only; NOT actual WAN, GPU or production",
                 "binary_sha256":args.binary_sha256,"delay_each_direction_ms":105,
                 "forward_drop_every_datagram":DROP_EVERY,"reverse_drop_every_datagram":None,
-                "sender_upload_cap_bps":UPLOAD_CAP,"fixture_bytes":size,"fixture_sha256":sha,"rows":rows}
+                "sender_upload_cap_bps":UPLOAD_CAP,"fixture_bytes":size,"fixture_sha256":sha,
+                "impairment_observed":all(r["impairment_observed"] for r in rows),"rows":rows}
         with args.report.open("x") as f:json.dump(report,f,indent=2)
-        print(json.dumps({"result":"completed A/B, compare metrics; no WAN claim",
-                          "rows":[{k:r[k] for k in ("algorithm","result","verified_goodput_bps","first_verified_peer_piece_ms","proxy_coverage_proven")} for r in rows]}))
+        print(json.dumps({"result":"completed A/B; no WAN claim" if report["impairment_observed"] else "invalid A/B: path impairment not substantiated",
+                          "rows":[{k:r[k] for k in ("algorithm","result","verified_goodput_bps","first_verified_peer_piece_ms","proxy_coverage_proven","impairment_observed")} for r in rows]}))
+        need(report["impairment_observed"],"unproven impaired path; do not use this report for speed comparison")
 
 
 if __name__=="__main__":

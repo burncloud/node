@@ -34,9 +34,10 @@ def need(condition, reason):
 
 
 class Proxy:
-    def __init__(self, source, *, delay=DELAY_SECONDS, drop_every=DROP_EVERY, forward_only_loss=False):
+    def __init__(self, source, *, delay=DELAY_SECONDS, drop_every=DROP_EVERY, forward_only_loss=False, bind_port=0):
         need(source[0] == "127.0.0.1" and 1 <= source[1] <= 65535, "not a test loopback source")
         need(0 <= delay <= .15 and 2 <= drop_every <= 1000 and type(forward_only_loss) is bool, "invalid impairment")
+        need(type(bind_port) is int and (bind_port == 0 or 1024 <= bind_port <= 65535), "invalid loopback proxy port")
         self.source = source
         self.receiver = None
         self.delay = delay
@@ -44,7 +45,7 @@ class Proxy:
         self.forward_only_loss = forward_only_loss
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4*1024*1024)
-        self.sock.bind(("127.0.0.1", 0))
+        self.sock.bind(("127.0.0.1", bind_port))
         self.sock.setblocking(False)
         self.address = self.sock.getsockname()
         self.stop_event = threading.Event()

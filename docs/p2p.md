@@ -279,5 +279,7 @@ cat a.ticket b.ticket | python3 scripts/benchmark-peer-receiver.py \
 NOQ 1.7.0 的 BBR3 实验配置。此选项只允许 direct-only 发送端；relay 模式
 拒绝，不修改默认、不解除限速或增大并发。状态 API 报告实际发送端选择。
 先执行 `scripts/test-wan-congestion-ab.py`，以真实客户端、独立冷缓存、合成
-GGUF、定向本地 UDP 延迟/丢包对照，不涉及公共中继或防火墙。结果只代表
+GGUF、定向本地 UDP 延迟/丢包对照，不涉及公共中继或主机防火墙。CI 在独立
+一次性网络命名空间内仅允许通过固定 IPv4 代理的 UDP，防止 Iroh 局部迁移
+绕开故障注入；若代理字节/丢包/RTT 不支持实际受损路径，报告明确失败。结果只代表
 受控模拟；真实跨境需另经授权且满足完整哈希和原测速门槛才能认定。
