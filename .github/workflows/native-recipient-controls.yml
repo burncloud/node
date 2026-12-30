@@ -1,0 +1,23 @@
+name: Native recipient local encrypted handoff controls (no live ticket)
+on:
+  pull_request:
+    paths:
+      - 'scripts/prepare-native-p2p-recipient.ps1'
+      - 'scripts/test-native-p2p-recipient-controls.ps1'
+      - '.github/workflows/native-recipient-controls.yml'
+permissions:
+  contents: read
+jobs:
+  native-recipient-controls:
+    runs-on: windows-2025
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Actual native Windows PowerShell 5.1 synthetic encrypted roundtrip
+        shell: powershell
+        run: powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts/test-native-p2p-recipient-controls.ps1
+      - name: Actual native Windows PowerShell 7 synthetic encrypted roundtrip
+        shell: pwsh
+        run: pwsh -NoProfile -NonInteractive -File scripts/test-native-p2p-recipient-controls.ps1
