@@ -31,7 +31,7 @@ class Node:
         root.mkdir()
         self.root=root
         self.binary=binary
-        self.env={k:os.environ[k] for k in ("SystemRoot","WINDIR","PATH","TEMP","TMP","COMSPEC","PATHEXT","ProgramFiles","ProgramFiles(x86)") if k in os.environ}
+        self.env={k:os.environ[k] for k in ("SystemRoot","WINDIR","PATH","TEMP","TMP","COMSPEC","PATHEXT","ProgramFiles","ProgramFiles(x86)","OS","SystemDrive","PROGRAMDATA","ALLUSERSPROFILE","USERNAME","USERDOMAIN","COMPUTERNAME","HOMEDRIVE","HOMEPATH") if k in os.environ}
         self.env.update(HOME=str(root),USERPROFILE=str(root),APPDATA=str(root/"roaming"),
                         LOCALAPPDATA=str(root/"local"),BURNCLOUD_MODELS=str(root/"models"),
                         BURNCLOUD_REGISTRY="off",BURNCLOUD_LLAMA_ENGINE_DIR="off",
@@ -112,10 +112,22 @@ def run(binary,ps,report):
             args=[str(ps),"-NoProfile","-NonInteractive","-File",str(helper),"-Binary",str(binary),
                   "-OpaqueTicket",str(ticket),"-Model",name,"-Pin","3"*64,"-Bytes","24"]
             child=subprocess.run(args,env=rx.env,cwd=d,stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,
-                                 stderr=subprocess.DEVNULL,timeout=100,text=True)
+                                 stderr=subprocess.PIPE,timeout=100,text=True)
             if child.returncode!=0 or "SYNTHETIC_CMS_EXACT_PIN_REFUSAL_PASS" not in child.stdout:
                 stage=re.search(r"^SYNTHETIC_CMS_FIXTURE_PHASE=(prepare|encrypt|decrypt|framing|child-launch|child-transfer|cleanup)$",child.stdout,re.M)
                 if stage:print("Synthetic local PS phase:",stage.group(1),flush=True)
+                # Whitelisted invariant names only, never raw stderr/stdout.
+                for expected,label in (
+                    ("Invalid synthetic native fixture","OS-or-size-guard"),
+                    ("Exact native pilot binary mismatch","binary-pin"),
+                    ("Not isolated local receiver","receiver-policy"),
+                    ("OpenSSL fixture unavailable","OpenSSL-path"),
+                    ("Synthetic helper parser failed","helper-parse"),
+                    ("Missing exact helper functions","helper-functions"),
+                    ("Synthetic exact native fixture stopped","inner-fixture"),
+                    ("ParserError","PowerShell-parser"),
+                ):
+                    if expected in child.stderr:print("Synthetic fixed invariant:",label,flush=True)
                 raise FixtureError("native CMS strict parser fixture failed")
             state=rx.api("/api/p2p")
             need(state.get("downloaded")==0 and state.get("uploaded")==0 and not state.get("active")
