@@ -70,6 +70,40 @@ function Hold-VerifiedFile([string]$Path,[string]$Hash,[long]$MaxBytes) {
         return $stream
     } catch { $stream.Dispose();throw }
 }
+function Assert-EngineProof([object]$Proof,[int]$ExitCode) {
+    Require ($ExitCode -eq 0 -and $null -ne $Proof -and (True-Flag $Proof.verified) -and $Proof.tag -ceq 'b13799' -and $Proof.backend -ceq 'cuda13') 'Official existing CUDA engine verification failed'
+}
+function Preflight-Engine([string]$Exe,[string]$Engine,[string]$Archives) {
+    Require ([IO.Path]::IsPathRooted($Engine)) 'Expected absolute engine path'
+    if (Test-Path -LiteralPath $Engine) {
+        $dir=Local-Directory $Engine
+        # Read-only actual candidate verification before spending model transfer time.
+        $out=& $Exe engine verify --backend cuda13 --directory $dir
+        $exitCode=$LASTEXITCODE
+        Require ($exitCode -eq 0) 'Official existing CUDA engine verification failed'
+        $proof=($out -join [Environment]::NewLine) | ConvertFrom-Json
+        Assert-EngineProof $proof $exitCode
+        return 'verified-existing-official-engine'
+    }
+    Require (-not [string]::IsNullOrWhiteSpace($Archives)) 'Existing engine or offline archives required before acquiring the 4B model'
+    $dir=Local-Directory $Archives
+    # Missing engine: independently bind both original offline archives to
+    # the same b13799 CUDA13 catalog, without extracting/installing or downloading.
+    $assets=@(
+        @{name='llama-b13799-bin-win-cuda-13.5-x64.zip';bytes=230873930L;sha256='571974aa30b8930af61d55cbd591d9906daea97d881cbbf9e3c77eb0d9ddab08'},
+        @{name='cudart-llama-bin-win-cuda-13.5-x64.zip';bytes=426314199L;sha256='c2bf4cc202bfbaaa7a0b75f5082457c3811326947bb216059b72839d844e9cba'}
+    )
+    foreach ($asset in $assets) {
+        $path=Join-Path $dir $asset.name
+        Require (Test-Path -LiteralPath $path -PathType Leaf) 'Pinned offline engine archive missing'
+        $file=Local-File $path
+        Require ($file.Length -eq $asset.bytes) 'Pinned offline engine archive size mismatch'
+        $handle=Hold-VerifiedFile $file.FullName $asset.sha256 $asset.bytes
+        try { Require ($handle.Length -eq $asset.bytes) 'Pinned offline engine archive size mismatch' }
+        finally { $handle.Dispose() }
+    }
+    return 'verified-offline-archive-pins'
+}
 function Read-Receipt([string]$Path) {
     $item=Local-File $Path
     $stream=[IO.File]::Open($item.FullName,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read)
@@ -171,12 +205,7 @@ try {
     Require ((Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant() -ceq $BinarySha256) 'Candidate SHA mismatch'
     $embeddingFile=Local-File $Embed
     Require ((Get-FileHash -LiteralPath $embeddingFile.FullName -Algorithm SHA256).Hash.ToLowerInvariant() -ceq $embedPin) 'Embedding weight pin mismatch'
-    Require ([IO.Path]::IsPathRooted($EngineDirectory)) 'Expected absolute engine path'
-    if (Test-Path -LiteralPath $EngineDirectory) { $null=Local-Directory $EngineDirectory }
-    else {
-        Require (-not [string]::IsNullOrWhiteSpace($ArchiveDirectory)) 'Existing engine or offline archives required before acquiring the 4B model'
-        $null=Local-Directory $ArchiveDirectory
-    }
+    $summary.engine_preflight=Preflight-Engine $exe $EngineDirectory $ArchiveDirectory
     Require ($PSBoundParameters.ContainsKey('TicketFile') -eq $PSBoundParameters.ContainsKey('TicketSha256')) 'Ticket file and independent SHA must be supplied together'
     if ($PSBoundParameters.ContainsKey('TicketFile')) { $ticketLock=Hold-VerifiedFile $TicketFile $TicketSha256 65536 }
     Require ($PSBoundParameters.ContainsKey('OwnedRelayConfig') -eq $PSBoundParameters.ContainsKey('OwnedRelaySha256')) 'Owned relay config and SHA must be supplied together'

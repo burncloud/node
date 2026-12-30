@@ -5,7 +5,7 @@ $scriptPath=Join-Path $PSScriptRoot 'test-native-qwen4b-p2p-gpu.ps1'
 $tokens=$null;$errors=$null
 $ast=[Management.Automation.Language.Parser]::ParseFile($scriptPath,[ref]$tokens,[ref]$errors)
 if ($errors.Count -gt 0) {throw ($errors | Out-String)}
-$wanted=@('Require','Count-Exact','True-Flag','False-Flag','Positive-Number','Local-Directory','Local-File','Hold-VerifiedFile','Read-Receipt','Child-Directories','New-ReceiptPath','Utc-Stamp','Assert-Binding','Assert-ModelReceipt','Assert-GpuReceipt','Assert-ProductReceipt')
+$wanted=@('Require','Count-Exact','True-Flag','False-Flag','Positive-Number','Local-Directory','Local-File','Hold-VerifiedFile','Assert-EngineProof','Preflight-Engine','Read-Receipt','Child-Directories','New-ReceiptPath','Utc-Stamp','Assert-Binding','Assert-ModelReceipt','Assert-GpuReceipt','Assert-ProductReceipt')
 $defs=@($ast.EndBlock.Statements | Where-Object {$_ -is [Management.Automation.Language.FunctionDefinitionAst] -and $_.Name -in $wanted})
 if ($defs.Count -ne $wanted.Count) {throw 'Missing wrapper controls'}
 . ([ScriptBlock]::Create(($defs | ForEach-Object {$_.Extent.Text}) -join "`n"))
@@ -19,6 +19,15 @@ function Expect-Failure([scriptblock]$Action,[string]$Message) {
     Require $failed "Expected refusal: $Message"
     $script:passed++
 }
+$proof=[pscustomobject]@{verified=$true;tag='b13799';backend='cuda13'}
+Assert-EngineProof $proof 0;$passed++
+Expect-Failure {Assert-EngineProof $proof 1} 'Official existing CUDA engine verification failed'
+$proof.tag='old'
+Expect-Failure {Assert-EngineProof $proof 0} 'Official existing CUDA engine verification failed'
+$proof.tag='b13799';$proof.backend='cpu'
+Expect-Failure {Assert-EngineProof $proof 0} 'Official existing CUDA engine verification failed'
+$proof.backend='cuda13';$proof.verified='true'
+Expect-Failure {Assert-EngineProof $proof 0} 'Official existing CUDA engine verification failed'
 $pin='a'*64;$embed='b'*64;$exe='c'*64;$src='d'*40
 $start=[DateTime]::UtcNow;$end=$start.AddSeconds(20)
 $bound=[pscustomobject]@{binary_sha256=$exe;source_sha=$src;start_utc=$start.AddSeconds(1).ToString('o');end_utc=$end.AddSeconds(-1).ToString('o')}
@@ -82,6 +91,10 @@ if ($env:OS -eq 'Windows_NT') {
     $tmp=Join-Path ([IO.Path]::GetTempPath()) ('burncloud-combined-controls-'+[Guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory -Path $tmp | Out-Null
     try {
+        Expect-Failure {Preflight-Engine 'not-invoked' (Join-Path $tmp 'absent-engine') $tmp} 'Pinned offline engine archive missing'
+        # Reject a correctly named but incomplete archive before any execution.
+        [IO.File]::WriteAllText((Join-Path $tmp 'llama-b13799-bin-win-cuda-13.5-x64.zip'),'bad')
+        Expect-Failure {Preflight-Engine 'not-invoked' (Join-Path $tmp 'absent-engine') $tmp} 'Pinned offline engine archive size mismatch'
         $old='attempt-'+('a'*32);$new='attempt-'+('b'*32);$other='attempt-'+('c'*32)
         New-Item -ItemType Directory -Path (Join-Path $tmp $old) | Out-Null
         $prior=@(Child-Directories $tmp '^attempt-[0-9a-f]{32}$')

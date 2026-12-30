@@ -107,6 +107,12 @@ private ticket hash from the agreed transfer. The combined helper checks
 both child script hashes under read-only shared handles, binds the same
 candidate and new receipt times in both stages, and only starts the GPU
 test after exact pinned acquisition and independent disk proof pass.
+Before spending time on model acquisition, the exact candidate also
+runs a read-only official CUDA13/b13799 verification of a pre-existing
+engine. If none is installed, both original offline archive names, sizes
+and SHA-256 pins are independently checked without extraction. A missing
+or invalid engine/archive fails before peer acquisition. The GPU child
+still verifies/installs the official engine again at its original gate.
 
 Example, replacing the variables with the previously verified local paths
 and independently acquired pins. Use an acquisition duration that fits the
