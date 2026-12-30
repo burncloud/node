@@ -379,6 +379,7 @@ enum SeedFault {
     ShortThenReset,
     AlwaysShort,
     WrongHash,
+    ColdProbe,
 }
 async fn native_seed(
     data: Bytes,
@@ -482,6 +483,22 @@ async fn native_seed_fault(
                                         } else {None};
                                         if let Some(b)=body {
                                             send.write_all(&[0]).await?;
+                                            // The cold-probe fixture holds the first body past the
+                                            // former 750ms spare grace. Counter states 1 (first
+                                            // request) and 2 (body prepared); 100+ records an
+                                            // early competing stream before the first can verify.
+                                            if request.len()==68 && matches!(fault, SeedFault::ColdProbe) {
+                                                if request[64..]==[0,0,0,0] {
+                                                    first_piece_attempts.fetch_add(1, Ordering::Relaxed);
+                                                    sleep(Duration::from_secs(2)).await;
+                                                    send.write_all(&b).await?;
+                                                    first_piece_attempts.fetch_add(1, Ordering::Relaxed);
+                                                    send.finish()?;
+                                                    return Ok(());
+                                                } else if first_piece_attempts.load(Ordering::Relaxed)<2 {
+                                                    first_piece_attempts.fetch_add(100, Ordering::Relaxed);
+                                                }
+                                            }
                                             if request.len()==68 && request[64..]==[0,0,0,0] {
                                                 let attempt=first_piece_attempts.fetch_add(1,Ordering::Relaxed);
                                                 match fault {
@@ -524,6 +541,45 @@ async fn native_seed_fault(
         }
     });
     Ok((seed, ticket, saved_test_cap, sessions))
+}
+
+#[tokio::test]
+async fn cold_single_seed_verifies_one_piece_before_opening_extra_streams() -> Result<()> {
+    let data = weights(9);
+    let hash = digest(&data);
+    let probe = Arc::new(AtomicU64::new(0));
+    let (_seed, ticket, cap, mut sessions) =
+        native_seed_fault(data.clone(), None, SeedFault::ColdProbe, probe.clone()).await?;
+    let tmp = tempdir()?;
+    let receiver = Daemon::with_mode(tmp.path(), None, None, None, Some("receive-direct")).await?;
+    let result = receiver
+        .post(
+            "p2p/fetch",
+            json!({
+                "model":"cold-probe","tickets":[ticket],"expected_digest":hash,
+                "expected_bytes":data.len(),"stream":false
+            }),
+        )
+        .await?;
+    assert_eq!(result["independent_pin_verified"], true);
+    assert_eq!(
+        probe.load(Ordering::Relaxed),
+        2,
+        "premature competing stream"
+    );
+    receiver.verify("cold-probe", &hash).await?;
+    assert_eq!(
+        tokio::fs::read(receiver.blob(&hash)).await?.as_slice(),
+        data.as_ref()
+    );
+    let status = receiver.status().await?;
+    assert_eq!(status["last"]["peer_bytes"], data.len());
+    assert_eq!(status["last"]["origin_bytes"], 0);
+    assert_eq!(status["last"]["retries"], 0);
+    receiver.kill().await?;
+    assert_no_test_capability(tmp.path(), &ticket, &cap)?;
+    sessions.abort_all();
+    Ok(())
 }
 
 #[tokio::test]

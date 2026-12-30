@@ -110,6 +110,19 @@ A missing/revoked/unreachable approved source fails without registry fallback.
 Relay requires separate owner-approved receiver configuration. The actual
 seed's availability and network speed must be measured, not inferred.
 
+The receiver initially allows only one piece stream per seed, including
+unconfirmed or relay-selected paths. It expands only after a verified piece
+completes on a path sampled as direct and the current path still samples as
+direct. This is a conservative scheduling decision, not proof that every
+byte used that path. A route change prevents additional streams while
+existing requests drain. A piece body has a 180-second deadline after READY
+in addition to the 30-second per-read inactivity timeout; valid sender
+PENDING admission heartbeats remain separate. Even a continuous trickle
+cannot keep an incomplete body alive forever. A timed-out piece is not
+published or marked in the cache, and existing bounded retry rules apply.
+A full 4 MiB body needs about 23.3 kB/s to complete in that budget;
+do not interpret that as guaranteed WAN throughput.
+
 If the service is using a known explicit model root, the resulting blob is
 `<BURNCLOUD_MODELS>\blobs\sha256-7485fe6f11af29433bc51cab58009521f205840f5b4ae3a32fa7f92e8534fdf5`.
 Verify exact length and hash again before using this file for the already
