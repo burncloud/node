@@ -75,6 +75,22 @@ with patch.dict(os.environ,{**req,"WAN_REQUEST_ID":"arbitrary"},clear=True):
     rejects(m["request"])
 with patch.dict(os.environ,{**req,"WAN_OWNED_RELAY_CONFIG_FILE":"/synthetic"},clear=True):
     rejects(m["request"])
+with patch.dict(os.environ,{**req,"WAN_PUBLIC_RELAY_PROFILE":"public-ap-dev","PATH":"/usr/bin"},clear=True):
+    profile=m["request"]()
+    assert profile["relay_policy"]=="custom" and profile["relay_profile"]=="public-ap-dev"
+    assert m["upload_limit"](profile)==2*1024**2 and m["hold_window"](profile)==1800
+    assert profile["owned_relay_config_sha256"]==hashlib.sha256(m["PUBLIC_AP_RELAY"]).hexdigest()
+    assert "aps1-1" not in json.dumps(profile)
+    passed+=1
+with patch.dict(os.environ,{**req,"WAN_PUBLIC_RELAY_PROFILE":"unknown-remote"},clear=True):
+    rejects(m["request"])
+with patch.dict(os.environ,{**req,"WAN_PUBLIC_RELAY_PROFILE":"public-ap-dev","WAN_OWNED_RELAY_CONFIG_FILE":"/synthetic","WAN_OWNED_RELAY_CONFIG_SHA256":"a"*64},clear=True):
+    rejects(m["request"])
+state["relay_policy"]="custom";state["upload_limit_bps"]=2*1024**2
+assert m["observation"](state,"custom",2*1024**2)["prepared_total_bytes"]==8388608
+passed+=1
+rejects(m["observation"],state,"custom",8*1024**2)
+state["relay_policy"]="public";state["upload_limit_bps"]=8*1024**2
 with TemporaryDirectory() as td:
     root=Path(td);cfg=root/"owned-relay.cfg"
     raw=b"https://relay.example.test/"

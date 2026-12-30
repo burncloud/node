@@ -43,6 +43,14 @@ on:
         description: Exact public certificate PEM SHA-256
         required: true
         type: string
+      relay_profile:
+        description: Explicit bounded free development probe route (public AP is probe only)
+        required: true
+        type: choice
+        default: public-default
+        options:
+          - public-default
+          - public-ap-dev
 permissions:
   contents: read
   actions: read
@@ -73,6 +81,7 @@ jobs:
       WAN_ARCHIVE_SHA: ${{ inputs.candidate_archive_sha }}
       WAN_BINARY_SHA: ${{ inputs.candidate_binary_sha }}
       WAN_CERTIFICATE_SHA: ${{ inputs.recipient_certificate_sha }}
+      WAN_PUBLIC_RELAY_PROFILE: ${{ inputs.relay_profile }}
     steps:
       - uses: actions/checkout@v4
         with:
