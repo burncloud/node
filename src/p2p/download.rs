@@ -8,7 +8,7 @@ use super::{
 };
 use crate::{
     store::{Origin, hash_file},
-    transport::{Peer, RecoverablePeerStream},
+    transport::{Peer, PeerPieceBodyDeadline, RecoverablePeerStream},
 };
 use anyhow::{Context, Result, bail, ensure};
 use futures_util::{
@@ -39,7 +39,7 @@ impl Source {
     async fn read(&self, i: u32, n: usize, phases: &TransferPhases) -> Result<Vec<u8>> {
         let data = match self {
             Self::Seed { peer, cap, .. } => {
-                let observe = || phases.peer_payload();
+                let observe = |bytes| phases.peer_payload(bytes);
                 peer.get_observed(cap, Some(i), Some(&observe)).await?
             }
             Self::Registry(origin) => {
@@ -353,11 +353,19 @@ impl PieceJob<'_> {
         let task = async {
             let n = piece_len(self.content.size, i)?;
             self.shared.down.pace(n as u64).await;
+            let _request = matches!(source.as_ref(), Source::Seed { .. })
+                .then(|| self.phases.begin_peer_piece(src));
             let data = source.read(i, n, self.phases).await?;
             ensure!(valid(self.index, i, &data), "piece checksum mismatch");
             Ok(data)
         };
-        (src, epoch, i, task.await)
+        let result = task.await;
+        if let Err(error) = &result
+            && error.downcast_ref::<PeerPieceBodyDeadline>().is_some()
+        {
+            self.phases.peer_piece_body_deadline();
+        }
+        (src, epoch, i, result)
     }
 
     async fn run(

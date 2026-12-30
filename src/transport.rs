@@ -57,6 +57,15 @@ impl std::fmt::Display for RecoverablePeerStream {
     }
 }
 
+/// A typed diagnostic reason, still classified as a recoverable stream error.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PeerPieceBodyDeadline;
+impl std::fmt::Display for PeerPieceBodyDeadline {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("peer piece body deadline exceeded")
+    }
+}
+
 /// An unfinished NOQ SendStream normally emits FIN on Drop. That disguises
 /// partial writes as a successful EOF when a timeout cancels the task. Reset
 /// abandoned streams instead, including cancellation of the outer future.
@@ -464,13 +473,13 @@ impl Peer {
         self.get_observed(cap, piece, None).await
     }
 
-    /// Optional first positive application payload read, before length and
-    /// checksum verification. This does not observe wire packet arrival.
+    /// Observe positive application body reads before length and checksum
+    /// verification. Counts may include rejected or retried bytes, not packets.
     pub async fn get_observed(
         &self,
         cap: &str,
         piece: Option<u32>,
-        first_payload: Option<&(dyn Fn() + Send + Sync)>,
+        payload: Option<&(dyn Fn(usize) + Send + Sync)>,
     ) -> Result<Vec<u8>> {
         ensure!(valid_cap(cap), "invalid P2P capability");
         timeout(TRANSFER, async {
@@ -491,7 +500,7 @@ impl Peer {
                     .context(RecoverablePeerStream)?;
             }
             send.finish().context(RecoverablePeerStream)?;
-            receive(recv, piece, first_payload).await
+            receive(recv, piece, payload).await
         })
         .await
         .context("peer response timed out")
@@ -502,7 +511,7 @@ impl Peer {
 async fn receive(
     mut recv: RecvStream,
     piece: Option<u32>,
-    first_payload: Option<&(dyn Fn() + Send + Sync)>,
+    payload: Option<&(dyn Fn(usize) + Send + Sync)>,
 ) -> Result<Vec<u8>> {
     let mut remaining = TRANSFER.as_secs() / HEARTBEAT.as_secs();
     loop {
@@ -525,7 +534,7 @@ async fn receive(
         recv,
         limit,
         initial,
-        first_payload,
+        payload,
         piece.map(|_| PIECE_BODY_DEADLINE),
     )
     .await
@@ -537,22 +546,24 @@ async fn read_body(
     reader: impl AsyncRead + Unpin,
     limit: usize,
     initial: usize,
-    mut first_payload: Option<&(dyn Fn() + Send + Sync)>,
+    payload: Option<&(dyn Fn(usize) + Send + Sync)>,
     deadline: Option<Duration>,
 ) -> Result<Vec<u8>> {
     let body_read = async {
         // One extra byte detects oversized responses without waiting for FIN.
         let mut body = reader.take(limit as u64 + 1);
         let mut data = Vec::with_capacity(initial + 1);
-        while timeout(IDLE, body.read_buf(&mut data))
-            .await
-            .context("peer stalled")
-            .context(RecoverablePeerStream)?
-            .context(RecoverablePeerStream)?
-            != 0
-        {
-            if let Some(observe) = first_payload.take() {
-                observe();
+        loop {
+            let bytes = timeout(IDLE, body.read_buf(&mut data))
+                .await
+                .context("peer stalled")
+                .context(RecoverablePeerStream)?
+                .context(RecoverablePeerStream)?;
+            if bytes == 0 {
+                break;
+            }
+            if let Some(observe) = payload {
+                observe(bytes);
             }
             ensure!(data.len() <= limit, "oversized peer response");
         }
@@ -561,7 +572,7 @@ async fn read_body(
     if let Some(duration) = deadline {
         timeout(duration, body_read)
             .await
-            .context("peer piece body deadline exceeded")
+            .context(PeerPieceBodyDeadline)
             .context(RecoverablePeerStream)?
     } else {
         body_read.await
@@ -793,12 +804,12 @@ mod tests {
 
     #[tokio::test]
     async fn piece_body_deadline_bounds_continuous_slow_payload() -> Result<()> {
-        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::atomic::{AtomicU64, Ordering};
         use tokio::io::{AsyncWriteExt, duplex};
         let (mut writer, reader) = duplex(64);
-        let observed = AtomicBool::new(false);
-        let observe = || {
-            observed.store(true, Ordering::Relaxed);
+        let observed = AtomicU64::new(0);
+        let observe = |bytes: usize| {
+            observed.fetch_add(bytes as u64, Ordering::Relaxed);
         };
         let producer = tokio::spawn(async move {
             loop {
@@ -823,8 +834,9 @@ mod tests {
         .await;
         producer.abort();
         let error = result?.expect_err("partial trickle must not be accepted");
-        assert!(observed.load(Ordering::Relaxed));
+        assert!(observed.load(Ordering::Relaxed) > 0);
         assert!(error.downcast_ref::<RecoverablePeerStream>().is_some());
+        assert!(error.downcast_ref::<PeerPieceBodyDeadline>().is_some());
         assert!(format!("{error:#}").contains("peer piece body deadline exceeded"));
 
         // Complete exact data still succeeds and oversized frames remain fatal.

@@ -90,6 +90,29 @@ function Phase-Observation([object]$Last,[long]$PeerBytes,[long]$Contributors) {
     if ($null -ne $payload) { Require ($null -ne $c -and $c -le $payload) 'Phase timing sequence mismatch' }
     Require (($PeerBytes -gt 0) -eq ($null -ne $verified)) 'Verified piece phase/byte mismatch'
     if ($null -ne $verified) { Require ($null -ne $payload -and $payload -le $verified) 'Phase timing sequence mismatch' }
+    # Optional raw observations are a separate diagnostic, never credited as
+    # valid bytes. Only whitelisted numerical fields are copied.
+    if ($null -ne $phase.PSObject.Properties['peer_payload_observation']) {
+        $raw=$phase.peer_payload_observation
+        Require ($null -ne $raw) 'Missing peer payload observation'
+        foreach ($key in @('raw_body_bytes','last_payload_ms','active_piece_requests','peak_piece_requests','peak_piece_requests_per_source','body_deadlines')) {
+            Require ($null -ne $raw.PSObject.Properties[$key]) 'Missing peer payload observation metric'
+        }
+        $bytes=Count-Exact $raw.raw_body_bytes
+        $active=Count-Exact $raw.active_piece_requests
+        $peak=Count-Exact $raw.peak_piece_requests
+        $sourcePeak=Count-Exact $raw.peak_piece_requests_per_source
+        $deadlines=Count-Exact $raw.body_deadlines
+        $last=$raw.last_payload_ms
+        Require ($bytes -ge $PeerBytes -and $active -le $peak -and $sourcePeak -le $peak -and (($peak -gt 0) -eq ($sourcePeak -gt 0))) 'Invalid peer payload observation accounting'
+        Require (($bytes -gt 0) -eq ($null -ne $last) -and ($bytes -gt 0) -eq ($null -ne $payload)) 'Raw payload timing mismatch'
+        if ($null -ne $last) {
+            $last=Count-Exact $last
+            Require ($payload -le $last -and $last -le $elapsed -and $peak -gt 0) 'Raw payload timing mismatch'
+        }
+        if ($deadlines -gt 0) { Require ($peak -gt 0) 'Invalid peer payload observation accounting' }
+        $safe['peer_payload_observation']=[ordered]@{raw_body_bytes=$bytes;last_payload_ms=$last;active_piece_requests=$active;peak_piece_requests=$peak;peak_piece_requests_per_source=$sourcePeak;body_deadlines=$deadlines}
+    }
     return $safe
 }
 function Transfer-Totals([object]$Last,[string]$Name,[string]$Hash,[long]$Length) {

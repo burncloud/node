@@ -158,4 +158,18 @@ $rt=Phase-Observation $partial 0 0
 Require ($rt.first_peer_payload_ms -eq 40 -and $null -eq $rt.first_verified_peer_piece_ms) 'Unverified payload misclassified';$passed++
 $phases.first_verified_peer_piece_ms=100L
 Expect-Failure {Phase-Observation $partial 0 0} 'Verified piece phase/byte mismatch'
+$phases.first_verified_peer_piece_ms=$null
+$rawObservation=[pscustomobject]@{raw_body_bytes=200L;last_payload_ms=1800L;active_piece_requests=1L;peak_piece_requests=2L;peak_piece_requests_per_source=1L;body_deadlines=1L;private_identity='private-raw-fixture'}
+$phases | Add-Member -NotePropertyName peer_payload_observation -NotePropertyValue $rawObservation
+$rt=Phase-Observation $partial 0 0
+Require ($rt.peer_payload_observation.raw_body_bytes -eq 200 -and $rt.peer_payload_observation.body_deadlines -eq 1) 'Raw bytes with zero verified bytes must remain distinct'
+Require (($rt | ConvertTo-Json -Depth 4 -Compress) -notmatch 'private-raw-fixture') 'Raw private field leaked';$passed++
+$rawObservation.last_payload_ms=3000L
+Expect-Failure {Phase-Observation $partial 0 0} 'Raw payload timing mismatch'
+$rawObservation.last_payload_ms=1800L;$rawObservation.peak_piece_requests_per_source=3L
+Expect-Failure {Phase-Observation $partial 0 0} 'Invalid peer payload observation accounting'
+$rawObservation.peak_piece_requests_per_source=1L;$rawObservation.raw_body_bytes=0L
+Expect-Failure {Phase-Observation $partial 0 0} 'Raw payload timing mismatch'
+$rawObservation.raw_body_bytes=200L;$phases.first_verified_peer_piece_ms=100L
+Expect-Failure {Phase-Observation $partial 600 2} 'Invalid peer payload observation accounting'
 Write-Output "Native pinned model receipt parser and synthetic controls: $passed passed; no model/network/GPU."

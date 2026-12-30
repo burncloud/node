@@ -576,6 +576,14 @@ async fn cold_single_seed_verifies_one_piece_before_opening_extra_streams() -> R
     assert_eq!(status["last"]["peer_bytes"], data.len());
     assert_eq!(status["last"]["origin_bytes"], 0);
     assert_eq!(status["last"]["retries"], 0);
+    let raw = &status["last"]["phases"]["peer_payload_observation"];
+    assert_eq!(raw["raw_body_bytes"], data.len());
+    assert_eq!(raw["active_piece_requests"], 0);
+    assert_eq!(raw["body_deadlines"], 0);
+    assert!(matches!(
+        raw["peak_piece_requests_per_source"].as_u64(),
+        Some(1..=2)
+    ));
     receiver.kill().await?;
     assert_no_test_capability(tmp.path(), &ticket, &cap)?;
     sessions.abort_all();
@@ -681,6 +689,11 @@ async fn single_seed_repeated_short_fin_is_bounded_and_wrong_hash_never_retried(
             phases["first_verified_peer_piece_ms"].is_u64(),
             verified_bytes > 0
         );
+        let raw = &phases["peer_payload_observation"];
+        assert!(raw["raw_body_bytes"].as_u64().unwrap() > verified_bytes as u64);
+        assert!(raw["last_payload_ms"].is_u64());
+        assert_eq!(raw["active_piece_requests"], 0);
+        assert_eq!(raw["body_deadlines"], 0);
         receiver.kill().await?;
         assert_no_test_capability(tmp.path(), &ticket, &cap)?;
         sessions.abort_all();
