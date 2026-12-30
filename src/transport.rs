@@ -13,12 +13,12 @@ use iroh::{
 };
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::{ErrorKind, Write},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     path::Path,
-    sync::{Arc, Weak},
+    sync::{Arc, Mutex as StdMutex, OnceLock, Weak},
     time::Duration,
 };
 use tempfile::NamedTempFile;
@@ -577,6 +577,39 @@ impl PeerObservation {
     }
 }
 
+// Diagnostic endpoint grouping is process-local and bounded. Never expose a
+// URL, hash of a guessable URL, address, peer ID or cross-process identifier.
+// Distinct slots are distinct observed relay endpoints, not proof of distinct
+// upstream ISPs, last-mile links or independent physical capacity.
+const MAX_OBSERVED_RELAY_ENDPOINTS: usize = 64;
+
+#[derive(Default)]
+struct RelayEndpointSlots {
+    slots: BTreeMap<RelayUrl, u8>,
+}
+impl RelayEndpointSlots {
+    fn slot(&mut self, url: &RelayUrl) -> Option<u8> {
+        if let Some(&slot) = self.slots.get(url) {
+            return Some(slot);
+        }
+        if self.slots.len() >= MAX_OBSERVED_RELAY_ENDPOINTS {
+            return None;
+        }
+        let slot = u8::try_from(self.slots.len()).ok()?;
+        self.slots.insert(url.clone(), slot);
+        Some(slot)
+    }
+}
+
+fn relay_endpoint_slot(url: &RelayUrl) -> Option<u8> {
+    static SLOTS: OnceLock<StdMutex<RelayEndpointSlots>> = OnceLock::new();
+    SLOTS
+        .get_or_init(|| StdMutex::new(RelayEndpointSlots::default()))
+        .lock()
+        .ok()?
+        .slot(url)
+}
+
 /// Snapshot only anonymized QUIC counters, never the remote address or identity.
 pub(crate) fn connection_observation(connection: &Connection) -> Value {
     let stats = connection.stats();
@@ -601,11 +634,17 @@ pub(crate) fn connection_observation(connection: &Connection) -> Value {
         };
         if path.is_selected() {
             let sample = path.stats();
-            selected = Some(json!({"kind":kind,"rtt_ms":sample.rtt.as_millis() as u64,
+            let relay_slot = match path.remote_addr() {
+                TransportAddr::Relay(url) => relay_endpoint_slot(url),
+                _ => None,
+            };
+            selected = Some(
+                json!({"kind":kind,"relay_endpoint_slot":relay_slot,"rtt_ms":sample.rtt.as_millis() as u64,
                     "cwnd_bytes":sample.cwnd,"bandwidth_estimate_bps":sample.bandwidth_estimate,
                     "mtu_bytes":sample.current_mtu,"congestion_events":sample.congestion_events,
                     "sent_packets":sample.sent_packets,"lost_packets":sample.lost_packets,
-                    "quic_rx_bytes":sample.udp_rx.bytes,"quic_tx_bytes":sample.udp_tx.bytes}));
+                    "quic_rx_bytes":sample.udp_rx.bytes,"quic_tx_bytes":sample.udp_tx.bytes}),
+            );
         }
     }
     // Counts and QUIC datagram statistics are not verified payload bytes
@@ -931,6 +970,28 @@ mod tests {
     }
 
     use super::*;
+    #[test]
+    fn relay_endpoint_slots_group_only_locally_and_saturate_without_reuse() -> Result<()> {
+        let mut slots = RelayEndpointSlots::default();
+        let a: RelayUrl = "https://a.example/".parse()?;
+        let b: RelayUrl = "https://b.example/".parse()?;
+        assert_eq!(slots.slot(&a), Some(0));
+        assert_eq!(slots.slot(&b), Some(1));
+        assert_eq!(slots.slot(&a), Some(0));
+        for i in 2..MAX_OBSERVED_RELAY_ENDPOINTS {
+            let url: RelayUrl = format!("https://relay-{i}.example/").parse()?;
+            assert_eq!(slots.slot(&url), Some(i as u8));
+        }
+        let overflow: RelayUrl = "https://overflow.example/".parse()?;
+        assert_eq!(slots.slot(&overflow), None);
+        assert_eq!(slots.slot(&a), Some(0));
+        assert_eq!(slots.slots.len(), MAX_OBSERVED_RELAY_ENDPOINTS);
+        // No slot is an address; numbering has no cross-process meaning.
+        let mut another_observer = RelayEndpointSlots::default();
+        assert_eq!(another_observer.slot(&b), Some(0));
+        Ok(())
+    }
+
     #[test]
     fn stable_identity_does_not_replace_damaged_keys() -> Result<()> {
         let root = tempfile::tempdir()?;

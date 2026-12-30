@@ -1,5 +1,5 @@
 {
   "schema": 1,
-  "request": "p2p-late-verified-sender-fairness-native-receiver",
-  "reason": "The shared P2P download scheduler changes native Windows receive-only behavior; one exact PR-native CPU validation is required. No CUDA or unrelated recurring Windows compilation."
+  "request": "p2p-anonymous-relay-endpoint-diagnostics-native-receiver",
+  "reason": "The shared transport diagnostics are consumed by the native Windows receiver and PowerShell report; request one exact PR-native CPU validation. No CUDA or unrelated recurring Windows compilation."
 }

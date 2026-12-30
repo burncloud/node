@@ -45,6 +45,24 @@ row=m["observation"](state)
 assert row["prepared_total_bytes"]==8388608 and row["transport_acked_observed_bytes"]==0
 assert "private" not in json.dumps(row)
 passed += 1
+assert "relay_endpoint_slot" not in m["transport"](transport)["selected"]
+passed += 1
+path["relay_endpoint_slot"]=3
+assert m["transport"](transport)["selected"]["relay_endpoint_slot"]==3
+assert "private" not in json.dumps(m["transport"](transport))
+passed+=1
+path["relay_endpoint_slot"]=64
+rejects(m["transport"],transport)
+path["relay_endpoint_slot"]="private-example"
+rejects(m["transport"],transport)
+path["relay_endpoint_slot"]=3
+path["kind"]="direct_ipv4"
+rejects(m["transport"],transport)
+path["kind"]="relay"
+path["relay_endpoint_slot"]=None
+assert "relay_endpoint_slot" not in m["transport"](transport)["selected"]
+passed+=1
+del path["relay_endpoint_slot"]
 sample["transport_acked_body_bytes"]=4194305
 rejects(m["observation"],state)
 sample["transport_acked_body_bytes"]=4194304

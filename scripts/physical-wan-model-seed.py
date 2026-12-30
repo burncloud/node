@@ -98,6 +98,10 @@ def transport(value):
         item["kind"] = kind
         estimate = selected["bandwidth_estimate_bps"]
         item["bandwidth_estimate_bps"] = None if estimate is None else integer(estimate)
+        if selected.get("relay_endpoint_slot") is not None:
+            slot = integer(selected["relay_endpoint_slot"])
+            need(kind == "relay" and slot < 64, "invalid anonymous relay endpoint slot")
+            item["relay_endpoint_slot"] = slot
         row["selected"] = item
     return row
 

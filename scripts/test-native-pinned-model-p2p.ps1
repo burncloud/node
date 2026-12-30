@@ -167,6 +167,11 @@ function Transport-Observation([object]$Raw,[long]$Elapsed) {
                 foreach ($k in @('rtt_ms','cwnd_bytes','mtu_bytes','congestion_events','sent_packets','lost_packets','quic_rx_bytes','quic_tx_bytes')) {$v[$k]=Count-Exact $x.$k}
                 Require ($null -ne $x.PSObject.Properties['bandwidth_estimate_bps']) 'Missing congestion estimate'
                 $v.bandwidth_estimate_bps=if ($null -eq $x.bandwidth_estimate_bps) {$null} else {Count-Exact $x.bandwidth_estimate_bps}
+                if ($null -ne $x.PSObject.Properties['relay_endpoint_slot'] -and $null -ne $x.relay_endpoint_slot) {
+                    $slot=Count-Exact $x.relay_endpoint_slot
+                    Require ($x.kind -ceq 'relay' -and $slot -lt 64L) 'Invalid anonymous relay endpoint slot'
+                    $v.relay_endpoint_slot=$slot
+                }
                 $safe.selected=$v
             }
             $row.observation=$safe
@@ -307,7 +312,7 @@ function Partial-Observation([object]$State,[string]$Name,[string]$Hash,[long]$L
 function Probe-Receipt([object[]]$Samples,[int]$RequestedSeconds) {
     Require ($RequestedSeconds -ge 300 -and $RequestedSeconds -le 600 -and $Samples.Count -ge 2) 'Invalid bounded probe'
     $priorTime=-1L;$priorBytes=0L;$firstProgress=$null;$lastProgress=$null;$maxGap=0L;$reused=0L
-    $safeSamples=@();$priorRoute=@{direct_bytes=0L;relay_bytes=0L;unknown_bytes=0L}
+    $safeSamples=@();$maxRelayEndpoints=$null;$priorRoute=@{direct_bytes=0L;relay_bytes=0L;unknown_bytes=0L}
     foreach ($s in $Samples) {
         $ms=Count-Exact $s.elapsed_ms;$bytes=Count-Exact $s.peer_bytes;$reuse=Count-Exact $s.reused_bytes
         Require ((Count-Exact $s.origin_bytes) -eq 0 -and $ms -gt $priorTime -and $bytes -ge $priorBytes -and $reuse -ge $reused) 'Invalid monotonic probe accounting'
@@ -328,6 +333,23 @@ function Probe-Receipt([object[]]$Samples,[int]$RequestedSeconds) {
         Require ($paths.Count -le 32) 'Too many sampled path kinds'
         foreach ($kind in $paths) { Require ($kind -is [string] -and $kind -cin @('direct_ipv4','direct_ipv6','relay','unknown')) 'Invalid path kind in probe sample' }
         $safe.selected_path_kinds=$paths
+        $slots=@()
+        if (($s -is [System.Collections.IDictionary] -and $s.Contains('selected_relay_endpoint_slots')) -or
+            ($s -isnot [System.Collections.IDictionary] -and $null -ne $s.PSObject.Properties['selected_relay_endpoint_slots'])) {
+            $slots=@($s.selected_relay_endpoint_slots)
+        }
+        Require ($slots.Count -le @($paths | Where-Object {$_ -ceq 'relay'}).Count) 'Invalid relay endpoint sample count'
+        $safeSlots=@()
+        foreach ($label in $slots) {
+            $v=Count-Exact $label
+            Require ($v -lt 64L) 'Invalid anonymous relay endpoint slot'
+            $safeSlots+=,$v
+        }
+        if ($safeSlots.Count -gt 0) {
+            $distinct=@($safeSlots | Sort-Object -Unique).Count
+            $maxRelayEndpoints=if ($null -eq $maxRelayEndpoints) {$distinct} else {[Math]::Max($maxRelayEndpoints,$distinct)}
+        }
+        $safe.selected_relay_endpoint_slots=$safeSlots
         $safeSamples+=,$safe
         $priorTime=$ms;$priorBytes=$bytes;$reused=$reuse
     }
@@ -347,7 +369,7 @@ function Probe-Receipt([object[]]$Samples,[int]$RequestedSeconds) {
         peer_bytes=$priorBytes;reused_bytes=$reused;origin_bytes=0L;verified_goodput_bps=$rate;
         recent_window_ms=$recentElapsed;recent_verified_goodput_bps=$recentRate;remaining_bytes=$remaining;recent_rate_eta_seconds=$eta;
         minimum_goodput_bps=524288L;minimum_reused_bytes=67108864L;first_verified_progress_ms=$firstProgress;max_sampled_progress_gap_ms=$maxGap;
-        path_scope='sampled routes at piece completion, not actual wire bytes';samples=$safeSamples}
+        path_scope='sampled routes at piece completion, not actual wire bytes';relay_endpoint_scope='process-local selected endpoint grouping, not physical path or ISP diversity';max_sampled_distinct_relay_endpoints=$maxRelayEndpoints;samples=$safeSamples}
 }
 function Local-Directory([string]$Path) {
     $item=Get-Item -LiteralPath $Path
@@ -525,7 +547,7 @@ try {
         if ($ProbeOnly) {
             $timer=[Diagnostics.Stopwatch]::StartNew()
             $samples=New-Object 'System.Collections.Generic.List[object]'
-            $samples.Add([ordered]@{elapsed_ms=0L;peer_bytes=0L;reused_bytes=0L;origin_bytes=0L;direct_bytes=0L;relay_bytes=0L;unknown_bytes=0L;selected_path_kinds=@()})
+            $samples.Add([ordered]@{elapsed_ms=0L;peer_bytes=0L;reused_bytes=0L;origin_bytes=0L;direct_bytes=0L;relay_bytes=0L;unknown_bytes=0L;selected_path_kinds=@();selected_relay_endpoint_slots=@()})
             $exited=$false
             while ($timer.ElapsedMilliseconds -lt $MaxTransferSeconds*1000L) {
                 $remaining=$MaxTransferSeconds*1000L-$timer.ElapsedMilliseconds
@@ -535,16 +557,18 @@ try {
                 Check-ReceiverStatus $state ([bool]$Relay) $relayPolicy ([bool]$RelayOnly)
                 if (@($state.active).Count -gt 0 -or $null -ne $state.last) {
                     $ob=Partial-Observation $state $model $pin $bytes ([bool]$Relay) $relayPolicy ([bool]$RelayOnly)
-                    $paths=@()
+                    $paths=@();$slots=@()
                     if ($null -ne $ob.phases -and $ob.phases.Contains('transport_observation')) {
-                        $paths=@($ob.phases.transport_observation.peers | Where-Object {$_.fresh -and $null -ne $_.observation -and $null -ne $_.observation.selected} | ForEach-Object {$_.observation.selected.kind})
+                        $selected=@($ob.phases.transport_observation.peers | Where-Object {$_.fresh -and $null -ne $_.observation -and $null -ne $_.observation.selected} | ForEach-Object {$_.observation.selected})
+                        $paths=@($selected | ForEach-Object {$_.kind})
+                        $slots=@($selected | Where-Object {$_.Contains('relay_endpoint_slot')} | ForEach-Object {$_.relay_endpoint_slot})
                     }
-                    $samples.Add([ordered]@{elapsed_ms=[long]$timer.ElapsedMilliseconds;peer_bytes=$ob.peer_bytes;reused_bytes=$ob.reused_bytes;origin_bytes=$ob.origin_bytes;direct_bytes=$ob.direct_bytes;relay_bytes=$ob.relay_bytes;unknown_bytes=$ob.unknown_bytes;selected_path_kinds=$paths})
+                    $samples.Add([ordered]@{elapsed_ms=[long]$timer.ElapsedMilliseconds;peer_bytes=$ob.peer_bytes;reused_bytes=$ob.reused_bytes;origin_bytes=$ob.origin_bytes;direct_bytes=$ob.direct_bytes;relay_bytes=$ob.relay_bytes;unknown_bytes=$ob.unknown_bytes;selected_path_kinds=$paths;selected_relay_endpoint_slots=$slots})
                     if ($RelayOnly -and $ob.peer_bytes -gt 0L) { $report.relay_only_route_proven=$true }
                     $report.partial_observation=$ob
                     $report.network_observation=Network-Observation $state
                 } else {
-                    $samples.Add([ordered]@{elapsed_ms=[long]$timer.ElapsedMilliseconds;peer_bytes=0L;reused_bytes=0L;origin_bytes=0L;direct_bytes=0L;relay_bytes=0L;unknown_bytes=0L;selected_path_kinds=@()})
+                    $samples.Add([ordered]@{elapsed_ms=[long]$timer.ElapsedMilliseconds;peer_bytes=0L;reused_bytes=0L;origin_bytes=0L;direct_bytes=0L;relay_bytes=0L;unknown_bytes=0L;selected_path_kinds=@();selected_relay_endpoint_slots=@()})
                 }
             }
             if (-not $exited -and -not $fetch.HasExited) {
