@@ -44,10 +44,11 @@ def route_counts(snapshot,ids):
 def run(binary,relay,report):
     need(F["prove_udp_reachable"](),"UDP baseline unavailable")
     with tempfile.TemporaryDirectory(prefix="bc-multi-relay-owned-") as tmp:
-        root=Path(tmp);nodes=[];daemons=[];urls=[];tickets=[];ids=[];rx=None;worker=None
+        root=Path(tmp);nodes=[];daemons=[];urls=[];tickets=[];ids=[];rx=None;worker=None;phase="fixture";ready_ms=[]
         try:
             model,pin,size=M["fixture"](root);outcome={};tcp_connect=[]
             for i,port in enumerate((39180,39181)):
+                phase=f"relay-{i}-start"
                 relayroot=root/f"relay-{i}";relayroot.mkdir()
                 proc,url=F["fixture_relay"](relayroot,relay,port);daemons.append(proc);urls.append(url)
                 measurements=[]
@@ -58,19 +59,36 @@ def run(binary,relay,report):
                             measurements.append(round((time.monotonic()-began)*1000,2))
                     except OSError:measurements.append(None)
                 tcp_connect.append(measurements)
+                phase=f"source-{i}-start"
                 node=Node(root/f"source-{i}",binary,"relay","cubic",local_relay=url);nodes.append(node)
+                phase=f"source-{i}-import"
                 mf=root/f"source-{i}.Modelfile";mf.write_text("FROM "+str(model)+"\n")
                 node.cli("create","seed","-f",str(mf))
                 proof=node.api("/api/verify",{"model":"seed"},timeout=60)
                 need(proof.get("verified") is True and proof.get("digest")=="sha256:"+pin and proof.get("size")==size,"source pin mismatch")
-                ticket=node.cli("p2p","share","seed");F["source_ticket_has_direct"](ticket,url,pin,size);tickets.append(ticket)
+                phase=f"source-{i}-hybrid-address-ready"
+                began=time.monotonic();until=began+45
+                # A noisy relay can take longer than Node's 5s online wait.
+                # Only retry a missing hybrid advertisement on this owned
+                # synthetic source; never ignore malformed content/addresses.
+                while time.monotonic()<until:
+                    ticket=node.cli("p2p","share","seed")
+                    try:F["source_ticket_has_direct"](ticket,url,pin,size)
+                    except ValueError as e:
+                        if str(e)!="hybrid source did not advertise direct and owned relay":raise
+                        time.sleep(1);continue
+                    break
+                else:raise ValueError("owned hybrid source relay readiness timeout")
+                tickets.append(ticket);ready_ms.append(round((time.monotonic()-began)*1000))
                 st=node.status();need(st.get("relay_policy")=="custom","source policy mismatch");ids.append(st["node_id"])
             need(len(set(ids))==2,"not independent source identity")
+            phase="receiver-readiness"
             rx=MultiReceiver(root/"receiver",binary,urls);st=rx.status();need(st.get("receive_only") is True and st.get("relay_only") is True and st.get("relay_policy")=="custom","receiver explicit policy not confirmed")
             name="multi-relay-pilot:latest"
             def fetch():
                 try:outcome["response"]=rx.api("/api/p2p/fetch",{"model":name,"tickets":tickets,"stream":False},DURATION+15)
                 except Exception:outcome["failed"]=True
+            phase="300-second-observation"
             start=time.monotonic();worker=threading.Thread(target=fetch,daemon=True);worker.start()
             samples=[];timeline=[];last={};next_sample=0;socket_checks=0
             while time.monotonic()-start<DURATION:
@@ -94,6 +112,7 @@ def run(binary,relay,report):
             samples.append({"elapsed_ms":ms,"peer_bytes":peer,"origin_bytes":0,"per_source_verified":counts})
             full=outcome.get("response",{}).get("status")=="success" and peer==size
             sender=[M["M"]["sender_counts"](n.status()) for n in nodes]
+            phase="disk-verification"
             rx.stop();worker.join(5);checked=M["disk_check"](rx.root,model,pin,size,peer,full)
             proof=(all(c>0 for c in counts) and socket_checks>0 and F["prove_udp_reachable"]()
                    and all(s.get("path",{}).get("kind")=="relay" for s in sender))
@@ -106,10 +125,14 @@ def run(binary,relay,report):
                     "reused_bytes":last.get("reused_bytes",0),"per_source_verified":counts,"receiver_no_ip_observations":socket_checks,
                     "udp_reachable":True,"shared_content_pin":True,"relay_coverage":proof,"disk_verified_bytes":checked,
                     "first_verified_ms":first,"full_hash_verified":full,"gate":gate(samples,peer,ms,first,0,checked,proof,full),
-                    "relay_tcp_connect_ms":tcp_connect,"sender":sender,"revoked":True,"samples":samples,"timeline":timeline}
+                    "source_hybrid_ready_ms":ready_ms,"relay_tcp_connect_ms":tcp_connect,"sender":sender,"revoked":True,"samples":samples,"timeline":timeline}
             need(result["reused_bytes"]==0,"unexpected reused bytes")
             with report.open("x") as f:json.dump(result,f,indent=2)
             print(json.dumps({k:v for k,v in result.items() if k not in ("samples","timeline")},indent=2));need(proof,"multi-source relay route evidence absent")
+        except Exception as e:
+            # Fixed phase name and exception class only; no URLs/ticket/logs.
+            print("multi-relay failure phase: "+phase+" ("+type(e).__name__+")",flush=True)
+            raise
         finally:
             if rx:rx.stop()
             if worker:worker.join(5)
