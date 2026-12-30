@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Offline redaction and exact one-shot validation. No actual ticket or network."""
 from pathlib import Path
+from tempfile import TemporaryDirectory
 import base64
 import hashlib
 import json
@@ -83,4 +84,20 @@ private_fixture=b"-----BEGIN PRIVATE KEY-----\nYQ==\n-----END PRIVATE KEY-----\n
 rejects(m["decode_public_certificate"],base64.b64encode(private_fixture).decode(),hashlib.sha256(private_fixture).hexdigest())
 mixed=pem+pem
 rejects(m["decode_public_certificate"],base64.b64encode(mixed).decode(),hashlib.sha256(mixed).hexdigest())
+proof={"verified":True,"digest":"sha256:"+"f"*64,"size":42}
+m["verify_model_receipt"](proof,"f"*64,42)
+passed+=1
+rejects(m["verify_model_receipt"],{**proof,"digest":"f"*64},"f"*64,42)
+rejects(m["verify_model_receipt"],{**proof,"digest":"sha256:"+"a"*64},"f"*64,42)
+rejects(m["verify_model_receipt"],{**proof,"verified":1},"f"*64,42)
+rejects(m["verify_model_receipt"],{**proof,"size":42.0},"f"*64,42)
+with TemporaryDirectory() as tmp:
+    root=Path(tmp)
+    assert m["observed_start_phase"](root)=="not-started"
+    m["checkpoint"](root,"model-verify")
+    assert m["observed_start_phase"](root)=="model-verify"
+    (root/"start-phase.json").write_text(json.dumps({"phase":"private-synthetic-not-allowed"}))
+    assert m["observed_start_phase"](root)=="unknown"
+    passed+=1
+    rejects(m["checkpoint"],root,"private-synthetic-not-allowed")
 print(f"{passed} offline physical WAN seed controls passed; no live source or real credential.")

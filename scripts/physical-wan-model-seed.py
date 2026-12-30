@@ -125,11 +125,11 @@ def observation(state):
             "transport_acked_observed_bytes": sum(s["transport_acked_body_bytes"] for s in sessions)}
 
 
-def api(port, route, data=None):
+def api(port, route, data=None, *, timeout=10):
     req = urllib.request.Request(f"http://127.0.0.1:{port}/api/{route}",
                                  data=None if data is None else json.dumps(data).encode(),
                                  headers={"Content-Type":"application/json"})
-    with OPENER.open(req, timeout=10) as r:
+    with OPENER.open(req, timeout=timeout) as r:
         raw = r.read(2*1024**2+1)
         need(len(raw) <= 2*1024**2, "oversized loopback response")
         return json.loads(raw)
@@ -224,7 +224,36 @@ def start_tick(pid):
     return process_stat(pid)[0]
 
 
+START_PHASES = ("recheck-pins", "launch", "readiness", "model-import",
+                "model-verify", "share-creation", "share-scope",
+                "sender-observation", "ticket-encryption", "receipt-ready")
+
+
+def checkpoint(root, phase):
+    need(phase in START_PHASES, "invalid phase name")
+    (root/"start-phase.json").write_text(json.dumps({"phase":phase}))
+
+
+def observed_start_phase(root):
+    p=root/"start-phase.json"
+    if not p.exists():
+        return "not-started"
+    try:
+        value=json.loads(p.read_text()).get("phase")
+    except (ValueError, OSError, AttributeError):
+        return "unknown"
+    return value if value in START_PHASES else "unknown"
+
+
+def verify_model_receipt(proof, pin, size):
+    # /api/verify returns the canonical content digest including sha256:.
+    need(proof.get("verified") is True and proof.get("digest")=="sha256:"+pin
+         and type(proof.get("size")) is int and proof["size"]==size,
+         "seed model independent verification failed")
+
+
 def start(root, req):
+    checkpoint(root,"recheck-pins")
     need(json.loads((root/"request.json").read_text())==req,"request identity changed")
     need(sha(root/"recipient.pem")==req["certificate_sha"],"recipient public certificate changed")
     subprocess.run(["openssl","x509","-in",str(root/"recipient.pem"),"-checkend","7500","-noout"],
@@ -235,6 +264,7 @@ def start(root, req):
     with socket.socket(socket.AF_INET,socket.SOCK_STREAM) as sock:
         sock.bind(("127.0.0.1",0));port=sock.getsockname()[1]
     env=seed_env(root,port)
+    checkpoint(root,"launch")
     with (root/"seed.log").open("xb") as log:
         p=subprocess.Popen(["timeout","--signal=TERM","--kill-after=30s",str(HOLD),str(binary),"serve"],
                            env=env,cwd=root,stdout=log,stderr=log,stdin=subprocess.DEVNULL,start_new_session=True)
@@ -243,6 +273,7 @@ def start(root, req):
     (root/"process.json").write_text(json.dumps(rec))
     private=root/"ticket.private"
     try:
+        checkpoint(root,"readiness")
         deadline=time.monotonic()+45
         while time.monotonic()<deadline:
             need(p.poll() is None,"seed exited before readiness")
@@ -254,22 +285,27 @@ def start(root, req):
                 pass
             time.sleep(.3)
         else:raise ValueError("seed readiness timeout")
+        checkpoint(root,"model-import")
         mf=root/"Modelfile";mf.write_text("FROM "+str(model)+"\n")
         subprocess.run([str(binary),"create",MODEL,"-f",str(mf)],env=env,cwd=root,
                        stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,check=True,timeout=180)
-        proof=api(port,"verify",{"model":MODEL})
-        need(proof.get("verified") is True and proof.get("digest")==PIN
-             and proof.get("size")==SIZE,"seed model independent verification failed")
+        checkpoint(root,"model-verify")
+        proof=api(port,"verify",{"model":MODEL},timeout=60)
+        verify_model_receipt(proof,PIN,SIZE)
+        checkpoint(root,"share-creation")
         with private.open("xb") as opaque:
             subprocess.run([str(binary),"p2p","share",MODEL],env=env,cwd=root,stdout=opaque,
                            stderr=subprocess.DEVNULL,check=True,timeout=180)
         need(0 < private.stat().st_size <= 1048576,"invalid opaque grant length")
+        checkpoint(root,"share-scope")
         state=api(port,"p2p")
         need(len(state["shares"])==1 and state["shares"][0]["digest"]=="sha256:"+PIN
              and state["shares"][0]["size"]==SIZE,"unexpected seed share scope")
+        checkpoint(root,"sender-observation")
         initial=observation(state)
         delivery=root/"delivery";delivery.mkdir(mode=0o700)
         cipher=delivery/"ticket.cms"
+        checkpoint(root,"ticket-encryption")
         # Never open/read/decode the ticket in Python or print it to a log.
         subprocess.run(["openssl","cms","-encrypt","-binary","-aes-256-gcm","-outform","DER",
                         "-recip",str(root/"recipient.pem"),"-keyopt","rsa_padding_mode:oaep",
@@ -283,6 +319,7 @@ def start(root, req):
                  "initial_observation":initial,
                  "scope":"bounded experimental seed; not transport, model or GPU acceptance"}
         (delivery/"receipt.json").write_text(json.dumps(receipt,indent=2)+"\n")
+        checkpoint(root,"receipt-ready")
         print("One opaque encrypted ticket and redacted receipt prepared.")
     except BaseException:
         if p.poll() is None:
@@ -337,8 +374,8 @@ def hold(root, req):
 
 
 def stop(root):
-    rec=record(root)
-    if alive(rec):
+    rec=record(root) if (root/"process.json").exists() else None
+    if rec is not None and alive(rec):
         try:
             subprocess.run([str(root/"burncloud"),"p2p","unshare",MODEL],
                            env=seed_env(root,rec["port"]),cwd=root,
@@ -355,7 +392,8 @@ def stop(root):
     proof=root/"proof";proof.mkdir(mode=0o700)
     p=root/"samples.json"
     samples=json.loads(p.read_text()) if p.exists() else {"reason":"interrupted","samples":[]}
-    (proof/"seed-diagnostic.json").write_text(json.dumps({"owned_process_stopped":not alive(rec),
+    (proof/"seed-diagnostic.json").write_text(json.dumps({"owned_process_stopped":rec is None or not alive(rec),
+        "last_start_phase":observed_start_phase(root),
         "scope":"sender-local preparation, transport-ACK and QUIC counters; no application verification",
         **samples},indent=2)+"\n")
     print("Owned source stopped; only redacted diagnostic receipt emitted.")
@@ -369,7 +407,7 @@ def main():
     root=Path(os.environ["RUNNER_TEMP"])/"physical-wan-model-seed"
     verb=sys.argv[1]
     if verb=="stop":
-        if (root/"process.json").exists():stop(root)
+        if root.exists():stop(root)
     else:
         req=request()
         if verb=="prepare":prepare(root,req)
