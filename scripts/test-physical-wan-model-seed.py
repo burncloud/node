@@ -82,6 +82,18 @@ with patch.dict(os.environ,{**req,"WAN_PUBLIC_RELAY_PROFILE":"public-ap-dev","PA
     assert profile["owned_relay_config_sha256"]==hashlib.sha256(m["PUBLIC_AP_RELAY"]).hexdigest()
     assert "aps1-1" not in json.dumps(profile)
     passed+=1
+with patch.dict(os.environ,{**req,"WAN_PUBLIC_RELAY_PROFILE":"public-ap-dev-ready-75","PATH":"/usr/bin"},clear=True):
+    profile=m["request"]()
+    assert profile["relay_policy"]=="custom" and profile["relay_profile"]=="public-ap-dev-ready-75"
+    assert m["upload_limit"](profile)==2*1024**2 and m["hold_window"](profile)==4500
+    assert m["hold_window"](profile)-120 >= 3600
+    assert not m["public_probe_done"](profile,None,4000000)
+    assert not m["public_probe_done"](profile,3000000,3359999)
+    assert m["public_probe_done"](profile,3000000,3360000)
+    assert profile["owned_relay_config_sha256"]==hashlib.sha256(m["PUBLIC_AP_RELAY"]).hexdigest()
+    passed+=1
+with patch.dict(os.environ,{**req,"WAN_PUBLIC_RELAY_PROFILE":"public-ap-dev-ready-75","WAN_OWNED_RELAY_CONFIG_FILE":"/synthetic","WAN_OWNED_RELAY_CONFIG_SHA256":"a"*64},clear=True):
+    rejects(m["request"])
 with patch.dict(os.environ,{**req,"WAN_PUBLIC_RELAY_PROFILE":"unknown-remote"},clear=True):
     rejects(m["request"])
 with patch.dict(os.environ,{**req,"WAN_PUBLIC_RELAY_PROFILE":"public-ap-dev","WAN_OWNED_RELAY_CONFIG_FILE":"/synthetic","WAN_OWNED_RELAY_CONFIG_SHA256":"a"*64},clear=True):

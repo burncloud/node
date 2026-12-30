@@ -33,6 +33,11 @@ URL = ("https://huggingface.co/Qwen/Qwen3-4B-GGUF/resolve/"
        "bc640142c66e1fdd12af0bd68f40445458f3869b/Qwen3-4B-Q4_K_M.gguf")
 HOLD = 7200
 PUBLIC_AP_HOLD = 1800
+# Owner explicitly requested >=60 minutes of idle credential validity.
+# This never changes the single 300s transfer / first-prepared 6min stop.
+PUBLIC_AP_READY_HOLD = 4500
+PUBLIC_AP_PROFILES = ("public-ap-dev", "public-ap-dev-ready-75")
+FIRST_PROBE_WINDOW_MS = 360000
 PUBLIC_AP_RELAY = b"https://aps1-1.relay.n0.iroh.link/"
 MIN_GOODPUT = 524288
 SCRIPT = Path(__file__).resolve().parent
@@ -157,11 +162,11 @@ def request():
         need(re.fullmatch(r"[0-9a-f]{64}", req[k]) is not None, "invalid exact digest")
     need(re.fullmatch(r"[0-9a-f]{40}", req["source_sha"]) is not None, "invalid exact source")
     profile=os.environ.get("WAN_PUBLIC_RELAY_PROFILE","public-default")
-    need(profile in ("public-default","public-ap-dev"),"unsupported explicitly selected public relay profile")
+    need(profile in ("public-default",*PUBLIC_AP_PROFILES),"unsupported explicitly selected public relay profile")
     have_file="WAN_OWNED_RELAY_CONFIG_FILE" in os.environ
     have_pin="WAN_OWNED_RELAY_CONFIG_SHA256" in os.environ
     need(have_file==have_pin, "owned relay configuration and digest must be paired")
-    if profile=="public-ap-dev":
+    if profile in PUBLIC_AP_PROFILES:
         need(not have_file,"public development profile cannot use a private config override")
         req.update(relay_policy="custom",relay_profile=profile,
                    owned_relay_config_sha256=hashlib.sha256(PUBLIC_AP_RELAY).hexdigest())
@@ -211,10 +216,17 @@ def decode_public_certificate(encoded, expected_sha):
 
 
 def hold_window(req):
-    return PUBLIC_AP_HOLD if req.get("relay_profile")=="public-ap-dev" else HOLD
+    profile=req.get("relay_profile")
+    if profile=="public-ap-dev-ready-75":
+        return PUBLIC_AP_READY_HOLD
+    return PUBLIC_AP_HOLD if profile=="public-ap-dev" else HOLD
 
 def upload_limit(req):
-    return 2*1024**2 if req.get("relay_profile")=="public-ap-dev" else 8*1024**2
+    return 2*1024**2 if req.get("relay_profile") in PUBLIC_AP_PROFILES else 8*1024**2
+
+def public_probe_done(req, first_ms, elapsed_ms):
+    return (req.get("relay_profile") in PUBLIC_AP_PROFILES and first_ms is not None
+            and elapsed_ms-first_ms>=FIRST_PROBE_WINDOW_MS)
 
 def prepare(root, req):
     issued=datetime.strptime(req["request_id"].removeprefix("wan-3060-"),"%Y%m%d-%H%M%S").replace(tzinfo=timezone.utc)
@@ -222,7 +234,7 @@ def prepare(root, req):
     need(-60<=age<=1200,"stale one-shot dispatch")
     root.mkdir(mode=0o700)
     if req.get("relay_policy")=="custom":
-        if req.get("relay_profile")=="public-ap-dev":
+        if req.get("relay_profile") in PUBLIC_AP_PROFILES:
             raw=PUBLIC_AP_RELAY
             need(hashlib.sha256(raw).hexdigest()==req["owned_relay_config_sha256"],"fixed development relay digest mismatch")
         else:
@@ -385,8 +397,8 @@ def start(root, req):
         if req.get("relay_policy")=="custom":
             receipt["relay_policy"]="custom"
             receipt["owned_relay_config_sha256"]=req["owned_relay_config_sha256"]
-            if req.get("relay_profile")=="public-ap-dev":
-                receipt["relay_profile"]="public-ap-dev"
+            if req.get("relay_profile") in PUBLIC_AP_PROFILES:
+                receipt["relay_profile"]=req["relay_profile"]
                 receipt["probe_only_policy"]=True
                 receipt["upload_limit_bps"]=upload_limit(req)
         (delivery/"receipt.json").write_text(json.dumps(receipt,indent=2)+"\n")
@@ -435,8 +447,8 @@ def hold(root, req):
         # a 6-minute window after the first prepared piece so the owner's
         # 5-minute bounded test can save its own final observation first.
         first=next((x for x in samples if x["prepared_total_bytes"]>0),None)
-        if first is not None and samples[-1]["elapsed_ms"]-first["elapsed_ms"]>=360000:
-            if req.get("relay_profile")=="public-ap-dev":
+        if first is not None and samples[-1]["elapsed_ms"]-first["elapsed_ms"]>=FIRST_PROBE_WINDOW_MS:
+            if public_probe_done(req, first["elapsed_ms"], samples[-1]["elapsed_ms"]):
                 reason="limited-public-development-probe-ended"
                 break
             if snap["transport_acked_observed_bytes"] < MIN_GOODPUT*300:

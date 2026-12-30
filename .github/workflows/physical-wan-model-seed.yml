@@ -51,6 +51,7 @@ on:
         options:
           - public-default
           - public-ap-dev
+          - public-ap-dev-ready-75
 permissions:
   contents: read
   actions: read
