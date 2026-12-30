@@ -200,6 +200,10 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'native model mirror metadata probe regression failed' }
           cargo test --locked --release cli::tests::model_mirror_probe_validates_every_candidate_before_network -- --exact
           if ($LASTEXITCODE -ne 0) { throw 'native model mirror candidate validation regression failed' }
+          cargo test --locked --release store::direct::range_probe::tests::mirror_range_sample_is_bounded_and_preserves_partial_accounting -- --exact
+          if ($LASTEXITCODE -ne 0) { throw 'native bounded mirror origin sample regression failed' }
+          cargo test --locked --release cli::tests::bounded_mirror_range_probe_requires_explicit_safe_smaller_sample -- --exact
+          if ($LASTEXITCODE -ne 0) { throw 'native bounded mirror sample candidate validation regression failed' }
       - name: Verify exact native short-lived private P2P source
         shell: pwsh
         timeout-minutes: 4

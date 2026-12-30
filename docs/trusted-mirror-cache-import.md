@@ -104,3 +104,31 @@ Space can change after any snapshot (there is no reservation or physical
 volume identity claim). Use a different owner-selected cache directory if
 additional space is insufficient; do not remove the other cache merely to
 retry.
+
+## Optional bounded origin sample
+
+HEAD eligibility does not measure a mirror's transfer speed. An owner may
+explicitly request a short HTTP Range sample on one to three approved public
+HTTPS mirror URLs. This is **not** a P2P fallback, and is never automatically
+called by a fetch or HEAD metadata probe. Example (one 256 KiB sample):
+
+    burncloud model-mirror-range-probe --url "$APPROVED_MIRROR_A" --sha256 7485fe6f11af29433bc51cab58009521f205840f5b4ae3a32fa7f92e8534fdf5 --bytes 2497280256 --sample-bytes 262144
+
+Sample size must be explicit, between 64 KiB and 4 MiB, strictly less than the
+independent full model size. All inputs are validated before networking.
+Candidates run sequentially, each with a 30-second whole-request/body
+deadline. The response must be HTTP 206 with the exact requested range and
+full independent length, a single exact Content-Length and identity encoding.
+An HTTP 200 ignoring Range or mismatching headers is rejected before any
+application body read. No fallback GET of the entire file.
+
+Only application body bytes actually read are reported as origin/payload
+bytes (including partial progress, not necessarily all wire bytes). No bytes
+are saved to the model cache, no model or source grant is created. Safe
+positional results include first payload time, end-to-end observed goodput
+and fixed reason labels, not URLs, headers or credentials. `verified:false`
+and `peer_bytes:0` are always explicit. A short origin sample does not prove
+the full SHA, sustained throughput, a cross-region P2P result, or GPU
+readiness. Select a candidate only for an explicitly authorized independent
+mirror acquisition; then require full size/SHA and owner authorization before
+seeding. Never use sample bytes or rates to satisfy a zero-origin peer test.

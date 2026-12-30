@@ -123,6 +123,21 @@ enum Command {
         #[arg(long, value_parser = clap::value_parser!(u64).range(24..=1099511627776))]
         bytes: u64,
     },
+    /// Explicit short HTTP origin sample for approved mirror selection (not P2P).
+    ModelMirrorRangeProbe {
+        /// One to three explicitly approved public HTTPS mirror URLs.
+        #[arg(long = "url", required = true, value_name = "HTTPS_URL")]
+        urls: Vec<String>,
+        /// Independently trusted whole-model digest (not verified by this sample).
+        #[arg(long, value_name = "HEX")]
+        sha256: String,
+        /// Independently trusted full model size.
+        #[arg(long)]
+        bytes: u64,
+        /// Required explicit sample size (64 KiB to 4 MiB, smaller than the model).
+        #[arg(long)]
+        sample_bytes: u64,
+    },
     /// Share and download GGUF weights with trusted peers
     #[command(name = "p2p", subcommand)]
     P2p(PeerCommand),
@@ -264,6 +279,15 @@ pub async fn run() -> Result<()> {
     {
         return model_mirror_probe(urls, &sha256, bytes).await;
     }
+    if let Command::ModelMirrorRangeProbe {
+        urls,
+        sha256,
+        bytes,
+        sample_bytes,
+    } = command
+    {
+        return model_mirror_range_probe(urls, &sha256, bytes, sample_bytes).await;
+    }
     #[cfg(feature = "inference")]
     if let Command::Infer(args) = command {
         return args.run().await;
@@ -396,6 +420,7 @@ async fn dispatch(client: &Client, command: Command) -> Result<()> {
         Command::WorkerKeyInit { .. } => unreachable!(),
         Command::Serve
         | Command::ModelMirrorProbe { .. }
+        | Command::ModelMirrorRangeProbe { .. }
         | Command::CheckCpu
         | Command::Hardware { .. }
         | Command::Diagnose { .. }
@@ -564,6 +589,64 @@ async fn model_mirror_probe(urls: Vec<String>, sha256: &str, bytes: u64) -> Resu
     ensure!(
         eligible,
         "no approved mirror advertised the independently expected model length"
+    );
+    Ok(())
+}
+
+fn validate_model_mirror_range_probe(
+    urls: &[String],
+    sha256: &str,
+    bytes: u64,
+    sample_bytes: u64,
+) -> Result<String> {
+    ensure!(
+        urls.len() <= 3,
+        "provide at most three explicitly approved mirror URLs"
+    );
+    crate::store::Store::validate_model_mirror_range_sample(bytes, sample_bytes)?;
+    validate_model_mirror_probe(urls, sha256, bytes)
+}
+
+async fn model_mirror_range_probe(
+    urls: Vec<String>,
+    sha256: &str,
+    bytes: u64,
+    sample_bytes: u64,
+) -> Result<()> {
+    let digest = validate_model_mirror_range_probe(&urls, sha256, bytes, sample_bytes)?;
+    let mut entries = Vec::with_capacity(urls.len());
+    // Test each path sequentially; concurrent HTTP samples would contend for
+    // the same local connection and confuse the comparative observation.
+    for (i, url) in urls.into_iter().enumerate() {
+        let mut result = crate::store::Store::probe_model_mirror_range(&url, bytes, sample_bytes)
+            .await
+            .unwrap_or_else(|_| {
+                json!({
+                    "sample_complete":false,"verified":false,"payload_bytes":0,
+                    "origin_bytes":0,"peer_bytes":0,"reason":"request-refused-or-failed"
+                })
+            });
+        result["candidate_index"] = json!(i + 1);
+        entries.push(result);
+    }
+    let origin_bytes: u64 = entries
+        .iter()
+        .map(|r| r["origin_bytes"].as_u64().unwrap_or(0))
+        .sum();
+    let complete = entries.iter().any(|r| r["sample_complete"] == true);
+    println!(
+        "{}",
+        json!({
+            "sample_complete":complete,"verified":false,"expected_bytes":bytes,
+            "expected_sha256":digest,"requested_sample_bytes_per_candidate":sample_bytes,
+            "origin_bytes":origin_bytes,"payload_bytes":origin_bytes,"peer_bytes":0,
+            "candidates":entries,
+            "scope":"explicit short HTTP origin sample; application body reads only, not wire bytes, P2P, full SHA, sustained speed or model cache"
+        })
+    );
+    ensure!(
+        complete,
+        "no approved mirror completed the bounded origin sample"
     );
     Ok(())
 }
@@ -1436,6 +1519,38 @@ fn read_message() -> Result<Option<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bounded_mirror_range_probe_requires_explicit_safe_smaller_sample() -> Result<()> {
+        let pin = "a".repeat(64);
+        let urls = vec!["https://example.invalid/model?revision=one".into()];
+        assert_eq!(
+            validate_model_mirror_range_probe(&urls, &pin, 8 * 1024 * 1024, 65536)?,
+            format!("sha256:{pin}")
+        );
+        for size in [0, 65535, 4194305, 8 * 1024 * 1024] {
+            assert!(validate_model_mirror_range_probe(&urls, &pin, 8 * 1024 * 1024, size).is_err());
+        }
+        assert!(validate_model_mirror_range_probe(&urls, &pin, 65536, 65536).is_err());
+        assert!(
+            validate_model_mirror_range_probe(&vec![urls[0].clone(); 4], &pin, 8388608, 65536)
+                .is_err()
+        );
+        assert!(
+            validate_model_mirror_range_probe(
+                &[
+                    "https://example.invalid/model".into(),
+                    "http://127.0.0.1:9/model".into()
+                ],
+                &pin,
+                8388608,
+                65536
+            )
+            .is_err()
+        );
+        assert!(validate_model_mirror_range_probe(&urls, "invalid", 8388608, 65536).is_err());
+        Ok(())
+    }
 
     #[test]
     fn model_mirror_probe_validates_every_candidate_before_network() -> Result<()> {
