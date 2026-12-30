@@ -22,6 +22,7 @@ use tokio::{
 };
 use tokio_util::io::ReaderStream;
 
+pub(crate) mod capacity;
 mod direct;
 mod download;
 #[cfg(all(windows, feature = "inference"))]

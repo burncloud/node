@@ -118,6 +118,7 @@ def receiver(root,binary,ticket,pin,size,expect,follow_work=None):
                 except (OSError,json.JSONDecodeError):pass
                 time.sleep(.15)
             need(ready is not None and follow_ticket.is_file() and ready.get("sha256")=="sha256:"+pin and ready.get("bytes")==size and ready.get("relay_only") is False and ready.get("remaining_lease_ms",0)>=20000,"model follow-on grant not ready")
+            need("model cache space checked (cold-caller-space:" in err.read_text(errors="replace"),"native cold P2P model capacity receipt absent")
         with opener.open(host+"/api/p2p",timeout=4) as result:s=json.load(result)
         need(s.get("receive_only") is True and not s.get("shares"),"receiver-only policy failure")
         if expect:
@@ -231,6 +232,7 @@ def mirror_follow_source(root,binary,model,pin,size,follow_work):
             except (OSError,json.JSONDecodeError):pass
             time.sleep(.15)
         need(ready and ticket.is_file() and ready.get("sha256")=="sha256:"+pin and ready.get("bytes")==size and ready.get("remaining_lease_ms",0)>=20000,"HTTPS mirror seed not ready")
+        need("model cache space checked (cold-caller-space:" in err.read_text(errors="replace"),"native cold HTTPS model capacity receipt absent")
         blob=root/"models"/"blobs"/("sha256-"+pin)
         with opener.open(host+"/api/p2p",timeout=4) as result:state=json.load(result)
         need(state.get("receive_only") is True and not state.get("shares") and blob.stat().st_size==size and sha(blob)==pin and counter["body"]==size,"HTTPS mirror acquisition or isolated source mismatch")
@@ -343,6 +345,8 @@ def run(binary,receipt,report,follow_on=False):
                 "follow_on_after_original_expiry":True if follow_on else None,
                 "follow_on_expired_ticket_refused":True if follow_on else None,
                 "mirror_follow_on_https":True if follow_on else None,
+                "model_p2p_cold_capacity_observed":True if follow_on else None,
+                "model_mirror_cold_capacity_observed":True if follow_on else None,
                 "mirror_head_only_probe":True if follow_on else None,
                 "mirror_head_payload_bytes":0 if follow_on else None,
                 "mirror_head_mismatch_refused":True if follow_on else None,

@@ -933,6 +933,20 @@ impl Network {
                 tx.send(p.update("using verified local weight")).await?;
                 return Ok(());
             }
+            // A peer-only cache hit still requires a live capability, so
+            // don't reject one just because the volume is full. For a cold
+            // model, refuse insufficient capacity before dialing peers.
+            // Official executable archive receivers have separate planning.
+            if !s.isolated_engine && (origin.is_some() || !fs::try_exists(&path).await?) {
+                let capacity = crate::store::capacity::preflight(
+                    &path,
+                    "swarm.part",
+                    c.size,
+                    33 * c.pieces() as u64,
+                )?;
+                tx.send(json!({"status":"model cache space checked","cache_capacity":capacity}))
+                    .await?;
+            }
             tx.send(p.update("finding peers")).await?;
             let node = self.node().await?;
             let mut unique = HashSet::new();
@@ -1048,6 +1062,17 @@ impl Network {
             // pinned peer table on every attempt, so saving it is unnecessary.
             // Resume still rehashes every marked piece against the new table.
             if !s.isolated_engine {
+                // Recheck before any newly created map/table/payload. A
+                // warm checkpoint is preserved and actual writes enforce
+                // allocation; never infer allocated space from its length.
+                let capacity = crate::store::capacity::preflight(
+                    &path,
+                    "swarm.part",
+                    c.size,
+                    33 * c.pieces() as u64,
+                )?;
+                tx.send(json!({"status":"model cache space checked","cache_capacity":capacity}))
+                    .await?;
                 super::atomic_write(&saved, &index)
                     .await
                     .context("persist verified P2P piece table locally")?;

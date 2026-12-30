@@ -84,3 +84,23 @@ be proven by HEAD. A candidate must still undergo the pinned `pull` and
 full SHA-256 verification before any explicit owner source lease or P2P
 sharing. Use approved public URLs, never private credentials in command-line
 arguments. No model payload or protected cache is altered by the probe.
+
+
+## Model receiver storage capacity
+
+Before downloading a cold model payload, the native receiver checks the
+caller-available capacity on the cache filesystem. A cold peer acquisition
+checks before discovering peers and checks again before creating the
+verified-piece map/table and partial; a cold HTTP import checks before body
+transfer. The planning floor is one full model copy plus the exact P2P table
+and map (where applicable) and a bounded 16 MiB allowance. Existing
+uncommitted HTTP prefixes are preserved, not subtracted as free space. A
+previously verified cache hit still follows normal hash and capability
+checks. For a nonempty existing partial, `resume-allocation-deferred` means the file's
+logical length is not used as proof of allocation: the actual write still
+enforces available capacity. No cache or partial is deleted by preflight.
+An existing zero-length partial uses the cold check without being removed.
+Space can change after any snapshot (there is no reservation or physical
+volume identity claim). Use a different owner-selected cache directory if
+additional space is insufficient; do not remove the other cache merely to
+retry.

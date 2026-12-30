@@ -874,12 +874,21 @@ async fn transfer(client: &Client, action: &str, mut body: Value) -> Result<()> 
             .as_str()
             .context("missing transfer status")?;
         complete = status == "success";
-        let message = match (record["completed"].as_u64(), record["total"].as_u64()) {
-            (Some(n), Some(total)) if total > 0 => {
-                let pct = n.saturating_mul(100) / total;
-                format!("{status} {pct:3}% of {}", size(total))
+        let message = if let (Some(required), Some(available)) = (
+            record["cache_capacity"]["required_additional_bytes"].as_u64(),
+            record["cache_capacity"]["available_bytes_at_preflight"].as_u64(),
+        ) {
+            format!("{status} (cold-caller-space: {required} additional bytes, {available} available; snapshot only)")
+        } else if record["cache_capacity"]["mode"] == "resume-allocation-deferred" {
+            format!("{status} (resume-allocation-deferred; logical length is not allocated space)")
+        } else {
+            match (record["completed"].as_u64(), record["total"].as_u64()) {
+                (Some(n), Some(total)) if total > 0 => {
+                    let pct = n.saturating_mul(100) / total;
+                    format!("{status} {pct:3}% of {}", size(total))
+                }
+                _ => status.to_string(),
             }
-            _ => status.to_string(),
         };
         let meter = if record["peer_bytes"].is_number() {
             format!(" · {}", transfer_stats(&record))
