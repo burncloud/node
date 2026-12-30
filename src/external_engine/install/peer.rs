@@ -4,7 +4,7 @@
 //! compilation, or silent direct-HTTP fallback.
 use super::{
     Selection, check_directory, checked_mirror_url, fetch, fetch_mirror, prepare_parent,
-    verified_archive,
+    probe_mirror, verified_archive,
 };
 use anyhow::{Context, Result, ensure};
 use clap::ValueEnum;
@@ -852,6 +852,20 @@ fn mirror_map(selection: &Selection, path: &Path) -> Result<BTreeMap<String, Str
         );
     }
     Ok(urls)
+}
+
+/// Metadata preflight validates the exact independently pinned map before any
+/// traffic; no cache or source publication, no untrusted body consumed.
+pub(super) async fn mirror_probe(
+    selection: &Selection,
+    map_path: &Path,
+) -> Result<Vec<serde_json::Value>> {
+    let urls = mirror_map(selection, map_path)?;
+    let mut results = Vec::new();
+    for asset in &selection.assets {
+        results.push(probe_mirror(asset, &urls[&asset.name]).await);
+    }
+    Ok(results)
 }
 
 /// New HTTP acquisition is explicit, never a fallback in the P2P receiver.
