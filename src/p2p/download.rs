@@ -231,6 +231,8 @@ struct SenderSlot {
     serial: bool,
     direct_now: bool,
     verified_direct: bool,
+    capacity_limit: usize,
+    capacity_generation: u64,
     epoch: u32,
     consecutive_interruptions: u8,
     total_interruptions: u8,
@@ -238,6 +240,20 @@ struct SenderSlot {
 
 const MAX_CONSECUTIVE_INTERRUPTION_RETRIES: u8 = 3;
 const MAX_TOTAL_INTERRUPTION_RETRIES: u8 = 24;
+
+// A 4 MiB piece within 20s demonstrates >= 204.8 KiB/s application
+// goodput for that request. A 60s piece signals a conservative backoff
+// well before the existing 180s body deadline. These are local scheduling
+// observations, not a wire-rate or route guarantee.
+const PIECE_RAMP_TIME: Duration = Duration::from_secs(20);
+const PIECE_BACKOFF_TIME: Duration = Duration::from_secs(60);
+
+#[derive(Clone, Copy)]
+struct CapacityProbe {
+    generation: u64,
+    limit: usize,
+    allocated: Instant,
+}
 
 impl SenderSlot {
     fn new(seed: bool) -> Self {
@@ -249,6 +265,8 @@ impl SenderSlot {
             serial: false,
             direct_now: false,
             verified_direct: false,
+            capacity_limit: 1,
+            capacity_generation: 0,
             epoch: 0,
             consecutive_interruptions: 0,
             total_interruptions: 0,
@@ -259,23 +277,71 @@ impl SenderSlot {
         Self::new(matches!(source, Source::Seed { .. }))
     }
 
-    // An address candidate or an initial path selection is not throughput
-    // evidence. Probe one piece per source until a verified piece completes
-    // on a direct path; reevaluate the current route before each extra stream.
+    // A route change invalidates the capacity observation; stale in-flight
+    // pieces may still verify but must not re-expand a newly migrated path.
+    fn reset_capacity(&mut self) {
+        self.capacity_limit = 1;
+        self.capacity_generation = self.capacity_generation.wrapping_add(1);
+        self.verified_direct = false;
+    }
+
     fn observe_route(&mut self, route: &str) {
-        self.direct_now = route == "direct";
-        if !self.direct_now {
+        let direct = route == "direct";
+        if !direct && self.direct_now {
+            self.reset_capacity();
+        }
+        self.direct_now = direct;
+        if !direct {
             self.verified_direct = false;
         }
     }
 
-    fn observe_verified_route(&mut self, route: &str) {
+    fn capacity_probe(&self) -> CapacityProbe {
+        CapacityProbe {
+            generation: self.capacity_generation,
+            limit: self.capacity_limit,
+            allocated: Instant::now(),
+        }
+    }
+
+    // A verified full piece sampled direct is necessary but insufficient for
+    // aggressive parallelism. Ramp one slot at a time as distinct allocations
+    // at the current limit prove useful goodput. Slow verified responses make
+    // the next request serial; older completions cannot undo that decision.
+    fn observe_verified_piece(
+        &mut self,
+        route: &str,
+        probe: CapacityProbe,
+        elapsed: Duration,
+        bytes: u64,
+        parallel: usize,
+    ) {
         self.observe_route(route);
-        self.verified_direct = self.direct_now;
+        if !self.seed
+            || self.bad
+            || self.serial
+            || !self.direct_now
+            || probe.generation != self.capacity_generation
+        {
+            return;
+        }
+        if elapsed >= PIECE_BACKOFF_TIME {
+            self.reset_capacity();
+            return;
+        }
+        if bytes == PIECE && elapsed <= PIECE_RAMP_TIME && probe.limit == self.capacity_limit {
+            self.verified_direct = true;
+            self.capacity_limit = (self.capacity_limit + 1).min(parallel.max(1));
+        }
     }
 
     fn can_expand(&self) -> bool {
-        self.seed && !self.bad && !self.serial && self.direct_now && self.verified_direct
+        self.seed
+            && !self.bad
+            && !self.serial
+            && self.direct_now
+            && self.verified_direct
+            && self.active < self.capacity_limit
     }
 
     fn start(&mut self) -> u32 {
@@ -302,6 +368,7 @@ impl SenderSlot {
         }
         if !self.serial {
             self.serial = true;
+            self.reset_capacity();
             self.epoch += 1;
             return;
         }
@@ -349,7 +416,8 @@ impl PieceJob<'_> {
         epoch: u32,
         source: Arc<Source>,
         i: u32,
-    ) -> (usize, u32, u32, Result<Vec<u8>>) {
+        probe: CapacityProbe,
+    ) -> (usize, u32, u32, CapacityProbe, Result<Vec<u8>>) {
         let task = async {
             let n = piece_len(self.content.size, i)?;
             self.shared.down.pace(n as u64).await;
@@ -365,7 +433,7 @@ impl PieceJob<'_> {
         {
             self.phases.peer_piece_body_deadline();
         }
-        (src, epoch, i, result)
+        (src, epoch, i, probe, result)
     }
 
     async fn run(
@@ -402,11 +470,9 @@ impl PieceJob<'_> {
         loop {
             while inflight.len() < parallel && !tasks.is_empty() {
                 let allow_extra = !discovering || Instant::now() >= spare_grace;
-                if allow_extra {
-                    for (slot, source) in slots.iter_mut().zip(&sources) {
-                        if let Source::Seed { peer, .. } = source.as_ref() {
-                            slot.observe_route(&peer.route());
-                        }
+                for (slot, source) in slots.iter_mut().zip(&sources) {
+                    if let Source::Seed { peer, .. } = source.as_ref() {
+                        slot.observe_route(&peer.route());
                     }
                 }
                 let Some(src) = next_source(&slots, cursor, allow_extra) else {
@@ -416,7 +482,8 @@ impl PieceJob<'_> {
                     let epoch = slots[src].start();
                     cursor = (src + 1) % slots.len();
                     pending.insert(i, (src, Some(Instant::now() + Duration::from_secs(3)), 1u8));
-                    inflight.push(self.read(src, epoch, Arc::clone(&sources[src]), i));
+                    let probe = slots[src].capacity_probe();
+                    inflight.push(self.read(src, epoch, Arc::clone(&sources[src]), i, probe));
                 }
             }
             if (pending.is_empty() && tasks.is_empty()) || (inflight.is_empty() && !discovering) {
@@ -484,11 +551,12 @@ impl PieceJob<'_> {
                     task.1 = None;
                     task.2 += 1;
                     p.hedges += 1;
-                    inflight.push(self.read(other, epoch, Arc::clone(&sources[other]), i));
+                    let probe = slots[other].capacity_probe();
+                    inflight.push(self.read(other, epoch, Arc::clone(&sources[other]), i, probe));
                     continue;
                 }
             };
-            let (src, epoch, i, result) = next.context("missing piece response")?;
+            let (src, epoch, i, probe, result) = next.context("missing piece response")?;
             slots[src].active = slots[src]
                 .active
                 .checked_sub(1)
@@ -508,7 +576,13 @@ impl PieceJob<'_> {
                         Source::Seed { peer, id, .. } => {
                             self.shared.stats.downloaded.fetch_add(n, Ordering::Relaxed);
                             let route = peer.route();
-                            slots[src].observe_verified_route(&route);
+                            slots[src].observe_verified_piece(
+                                &route,
+                                probe,
+                                probe.allocated.elapsed(),
+                                n,
+                                parallel,
+                            );
                             p.record_peer(id.clone(), &route, n);
                         }
                         Source::Registry(_) => p.origin += n,
@@ -842,12 +916,18 @@ mod tests {
 
 #[cfg(test)]
 mod sender_slots_tests {
-    use super::{SenderSlot, next_source};
+    use super::{PIECE, SenderSlot, next_source};
+    use std::time::Duration;
+
+    fn verify(slot: &mut SenderSlot, route: &str, secs: u64) {
+        let probe = slot.capacity_probe();
+        slot.observe_verified_piece(route, probe, Duration::from_secs(secs), PIECE, 6);
+    }
 
     #[test]
     fn newly_verified_peer_gets_next_free_slot_without_stale_spare() {
         let mut slots = vec![SenderSlot::new(true)];
-        slots[0].observe_verified_route("direct");
+        verify(&mut slots[0], "direct", 1);
         slots[0].start();
         assert_eq!(next_source(&slots, 0, false), None);
         assert_eq!(next_source(&slots, 0, true), Some(0));
@@ -907,10 +987,10 @@ mod sender_slots_tests {
         slots[0].observe_route("direct");
         assert_eq!(next_source(&slots, 0, true), None);
         // A completed RELAY piece is useful but not proof of direct capacity.
-        slots[0].observe_verified_route("relay");
+        verify(&mut slots[0], "relay", 1);
         slots[0].observe_route("direct");
         assert_eq!(next_source(&slots, 0, true), None);
-        slots[0].observe_verified_route("direct");
+        verify(&mut slots[0], "direct", 1);
         assert_eq!(next_source(&slots, 0, true), Some(0));
         slots[0].start();
         // If the route migrates, drain old streams; do not open another one.
@@ -923,14 +1003,59 @@ mod sender_slots_tests {
     }
 
     #[test]
+    fn verified_slow_direct_capacity_stays_serial_and_ramp_is_gradual() {
+        let mut slot = SenderSlot::new(true);
+        // A full piece at ~77 kB/s takes ~54s: verified, but not evidence
+        // for even two competing streams. Keep serial.
+        verify(&mut slot, "direct", 54);
+        slot.start();
+        assert!(!slot.can_expand());
+        assert_eq!(slot.capacity_limit, 1);
+        slot.active -= 1;
+        // A fast, verified full piece opens only one extra slot.
+        verify(&mut slot, "direct", 19);
+        assert_eq!(slot.capacity_limit, 2);
+        let old_width = slot.capacity_probe();
+        slot.observe_verified_piece("direct", old_width, Duration::from_secs(10), PIECE, 6);
+        assert_eq!(slot.capacity_limit, 3);
+        // Completions from the same old allocation width cannot ramp again.
+        slot.observe_verified_piece("direct", old_width, Duration::from_secs(10), PIECE, 6);
+        assert_eq!(slot.capacity_limit, 3);
+        let stale = slot.capacity_probe();
+        slot.observe_verified_piece("direct", stale, Duration::from_secs(60), PIECE, 6);
+        assert_eq!(slot.capacity_limit, 1);
+        assert!(!slot.can_expand());
+        slot.observe_verified_piece("direct", stale, Duration::from_secs(1), PIECE, 6);
+        assert_eq!(slot.capacity_limit, 1);
+        // A fast tail is not a full-piece capacity proof.
+        let tail = slot.capacity_probe();
+        slot.observe_verified_piece("direct", tail, Duration::from_secs(1), 128, 6);
+        assert_eq!(slot.capacity_limit, 1);
+        verify(&mut slot, "direct", 1);
+        assert_eq!(slot.capacity_limit, 2);
+        let old_path = slot.capacity_probe();
+        slot.observe_route("relay");
+        slot.observe_route("direct");
+        slot.observe_verified_piece("direct", old_path, Duration::from_secs(1), PIECE, 6);
+        assert_eq!(slot.capacity_limit, 1);
+        for _ in 0..10 {
+            verify(&mut slot, "direct", 1);
+        }
+        assert_eq!(slot.capacity_limit, 6);
+        slot.active = 6;
+        assert!(!slot.can_expand());
+    }
+
+    #[test]
     fn spare_streams_balance_seeds_and_never_expand_origin_or_bad_peer() {
         let mut slots = vec![
             SenderSlot::new(true),
             SenderSlot::new(true),
             SenderSlot::new(false),
         ];
-        slots[0].observe_verified_route("direct");
-        slots[1].observe_verified_route("direct");
+        verify(&mut slots[0], "direct", 1);
+        verify(&mut slots[0], "direct", 1);
+        verify(&mut slots[1], "direct", 1);
         assert_eq!(next_source(&slots, 0, false), Some(0));
         slots[0].start();
         assert_eq!(next_source(&slots, 1, false), Some(1));

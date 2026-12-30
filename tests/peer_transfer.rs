@@ -380,6 +380,7 @@ enum SeedFault {
     AlwaysShort,
     WrongHash,
     ColdProbe,
+    SlowCapacityProbe,
 }
 async fn native_seed(
     data: Bytes,
@@ -499,6 +500,26 @@ async fn native_seed_fault(
                                                     first_piece_attempts.fetch_add(100, Ordering::Relaxed);
                                                 }
                                             }
+                                            // A valid first direct piece just beyond the 20s ramp
+                                            // budget must remain serial. Hold piece one briefly to
+                                            // catch an early extra piece two if a receiver jumps
+                                            // to multi-stream simply because piece zero verified.
+                                            if request.len()==68 && matches!(fault, SeedFault::SlowCapacityProbe) {
+                                                let index=u32::from_be_bytes(request[64..].try_into()?);
+                                                if index<2 {
+                                                    let expected=u64::from(index)*2;
+                                                    if first_piece_attempts.fetch_add(1,Ordering::Relaxed)!=expected {
+                                                        first_piece_attempts.fetch_add(100,Ordering::Relaxed);
+                                                    }
+                                                    sleep(Duration::from_secs(if index==0 {21} else {2})).await;
+                                                    send.write_all(&b).await?;
+                                                    first_piece_attempts.fetch_add(1,Ordering::Relaxed);
+                                                    send.finish()?;
+                                                    return Ok(());
+                                                } else if first_piece_attempts.load(Ordering::Relaxed)<4 {
+                                                    first_piece_attempts.fetch_add(100,Ordering::Relaxed);
+                                                }
+                                            }
                                             if request.len()==68 && request[64..]==[0,0,0,0] {
                                                 let attempt=first_piece_attempts.fetch_add(1,Ordering::Relaxed);
                                                 match fault {
@@ -584,6 +605,57 @@ async fn cold_single_seed_verifies_one_piece_before_opening_extra_streams() -> R
         raw["peak_piece_requests_per_source"].as_u64(),
         Some(1..=2)
     ));
+    receiver.kill().await?;
+    assert_no_test_capability(tmp.path(), &ticket, &cap)?;
+    sessions.abort_all();
+    Ok(())
+}
+
+#[tokio::test]
+async fn slow_single_seed_valid_first_piece_keeps_next_request_serial() -> Result<()> {
+    let data = weights(9);
+    let hash = digest(&data);
+    let probe = Arc::new(AtomicU64::new(0));
+    let (_seed, ticket, cap, mut sessions) = native_seed_fault(
+        data.clone(),
+        None,
+        SeedFault::SlowCapacityProbe,
+        probe.clone(),
+    )
+    .await?;
+    let tmp = tempdir()?;
+    let receiver = Daemon::with_mode(tmp.path(), None, None, None, Some("receive-direct")).await?;
+    let result = receiver
+        .post(
+            "p2p/fetch",
+            json!({
+                "model":"slow-capacity-probe","tickets":[ticket],"expected_digest":hash,
+                "expected_bytes":data.len(),"stream":false
+            }),
+        )
+        .await?;
+    assert_eq!(result["independent_pin_verified"], true);
+    assert_eq!(
+        probe.load(Ordering::Relaxed),
+        4,
+        "slow verified piece opened competing streams"
+    );
+    receiver.verify("slow-capacity-probe", &hash).await?;
+    assert_eq!(
+        tokio::fs::read(receiver.blob(&hash)).await?.as_slice(),
+        data.as_ref()
+    );
+    let status = receiver.status().await?;
+    assert_eq!(status["last"]["peer_bytes"], data.len());
+    assert_eq!(status["last"]["origin_bytes"], 0);
+    assert_eq!(status["last"]["retries"], 0);
+    let phases = &status["last"]["phases"];
+    assert!(phases["first_verified_peer_piece_ms"].as_u64().unwrap() >= 21000);
+    let raw = &phases["peer_payload_observation"];
+    assert_eq!(raw["raw_body_bytes"], data.len());
+    assert_eq!(raw["peak_piece_requests_per_source"], 1);
+    assert_eq!(raw["active_piece_requests"], 0);
+    assert_eq!(raw["body_deadlines"], 0);
     receiver.kill().await?;
     assert_no_test_capability(tmp.path(), &ticket, &cap)?;
     sessions.abort_all();
