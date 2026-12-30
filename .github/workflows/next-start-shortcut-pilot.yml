@@ -1,0 +1,71 @@
+name: Native packaged runtime ordinary shortcut (no rebuild)
+on:
+  pull_request:
+    paths:
+      - 'scripts/prepare-packaged-startup-pilot.py'
+      - 'scripts/test-packaged-startup-selection.py'
+      - 'scripts/test-hosted-next-start-shortcut-pilot.ps1'
+      - 'scripts/next-start-shortcut-pilot-pins.json'
+      - '.github/workflows/next-start-shortcut-pilot.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+jobs:
+  exact-payload:
+    if: github.repository == 'burncloud/node' && (github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify exact two original native CI artifacts, extract without rebuild
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 scripts/prepare-packaged-startup-pilot.py --pins scripts/next-start-shortcut-pilot-pins.json --originals "$RUNNER_TEMP/next-start-originals" --payload "$RUNNER_TEMP/next-start-payload"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: burncloud-next-start-verified-portable-payload
+          path: ${{ runner.temp }}/next-start-payload
+          if-no-files-found: error
+          retention-days: 7
+  actual-shortcut-standard-user:
+    needs: exact-payload
+    runs-on: windows-2025
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          architecture: x64
+      - uses: actions/download-artifact@v4
+        with:
+          name: burncloud-next-start-verified-portable-payload
+          path: ${{ runner.temp }}/next-start-payload
+      - name: Actual standard-user shell shortcut, browser choice and first chat
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $pins=Get-Content -LiteralPath scripts/next-start-shortcut-pilot-pins.json -Raw | ConvertFrom-Json
+          $archive=Join-Path $env:RUNNER_TEMP 'llama-b13799-bin-win-cpu-x64.zip'
+          curl.exe -fLsS --retry 2 --max-time 120 'https://github.com/ggml-org/llama.cpp/releases/download/b13799/llama-b13799-bin-win-cpu-x64.zip' -o $archive
+          if ($LASTEXITCODE -ne 0) {throw 'CPU archive failed'}
+          $chat=Join-Path $env:RUNNER_TEMP 'next-start-chat.gguf'
+          curl.exe -fLsS --retry 2 --max-time 300 'https://registry.ollama.ai/v2/library/smollm2/blobs/sha256:f535f83ec568d040f88ddc04a199fa6da90923bbb41d4dcaed02caa924d6ef57' -o $chat
+          if ($LASTEXITCODE -ne 0) {throw 'Chat fixture failed'}
+          & scripts/test-hosted-next-start-shortcut-pilot.ps1 -Payload (Join-Path $env:RUNNER_TEMP 'next-start-payload') -Archive $archive -Chat $chat -ReportDir (Join-Path $env:RUNNER_TEMP 'next-start-proof') -SourceSha $pins.pilot.source_sha -RunId $pins.pilot.run_id -BinarySha $pins.pilot.binary_sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: burncloud-native-next-start-shortcut-evidence
+          path: ${{ runner.temp }}/next-start-proof
+          if-no-files-found: error
+          retention-days: 7
