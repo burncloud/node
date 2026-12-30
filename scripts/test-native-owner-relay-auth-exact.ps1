@@ -16,12 +16,9 @@ foreach ($name in @('Require','Check-PrivateDirectory','New-PrivateDirectory')) 
 }
 function Protect-SyntheticFile([string]$Path,[bool]$Broad) {
     $owner=[Security.Principal.WindowsIdentity]::GetCurrent().User
-    $system=[Security.Principal.SecurityIdentifier]::new('S-1-5-18')
     $acl=[Security.AccessControl.FileSecurity]::new()
     $acl.SetOwner($owner);$acl.SetAccessRuleProtection($true,$false)
-    foreach ($who in @($owner,$system)) {
-        $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($who,[Security.AccessControl.FileSystemRights]::FullControl,[Security.AccessControl.AccessControlType]::Allow))
-    }
+    $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($owner,[Security.AccessControl.FileSystemRights]::FullControl,[Security.AccessControl.AccessControlType]::Allow))
     if ($Broad) {
         $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new([Security.Principal.SecurityIdentifier]::new('S-1-1-0'),[Security.AccessControl.FileSystemRights]::Read,[Security.AccessControl.AccessControlType]::Allow))
     }
@@ -29,12 +26,26 @@ function Protect-SyntheticFile([string]$Path,[bool]$Broad) {
     $after=Get-Acl -LiteralPath $Path
     Require ($after.AreAccessRulesProtected -and $after.GetOwner([Security.Principal.SecurityIdentifier]).Value -eq $owner.Value) 'Fixture file not protected'
     $allow=@($after.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier]) | Where-Object AccessControlType -eq Allow | ForEach-Object {$_.IdentityReference.Value})
-    Require (($allow -contains 'S-1-1-0') -eq $Broad) 'Fixture broad ACL invariant mismatch'
+    Require (($allow -contains 'S-1-1-0') -eq $Broad -and $allow.Count -eq $(if ($Broad) {2} else {1}) -and $allow -contains $owner.Value) 'Fixture exact owner ACE invariant mismatch'
+}
+function Protect-SyntheticDirectory([string]$Path) {
+    # cigar_windows_ipc storage policy requires exactly one owner FullControl
+    # inheritable ACE, not even an extra SYSTEM ACE. Tighten the newly made
+    # fixture before any synthetic value is written; never alter owner files.
+    $owner=[Security.Principal.WindowsIdentity]::GetCurrent().User
+    $acl=[Security.AccessControl.DirectorySecurity]::new()
+    $acl.SetSecurityDescriptorSddlForm(('O:{0}D:P(A;OICI;FA;;;{0})' -f $owner.Value))
+    Set-Acl -LiteralPath $Path -AclObject $acl
+    $after=Get-Acl -LiteralPath $Path
+    $rules=@($after.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier]))
+    Require ($after.AreAccessRulesProtected -and $after.GetOwner([Security.Principal.SecurityIdentifier]).Value -eq $owner.Value -and $rules.Count -eq 1 -and $rules[0].IdentityReference.Value -eq $owner.Value) 'Exact native owner-only fixture directory invariant mismatch'
 }
 $root=$null;$broadParent=$null
 try {
     $root=New-PrivateDirectory
     $broadParent=New-PrivateDirectory
+    Protect-SyntheticDirectory $root
+    Protect-SyntheticDirectory $broadParent
     # This literal is deliberately synthetic and incapable of authorizing a real service.
     $marker='SYNTHETIC-ONLY-BURNCloud-LOCAL-00000000'
     $utf8=[Text.UTF8Encoding]::new($false)

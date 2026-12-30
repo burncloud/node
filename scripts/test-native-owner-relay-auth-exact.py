@@ -55,7 +55,17 @@ def run_ok(binary, root, auth, expect_auth):
     try:
         deadline = time.monotonic() + 35
         while time.monotonic() < deadline:
-            need(p.poll() is None, "positive local node startup refused")
+            if p.poll() is not None:
+                observed=log.read_bytes()
+                # Fixed synthetic reason labels only, never raw logs or file paths.
+                for marker,label in ((b"relay authorization directory must be owner-private","directory-acl"),
+                                     (b"relay authorization file must be owner-private","file-acl"),
+                                     (b"private relay authorization","auth-config"),
+                                     (b"protected owner relay authorization files","unsupported-build")):
+                    if marker in observed:
+                        print("Positive fixture refusal category:",label,flush=True)
+                        break
+                raise ValueError("positive local node startup refused")
             try:
                 found = re.search(rb"http://127\.0\.0\.1:[0-9]+", log.read_bytes())
                 if found:
