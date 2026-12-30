@@ -1,0 +1,94 @@
+name: Official CUDA pair isolated P2P acceptance (test-only)
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/official-cuda-pair-p2p.yml'
+      - 'scripts/test-official-cuda-pair-p2p.py'
+permissions:
+  contents: read
+jobs:
+  cuda-pair-proof:
+    name: Official CUDA pair checkpoint and reuse
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    permissions:
+      contents: read
+      actions: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Offline forced receiver fixture controls
+        run: python3 scripts/test-relay-endpoint-groups.py --self-test
+      - name: Verify stored exact Linux owner-relay candidate, no Node rebuild
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib,io,os,pathlib,runpy,tarfile,zipfile
+          d=pathlib.Path(os.environ["RUNNER_TEMP"])/"force-relay-candidate"
+          d.mkdir(mode=0o700);artifact=d/"candidate.zip"
+          raw="753efe041c1dbe55b091206923d42a7b0ecea7739b84fa9f5e7d01717be917b6"
+          source="6af0634ac11682d6ab2b0c89e428d5a4453ae8b1"
+          archive="d02e41b62e2505677b4b61e1f63db59e3dbef8e6bec6e7ef6e307a79b1298031"
+          binary="eb79d2c843fd355be095b2c06fc076fd178f7359c0e36d56e66a7886cf080f23"
+          fetch=runpy.run_path("scripts/verify-uploaded-candidate.py")["fetch_exact"]
+          fetch("https://api.github.com/repos/burncloud/node/actions/artifacts/18242714852",
+                os.environ["GH_TOKEN"],"18242714852","52755651663",raw,artifact,
+                artifact_name="burncloud-node-linux-x86_64")
+          verify=runpy.run_path("scripts/verify-release-candidate.py")["verify_artifact"]
+          m=verify(artifact,raw,source,"0.3.2",archive,"52755651663")
+          assert m["binary_sha256"]==binary
+          with zipfile.ZipFile(artifact) as z:
+              with tarfile.open(fileobj=io.BytesIO(z.read("burncloud-node-0.3.2-linux-x86_64.tar.gz"))) as t:
+                  exe=d/"target/release/burncloud";exe.parent.mkdir(parents=True)
+                  exe.write_bytes(t.extractfile("burncloud-node-0.3.2-linux-x86_64/burncloud").read())
+                  assert hashlib.sha256(exe.read_bytes()).hexdigest()==binary;exe.chmod(0o700)
+          print("Stored exact owner-relay candidate verified.")
+          PY
+      - name: Build only the official pinned Iroh relay test fixture
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/force-relay-candidate"
+          rustup toolchain install 1.92.0 --profile minimal
+          curl -fLsS --max-time 60 https://static.crates.io/crates/iroh-relay/iroh-relay-1.7.0.crate -o "$dir/iroh-relay.crate"
+          printf '%s  %s\n' 36c6094088fb626a7019c419a4fff6ee53d99aeab06146d3df173ec2c5e962aa "$dir/iroh-relay.crate" | sha256sum -c -
+          tar -xzf "$dir/iroh-relay.crate" -C "$dir"
+          cargo +1.92.0 install --locked --path "$dir/iroh-relay-1.7.0" --features server --no-default-features --root "$dir/relay-install"
+      - name: Obtain exact upstream official archives on seed side only
+        timeout-minutes: 8
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/force-relay-candidate/official"
+          mkdir -m 700 "$dir"
+          base=https://github.com/ggml-org/llama.cpp/releases/download/b13799
+          for name in llama-b13799-bin-win-cuda-13.5-x64.zip cudart-llama-bin-win-cuda-13.5-x64.zip; do
+            curl -fLsS --max-time 360 --retry 1 "$base/$name" -o "$dir/$name"
+          done
+          cd "$dir"
+          printf '%s  %s\n' 571974aa30b8930af61d55cbd591d9906daea97d881cbbf9e3c77eb0d9ddab08 llama-b13799-bin-win-cuda-13.5-x64.zip c2bf4cc202bfbaaa7a0b75f5082457c3811326947bb216059b72839d844e9cba cudart-llama-bin-win-cuda-13.5-x64.zip | sha256sum -c -
+          [[ $(stat -c '%s' llama-b13799-bin-win-cuda-13.5-x64.zip) == 230873930 ]]
+          [[ $(stat -c '%s' cudart-llama-bin-win-cuda-13.5-x64.zip) == 426314199 ]]
+      - name: Dual official archive P2P, interruption and offline reuse
+        timeout-minutes: 17
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/force-relay-candidate"
+          out="$RUNNER_TEMP/official-cuda-pair-results";mkdir -p "$out"
+          sudo unshare --net -- bash -c '
+            set -euo pipefail
+            ip link set lo up
+            [[ $(ip -o link show | wc -l) == 1 ]]
+            runuser -u "$1" -- python3 "$2" --binary "$3" --relay "$4" --archive-dir "$5" --report "$6"
+          ' _ "$(id -un)" "$PWD/scripts/test-official-cuda-pair-p2p.py" "$dir/target/release/burncloud" "$dir/relay-install/bin/iroh-relay" "$dir/official" "$out/cuda-pair-proof.json"
+      - name: Upload redacted official pair receipt only
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: burncloud-official-cuda-pair-proof
+          path: ${{ runner.temp }}/official-cuda-pair-results/
+          if-no-files-found: warn
+          retention-days: 7
+
