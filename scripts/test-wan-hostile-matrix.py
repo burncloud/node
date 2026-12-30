@@ -127,6 +127,7 @@ def run_case(binary,case,cc,seed):
                 upstream_ticket=upstream.cli("p2p","share","seed")
                 upstream_id=upstream.status()["node_id"]
             for i,profile in enumerate(case.paths):
+                phase="source-isolated-readiness"
                 src=Node(d/f"source-{i}",binary,"direct",cc);nodes.append(src)
                 mf=d/f"source-{i}.Modelfile";mf.write_text("FROM "+str(model)+"\n")
                 if upstream:
@@ -139,15 +140,19 @@ def run_case(binary,case,cc,seed):
                     warmup["elapsed_ms"]=int((time.monotonic()-started)*1000)
                     warmup["upstream_upload_cap_bps"]=8*1024*1024
                 else:
+                    phase="source-import"
                     src.cli("create","seed","-f",str(mf))
+                phase="source-content-pin"
                 proof=src.api("/api/verify",{"model":"seed"},timeout=60)
                 need(proof.get("verified") is True and proof.get("digest")=="sha256:"+pin and proof.get("size")==size,
                      "source content pin failed")
+                phase="source-share"
                 own=src.cli("p2p","share","seed");st=src.status()
                 need(st.get("sender_congestion_control")==cc,"unexpected source algorithm")
                 ids.append(st["node_id"])
                 # Generated synthetic local capability only. No real/user ticket
                 # input. Preserve authentication and exact content when rewriting.
+                phase="source-exact-loopback-validation"
                 proxy=HostileProxy(rewrite(own,sha=pin,size=size,allow_loopback_ipv6=True),profile,seed+i,shared=shared)
                 proxies.append(proxy)
                 tickets.append(rewrite(own,proxy.address,sha=pin,size=size,allow_loopback_ipv6=True))

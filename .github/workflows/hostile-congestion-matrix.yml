@@ -57,10 +57,17 @@ jobs:
           set -euo pipefail
           out="$RUNNER_TEMP/hostile-cc-results"
           mkdir -m 700 "$out"
-          python3 scripts/test-wan-hostile-matrix.py --case "$CASE" --cc "$CC" --seed 3060 \
-            --binary "$RUNNER_TEMP/hostile-cc-candidate/burncloud" \
-            --binary-sha256 397599fb2dcaa78e96ed315ceb2dba08870a7fa952f181a94488ab7a79641f1e \
-            --report "$out/result.json"
+          # The strict synthetic ticket parser refuses non-loopback source
+          # addresses. Each hosted VM has a normal external NIC, so isolate
+          # only this fixture inside a fresh private network namespace.
+          # No host or customer routing/firewall changes.
+          sudo unshare --net -- bash -c '
+            set -euo pipefail
+            ip link set lo up
+            test "$(ip -o link show | wc -l)" -eq 1
+            runuser -u "$1" -- python3 "$2" --case "$3" --cc "$4" --seed 3060 \
+              --binary "$5" --binary-sha256 397599fb2dcaa78e96ed315ceb2dba08870a7fa952f181a94488ab7a79641f1e --report "$6"
+          ' _ "$(id -un)" "$PWD/scripts/test-wan-hostile-matrix.py" "$CASE" "$CC" "$RUNNER_TEMP/hostile-cc-candidate/burncloud" "$out/result.json"
           python3 - "$out/result.json" "$CASE" "$CC" <<'PY'
           import json,pathlib,sys
           p=pathlib.Path(sys.argv[1]);r=json.loads(p.read_text())
