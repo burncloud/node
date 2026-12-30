@@ -38,7 +38,7 @@ impl Limits {
 
 #[derive(Default)]
 struct History {
-    active: BTreeMap<u64, Value>,
+    active: BTreeMap<u64, (Value, Arc<TransferPhases>)>,
     last: Option<Value>,
 }
 #[derive(Default)]
@@ -51,13 +51,30 @@ pub(super) struct Stats {
 impl Stats {
     pub fn snapshots(&self) -> (Vec<Value>, Option<Value>) {
         let s = self.history.lock().unwrap();
-        (s.active.values().cloned().collect(), s.last.clone())
+        let active = s
+            .active
+            .values()
+            .map(|(v, phases)| {
+                let mut snapshot = v.clone();
+                let mut live = phases.snapshot();
+                // The verified piece event belongs to the exact stored byte frame.
+                // Live discovery/payload can advance between frames, but cannot
+                // mark a new verified piece before the byte frame is published.
+                live["first_verified_peer_piece_ms"] =
+                    v["phases"]["first_verified_peer_piece_ms"].clone();
+                snapshot["phases"] = live;
+                snapshot
+            })
+            .collect();
+        (active, s.last.clone())
     }
     pub fn begin(&self, name: &str, digest: &str, size: u64) -> Progress {
+        let start = Instant::now();
         let progress = Progress {
             id: self.next.fetch_add(1, Ordering::Relaxed),
             history: self.history.clone(),
-            start: Instant::now(),
+            start,
+            phases: Arc::new(TransferPhases::new(start)),
             model: name.into(),
             digest: digest.into(),
             size,
@@ -76,6 +93,7 @@ pub(super) struct Progress {
     id: u64,
     history: Arc<Mutex<History>>,
     start: Instant,
+    pub phases: Arc<TransferPhases>,
     model: String,
     digest: String,
     size: u64,
@@ -85,6 +103,71 @@ pub(super) struct Progress {
     pub retries: u32,
     pub hedges: u32,
     pub finished: bool,
+}
+/// Relative monotonic observations, independent of verified-byte accounting.
+/// A successful identity handshake, pinned table and first unverified payload
+/// read are distinct from a complete hashed and persisted piece. These fields
+/// contain no peer identities, ticket, addresses, or raw transport errors.
+#[derive(Default)]
+struct PhaseTimes {
+    first_handshake_ms: Option<u64>,
+    first_verified_table_ms: Option<u64>,
+    verified_table_sources: u64,
+    cache_scan_complete_ms: Option<u64>,
+    first_peer_payload_ms: Option<u64>,
+    first_verified_peer_piece_ms: Option<u64>,
+}
+pub(super) struct TransferPhases {
+    start: Instant,
+    times: Mutex<PhaseTimes>,
+}
+impl TransferPhases {
+    fn new(start: Instant) -> Self {
+        Self {
+            start,
+            times: Mutex::new(PhaseTimes::default()),
+        }
+    }
+    fn mark(&self, field: impl FnOnce(&mut PhaseTimes) -> &mut Option<u64>) {
+        let elapsed = self.start.elapsed().as_millis() as u64;
+        let mut times = self.times.lock().unwrap();
+        let slot = field(&mut times);
+        *slot = Some(slot.map_or(elapsed, |old| old.min(elapsed)));
+    }
+    pub fn handshake(&self) {
+        self.mark(|t| &mut t.first_handshake_ms);
+    }
+    pub fn verified_table(&self) {
+        let elapsed = self.start.elapsed().as_millis() as u64;
+        let mut times = self.times.lock().unwrap();
+        times.verified_table_sources += 1;
+        times.first_verified_table_ms = Some(
+            times
+                .first_verified_table_ms
+                .map_or(elapsed, |old| old.min(elapsed)),
+        );
+    }
+    pub fn cache_scan_complete(&self) {
+        self.mark(|t| &mut t.cache_scan_complete_ms);
+    }
+    pub fn peer_payload(&self) {
+        self.mark(|t| &mut t.first_peer_payload_ms);
+    }
+    fn verified_peer_piece(&self) {
+        self.mark(|t| &mut t.first_verified_peer_piece_ms);
+    }
+    fn snapshot(&self) -> Value {
+        let t = self.times.lock().unwrap();
+        json!({
+            "observed_elapsed_ms": self.start.elapsed().as_millis() as u64,
+            "first_handshake_ms": t.first_handshake_ms,
+            "first_verified_table_ms": t.first_verified_table_ms,
+            "verified_table_sources": t.verified_table_sources,
+            "cache_scan_complete_ms": t.cache_scan_complete_ms,
+            "first_peer_payload_ms": t.first_peer_payload_ms,
+            "first_verified_peer_piece_ms": t.first_verified_peer_piece_ms,
+        })
+    }
 }
 /// Verified payload bytes classified by the route sampled when each piece
 /// completes. A sample is not packet-level accounting: the selected path can
@@ -132,6 +215,7 @@ impl Progress {
     /// Record only a successfully verified, newly written piece.
     pub fn record_peer(&mut self, node: String, route: &str, bytes: u64) {
         self.sources.entry(node).or_default().record(route, bytes);
+        self.phases.verified_peer_piece();
     }
     pub fn update(&self, status: &str) -> Value {
         let mut peer_bytes = 0;
@@ -150,12 +234,12 @@ impl Progress {
         let v = json!({"model":self.model,"digest":self.digest,"total":self.size,"completed":transfer+self.reused,
             "peer_bytes":peer_bytes,"origin_bytes":self.origin,"reused_bytes":self.reused,
             "retries":self.retries,"hedges":self.hedges,"sources":sources,"peers":sources.len(),"speed_bps":(transfer as f64/elapsed) as u64,
-            "elapsed_ms":self.start.elapsed().as_millis() as u64,"status":status});
+            "elapsed_ms":self.start.elapsed().as_millis() as u64,"status":status,"phases":self.phases.snapshot()});
         self.history
             .lock()
             .unwrap()
             .active
-            .insert(self.id, v.clone());
+            .insert(self.id, (v.clone(), self.phases.clone()));
         v
     }
 }
@@ -167,13 +251,54 @@ impl Drop for Progress {
             "interrupted"
         });
         let mut s = self.history.lock().unwrap();
-        s.last = s.active.remove(&self.id);
+        s.last = s.active.remove(&self.id).map(|(mut v, phases)| {
+            v["phases"] = phases.snapshot();
+            v
+        });
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_phases_do_not_masquerade_as_verified_contributors() {
+        let stats = Stats::default();
+        let mut p = stats.begin("model", "digest", 100);
+        let phases = p.phases.clone();
+        phases.handshake();
+        phases.verified_table();
+        phases.cache_scan_complete();
+        phases.peer_payload();
+        // No progress frame or complete piece since the handshake; polling the
+        // active snapshot still observes phases without counting payload bytes.
+        let (active, _) = stats.snapshots();
+        let v = &active[0];
+        assert_eq!(v["peers"], 0);
+        assert_eq!(v["peer_bytes"], 0);
+        let t = &v["phases"];
+        assert_eq!(t["verified_table_sources"], 1);
+        assert!(t["first_handshake_ms"].is_u64());
+        assert!(t["first_peer_payload_ms"].is_u64());
+        assert!(t["first_verified_peer_piece_ms"].is_null());
+        assert!(t["first_handshake_ms"].as_u64() <= t["first_verified_table_ms"].as_u64());
+        phases.verified_table();
+        p.record_peer("a".into(), "relay", 10);
+        let (active, _) = stats.snapshots();
+        assert_eq!(active[0]["peer_bytes"], 0);
+        assert!(active[0]["phases"]["first_verified_peer_piece_ms"].is_null());
+        let v = p.update("downloading");
+        assert_eq!(v["peers"], 1);
+        assert_eq!(v["phases"]["verified_table_sources"], 2);
+        assert!(
+            v["phases"]["first_peer_payload_ms"].as_u64()
+                <= v["phases"]["first_verified_peer_piece_ms"].as_u64()
+        );
+        drop(p);
+        let (_, last) = stats.snapshots();
+        assert_eq!(last.unwrap()["phases"]["verified_table_sources"], 2);
+    }
 
     #[test]
     fn route_switch_does_not_relabel_prior_verified_bytes() {

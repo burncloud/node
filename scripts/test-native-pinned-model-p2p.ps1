@@ -60,6 +60,38 @@ function Check-ModelProof([object]$Proof,[string]$Name,[string]$Hash,[long]$Leng
     Require ($Proof.verified -is [bool] -and $Proof.verified -and $Proof.model -ceq $Name) 'Exact local model proof absent'
     Require ($Proof.digest -ceq ('sha256:'+$Hash) -and (Count-Exact $Proof.size) -eq $Length) 'Independent model identity mismatch'
 }
+# Older candidates can still resume the verified cache. Only a newer runtime
+# that actually supplies validated phase observations may claim these metrics.
+function Phase-Observation([object]$Last,[long]$PeerBytes,[long]$Contributors) {
+    if ($null -eq $Last.PSObject.Properties['phases']) { return $null }
+    $phase=$Last.phases
+    Require ($null -ne $phase) 'Missing phase observation object'
+    $fields=@('observed_elapsed_ms','first_handshake_ms','first_verified_table_ms',
+              'verified_table_sources','cache_scan_complete_ms','first_peer_payload_ms','first_verified_peer_piece_ms')
+    foreach ($key in $fields) { Require ($null -ne $phase.PSObject.Properties[$key]) 'Missing phase metric' }
+    $elapsed=Count-Exact $phase.observed_elapsed_ms
+    $tables=Count-Exact $phase.verified_table_sources
+    Require ($tables -le 32 -and $tables -ge $Contributors) 'Invalid phase source accounting'
+    # Only allow the enumerated numerical observations to leave the receipt.
+    $safe=[ordered]@{observed_elapsed_ms=$elapsed;verified_table_sources=$tables}
+    foreach ($key in @('first_handshake_ms','first_verified_table_ms','cache_scan_complete_ms','first_peer_payload_ms','first_verified_peer_piece_ms')) {
+        $value=$phase.$key
+        if ($null -ne $value) {
+            $value=Count-Exact $value
+            Require ($value -le $elapsed) 'Phase time exceeds sampled elapsed'
+        }
+        $safe[$key]=$value
+    }
+    $h=$safe.first_handshake_ms;$t=$safe.first_verified_table_ms;$c=$safe.cache_scan_complete_ms
+    $payload=$safe.first_peer_payload_ms;$verified=$safe.first_verified_peer_piece_ms
+    Require (($tables -gt 0) -eq ($null -ne $t)) 'Verified-table phase/source mismatch'
+    if ($null -ne $t) { Require ($null -ne $h -and $h -le $t) 'Phase timing sequence mismatch' }
+    if ($null -ne $c) { Require ($null -ne $t -and $t -le $c) 'Phase timing sequence mismatch' }
+    if ($null -ne $payload) { Require ($null -ne $c -and $c -le $payload) 'Phase timing sequence mismatch' }
+    Require (($PeerBytes -gt 0) -eq ($null -ne $verified)) 'Verified piece phase/byte mismatch'
+    if ($null -ne $verified) { Require ($null -ne $payload -and $payload -le $verified) 'Phase timing sequence mismatch' }
+    return $safe
+}
 function Transfer-Totals([object]$Last,[string]$Name,[string]$Hash,[long]$Length) {
     Require ($Last.model -ceq $Name -and $Last.digest -ceq ('sha256:'+$Hash)) 'Transfer model identity mismatch'
     $completed=Count-Exact $Last.completed
@@ -79,8 +111,9 @@ function Transfer-Totals([object]$Last,[string]$Name,[string]$Hash,[long]$Length
     }
     Require ($direct+$relayBytes+$unknown -eq $peer) 'Sampled route totals mismatch'
     Require ((Count-Exact $Last.peers) -eq @($Last.sources).Count) 'Peer count differs from receipt'
+    $phases=Phase-Observation $Last $peer (Count-Exact $Last.peers)
     # No node IDs, addresses, capabilities or local file paths enter the receipt.
-    [ordered]@{peer_bytes=$peer;reused_bytes=$reused;origin_bytes=$origin;direct_bytes=$direct;relay_bytes=$relayBytes;unknown_bytes=$unknown;
+    [ordered]@{phase_observation_status=$(if ($null -eq $phases) {'unavailable'} else {'available'});phases=$phases;peer_bytes=$peer;reused_bytes=$reused;origin_bytes=$origin;direct_bytes=$direct;relay_bytes=$relayBytes;unknown_bytes=$unknown;
         peers=(Count-Exact $Last.peers);elapsed_ms=(Count-Exact $Last.elapsed_ms);speed_bps=(Count-Exact $Last.speed_bps);
         retries=(Count-Exact $Last.retries);hedges=(Count-Exact $Last.hedges)}
 }
@@ -112,7 +145,7 @@ function Partial-Observation([object]$State,[string]$Name,[string]$Hash,[long]$L
         peer_bytes=$totals.peer_bytes;reused_bytes=$totals.reused_bytes;origin_bytes=$totals.origin_bytes;
         direct_bytes=$totals.direct_bytes;relay_bytes=$totals.relay_bytes;unknown_bytes=$totals.unknown_bytes;
         peers=$totals.peers;sample_elapsed_ms=$totals.elapsed_ms;sample_speed_bps=$totals.speed_bps;
-        retries=$totals.retries;hedges=$totals.hedges}
+        retries=$totals.retries;hedges=$totals.hedges;phase_observation_status=$totals.phase_observation_status;phases=$totals.phases}
 }
 function Local-Directory([string]$Path) {
     $item=Get-Item -LiteralPath $Path

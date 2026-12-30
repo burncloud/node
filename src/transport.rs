@@ -458,6 +458,17 @@ impl Peer {
     }
 
     pub async fn get(&self, cap: &str, piece: Option<u32>) -> Result<Vec<u8>> {
+        self.get_observed(cap, piece, None).await
+    }
+
+    /// Optional first positive application payload read, before length and
+    /// checksum verification. This does not observe wire packet arrival.
+    pub async fn get_observed(
+        &self,
+        cap: &str,
+        piece: Option<u32>,
+        first_payload: Option<&(dyn Fn() + Send + Sync)>,
+    ) -> Result<Vec<u8>> {
         ensure!(valid_cap(cap), "invalid P2P capability");
         timeout(TRANSFER, async {
             let connection = timeout(IDLE, self.connection())
@@ -477,7 +488,7 @@ impl Peer {
                     .context(RecoverablePeerStream)?;
             }
             send.finish().context(RecoverablePeerStream)?;
-            receive(recv, piece).await
+            receive(recv, piece, first_payload).await
         })
         .await
         .context("peer response timed out")
@@ -485,7 +496,11 @@ impl Peer {
     }
 }
 
-async fn receive(mut recv: RecvStream, piece: Option<u32>) -> Result<Vec<u8>> {
+async fn receive(
+    mut recv: RecvStream,
+    piece: Option<u32>,
+    mut first_payload: Option<&(dyn Fn() + Send + Sync)>,
+) -> Result<Vec<u8>> {
     let mut remaining = TRANSFER.as_secs() / HEARTBEAT.as_secs();
     loop {
         let mut status = [0];
@@ -514,6 +529,9 @@ async fn receive(mut recv: RecvStream, piece: Option<u32>) -> Result<Vec<u8>> {
         .context(RecoverablePeerStream)?
         != 0
     {
+        if let Some(observe) = first_payload.take() {
+            observe();
+        }
         ensure!(data.len() <= limit, "oversized peer response");
     }
     Ok(data)

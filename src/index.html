@@ -1189,7 +1189,9 @@ function peerFetchError(message,mode) {
 function peerStats(p) {
   return [
     size(p.speed_bps || 0)+'/s',
-    (p.peers || 0)+t(p.peers===1?' 个节点| peer':' 个节点| peers'),
+    (p.peers || 0)+t(p.peers===1?' 个已贡献节点| contributing peer':' 个已贡献节点| contributing peers'),
+    ...(Number.isInteger(p.phases?.verified_table_sources) ?
+      [p.phases.verified_table_sources+t(' 个已验证分片表来源| table-verified sources')] : []),
     'P2P '+size(p.peer_bytes || 0),
     t('仓库 |Registry ')+size(p.origin_bytes || 0),
     t('复用 |Reused ')+size(p.reused_bytes || 0),
@@ -1200,6 +1202,7 @@ const transferLabels=new Map([
   ['pulling manifest','正在读取模型清单'],
   ['ignoring unavailable or invalid peer source file','节点清单不可用，已跳过'],
   ['finding peers','正在查找节点'],
+  ['verified piece table','已校验分片表'],
   ['checking saved pieces','正在校验已下载的分块'],
   ['downloading verified pieces','正在下载并校验分块'],
   ['retrying piece on another source','正在从其他来源重试'],

@@ -2,7 +2,9 @@
 //! for an offline fetch (optionally independently pinned by its recipient).
 //! A bad piece is never marked present on disk.
 use super::{
-    Content, Model, Network, PIECE, Shared, Store, Ticket, piece_len, stats::Progress, tickets,
+    Content, Model, Network, PIECE, Shared, Store, Ticket, piece_len,
+    stats::{Progress, TransferPhases},
+    tickets,
 };
 use crate::{
     store::{Origin, hash_file},
@@ -34,9 +36,12 @@ enum Source {
 }
 
 impl Source {
-    async fn read(&self, i: u32, n: usize) -> Result<Vec<u8>> {
+    async fn read(&self, i: u32, n: usize, phases: &TransferPhases) -> Result<Vec<u8>> {
         let data = match self {
-            Self::Seed { peer, cap, .. } => peer.get(cap, Some(i)).await?,
+            Self::Seed { peer, cap, .. } => {
+                let observe = || phases.peer_payload();
+                peer.get_observed(cap, Some(i), Some(&observe)).await?
+            }
             Self::Registry(origin) => {
                 timeout(
                     Duration::from_secs(40),
@@ -317,6 +322,7 @@ struct PieceJob<'a> {
     content: &'a Content,
     index: &'a [u8],
     tx: &'a Sender<Value>,
+    phases: &'a TransferPhases,
 }
 
 impl PieceJob<'_> {
@@ -330,7 +336,7 @@ impl PieceJob<'_> {
         let task = async {
             let n = piece_len(self.content.size, i)?;
             self.shared.down.pace(n as u64).await;
-            let data = source.read(i, n).await?;
+            let data = source.read(i, n, self.phases).await?;
             ensure!(valid(self.index, i, &data), "piece checksum mismatch");
             Ok(data)
         };
@@ -346,6 +352,7 @@ impl PieceJob<'_> {
         discovery_deadline: Instant,
     ) -> Result<()> {
         let mut tasks = partial.resume(self.content, self.index, p, self.tx).await?;
+        self.phases.cache_scan_complete();
         let mut sources: Vec<_> = sources.into_iter().map(Arc::new).collect();
         let mut slots: Vec<_> = sources
             .iter()
@@ -665,16 +672,20 @@ impl Network {
             // Dial all candidates before the short hybrid deadline. Offline
             // peers must not consume the eight large index-buffer slots.
             let table_slots = tokio::sync::Semaphore::new(8);
+            let phases = p.phases.clone();
             let mut connected = stream::iter(contacts)
                 .map(|ticket| {
                     let content = &c;
                     let slots = &table_slots;
+                    let phases = &phases;
                     async move {
                         let peer = node.connect(ticket.addr.clone()).await?;
+                        phases.handshake();
                         let _permit = slots.acquire().await?;
                         let buf =
                             timeout(Duration::from_secs(15), peer.get(&ticket.cap, None)).await??;
                         content.check_index(&buf)?;
+                        phases.verified_table();
                         Ok::<_, anyhow::Error>((peer, ticket, buf))
                     }
                 })
@@ -755,6 +766,7 @@ impl Network {
                 content: &c,
                 index: &index,
                 tx,
+                phases: &phases,
             };
             job.run(&mut partial, &mut p, seeds, discovery, deadline)
                 .await?;
