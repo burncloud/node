@@ -36,7 +36,7 @@ jobs:
           d.mkdir(mode=0o700);artifact=d/"candidate.zip"
           raw="51d291da1ab6a6b04211bf93d6d652d5340033f4a4d5fd24d7eab406228957e2"
           source="683e9cd97099dac858efed4362c9fc3849e60b2e"
-          archive="d02e41b62e2505677b4b61e1f63db59e3dbef8e6bec6e7ef6e307a79b1298031"
+          archive="7228092f90c926e2b5c542b632dfef31f2a743ba356007be898482352301f2b0"
           binary="909e6c24f2cdc1de322ff89b0a9354ca29805ce4a06864fa89214e820e095416"
           fetch=runpy.run_path("scripts/verify-uploaded-candidate.py")["fetch_exact"]
           fetch("https://api.github.com/repos/burncloud/node/actions/artifacts/18250359573",
