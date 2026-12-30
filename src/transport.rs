@@ -669,7 +669,7 @@ impl Node {
 
     async fn dial(&self, addr: &EndpointAddr) -> Result<Connection> {
         let options = ConnectOptions::new().with_additional_alpns(vec![LEGACY_ALPN.to_vec()]);
-        let connection = timeout(HANDSHAKE, async {
+        let result = timeout(HANDSHAKE, async {
             let connecting = self
                 .0
                 .endpoint
@@ -678,9 +678,27 @@ impl Node {
             Ok::<Connection, anyhow::Error>(connecting.await?)
         })
         .await
-        .context("peer handshake timed out")??;
+        .context("peer handshake timed out")
+        .and_then(|v| v);
+        let private_auth = self
+            .0
+            .allowed_relays
+            .relays::<Vec<_>>()
+            .iter()
+            .any(|r| r.auth_token.is_some());
+        let connection = redact_owner_relay_failure(result, private_auth)?;
         ensure!(connection.remote_id() == addr.id, "incorrect peer identity");
         Ok(connection)
+    }
+}
+
+// A relay's denial text is remote input. In private authorization mode,
+// discard the error chain rather than risk exposing reflected credentials.
+fn redact_owner_relay_failure<T>(result: Result<T>, private_auth: bool) -> Result<T> {
+    if private_auth {
+        result.map_err(|_| anyhow::anyhow!("owner relay peer connection failed"))
+    } else {
+        result
     }
 }
 
@@ -1116,6 +1134,20 @@ mod tests {
         let mut another_observer = RelayEndpointSlots::default();
         assert_eq!(another_observer.slot(&b), Some(0));
         Ok(())
+    }
+
+    #[test]
+    fn private_relay_dial_errors_do_not_reflect_remote_text() {
+        let error = redact_owner_relay_failure::<()>(
+            Err(anyhow::anyhow!("synthetic-reflected-authorization")),
+            true,
+        )
+        .unwrap_err();
+        assert_eq!(format!("{error:#}"), "owner relay peer connection failed");
+        let ordinary =
+            redact_owner_relay_failure::<()>(Err(anyhow::anyhow!("ordinary-peer-error")), false)
+                .unwrap_err();
+        assert_eq!(format!("{ordinary:#}"), "ordinary-peer-error");
     }
 
     #[test]
