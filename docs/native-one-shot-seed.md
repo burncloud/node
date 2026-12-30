@@ -12,7 +12,7 @@ the approved local file/pin/bind and new path):
 
 ```powershell
 $env:BURNCLOUD_P2P_UPLOAD_BPS='2097152'
-.\burncloud.exe seed-once --file $verifiedGguf --sha256 $pin --bytes $size --work-dir $newAbsoluteWorkDir --bind-ip $myPrivateIPv4 --seconds 900
+.\burncloud.exe seed-once --file $verifiedGguf --sha256 $pin --bytes $size --work-dir $newAbsoluteWorkDir --bind-ip $myPrivateIPv4 --seconds 900 --min-ready-seconds 420
 ```
 
 Direct mode binds only the explicit RFC1918/loopback IPv4 interface, ephemeral
@@ -36,7 +36,12 @@ started. Lease or operator shutdown invalidates the process-owned grant and
 removes its scratch only; expired private ticket remains in the new private
 directory for owner cleanup. No existing owner directories are changed.
 Duration is total lifetime including verification, 60–3600 seconds,
-default 900. Windows is native only (no WSL). No live WAN/physical 3060
+default 900. Readiness reports `remaining_lease_ms` from the hard total
+lease and refuses to publish a capability if less than `--min-ready-seconds`
+(default 15) remains. For a 300-second physical probe use at least a 420-second
+minimum ready window with a sufficiently long total lease (for example 900
+seconds), then independently subtract elapsed handoff time. Do not start a
+probe with insufficient actual remaining time. Windows is native only (no WSL). No live WAN/physical 3060
 claim before a separately authorized actual test.
 
 Native CI exercises wrong independent pin and nonprivate bind refusal,

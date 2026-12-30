@@ -109,6 +109,10 @@ def run(binary,receipt,report):
         e=env(root)
         cmd=[str(binary),"seed-once","--file",str(model),"--sha256",pin,
              "--bytes",str(size),"--seconds","60"]
+        impossible=root/"refused-window"
+        denied=subprocess.run(cmd+["--min-ready-seconds","60","--bind-ip","127.0.0.1","--work-dir",str(impossible)],env=e,cwd=root,
+                              stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=10)
+        need(denied.returncode!=0 and not impossible.exists(),"infeasible readiness window was not refused")
         public=root/"refused-public"
         denied=subprocess.run(cmd+["--bind-ip","8.8.8.8","--work-dir",str(public)],env=e,cwd=root,
                              stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=10)
@@ -136,6 +140,9 @@ def run(binary,receipt,report):
                 time.sleep(.15)
             need(ready is not None and ready.get("seed_ready") and ready.get("relay_only") is False,
                  "source readiness missing")
+            remaining=ready.get("remaining_lease_ms")
+            need(type(remaining) is int and 15000<=remaining<=60000 and
+                 ready.get("minimum_ready_seconds")==15,"remaining lease readiness floor missing")
             synthetic=ticket.read_text().strip()
             need(synthetic.startswith("burncloud1_"),"synthetic capability format invalid")
             raw=synthetic.split("_",1)[1]
@@ -162,6 +169,7 @@ def run(binary,receipt,report):
                 "independent_full_sha256":True,"only_explicit_loopback_advertised":True,
                 "public_bind_refused":True,"wrong_independent_pin_refused":True,
                 "no_persisted_identity_or_peer_state":True,"no_ticket_in_logs":True,
+                "minimum_ready_window_refused":True,"remaining_lease_ms":remaining,"minimum_ready_seconds":15,
                 "lease_expired":True,"owned_scratch_removed":True,"expired_ticket_refused":True
             },indent=2))
             print("Exact native one-shot loopback sender: full SHA, zero origin, expiry and cleanup passed")

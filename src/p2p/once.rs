@@ -39,6 +39,9 @@ pub(crate) struct SeedOnce {
     /// Hard maximum total process lifetime, including verification.
     #[arg(long, default_value_t = 900, value_parser = clap::value_parser!(u64).range(60..=3600))]
     seconds: u64,
+    /// Refuse to publish unless this much total lease remains at readiness.
+    #[arg(long, default_value_t = 15, value_parser = clap::value_parser!(u64).range(1..=3599))]
+    min_ready_seconds: u64,
 }
 
 fn local_absolute(path: &Path) -> Result<()> {
@@ -196,10 +199,16 @@ impl SeedOnce {
             );
             SeedTransport::PrivateIpv4(ip)
         };
+        ensure!(
+            self.min_ready_seconds < self.seconds,
+            "minimum ready window must be less than total lease"
+        );
         let input = open_source(&self.file, self.bytes)?;
         let work = WorkRoot::create(&self.work_dir)?;
         let ready = AtomicBool::new(false);
         let started = std::time::Instant::now();
+        let deadline = started + Duration::from_secs(self.seconds);
+        let min_ready = Duration::from_secs(self.min_ready_seconds);
         let task = async {
             // Scratch is exclusively inside a fresh private owner root. Only
             // this process owns and removes the scratch; no existing user data.
@@ -263,13 +272,24 @@ impl SeedOnce {
                     "one-shot direct source policy mismatch"
                 );
             }
+            ensure!(
+                deadline.saturating_duration_since(std::time::Instant::now()) >= min_ready,
+                "insufficient lease remaining before publication"
+            );
             let path = work.publish(&ticket)?;
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining < min_ready {
+                fs::remove_file(&path).context("remove unpublished expired ticket")?;
+                anyhow::bail!("insufficient lease remaining at readiness");
+            }
             ready.store(true, Ordering::Relaxed);
             println!(
                 "{}",
                 json!({"seed_ready":true,"ticket_file":path,"sha256":digest,"bytes":self.bytes,
                 "relay_only":self.relay,"process_limit_seconds":self.seconds,
                 "elapsed_ms":started.elapsed().as_millis(),
+                "remaining_lease_ms":remaining.as_millis(),
+                "minimum_ready_seconds":self.min_ready_seconds,
                 "scope":"owner one-shot process-local GGUF seed; stop invalidates only this grant"})
             );
             std::io::stdout().flush()?;
@@ -277,7 +297,7 @@ impl SeedOnce {
             Ok::<(), anyhow::Error>(())
         };
         tokio::select! {
-            result=tokio::time::timeout(Duration::from_secs(self.seconds),task)=>{
+            result=tokio::time::timeout_at(tokio::time::Instant::from_std(deadline),task)=>{
                 match result {
                     Ok(result)=>result?,
                     Err(_) => ensure!(ready.load(Ordering::Relaxed), "one-shot seed expired before readiness"),
