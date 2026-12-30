@@ -82,3 +82,31 @@ A stale or already-started grant is not ready for a new full probe.
 This does not establish reachability or physical path diversity. A pair
 of HTTPS URLs or hashes is not proof of functioning Iroh relays or
 independent network exits. Never retry an expired/consumed final grant.
+
+## Private relay authorization (opt-in, exact compatible runtime)
+
+A restricted owner-controlled relay may require the shared-token admission
+supported by the exact native Node. The owner creates the local protected
+JSON configuration described in `docs/owner-relay-auth.md`; do not send
+the contents, token, or token hash to anyone. On Linux add
+`--owned-relay-auth-file "$OWNER_AUTH_FILE"` to the preflight and explicit
+one-shot start. On Windows add `-OwnedRelayAuthFile $ownerAuthFile` to the
+same explicit pinned owner relay probe, along with `-Relay -RelayOnly`
+and the unchanged model/cache/speed gates. The optional path must be an
+absolute local file; the native runtime performs protected-handle validation
+and exact relay URL matching. The helpers inspect metadata only, pass
+only the path, and verify the actual service's boolean
+`relay_auth_configured` at readiness and during sampling. Missing or
+mismatched status refuses the requested run; an older binary cannot
+silently ignore requested authorization. The boolean is a configuration
+proof only, not a relay admission or true cross-border performance claim.
+
+Windows uses a strict native protected ACL: the dedicated NTFS directory
+must have the current owner SID as sole explicit FullControl ACE with
+container/object inheritance, and the credential file must have the
+same sole owner ACE without inheritance. Both DACLs must be protected;
+even an additional SYSTEM ACE is not accepted by this specific native
+storage policy. Do not modify an existing user's folder ACL or change
+the firewall. Create a new dedicated folder and locally provision it
+through approved owner access. This stricter relay credential ACL is
+separate from the existing CMS recipient directory policy.
