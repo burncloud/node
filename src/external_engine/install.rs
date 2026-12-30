@@ -233,14 +233,54 @@ fn registered_for(backend: Backend) -> Result<Option<peer::RegisteredSource>> {
     )
 }
 
+fn browser_registration_allowed(owner: PlanOwner, backend: Backend, explicit_source: bool) -> bool {
+    !explicit_source
+        && match owner {
+            PlanOwner::Disabled => false,
+            PlanOwner::Explicit(selected) => selected == backend,
+            PlanOwner::Auto => true,
+        }
+}
+
+/// Browser registration is an explicit owner operation, not discovery, a
+/// network probe, installation, or permission to override an owner setting.
+pub(crate) fn register_browser_source(backend: &str, tickets: &str) -> Result<serde_json::Value> {
+    let backend = match backend {
+        "cpu" => Backend::Cpu,
+        "cuda13" => Backend::Cuda13,
+        "vulkan" => Backend::Vulkan,
+        _ => anyhow::bail!("unsupported engine backend"),
+    };
+    ensure!(
+        browser_registration_allowed(
+            plan_owner()?,
+            backend,
+            crate::config::var_os("BURNCLOUD_ENGINE_PEER_SOURCE_FILE").is_some(),
+        ),
+        "owner engine source settings do not allow registration"
+    );
+    let home = std::env::home_dir().context("owner home directory unavailable")?;
+    let (generation, count) = peer::register_source(
+        &Selection::current(backend)?,
+        &registered_root(&home, backend),
+        tickets.as_bytes(),
+    )?;
+    Ok(json!({
+        "registered":true,"generation":generation,"ticket_count":count,
+        "backend":backend.label(),"scope":"approved private source, no network"
+    }))
+}
+
 /// The browser uses the same immutable catalog and hardware estimate as the
 /// CLI. Only read-only plan metadata is returned; no owner path, execution,
 /// download, model compatibility or actual GPU proof.
 pub(crate) fn ui_plan(
     hardware: &crate::hardware::Hardware,
     running: Option<&str>,
+    allow_persistent_sources: bool,
 ) -> Result<serde_json::Value> {
-    let mut plan = ui_plan_for(hardware, plan_owner()?, running)?;
+    let owner = plan_owner()?;
+    let mut plan = ui_plan_for(hardware, owner, running)?;
     let explicit = crate::config::var_os("BURNCLOUD_ENGINE_PEER_SOURCE_FILE").is_some();
     let backend = match plan["candidate_backend"].as_str() {
         Some("cpu") => Some(Backend::Cpu),
@@ -261,6 +301,30 @@ pub(crate) fn ui_plan(
     plan["peer_source_configured"] =
         json!(explicit || registered.as_ref().is_ok_and(Option::is_some));
     plan["peer_source_registry_invalid"] = json!(registered.is_err());
+    if let Some(choices) = plan["choices"].as_array_mut() {
+        for choice in choices {
+            let backend = match choice["backend"].as_str() {
+                Some("cpu") => Backend::Cpu,
+                Some("cuda13") => Backend::Cuda13,
+                Some("vulkan") => Backend::Vulkan,
+                _ => continue,
+            };
+            let local_platform = hardware.os == std::env::consts::OS
+                && hardware.architecture == std::env::consts::ARCH;
+            let source = if !explicit && local_platform {
+                registered_for(backend)
+            } else {
+                Ok(None)
+            };
+            choice["source_registered"] = json!(source.as_ref().is_ok_and(Option::is_some));
+            choice["source_registry_invalid"] = json!(source.is_err());
+            choice["source_registration_allowed"] = json!(
+                allow_persistent_sources
+                    && local_platform
+                    && browser_registration_allowed(owner, backend, explicit)
+            );
+        }
+    }
     Ok(plan)
 }
 
@@ -1443,6 +1507,46 @@ mod tests {
         fs::write(dest.join("ggml-vulkan.dll"), b"altered")?;
         assert!(VerifiedBundle::verify(&dest, selection()?.record, Backend::Vulkan).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn browser_source_registration_respects_owner_backend_and_explicit_file() {
+        for backend in [Backend::Cpu, Backend::Cuda13, Backend::Vulkan] {
+            assert!(browser_registration_allowed(
+                PlanOwner::Auto,
+                backend,
+                false
+            ));
+            assert!(!browser_registration_allowed(
+                PlanOwner::Auto,
+                backend,
+                true
+            ));
+            assert!(!browser_registration_allowed(
+                PlanOwner::Disabled,
+                backend,
+                false
+            ));
+            assert!(browser_registration_allowed(
+                PlanOwner::Explicit(backend),
+                backend,
+                false
+            ));
+            assert!(!browser_registration_allowed(
+                PlanOwner::Explicit(backend),
+                backend,
+                true
+            ));
+            for other in [Backend::Cpu, Backend::Cuda13, Backend::Vulkan] {
+                if backend != other {
+                    assert!(!browser_registration_allowed(
+                        PlanOwner::Explicit(other),
+                        backend,
+                        false
+                    ));
+                }
+            }
+        }
     }
 
     #[test]

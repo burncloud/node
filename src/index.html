@@ -902,6 +902,52 @@ function validOfficialChoice(choice) {
        Number.isSafeInteger(a.bytes) && a.bytes>0 && typeof a.sha256==='string' && /^[a-f0-9]{64}$/.test(a.sha256)) &&
     choice.archives.reduce((sum,a)=>sum+a.bytes,0)===choice.archive_bytes;
 }
+// Private capability text is transient and never stored in URLs, history,
+// browser storage, logs or the plan response. Only an explicit owner click
+// registers the exact official package tickets; it does not install or dial.
+let engineSourceBusy=false;
+function clearEngineSourceInputs() {
+  document.querySelectorAll('[data-engine-ticket]').forEach(input=>{input.value='';});
+}
+function appendEngineRegistration(row,choice) {
+  if(choice.source_registration_allowed!==true || typeof choice.source_registered!=='boolean' ||
+     typeof choice.source_registry_invalid!=='boolean') return;
+  const summary=el('div','muted',choice.source_registry_invalid?
+    t('已保存来源无效；请核对新授权凭证。|Saved source invalid; check newly authorized tickets.'):
+    choice.source_registered?t('此后端已有已注册来源（不证明可达）。|This backend has a registered source (not reachability proof).'):
+    t('此后端尚无已注册来源。|No registered source for this backend.'));
+  const form=el('details','');
+  form.append(el('summary','',t('登记官方包 P2P 来源|Register official package P2P source')));
+  const input=el('textarea','');input.rows=3;input.autocomplete='off';input.spellcheck=false;
+  input.setAttribute('autocapitalize','off');input.setAttribute('autocorrect','off');
+  input.dataset.engineTicket=choice.backend;input.setAttribute('aria-label',t('私密官方包凭证|Private official package tickets'));
+  input.placeholder=t('每行一个可信凭证，不要粘贴模型凭证。|One trusted ticket per line, not model tickets.');
+  const button=el('button','',t('确认登记来源|Confirm source registration'));button.type='button';button.disabled=engineSourceBusy;
+  button.dataset.engineRegister=choice.backend;
+  const status=el('div','muted');status.setAttribute('role','status');
+  form.append(el('p','muted',t('仅保存授权票据，校验官方版本、平台及完整包摘要；不连接源站、不下载、不启动。|Save authorized tickets only, checking official version, platform and complete archive pins; no connection, download or launch.')),input,button,status);
+  row.append(summary,form);
+  button.onclick=async()=>{
+    if(engineSourceBusy||!input.value.trim())return;
+    if(!confirm(t('确认将这些授权票据保存在本机私有来源目录？不会启动网络下载。|Save these authorized tickets in the private local source directory? No network download will start.')))return;
+    let tickets=input.value;
+    input.value='';engineSourceBusy=true;
+    document.querySelectorAll('[data-engine-register]').forEach(b=>{b.disabled=true;});
+    try {
+      const receipt=await (await api('engine/source-register',{backend:choice.backend,tickets,owner_confirmed:true})).json();
+      if(receipt.registered!==true||receipt.backend!==choice.backend||!Number.isSafeInteger(receipt.generation)||receipt.generation<1||
+         !Number.isSafeInteger(receipt.ticket_count)||receipt.ticket_count<1) throw new Error('invalid receipt');
+      status.textContent=t('已登记，尚未验证网络可达性。|Registered; network reachability not tested.');
+      summary.textContent=t('此后端已有已注册来源（不证明可达）。|This backend has a registered source (not reachability proof).');
+      if($('manager').open) await refreshSmart();
+    } catch {
+      status.textContent=t('登记被拒绝或结果不明；请核对凭证并刷新状态，勿盲目重试。|Registration refused or uncertain; verify tickets and refresh status before retrying.');
+    } finally {
+      tickets='';engineSourceBusy=false;
+      document.querySelectorAll('[data-engine-register]').forEach(b=>{b.disabled=false;});
+    }
+  };
+}
 function showEnginePlan(plan) {
   const state=$('enginePlanState'),rows=$('enginePlanRows');
   rows.replaceChildren();
@@ -950,6 +996,7 @@ function showEnginePlan(plan) {
       const copy=el('button','',t('复制命令|Copy command'));copy.type='button';
       copy.onclick=async()=>{try {await navigator.clipboard.writeText(command);toast(t('已复制，尚未执行。|Copied, not executed.'));} catch {toast(t('请手动复制命令。|Copy the command manually.'));}};
       row.append(copy);
+      appendEngineRegistration(row,choice);
     }
     rows.append(row);
   }
@@ -1154,6 +1201,7 @@ function manager() {
   startOwner();
 }
 $('manager').onclose = () => {
+  clearEngineSourceInputs();
   clearSupport();
   stopOwner();
   $('introPull').append($('pullPanel'));
