@@ -36,7 +36,7 @@ Only after explicit owner authorization, add `--serve-probe`. This runs an
 isolated loopback API, shares only the exact independently rehashed model,
 paces at 2 MiB/s, seals the opaque grant directly to the recipient's public
 certificate without reading it, and writes only an encrypted CMS plus
-redacted readiness and stop receipts. A newly minted grant has a bounded
+redacted readiness, live timing status and stop receipts. A newly minted grant has a bounded
 idle lifetime (up to 75 minutes, at least 60 minutes for a ready receipt),
 and the source ends roughly six minutes after first sampled prepared data,
 regardless of its own per-source throughput. This avoids misclassifying one
@@ -54,3 +54,31 @@ of distinct physical Internet paths. No full model or GPU test is authorized
 by this one-shot probe workflow. CI uses only a synthetic local GGUF,
 synthetic certificate and owned loopback relay; no real user's key or ticket,
 no cross-border claim.
+
+
+## Before the actual 3060 one-shot probe
+
+Do not smoke-test the live final grants. A source starts the six-minute
+one-shot stop window when it first reports **prepared** payload, even if
+the receiver verifies no data yet. Use separate disposable/synthetic
+preflight grants and actual relay qualification, then mint the explicitly
+approved final grants only when both sources and the receiver are ready.
+
+Each source now atomically refreshes its redacted `status.json`. Immediately
+before the 3060 begins use the offline checker with both source receipt
+and status pairs (no ciphertext or ticket is read):
+
+```sh
+python3 scripts/verify-owner-probe-overlap.py \
+  --ready-a "$READY_A" --status-a "$STATUS_A" \
+  --ready-b "$READY_B" --status-b "$STATUS_B"
+```
+
+Require fresh samples (within 20 seconds, clocks aligned), both prepared
+counters zero, same exact independently pinned Qwen and public recipient,
+distinct encrypted grant hashes and owner relay config hashes, and at
+least 420 seconds common remaining idle window (setup margin plus 300s).
+A stale or already-started grant is not ready for a new full probe.
+This does not establish reachability or physical path diversity. A pair
+of HTTPS URLs or hashes is not proof of functioning Iroh relays or
+independent network exits. Never retry an expired/consumed final grant.

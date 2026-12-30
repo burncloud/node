@@ -75,6 +75,23 @@ def seal(opaque,pem,cipher):
 def write_json(path,value):
     with path.open("x") as f:json.dump(value,f,indent=2);f.write("\n")
 
+def write_status(path,value):
+    # Only replace this run's newly created redacted status file, never a
+    # grant or previous run's output. A crash leaves a stale sample detectable
+    # by the separate overlap checker.
+    with tempfile.NamedTemporaryFile(mode="w",prefix=".status-",dir=path.parent,delete=False) as f:
+        tmp=Path(f.name)
+        json.dump(value,f,indent=2);f.write("\n");f.flush();os.fsync(f.fileno())
+    try:os.replace(tmp,path)
+    finally:tmp.unlink(missing_ok=True)
+
+def status_value(identity,expires,prepared,first,elapsed,phase,sequence):
+    # No peer ID, address, capabilities, token, or config contents.
+    return {"schema":1,"scope":"owner one-shot source redacted timing status",**identity,
+            "expires_at_utc":expires,"sample_utc":int(time.time()),"prepared_total_bytes":prepared,
+            "first_prepared_elapsed_ms":first,"elapsed_since_ready_ms":elapsed,
+            "state":phase,"sample_sequence":sequence}
+
 def stop_process(p):
     if p.poll() is None:
         p.terminate()
@@ -96,6 +113,7 @@ def run(a,model_pin=PIN,model_size=SIZE,model_name=MODEL,allow_loopback=False,
     out=Path(a.output_dir)
     out.mkdir(mode=0o700)
     p=None;port=None;revoked=False;reason="setup-failed";samples=[];stopped=False;armed=False
+    identity=None;expires=None;first=None;last_prepared=0;ready_at=None
     # Work directory is new and ephemeral; never touch existing owner model
     # configuration, state, credentials, or any prior source process.
     with tempfile.TemporaryDirectory(prefix="bc-owner-source-",dir=out.parent) as tmp:
@@ -141,9 +159,13 @@ def run(a,model_pin=PIN,model_size=SIZE,model_name=MODEL,allow_loopback=False,
             need(remaining>=min_ready,"insufficient bounded idle credential lifetime")
             ready_at=time.monotonic();expires=int(time.time())+remaining
             cipher=out/"ticket.cms";os.replace(cipher_tmp,cipher)
-            write_json(out/"receipt.json",{**info,"scope":"owner one-shot probe seed only; no WAN/data proof",
-                       "result":"ready","expires_at_utc":expires,"cipher_sha256":sha(cipher),
-                       "first_probe_stop_ms":first_window,"initial_observation":snapshot})
+            need(snapshot["prepared_total_bytes"]==0,"source prepared payload before ready handoff")
+            identity={"cipher_sha256":sha(cipher),"model_sha256":model_pin,"model_bytes":model_size,
+                      "recipient_public_sha256":a.recipient_sha256,"owned_relay_config_sha256":a.owned_relay_sha256,
+                      "seed_binary_sha256":a.binary_sha256,"first_probe_stop_ms":first_window}
+            write_status(out/"status.json",status_value(identity,expires,0,None,0,"awaiting-first-payload",0))
+            write_json(out/"receipt.json",{**info,**identity,"scope":"owner one-shot probe seed only; no WAN/data proof",
+                       "result":"ready","expires_at_utc":expires,"initial_observation":snapshot})
             armed=True;reason="hard-deadline";first=None
             print("Owner probe ready; encrypted ticket and redacted receipt only.",flush=True)
             while p.poll() is None and time.monotonic()-ready_at<remaining:
@@ -151,7 +173,10 @@ def run(a,model_pin=PIN,model_size=SIZE,model_name=MODEL,allow_loopback=False,
                 ms=int((time.monotonic()-ready_at)*1000)
                 samples.append({"elapsed_ms":ms,**snap})
                 need(len(samples)<=800,"bounded source observations")
-                if first is None and snap["prepared_total_bytes"]>0:first=ms
+                last_prepared=snap["prepared_total_bytes"]
+                if first is None and last_prepared>0:first=ms
+                write_status(out/"status.json",status_value(identity,expires,last_prepared,first,ms,
+                             "awaiting-first-payload" if first is None else "probe-started",len(samples)))
                 # Individual source goodput is NOT the aggregate gate. End the
                 # one-shot after a bounded window irrespective of its speed.
                 if first is not None and ms-first>=first_window:
@@ -173,6 +198,9 @@ def run(a,model_pin=PIN,model_size=SIZE,model_name=MODEL,allow_loopback=False,
                     except (OSError,ValueError):pass
                     else:stopped=False
             else:stopped=True
+            if armed:
+                write_status(out/"status.json",status_value(identity,expires,last_prepared,first,
+                             int((time.monotonic()-ready_at)*1000),"stopped",len(samples)+1))
             write_json(out/"stop-receipt.json",{"scope":"one owned probe source, no network acceptance",
                        "reason":reason,"armed":armed,"grant_revoked":revoked,
                        "owned_process_stopped":stopped,"sample_count":len(samples),"samples":samples})

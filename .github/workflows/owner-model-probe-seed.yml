@@ -5,6 +5,7 @@ on:
       - '.github/workflows/owner-model-probe-seed.yml'
       - 'scripts/test-owner-model-probe-seed.py'
       - 'scripts/owner-model-probe-seed.py'
+      - 'scripts/verify-owner-probe-overlap.py'
 permissions:
   contents: read
 jobs:
@@ -21,7 +22,9 @@ jobs:
         with:
           persist-credentials: false
       - name: Offline owner preflight controls
-        run: python3 scripts/test-owner-model-probe-seed.py --self-test
+        run: |
+          python3 scripts/test-owner-model-probe-seed.py --self-test
+          python3 scripts/verify-owner-probe-overlap.py --self-test
       - name: Verify stored exact Linux owner-relay candidate, no Node rebuild
         env:
           GH_TOKEN: ${{ github.token }}
