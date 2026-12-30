@@ -60,6 +60,18 @@ class Scenario:
     paths:tuple
     expect_progress:bool=True
     description:str=""
+    shared_rate:int|None=None
+    parallelism:int|None=None
+    neighbor_seed:bool=False
+
+    def __post_init__(self):
+        if self.shared_rate is not None and not (16384<=self.shared_rate<=AGGREGATE_CAP):
+            raise ValueError("invalid shared wire capacity")
+        if self.parallelism is not None and not (1<=self.parallelism<=4):
+            raise ValueError("invalid experimental stream ceiling")
+        if self.neighbor_seed and len(self.paths)!=1:raise ValueError("neighbor fixture expects one verified downstream peer")
+        if self.shared_rate and any(p.rates for p in self.paths):
+            raise ValueError("do not stack independent and shared caps")
 
 SCENARIOS={
     "baseline-210":Scenario("baseline-210",(Profile(210,0),),description="fixture/device baseline without loss"),
@@ -73,6 +85,12 @@ SCENARIOS={
     "udp-throttled":Scenario("udp-throttled",(Profile(300,5,rates=((0,300,128*1024),)),),False,"sole controlled route physically below minimum"),
     "throttled-alternate":Scenario("throttled-alternate",(Profile(300,10,rates=((0,300,128*1024),)),Profile(210,1))),
     "variable-paths":Scenario("variable-paths",(Profile(200,5,rates=((60,180,128*1024),),variable_delays=((60,180,400),)),Profile(300,1,rates=((0,60,128*1024),(180,300,256*1024)),variable_delays=((0,60,400),(180,300,400))))),
+    "shared-single-serial":Scenario("shared-single-serial",(Profile(210,1),),shared_rate=1024*1024,parallelism=1,description="one authenticated QUIC connection, one stream ceiling, controlled shared queue"),
+    "shared-single-streams":Scenario("shared-single-streams",(Profile(210,1),),shared_rate=1024*1024,parallelism=4,description="same connection, up to four adaptive streams"),
+    "shared-two-connections":Scenario("shared-two-connections",(Profile(210,1),Profile(210,1)),shared_rate=1024*1024,parallelism=2,description="two authenticated source connections sharing one capped queue"),
+    "shared-severe-serial":Scenario("shared-severe-serial",(Profile(200,5),),shared_rate=1024*1024,parallelism=1,description="severe-loss single connection reference"),
+    "shared-severe-two":Scenario("shared-severe-two",(Profile(200,5),Profile(200,5)),shared_rate=1024*1024,parallelism=2,description="severe-loss two connections sharing same capped wire capacity"),
+    "neighbor-cache":Scenario("neighbor-cache",(Profile(210,1),),neighbor_seed=True,description="authorized neighbor acquires full pin over P2P, origin source revoked and stopped before cold downstream 300s"),
     "udp-blocked":Scenario("udp-blocked",(Profile(300,0,blocked=True),),False,"no authorized alternate; safe fail, observe whole budget"),
 }
 # These scenarios explicitly require actual authorized local test endpoints.
@@ -80,8 +98,6 @@ SCENARIOS={
 PENDING={
     "relay-only":"run test-wan-relay-only-matrix.py with an exact owned local relay executable and UDP-blocked disposable fixture; never public relay",
     "tcp-tls-fallback":"actual owner-allowed TLS/TCP peer transport, no registry fallback or policy bypass",
-    "neighbor-cache":"authorized neighbor sources acquired through pinned P2P, not origin; cold downstream receiver",
-    "same-shared-bottleneck":"capped same-bottleneck connection/stream comparison separate from independent source paths",
     "fec-small-block":"version-compatible small blocks/FEC, loss/accounting and exact old-cache reuse proof",
 }
 

@@ -12,10 +12,28 @@ DIRECTIONS=("receiver_to_source","source_to_receiver")
 MAX_QUEUE=8192
 QUEUE_DELAY_MAX=2.0
 
+class SharedBottleneck:
+    """One synthetic forward serialization queue for multiple local proxies."""
+    def __init__(self,rate):
+        if not 16384<=rate<=2*1024*1024:raise ValueError("invalid shared rate")
+        self.rate=rate;self.next_due=0.0;self.lock=threading.Lock()
+        self.admitted_bytes=0;self.admitted_packets=0;self.queue_drops=0
+    def reserve(self,now,earliest,size):
+        with self.lock:
+            due=max(earliest,self.next_due)+size/self.rate
+            if due-now>QUEUE_DELAY_MAX:
+                self.queue_drops+=1;return None
+            self.next_due=due;self.admitted_bytes+=size;self.admitted_packets+=1
+            return due
+    def receipt(self):
+        with self.lock:
+            return {"wire_rate_bps":self.rate,"admitted_bytes":self.admitted_bytes,
+                    "admitted_packets":self.admitted_packets,"queue_drops":self.queue_drops}
+
 class HostileProxy:
-    def __init__(self,source,profile,seed):
+    def __init__(self,source,profile,seed,shared=None):
         if source[0]!="127.0.0.1" or not 1<=source[1]<=65535:raise ValueError("nonloopback source")
-        self.source=source;self.profile=profile;self.rng=random.Random(seed)
+        self.source=source;self.profile=profile;self.rng=random.Random(seed);self.shared=shared
         self.receiver=None;self.arm_at=None;self.next_due=0.0
         self.sock=socket.socket(socket.AF_INET,socket.SOCK_DGRAM)
         self.sock.setsockopt(socket.SOL_SOCKET,socket.SO_RCVBUF,4*1024*1024)
@@ -60,6 +78,10 @@ class HostileProxy:
                         row["loss_drops"]+=1;continue
                     due=now+self.profile.rtt(t)/2000
                     rate=self.profile.rate(t) if forward else None
+                    if forward and self.shared:
+                        due=self.shared.reserve(now,due,len(data))
+                        if due is None:
+                            row["queue_drops"]+=1;continue
                     if rate:
                         due=max(due,self.next_due)+len(data)/rate
                         if due-now>QUEUE_DELAY_MAX:

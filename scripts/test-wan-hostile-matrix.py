@@ -17,7 +17,7 @@ import threading
 import time
 
 from hostile_network_profiles import DURATION,AGGREGATE_CAP,FIXTURE_PIECES,PIECE,SCENARIOS,PENDING,gate
-from hostile_network_proxy import HostileProxy
+from hostile_network_proxy import HostileProxy, SharedBottleneck
 
 M=runpy.run_path(str(Path(__file__).with_name("test-wan-congestion-ab.py")))
 Node,rewrite=M["Node"],M["rewrite"]
@@ -73,16 +73,50 @@ def candidate_counts(frame,ids):
     return counts
 
 
+def verify_neighbor_warmup(frame,source_id,size):
+    sources=frame.get("sources",[])
+    need(frame.get("status")=="success" and frame.get("completed")==size
+         and frame.get("total")==size and frame.get("peer_bytes")==size
+         and frame.get("origin_bytes")==0 and frame.get("reused_bytes")==0
+         and len(sources)==1 and sources[0].get("node_id")==source_id
+         and sources[0].get("bytes")==size
+         and sources[0].get("sampled_route_bytes",{}).get("direct")==size,
+         "neighbor did not acquire the complete pinned file from the authorized direct peer")
+    return {"peer_bytes":size,"origin_bytes":0,"reused_bytes":0,"route":"direct",
+            "source_count":1,"full_hash_verified":True}
+
 def run_case(binary,case,cc,seed):
     nodes=[];proxies=[];tickets=[];ids=[];rx=None;worker=None
+    shared=SharedBottleneck(case.shared_rate) if case.shared_rate else None
+    upstream=None;warmup=None
     with tempfile.TemporaryDirectory(prefix="burncloud-hostile-owned-") as temp:
         d=Path(temp);model,pin,size=fixture(d)
         result={};done=threading.Event();phase="source-preparation"
         try:
+            if case.neighbor_seed:
+                phase="neighbor-upstream-preparation"
+                upstream=Node(d/"upstream",binary,"direct",cc,upload_cap=8*1024*1024)
+                mf=d/"upstream.Modelfile";mf.write_text("FROM "+str(model)+"\n")
+                upstream.cli("create","seed","-f",str(mf))
+                proof=upstream.api("/api/verify",{"model":"seed"},timeout=60)
+                need(proof.get("verified") is True and proof.get("digest")=="sha256:"+pin
+                     and proof.get("size")==size,"upstream pin mismatch")
+                upstream_ticket=upstream.cli("p2p","share","seed")
+                upstream_id=upstream.status()["node_id"]
             for i,profile in enumerate(case.paths):
                 src=Node(d/f"source-{i}",binary,"direct",cc);nodes.append(src)
                 mf=d/f"source-{i}.Modelfile";mf.write_text("FROM "+str(model)+"\n")
-                src.cli("create","seed","-f",str(mf))
+                if upstream:
+                    phase="neighbor-verified-p2p-warmup"
+                    started=time.monotonic()
+                    resp=src.api("/api/p2p/fetch",{"model":"seed","tickets":[upstream_ticket],"stream":False},180)
+                    need(resp.get("status")=="success","neighbor acquisition did not finish")
+                    warmup=verify_neighbor_warmup(src.status().get("last") or {},upstream_id,size)
+                    need(disk_check(src.root,model,pin,size,size,True)==size,"neighbor disk rehash failed")
+                    warmup["elapsed_ms"]=int((time.monotonic()-started)*1000)
+                    warmup["upstream_upload_cap_bps"]=8*1024*1024
+                else:
+                    src.cli("create","seed","-f",str(mf))
                 proof=src.api("/api/verify",{"model":"seed"},timeout=60)
                 need(proof.get("verified") is True and proof.get("digest")=="sha256:"+pin and proof.get("size")==size,
                      "source content pin failed")
@@ -91,12 +125,17 @@ def run_case(binary,case,cc,seed):
                 ids.append(st["node_id"])
                 # Generated synthetic local capability only. No real/user ticket
                 # input. Preserve authentication and exact content when rewriting.
-                proxy=HostileProxy(rewrite(own,sha=pin,size=size,allow_loopback_ipv6=True),profile,seed+i)
+                proxy=HostileProxy(rewrite(own,sha=pin,size=size,allow_loopback_ipv6=True),profile,seed+i,shared=shared)
                 proxies.append(proxy)
                 tickets.append(rewrite(own,proxy.address,sha=pin,size=size,allow_loopback_ipv6=True))
+            if upstream:
+                upstream.api("/api/p2p/unshare",{"model":"seed"})
+                need(upstream.status().get("shares")==[],"upstream grant not revoked")
+                upstream.stop();need(upstream.proc.poll() is not None,"upstream still running")
+                warmup["upstream_revoked_and_stopped"]=True
             need(len(set(ids))==len(ids),"duplicate source")
             phase="receiver-readiness"
-            rx=Node(d/"receiver",binary,"receive-direct",parallelism=max(1,len(ids)),download_cap=AGGREGATE_CAP)
+            rx=Node(d/"receiver",binary,"receive-direct",parallelism=case.parallelism or max(1,len(ids)),download_cap=AGGREGATE_CAP)
             M["BASE"]["B"]["verify_status"](rx.status())
             name="hostile:latest"
             def fetch():
@@ -151,6 +190,11 @@ def run_case(binary,case,cc,seed):
                              "proxy_evidence":proof,"proxy":r,"sender":sender[i],"revoked":True})
             first=last.get("phases",{}).get("first_verified_peer_piece_ms")
             valid=all(row["proxy_evidence"] for row in rows)
+            shared_receipt=shared.receipt() if shared else None
+            if shared_receipt:
+                forward=sum(row["proxy"]["directions"]["source_to_receiver"]["delivered_bytes"] for row in rows)
+                # Packets admitted but not emitted cannot increase verified goodput.
+                valid=valid and forward<=shared_receipt["admitted_bytes"] and forward<=case.shared_rate*(elapsed/1000+1)
             outcome=gate(samples,peer,elapsed,first,origin,checked,valid,full)
             if full:label="invalid-early-completion"
             elif not valid:label="invalid-proxy-evidence"
@@ -163,12 +207,17 @@ def run_case(binary,case,cc,seed):
                     "elapsed_ms":elapsed,"status":label,"peer_bytes":peer,"disk_verified_bytes":checked,
                     "origin_bytes":origin,"reused_bytes":reused,"first_verified_ms":first,
                     "full_hash_verified":full,"aggregate_receiver_cap_bps":AGGREGATE_CAP,
+                    "neighbor_warmup":warmup,"shared_bottleneck":shared_receipt,"receiver_stream_ceiling":case.parallelism or max(1,len(ids)),
                     "gate":outcome,"sources":rows,"samples":samples,"timeline":timelines}
         except Exception as e:
             # No runtime exception text or synthetic capability in report.
             print(f"hostile matrix case failed at {phase} ({type(e).__name__})",flush=True)
             raise
         finally:
+            if upstream and upstream.proc.poll() is None:
+                try:upstream.api("/api/p2p/unshare",{"model":"seed"})
+                except Exception:pass
+                upstream.stop()
             if rx:rx.stop()
             if worker:worker.join(5)
             for proxy in proxies:
@@ -195,7 +244,20 @@ def self_test():
     need(not gate(slow,183600000,300000,1000,0,183600000,True,False)["pass"],"frontloaded stall accepted")
     stalled=[{"elapsed_ms":i*1000,"peer_bytes":(i-min(max(i-100,0),75))*900000} for i in range(301)]
     need(not gate(stalled,202500000,300000,1000,0,202500000,True,False)["pass"],"outage accepted")
-    print("9 offline hostile matrix budget/impairment/gate controls passed")
+    shared=SharedBottleneck(1024*1024)
+    a=shared.reserve(0,0.105,1024);b=shared.reserve(0,0.105,1024)
+    need(a is not None and b>a and abs((b-a)-1024/(1024*1024))<1e-9,"shared serialization")
+    need(shared.reserve(0,3,1024) is None and shared.receipt()["queue_drops"]==1,"shared queue bound")
+    need(shared.receipt()["admitted_bytes"]==2048,"shared accounting")
+    warm={"status":"success","completed":PIECE,"total":PIECE,"peer_bytes":PIECE,
+          "origin_bytes":0,"reused_bytes":0,"sources":[{"node_id":"synthetic-upstream","bytes":PIECE,
+          "sampled_route_bytes":{"direct":PIECE}}]}
+    need(verify_neighbor_warmup(warm,"synthetic-upstream",PIECE)["full_hash_verified"],"neighbor provenance")
+    for change in ({"origin_bytes":1},{"reused_bytes":1},{"sources":[]},{"status":"interrupted"}):
+        try:verify_neighbor_warmup(dict(warm,**change),"synthetic-upstream",PIECE)
+        except ValueError:pass
+        else:raise ValueError("unverified neighbor accepted")
+    print("17 offline hostile matrix, shared queue and neighbor provenance controls passed")
 
 
 def main():
@@ -206,7 +268,7 @@ def main():
     p.add_argument("--seed",type=int,default=3060)
     a=p.parse_args()
     if a.list:
-        print(json.dumps({"direct_cases":{k:[p.__dict__ for p in v.paths] for k,v in SCENARIOS.items()},
+        print(json.dumps({"direct_cases":{k:{"paths":[p.__dict__ for p in v.paths],"shared_rate":v.shared_rate,"parallelism":v.parallelism} for k,v in SCENARIOS.items()},
                           "requires_separate_fixture":PENDING,"duration_seconds":DURATION},indent=2));return
     if a.self_test:self_test();return
     need(a.case in SCENARIOS,"case not implemented; use --list for pending owned fixtures")
