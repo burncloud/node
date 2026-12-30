@@ -740,7 +740,7 @@ pub(super) async fn receive_links(
                         let peers = progress["peers"].as_u64().unwrap_or(0);
                         let speed = progress["speed_bps"].as_u64().unwrap_or(0);
                         eprintln!(
-                            "{}: {} | {}/{} bytes | reused={} | peers={} | {:.2} MiB/s",
+                            "{}: {} | {}/{} bytes | reused={} | contributing_peers={} | {:.2} MiB/s",
                             a.name,
                             status,
                             count,

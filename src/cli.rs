@@ -533,9 +533,14 @@ fn counter(value: &Value, key: &str) -> u64 {
 }
 
 fn transfer_stats(v: &Value) -> String {
+    let tables = v["phases"]["verified_table_sources"]
+        .as_u64()
+        .map(|n| format!(" · {n} table-verified sources"))
+        .unwrap_or_default();
     format!(
-        "{} peers · P2P {} · registry {} · reused {} · {}/s · {} retries",
+        "{} contributing peers{} · P2P {} · registry {} · reused {} · {}/s · {} retries",
         counter(v, "peers"),
+        tables,
         size(counter(v, "peer_bytes")),
         size(counter(v, "origin_bytes")),
         size(counter(v, "reused_bytes")),
