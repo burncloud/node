@@ -222,12 +222,20 @@ pub fn configured_relay_mode(relay: bool, configured: Option<&str>) -> Result<Re
     Ok(RelayMode::custom(urls))
 }
 
-fn checked_destination(mut address: EndpointAddr, allowed: &RelayMap) -> Result<EndpointAddr> {
+fn checked_destination(address: EndpointAddr, allowed: &RelayMap) -> Result<EndpointAddr> {
+    checked_destination_with_policy(address, allowed, false)
+}
+
+fn checked_destination_with_policy(
+    mut address: EndpointAddr,
+    allowed: &RelayMap,
+    relay_only: bool,
+) -> Result<EndpointAddr> {
     ensure!(address.addrs.len() <= MAX_ADDRS, "too many peer addresses");
     // A ticket can never choose the relay infrastructure. Direct mode has
     // an empty allowlist; custom mode uses only the owner's configured map.
     address.addrs.retain(|addr| match addr {
-        TransportAddr::Ip(ip) => valid_ip(ip),
+        TransportAddr::Ip(ip) => !relay_only && valid_ip(ip),
         TransportAddr::Relay(url) => allowed.contains(url),
         _ => false,
     });
@@ -275,6 +283,7 @@ struct State {
     allowed_relays: RelayMap,
     listener: Option<JoinHandle<()>>,
     sender_cc: Option<SenderCc>,
+    relay_only: bool,
 }
 
 impl Drop for State {
@@ -379,6 +388,7 @@ impl Node {
             allowed_relays,
             listener: Some(listener),
             sender_cc: Some(sender_cc),
+            relay_only: false,
         })))
     }
 
@@ -386,6 +396,19 @@ impl Node {
     /// no advertised incoming ALPN and no upload accept loop. Iroh provides
     /// a fresh cryptographic identity when no secret key is supplied.
     pub async fn bind_receive_only(relay_mode: RelayMode) -> Result<Self> {
+        Self::bind_receive_only_with_policy(relay_mode, false).await
+    }
+
+    /// Disable IP transports on the receiver itself, not through a firewall.
+    /// The owner-selected custom relay allowlist still applies to every ticket.
+    pub async fn bind_receive_only_with_policy(
+        relay_mode: RelayMode,
+        relay_only: bool,
+    ) -> Result<Self> {
+        ensure!(
+            !relay_only || matches!(&relay_mode, RelayMode::Custom(_)),
+            "forced relay requires an explicit custom relay allowlist"
+        );
         let allowed_relays = relay_mode.relay_map();
         let relay = !allowed_relays.is_empty();
         let config = QuicTransportConfig::builder()
@@ -399,12 +422,17 @@ impl Node {
             .alpns(Vec::new())
             .transport_config(config)
             .portmapper_config(PortmapperConfig::Disabled)
-            .clear_ip_transports()
-            .bind_addr((Ipv4Addr::UNSPECIFIED, 0))?
-            .bind_addr_with_opts(
-                (Ipv6Addr::UNSPECIFIED, 0),
-                BindOpts::default().set_is_required(false),
-            )?;
+            .clear_ip_transports();
+        let builder = if relay_only {
+            builder
+        } else {
+            builder
+                .bind_addr((Ipv4Addr::UNSPECIFIED, 0))?
+                .bind_addr_with_opts(
+                    (Ipv6Addr::UNSPECIFIED, 0),
+                    BindOpts::default().set_is_required(false),
+                )?
+        };
         // Relay is separately and explicitly opted into by the device owner.
         // The direct-only mode must never contact the public relay service.
         let builder = if relay {
@@ -427,6 +455,7 @@ impl Node {
             allowed_relays,
             listener: None,
             sender_cc: None,
+            relay_only,
         })))
     }
 
@@ -495,7 +524,11 @@ impl Node {
     }
 
     pub async fn connect(&self, addr: EndpointAddr) -> Result<Peer> {
-        let addr = checked_destination(addr, &self.0.allowed_relays)?;
+        let addr = if self.0.relay_only {
+            checked_destination_with_policy(addr, &self.0.allowed_relays, true)?
+        } else {
+            checked_destination(addr, &self.0.allowed_relays)?
+        };
         ensure!(
             addr.id != self.0.endpoint.id(),
             "cannot download from this node itself"
@@ -1113,6 +1146,40 @@ mod tests {
         let filtered = checked_destination(addr, &map)?;
         assert_eq!(filtered.ip_addrs().count(), 1);
         assert_eq!(filtered.relay_urls().count(), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn forced_receiver_has_no_bound_ip_transport() -> Result<()> {
+        // Keep the fixture port owned by this test; no external relay access.
+        let socket = std::net::TcpListener::bind(("127.0.0.1", 0))?;
+        let url = format!("http://127.0.0.1:{}/", socket.local_addr()?.port());
+        let relay = configured_relay_mode(true, Some(&url))?;
+        let node = Node::bind_receive_only_with_policy(relay, true).await?;
+        assert!(node.0.endpoint.bound_sockets().is_empty());
+        assert!(node.address().ip_addrs().next().is_none());
+        assert!(node.0.listener.is_none());
+        assert!(node.0.relay_only);
+        Ok(())
+    }
+
+    #[test]
+    fn forced_relay_rejects_direct_or_unapproved_ticket_paths() -> Result<()> {
+        let id = SecretKey::generate().public();
+        let mode = configured_relay_mode(true, Some("https://relay.example/"))?;
+        let allowed = mode.relay_map();
+        let approved: RelayUrl = "https://relay.example/".parse()?;
+        let rejected: RelayUrl = "https://other.example/".parse()?;
+        let ip = "127.0.0.1:2345".parse()?;
+        let direct = EndpointAddr::new(id).with_ip_addr(ip);
+        assert!(checked_destination_with_policy(direct.clone(), &allowed, true).is_err());
+        let mixed = direct.clone().with_relay_url(rejected);
+        assert!(checked_destination_with_policy(mixed, &allowed, true).is_err());
+        let valid = direct.with_relay_url(approved.clone());
+        let result = checked_destination_with_policy(valid.clone(), &allowed, true)?;
+        assert_eq!(result.ip_addrs().count(), 0);
+        assert_eq!(result.relay_urls().collect::<Vec<_>>(), vec![&approved]);
+        assert_eq!(checked_destination(valid.clone(), &allowed)?, valid);
         Ok(())
     }
 
