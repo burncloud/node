@@ -13,6 +13,50 @@ $ErrorActionPreference='Stop'
 function Require([bool]$Condition,[string]$Message) {
     if (-not $Condition) { throw $Message }
 }
+# Windows PowerShell 5.1 may turn normal native stderr progress into a
+# terminating NativeCommandError. Use an owned process, no shell, drain both
+# streams without exposing contents. Quote Windows argv including trailing
+# backslashes rather than concatenating untrusted file paths into a command.
+function Quote-NativeArg([string]$Arg) {
+    if ($Arg.Length -gt 0 -and $Arg -notmatch '[\s"]') {return $Arg}
+    $b=New-Object Text.StringBuilder
+    $null=$b.Append('"');$slashes=0
+    foreach ($c in $Arg.ToCharArray()) {
+        if ($c -eq [char]92) {$slashes++;continue}
+        if ($c -eq '"') {
+            $null=$b.Append(('\'*(2*$slashes+1)));$null=$b.Append('"')
+        } else {
+            $null=$b.Append(('\'*$slashes));$null=$b.Append($c)
+        }
+        $slashes=0
+    }
+    $null=$b.Append(('\'*(2*$slashes)));$null=$b.Append('"')
+    return $b.ToString()
+}
+function Invoke-OpenSsl([string]$Exe,[string[]]$Arguments,[int]$TimeoutSeconds=60) {
+    $info=New-Object Diagnostics.ProcessStartInfo
+    $info.FileName=$Exe
+    $info.Arguments=($Arguments | ForEach-Object {Quote-NativeArg $_}) -join ' '
+    $info.UseShellExecute=$false;$info.CreateNoWindow=$true
+    $info.RedirectStandardOutput=$true;$info.RedirectStandardError=$true
+    $proc=New-Object Diagnostics.Process
+    $proc.StartInfo=$info;$started=$false
+    try {
+        $started=$proc.Start();Require $started 'Owned OpenSSL process failed to start'
+        $stdout=$proc.StandardOutput.ReadToEndAsync();$stderr=$proc.StandardError.ReadToEndAsync()
+        if (-not $proc.WaitForExit($TimeoutSeconds*1000)) {
+            $proc.Kill();$null=$proc.WaitForExit(10000)
+            throw 'Owned OpenSSL process timed out'
+        }
+        $proc.WaitForExit()
+        # Drain and discard normal native diagnostics, never echo them.
+        $null=$stdout.GetAwaiter().GetResult();$null=$stderr.GetAwaiter().GetResult()
+        return $proc.ExitCode
+    } finally {
+        if ($started -and -not $proc.HasExited) {try {$proc.Kill()} catch {}}
+        $proc.Dispose()
+    }
+}
 function Local-RegularFile([string]$Path) {
     Require (-not [string]::IsNullOrWhiteSpace($Path)) 'Specify a local file'
     $item=Get-Item -LiteralPath $Path -Force
@@ -69,10 +113,10 @@ if ($Mode -ceq 'Prepare') {
     $dir=New-PrivateDirectory
     $pem=Join-Path $dir 'recipient-public.pem'
     $key=Join-Path $dir 'recipient-private.pem'
-    & $ssl req -x509 -newkey rsa:3072 -nodes -days 2 -sha256 -subj '/CN=BurnCloud-3060-Private-Pilot-Recipient' -keyout $key -out $pem 2>$null | Out-Null
-    Require ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $key) -and (Test-Path -LiteralPath $pem)) 'Local certificate generation failed'
-    & $ssl x509 -in $pem -checkend 7500 -noout 2>$null | Out-Null
-    Require ($LASTEXITCODE -eq 0) 'Public recipient certificate expires too soon'
+    $rc=Invoke-OpenSsl $ssl @('req','-x509','-newkey','rsa:3072','-nodes','-days','2','-sha256','-subj','/CN=BurnCloud-3060-Private-Pilot-Recipient','-keyout',$key,'-out',$pem)
+    Require ($rc -eq 0 -and (Test-Path -LiteralPath $key) -and (Test-Path -LiteralPath $pem)) 'Local certificate generation failed'
+    $rc=Invoke-OpenSsl $ssl @('x509','-in',$pem,'-checkend','7500','-noout')
+    Require ($rc -eq 0) 'Public recipient certificate expires too soon'
     Write-Output ('Public PEM to send: '+$pem)
     Write-Output ('Public PEM SHA-256: '+(Get-PublicHash $pem))
     Write-Output ('Keep private recipient directory on this machine: '+$dir)
@@ -85,8 +129,8 @@ if ($Mode -ceq 'Prepare') {
     Require ((Get-PublicHash $cipher) -ceq $CipherSha256) 'Ciphertext SHA-256 mismatch'
     $ticket=Join-Path $dir ('ticket-'+[Guid]::NewGuid().ToString('N')+'.private')
     Require (-not (Test-Path -LiteralPath $ticket)) 'Refuse to replace existing ticket'
-    & $ssl cms -decrypt -binary -inform DER -in $cipher -recip $pem -inkey $key -out $ticket 2>$null | Out-Null
-    if ($LASTEXITCODE -ne 0) {if (Test-Path -LiteralPath $ticket) {Remove-Item -LiteralPath $ticket -Force};throw 'Local encrypted ticket decryption failed'}
+    $rc=Invoke-OpenSsl $ssl @('cms','-decrypt','-binary','-inform','DER','-in',$cipher,'-recip',$pem,'-inkey',$key,'-out',$ticket)
+    if ($rc -ne 0) {if (Test-Path -LiteralPath $ticket) {Remove-Item -LiteralPath $ticket -Force};throw 'Local encrypted ticket decryption failed'}
     $info=Get-Item -LiteralPath (Local-RegularFile $ticket)
     Require ($info.Length -gt 0 -and $info.Length -le 1048576) 'Unexpected opaque ticket length'
     Write-Output ('Local private ticket file: '+$ticket)

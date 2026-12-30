@@ -4,8 +4,13 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference='Stop'
 $scriptPath=Join-Path $PSScriptRoot 'prepare-native-p2p-recipient.ps1'
 $t=$null;$e=$null
-$null=[Management.Automation.Language.Parser]::ParseFile($scriptPath,[ref]$t,[ref]$e)
+$ast=[Management.Automation.Language.Parser]::ParseFile($scriptPath,[ref]$t,[ref]$e)
 if ($e.Count -ne 0) {throw 'Recipient helper parser failed'}
+$defs=@($ast.EndBlock.Statements | Where-Object {$_ -is [Management.Automation.Language.FunctionDefinitionAst] -and $_.Name -in @('Require','Quote-NativeArg','Invoke-OpenSsl')})
+if ($defs.Count -ne 3) {throw 'Missing native subprocess controls'}
+. ([ScriptBlock]::Create(($defs | ForEach-Object {$_.Extent.Text}) -join "`n"))
+Require ((Quote-NativeArg 'C:\folder with spaces\') -ceq '"C:\folder with spaces\\"') 'Trailing-backslash quoting failed'
+Require ((Quote-NativeArg 'a"b') -ceq '"a\"b"') 'Quote escaping failed'
 $dir=$null;$fixtureDir=Join-Path ([IO.Path]::GetTempPath()) ('bc-recipient-synthetic-'+[Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $fixtureDir | Out-Null
 try {
@@ -22,8 +27,8 @@ try {
     $plain=Join-Path $fixtureDir 'synthetic.bin'
     [IO.File]::WriteAllBytes($plain,[Text.Encoding]::ASCII.GetBytes('synthetic non-secret ticket envelope control'))
     $cipher=Join-Path $fixtureDir 'synthetic.cms'
-    & $ssl cms -encrypt -binary -aes-256-gcm -outform DER -recip $pem -keyopt rsa_padding_mode:oaep -keyopt rsa_oaep_md:sha256 -keyopt rsa_mgf1_md:sha256 -in $plain -out $cipher 2>$null | Out-Null
-    if ($LASTEXITCODE -ne 0) {throw 'Synthetic CMS encryption failed'}
+    $rc=Invoke-OpenSsl $ssl @('cms','-encrypt','-binary','-aes-256-gcm','-outform','DER','-recip',$pem,'-keyopt','rsa_padding_mode:oaep','-keyopt','rsa_oaep_md:sha256','-keyopt','rsa_mgf1_md:sha256','-in',$plain,'-out',$cipher)
+    if ($rc -ne 0) {throw 'Synthetic CMS encryption failed'}
     $hash=(Get-FileHash -LiteralPath $cipher -Algorithm SHA256).Hash.ToLowerInvariant()
     $before=@(Get-ChildItem -LiteralPath $dir -Filter '*.private').Count
     $failed=$false
