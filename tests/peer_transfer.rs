@@ -373,9 +373,24 @@ async fn native_loopback_seed(
     native_seed(data, None).await
 }
 
+#[derive(Clone, Copy)]
+enum SeedFault {
+    None,
+    ShortThenReset,
+    AlwaysShort,
+    WrongHash,
+}
 async fn native_seed(
     data: Bytes,
     relay: Option<iroh::RelayUrl>,
+) -> Result<(iroh::Endpoint, String, String, tokio::task::JoinSet<()>)> {
+    native_seed_fault(data, relay, SeedFault::None, Arc::new(AtomicU64::new(0))).await
+}
+async fn native_seed_fault(
+    data: Bytes,
+    relay: Option<iroh::RelayUrl>,
+    fault: SeedFault,
+    first_piece_attempts: Arc<AtomicU64>,
 ) -> Result<(iroh::Endpoint, String, String, tokio::task::JoinSet<()>)> {
     use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
     use iroh::{
@@ -448,6 +463,7 @@ async fn native_seed(
                 incoming=endpoint.accept()=>{
                     let Some(incoming)=incoming else {break};
                     let data=seed_data.clone(); let table=table.clone(); let cap=cap.clone();
+                    let first_piece_attempts=first_piece_attempts.clone();
                     clients.spawn(async move {
                         let Ok(Ok(conn))=timeout(TIMEOUT,incoming).await else {return};
                         let mut streams=JoinSet::new();
@@ -457,13 +473,45 @@ async fn native_seed(
                                 incoming=conn.accept_bi(), if streams.len()<8=>{
                                     let Ok((mut send,mut recv))=incoming else {break};
                                     let cap=cap.clone(); let data=data.clone(); let table=table.clone();
+                                    let first_piece_attempts=first_piece_attempts.clone();
                                     streams.spawn(async move {
                                         let request=timeout(TIMEOUT,recv.read_to_end(68)).await??;
                                         let body=if request==cap.as_bytes(){Some(table)} else if request.len()==68 && request.starts_with(cap.as_bytes()) {
                                             let i=u32::from_be_bytes(request[64..].try_into()?) as usize;
                                             i.checked_mul(PIECE).filter(|&start|start<data.len()).map(|start|data.slice(start..(start+PIECE).min(data.len())))
                                         } else {None};
-                                        if let Some(b)=body{send.write_all(&[0]).await?;send.write_all(&b).await?;}else{send.write_all(&[1]).await?;}
+                                        if let Some(b)=body {
+                                            send.write_all(&[0]).await?;
+                                            if request.len()==68 && request[64..]==[0,0,0,0] {
+                                                let attempt=first_piece_attempts.fetch_add(1,Ordering::Relaxed);
+                                                match fault {
+                                                    SeedFault::ShortThenReset if attempt==0 => {
+                                                        send.write_all(&b[..b.len()/2]).await?;
+                                                        // Old v1 seeder that cleanly FINs an incomplete response.
+                                                        send.finish()?;
+                                                        return Ok(());
+                                                    }
+                                                    SeedFault::ShortThenReset if attempt==1 => {
+                                                        send.reset(1u32.into())?;
+                                                        return Ok(());
+                                                    }
+                                                    SeedFault::AlwaysShort => {
+                                                        send.write_all(&b[..b.len()/2]).await?;
+                                                        send.finish()?;
+                                                        return Ok(());
+                                                    }
+                                                    SeedFault::WrongHash => {
+                                                        let mut bad=b.to_vec();
+                                                        bad[0]^=1;
+                                                        send.write_all(&bad).await?;
+                                                        send.finish()?;
+                                                        return Ok(());
+                                                    }
+                                                    _ => {}
+                                                }
+                                            }
+                                            send.write_all(&b).await?;
+                                        } else { send.write_all(&[1]).await?; }
                                         send.finish()?;
                                         Ok::<_,anyhow::Error>(())
                                     });
@@ -476,6 +524,64 @@ async fn native_seed(
         }
     });
     Ok((seed, ticket, saved_test_cap, sessions))
+}
+
+#[tokio::test]
+async fn single_seed_recovers_short_fin_and_reset_without_accepting_bad_bytes() -> Result<()> {
+    let data = weights(9);
+    let hash = digest(&data);
+    let attempts = Arc::new(AtomicU64::new(0));
+    let (_seed, ticket, cap, mut sessions) = native_seed_fault(
+        data.clone(),
+        None,
+        SeedFault::ShortThenReset,
+        attempts.clone(),
+    )
+    .await?;
+    let tmp = tempdir()?;
+    let receiver = Daemon::with_mode(tmp.path(), None, None, None, Some("receive-direct")).await?;
+    let res=receiver.post("p2p/fetch",json!({"model":"recover","tickets":[ticket],"expected_digest":hash,"expected_bytes":data.len(),"stream":false})).await?;
+    assert_eq!(res["independent_pin_verified"], true);
+    receiver.verify("recover", &hash).await?;
+    assert_eq!(
+        tokio::fs::read(receiver.blob(&hash)).await?.as_slice(),
+        data.as_ref()
+    );
+    let status = receiver.status().await?;
+    assert_eq!(status["last"]["peer_bytes"], data.len());
+    assert_eq!(status["last"]["origin_bytes"], 0);
+    assert_eq!(status["last"]["retries"], 2);
+    assert_eq!(attempts.load(Ordering::Relaxed), 3);
+    receiver.kill().await?;
+    assert_no_test_capability(tmp.path(), &ticket, &cap)?;
+    sessions.abort_all();
+    Ok(())
+}
+
+#[tokio::test]
+async fn single_seed_repeated_short_fin_is_bounded_and_wrong_hash_never_retried() -> Result<()> {
+    for (fault, maximum) in [(SeedFault::AlwaysShort, 4), (SeedFault::WrongHash, 1)] {
+        let data = weights(5);
+        let hash = digest(&data);
+        let attempts = Arc::new(AtomicU64::new(0));
+        let (_seed, ticket, cap, mut sessions) =
+            native_seed_fault(data.clone(), None, fault, attempts.clone()).await?;
+        let tmp = tempdir()?;
+        let receiver =
+            Daemon::with_mode(tmp.path(), None, None, None, Some("receive-direct")).await?;
+        assert!(receiver.post("p2p/fetch",json!({"model":"refused","tickets":[ticket],"expected_digest":hash,"expected_bytes":data.len(),"stream":false})).await.is_err());
+        assert!(!receiver.blob(&hash).exists());
+        let map = tokio::fs::read(receiver.blob(&hash).with_extension("swarm.map")).await?;
+        assert_eq!(
+            map[0], 0,
+            "rejected bytes must never mark the piece complete"
+        );
+        assert_eq!(attempts.load(Ordering::Relaxed), maximum);
+        receiver.kill().await?;
+        assert_no_test_capability(tmp.path(), &ticket, &cap)?;
+        sessions.abort_all();
+    }
+    Ok(())
 }
 
 #[tokio::test]

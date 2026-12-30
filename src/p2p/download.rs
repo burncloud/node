@@ -6,7 +6,7 @@ use super::{
 };
 use crate::{
     store::{Origin, hash_file},
-    transport::Peer,
+    transport::{Peer, RecoverablePeerStream},
 };
 use anyhow::{Context, Result, bail, ensure};
 use futures_util::{
@@ -45,7 +45,20 @@ impl Source {
                 .await??
             }
         };
-        ensure!(data.len() == n, "wrong piece length");
+        if data.len() < n && matches!(self, Self::Seed { .. }) {
+            // Compatibility with old peers that emitted a clean FIN after
+            // a partial write. Never accept or persist the short piece.
+            return Err(anyhow::anyhow!(
+                "short piece {i}: expected {n} bytes, received {}",
+                data.len()
+            )
+            .context(RecoverablePeerStream));
+        }
+        ensure!(
+            data.len() == n,
+            "wrong piece {i} length: expected {n} bytes, received {}",
+            data.len()
+        );
         Ok(data)
     }
 }
@@ -210,7 +223,14 @@ struct SenderSlot {
     active: usize,
     attempted: bool,
     bad: bool,
+    serial: bool,
+    epoch: u32,
+    consecutive_interruptions: u8,
+    total_interruptions: u8,
 }
+
+const MAX_CONSECUTIVE_INTERRUPTION_RETRIES: u8 = 3;
+const MAX_TOTAL_INTERRUPTION_RETRIES: u8 = 24;
 
 impl SenderSlot {
     fn new(seed: bool) -> Self {
@@ -219,12 +239,57 @@ impl SenderSlot {
             active: 0,
             attempted: false,
             bad: false,
+            serial: false,
+            epoch: 0,
+            consecutive_interruptions: 0,
+            total_interruptions: 0,
         }
     }
 
-    fn start(&mut self) {
+    fn for_source(source: &Source) -> Self {
+        let mut slot = Self::new(matches!(source, Source::Seed { .. }));
+        // Do not fill the shared QUIC send window with six full pieces on a
+        // bandwidth-limited relay. Direct peers retain normal parallelism.
+        if let Source::Seed { peer, .. } = source {
+            slot.serial = peer.route() == "relay";
+        }
+        slot
+    }
+
+    fn start(&mut self) -> u32 {
         self.active += 1;
         self.attempted = true;
+        self.epoch
+    }
+
+    fn success(&mut self, epoch: u32) {
+        if epoch == self.epoch {
+            self.consecutive_interruptions = 0;
+        }
+    }
+
+    fn failure(&mut self, epoch: u32, recoverable: bool) {
+        if self.bad || !self.seed || !recoverable {
+            self.bad = true;
+            return;
+        }
+        // Failed streams launched before serial recovery must not immediately
+        // exhaust its retry budget. They still count in transfer diagnostics.
+        if epoch != self.epoch {
+            return;
+        }
+        if !self.serial {
+            self.serial = true;
+            self.epoch += 1;
+            return;
+        }
+        self.consecutive_interruptions += 1;
+        self.total_interruptions += 1;
+        if self.consecutive_interruptions >= MAX_CONSECUTIVE_INTERRUPTION_RETRIES
+            || self.total_interruptions >= MAX_TOTAL_INTERRUPTION_RETRIES
+        {
+            self.bad = true;
+        }
     }
 }
 
@@ -239,7 +304,7 @@ fn next_source(slots: &[SenderSlot], cursor: usize, allow_extra: bool) -> Option
         .or_else(|| {
             if allow_extra {
                 ordered
-                    .filter(|&i| slots[i].seed && !slots[i].bad)
+                    .filter(|&i| slots[i].seed && !slots[i].bad && !slots[i].serial)
                     .min_by_key(|&i| slots[i].active)
             } else {
                 None
@@ -255,7 +320,13 @@ struct PieceJob<'a> {
 }
 
 impl PieceJob<'_> {
-    async fn read(&self, src: usize, source: Arc<Source>, i: u32) -> (usize, u32, Result<Vec<u8>>) {
+    async fn read(
+        &self,
+        src: usize,
+        epoch: u32,
+        source: Arc<Source>,
+        i: u32,
+    ) -> (usize, u32, u32, Result<Vec<u8>>) {
         let task = async {
             let n = piece_len(self.content.size, i)?;
             self.shared.down.pace(n as u64).await;
@@ -263,7 +334,7 @@ impl PieceJob<'_> {
             ensure!(valid(self.index, i, &data), "piece checksum mismatch");
             Ok(data)
         };
-        (src, i, task.await)
+        (src, epoch, i, task.await)
     }
 
     async fn run(
@@ -278,7 +349,7 @@ impl PieceJob<'_> {
         let mut sources: Vec<_> = sources.into_iter().map(Arc::new).collect();
         let mut slots: Vec<_> = sources
             .iter()
-            .map(|s| SenderSlot::new(matches!(s.as_ref(), Source::Seed { .. })))
+            .map(|s| SenderSlot::for_source(s.as_ref()))
             .collect();
         let mut cursor = 0;
         let mut discovering = true;
@@ -303,10 +374,10 @@ impl PieceJob<'_> {
                     break;
                 };
                 if let Some(i) = tasks.pop_front() {
-                    slots[src].start();
+                    let epoch = slots[src].start();
                     cursor = (src + 1) % slots.len();
                     pending.insert(i, (src, Some(Instant::now() + Duration::from_secs(3)), 1u8));
-                    inflight.push(self.read(src, Arc::clone(&sources[src]), i));
+                    inflight.push(self.read(src, epoch, Arc::clone(&sources[src]), i));
                 }
             }
             if (pending.is_empty() && tasks.is_empty()) || (inflight.is_empty() && !discovering) {
@@ -349,7 +420,7 @@ impl PieceJob<'_> {
                 result = timeout_at(discovery_deadline, discovery.next()), if discovering => {
                     match result {
                         Ok(Some(Ok(source))) => {
-                            slots.push(SenderSlot::new(matches!(&source, Source::Seed { .. })));
+                            slots.push(SenderSlot::for_source(&source));
                             sources.push(Arc::new(source));
                         }
                         Ok(Some(Err(_))) => {
@@ -369,16 +440,16 @@ impl PieceJob<'_> {
                     }
                 } => {
                     let (_, i, other) = hedge.context("lost backup deadline")?;
-                    slots[other].start();
+                    let epoch = slots[other].start();
                     let task = pending.get_mut(&i).context("lost backup piece")?;
                     task.1 = None;
                     task.2 += 1;
                     p.hedges += 1;
-                    inflight.push(self.read(other, Arc::clone(&sources[other]), i));
+                    inflight.push(self.read(other, epoch, Arc::clone(&sources[other]), i));
                     continue;
                 }
             };
-            let (src, i, result) = next.context("missing piece response")?;
+            let (src, epoch, i, result) = next.context("missing piece response")?;
             slots[src].active = slots[src]
                 .active
                 .checked_sub(1)
@@ -389,6 +460,7 @@ impl PieceJob<'_> {
             task.2 -= 1;
             match result {
                 Ok(data) => {
+                    slots[src].success(epoch);
                     pending.remove(&i);
                     proven.insert(src);
                     partial.write(i, &data).await?;
@@ -405,16 +477,20 @@ impl PieceJob<'_> {
                         .await?;
                 }
                 Err(e) => {
+                    let retryable = e.downcast_ref::<RecoverablePeerStream>().is_some();
+                    slots[src].failure(epoch, retryable);
                     last_error = Some(e);
-                    slots[src].bad = true;
                     if task.2 == 0 {
                         pending.remove(&i);
                         tasks.push_front(i);
                     }
                     p.retries += 1;
-                    self.tx
-                        .send(p.update("retrying piece on another source"))
-                        .await?;
+                    let status = if retryable && !slots[src].bad {
+                        "retrying interrupted peer stream serially"
+                    } else {
+                        "retrying piece on another source"
+                    };
+                    self.tx.send(p.update(status)).await?;
                 }
             }
         }
@@ -739,6 +815,39 @@ mod sender_slots_tests {
         slots[1].start();
         slots[1].active -= 1;
         assert_eq!(next_source(&slots, 0, true), Some(1));
+    }
+
+    #[test]
+    fn interruption_drains_parallel_epoch_then_retries_serial_and_caps_budget() {
+        let mut slots = vec![SenderSlot::new(true)];
+        let original = slots[0].start();
+        let second = slots[0].start();
+        assert_eq!(original, second);
+        slots[0].active -= 1;
+        slots[0].failure(original, true);
+        assert!(slots[0].serial && !slots[0].bad);
+        assert_eq!(next_source(&slots, 0, true), None);
+        slots[0].active -= 1;
+        slots[0].failure(second, true);
+        assert_eq!(slots[0].consecutive_interruptions, 0);
+        assert_eq!(next_source(&slots, 0, true), Some(0));
+        let serial = slots[0].start();
+        assert_eq!(next_source(&slots, 0, true), None);
+        slots[0].active -= 1;
+        slots[0].failure(serial, true);
+        assert!(!slots[0].bad);
+        slots[0].success(serial);
+        assert_eq!(slots[0].consecutive_interruptions, 0);
+        for _ in 0..super::MAX_CONSECUTIVE_INTERRUPTION_RETRIES {
+            slots[0].failure(serial, true);
+        }
+        assert!(slots[0].bad);
+        let mut checksum = SenderSlot::new(true);
+        checksum.failure(0, false);
+        assert!(checksum.bad && !checksum.serial);
+        let mut origin = SenderSlot::new(false);
+        origin.failure(0, true);
+        assert!(origin.bad);
     }
 
     #[test]
