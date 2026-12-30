@@ -46,14 +46,19 @@ pub(crate) struct SeedOnce {
 
 fn local_absolute(path: &Path) -> Result<()> {
     ensure!(
-        path.is_absolute() && path.file_name().is_some(),
+        path.is_absolute()
+            && path.file_name().is_some()
+            && !path.components().any(|c| matches!(
+                c,
+                std::path::Component::ParentDir | std::path::Component::CurDir
+            )),
         "one-shot seed needs an absolute local path"
     );
     #[cfg(windows)]
     ensure!(
         matches!(
             path.components().next(),
-            Some(std::path::Component::Prefix(p)) if matches!(p.kind(), std::path::Prefix::Disk(_))
+            Some(std::path::Component::Prefix(p)) if matches!(p.kind(), std::path::Prefix::Disk(_) | std::path::Prefix::VerbatimDisk(_))
         ),
         "one-shot seed requires ordinary local Windows drive paths"
     );
@@ -182,44 +187,95 @@ impl WorkRoot {
     }
 }
 
+// Internal caller supplies an immutable independently pinned file. The engine
+// caller builds this list only from the embedded official archive catalog.
+pub(crate) struct SourcePin {
+    pub(crate) file: PathBuf,
+    pub(crate) digest: String,
+    pub(crate) bytes: u64,
+}
+
 impl SeedOnce {
     pub(crate) async fn run(self) -> Result<()> {
         let digest = format!(
             "sha256:{}",
             self.sha256.strip_prefix("sha256:").unwrap_or(&self.sha256)
         );
-        super::raw(&digest)?;
-        let transport = if self.relay {
-            SeedTransport::AuthenticatedRelay
-        } else {
-            let ip = self.bind_ip.context("explicit bind IP required")?;
-            ensure!(
-                ip.is_private() || ip.is_loopback(),
-                "one-shot sender requires private IPv4"
-            );
-            SeedTransport::PrivateIpv4(ip)
-        };
+        run_leased_seed(
+            vec![SourcePin {
+                file: self.file,
+                digest,
+                bytes: self.bytes,
+            }],
+            true,
+            self.work_dir,
+            self.bind_ip,
+            self.relay,
+            self.seconds,
+            self.min_ready_seconds,
+        )
+        .await
+    }
+}
+
+pub(crate) async fn run_leased_seed(
+    pins: Vec<SourcePin>,
+    gguf: bool,
+    work_dir: PathBuf,
+    bind_ip: Option<Ipv4Addr>,
+    relay: bool,
+    seconds: u64,
+    min_ready_seconds: u64,
+) -> Result<()> {
+    ensure!(
+        !pins.is_empty() && pins.len() <= 8 && (!gguf || pins.len() == 1),
+        "invalid one-shot pin selection"
+    );
+    let transport = if relay {
         ensure!(
-            self.min_ready_seconds < self.seconds,
-            "minimum ready window must be less than total lease"
+            bind_ip.is_none(),
+            "relay-only source cannot bind a direct IP"
         );
-        let input = open_source(&self.file, self.bytes)?;
-        let work = WorkRoot::create(&self.work_dir)?;
-        let ready = AtomicBool::new(false);
-        let started = std::time::Instant::now();
-        let deadline = started + Duration::from_secs(self.seconds);
-        let min_ready = Duration::from_secs(self.min_ready_seconds);
-        let task = async {
-            // Scratch is exclusively inside a fresh private owner root. Only
-            // this process owns and removes the scratch; no existing user data.
-            let temp = tempfile::Builder::new()
-                .prefix("seed-scratch-")
-                .tempdir_in(&work.path)?;
-            let root = temp.path().to_path_buf();
-            tokio::fs::create_dir(root.join("blobs")).await?;
+        SeedTransport::AuthenticatedRelay
+    } else {
+        let ip = bind_ip.context("explicit bind IP required")?;
+        ensure!(
+            ip.is_private() || ip.is_loopback(),
+            "one-shot sender requires private IPv4"
+        );
+        SeedTransport::PrivateIpv4(ip)
+    };
+    ensure!(
+        min_ready_seconds > 0 && min_ready_seconds < seconds && (60..=3600).contains(&seconds),
+        "minimum ready window must be less than bounded total lease"
+    );
+    let started = std::time::Instant::now();
+    let deadline = started + Duration::from_secs(seconds);
+    let min_ready = Duration::from_secs(min_ready_seconds);
+    let mut seen = std::collections::BTreeSet::new();
+    let mut opened = Vec::new();
+    for pin in &pins {
+        super::raw(&pin.digest)?;
+        ensure!(
+            pin.bytes >= 24 && pin.bytes <= 1099511627776 && seen.insert(pin.digest.clone()),
+            "invalid or duplicate independent source pin"
+        );
+        opened.push(open_source(&pin.file, pin.bytes)?);
+    }
+    let work = WorkRoot::create(&work_dir)?;
+    let ready = AtomicBool::new(false);
+    let task = async {
+        let temp = tempfile::Builder::new()
+            .prefix("seed-scratch-")
+            .tempdir_in(&work.path)?;
+        let root = temp.path().to_path_buf();
+        tokio::fs::create_dir(root.join("blobs")).await?;
+        // All selected originals must be independently validated before any
+        // grant or network listener is initialized. Never serve a partial bundle.
+        for (pin, input) in pins.iter().zip(opened) {
             let blob = root
                 .join("blobs")
-                .join(format!("sha256-{}", super::raw(&digest)?));
+                .join(format!("sha256-{}", super::raw(&pin.digest)?));
             let mut source = tokio::fs::File::from_std(input);
             let mut output = tokio::fs::OpenOptions::new()
                 .write(true)
@@ -237,80 +293,85 @@ impl SeedOnce {
                 count = count
                     .checked_add(n as u64)
                     .context("source length overflow")?;
-                ensure!(count <= self.bytes, "source exceeded independent size");
+                ensure!(count <= pin.bytes, "source exceeded independent size");
                 hash.update(&buf[..n]);
                 output.write_all(&buf[..n]).await?;
             }
             ensure!(
-                count == self.bytes && format!("sha256:{:x}", hash.finalize()) == digest,
+                count == pin.bytes && format!("sha256:{:x}", hash.finalize()) == pin.digest,
                 "source SHA-256 differs from independent pin"
             );
             output.sync_all().await?;
             drop(output);
             drop(source);
-            let checked = blob.clone();
-            tokio::task::spawn_blocking(move || crate::store::inspect(&checked)).await??;
-            let network = Network::new_ephemeral_seed(root, transport)?;
-            let ticket = network.share_ephemeral_blob(&digest, self.bytes).await?;
-            let status = network.status();
-            let obs = status
-                .get("network_observation")
-                .context("missing source observation")?;
-            if self.relay {
-                ensure!(
-                    status["relay_only"] == true
-                        && status["relay_auth_configured"] == true
-                        && obs["bound_ipv4"] == false
-                        && obs["bound_ipv6"] == false,
-                    "one-shot relay source policy mismatch"
-                );
-            } else {
-                ensure!(
-                    status["relay"] == false
-                        && obs["bound_ipv4"] == true
-                        && obs["bound_ipv6"] == false,
-                    "one-shot direct source policy mismatch"
-                );
+            if gguf {
+                tokio::task::spawn_blocking(move || crate::store::inspect(&blob)).await??;
             }
+        }
+        let network = Network::new_ephemeral_seed(root, transport)?;
+        let mut tickets = Vec::new();
+        for pin in &pins {
+            tickets.push(network.share_ephemeral_blob(&pin.digest, pin.bytes).await?);
+        }
+        let status = network.status();
+        let obs = status
+            .get("network_observation")
+            .context("missing source observation")?;
+        if relay {
             ensure!(
-                deadline.saturating_duration_since(std::time::Instant::now()) >= min_ready,
-                "insufficient lease remaining before publication"
+                status["relay_only"] == true
+                    && status["relay_auth_configured"] == true
+                    && obs["bound_ipv4"] == false
+                    && obs["bound_ipv6"] == false,
+                "one-shot relay source policy mismatch"
             );
-            let path = work.publish(&ticket)?;
-            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-            if remaining < min_ready {
-                fs::remove_file(&path).context("remove unpublished expired ticket")?;
-                anyhow::bail!("insufficient lease remaining at readiness");
-            }
-            ready.store(true, Ordering::Relaxed);
-            println!(
-                "{}",
-                json!({"seed_ready":true,"ticket_file":path,"sha256":digest,"bytes":self.bytes,
-                "relay_only":self.relay,"process_limit_seconds":self.seconds,
-                "elapsed_ms":started.elapsed().as_millis(),
-                "remaining_lease_ms":remaining.as_millis(),
-                "minimum_ready_seconds":self.min_ready_seconds,
-                "scope":"owner one-shot process-local GGUF seed; stop invalidates only this grant"})
-            );
-            std::io::stdout().flush()?;
-            std::future::pending::<()>().await;
-            Ok::<(), anyhow::Error>(())
-        };
-        tokio::select! {
-            result=tokio::time::timeout_at(tokio::time::Instant::from_std(deadline),task)=>{
-                match result {
-                    Ok(result)=>result?,
-                    Err(_) => ensure!(ready.load(Ordering::Relaxed), "one-shot seed expired before readiness"),
-                }
-            }
-            _=crate::shutdown_signal()=>{}
-        }
-        if ready.load(Ordering::Relaxed) {
-            println!(
-                "{}",
-                json!({"seed_stopped":true,"scope":"temporary source process ended; ticket invalid"})
+        } else {
+            ensure!(
+                status["relay"] == false && obs["bound_ipv4"] == true && obs["bound_ipv6"] == false,
+                "one-shot direct source policy mismatch"
             );
         }
-        Ok(())
+        ensure!(
+            deadline.saturating_duration_since(std::time::Instant::now()) >= min_ready,
+            "insufficient lease remaining before publication"
+        );
+        let path = work.publish(&tickets.join("\n"))?;
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining < min_ready {
+            fs::remove_file(&path).context("remove unpublished expired ticket")?;
+            anyhow::bail!("insufficient lease remaining at readiness");
+        }
+        ready.store(true, Ordering::Relaxed);
+        let mut receipt = json!({"seed_ready":true,"ticket_file":path,"ticket_count":tickets.len(),
+            "relay_only":relay,"process_limit_seconds":seconds,"elapsed_ms":started.elapsed().as_millis(),
+            "remaining_lease_ms":remaining.as_millis(),"minimum_ready_seconds":min_ready_seconds,
+            "scope":if gguf {"owner one-shot process-local GGUF seed; stop invalidates only this grant"} else {"owner one-shot process-local catalog-pinned original archive seed; stop invalidates all grants"}});
+        if gguf {
+            receipt["sha256"] = json!(pins[0].digest);
+            receipt["bytes"] = json!(pins[0].bytes);
+        } else {
+            receipt["archives"] = json!(
+                pins.iter()
+                    .map(|p| json!({"digest":p.digest,"bytes":p.bytes}))
+                    .collect::<Vec<_>>()
+            );
+        }
+        println!("{receipt}");
+        std::io::stdout().flush()?;
+        std::future::pending::<()>().await;
+        Ok::<(), anyhow::Error>(())
+    };
+    tokio::select! {
+        result=tokio::time::timeout_at(tokio::time::Instant::from_std(deadline),task)=>{
+            match result {Ok(result)=>result?,Err(_)=>ensure!(ready.load(Ordering::Relaxed),"one-shot seed expired before readiness")}
+        }
+        _=crate::shutdown_signal()=>{}
     }
+    if ready.load(Ordering::Relaxed) {
+        println!(
+            "{}",
+            json!({"seed_stopped":true,"scope":"temporary source process ended; ticket invalid"})
+        );
+    }
+    Ok(())
 }

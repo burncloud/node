@@ -317,7 +317,8 @@ impl Cache {
                         ".swarm.hashes",
                         ".transfer.lock",
                         ".partial",
-                        ".export.state"
+                        ".export.state",
+                        ".mirror.state"
                     ]
                     .iter()
                     .any(|suffix| name == format!("{base}{suffix}"))),
@@ -350,6 +351,40 @@ impl Cache {
     #[cfg(windows)]
     fn export_state(&self, a: &super::Asset) -> Result<PathBuf> {
         Ok(self.store.path(&pin(a).0)?.with_extension("export.state"))
+    }
+
+    #[cfg(windows)]
+    fn mirror_state(&self, a: &super::Asset) -> Result<PathBuf> {
+        Ok(self.store.path(&pin(a).0)?.with_extension("mirror.state"))
+    }
+    fn import_mirror(&self, a: &super::Asset, from: &Path, to: &Path) -> Result<()> {
+        #[cfg(windows)]
+        {
+            copy_exact_windows(a, from, to, &self.mirror_state(a)?)
+        }
+        #[cfg(not(windows))]
+        {
+            copy_exact(a, from, to)
+        }
+    }
+    fn complete_mirror_blob(&self, a: &super::Asset, path: &Path) -> Result<bool> {
+        if !path.try_exists()? {
+            return Ok(false);
+        }
+        match verified_archive(path, a) {
+            Ok(_) => Ok(true),
+            Err(_error) => {
+                #[cfg(windows)]
+                {
+                    verify_export_marker(a, &self.mirror_state(a)?)?;
+                    Ok(false)
+                }
+                #[cfg(not(windows))]
+                {
+                    Err(_error)
+                }
+            }
+        }
     }
 
     fn export(&self, a: &super::Asset, from: &Path, to: &Path) -> Result<()> {
@@ -686,6 +721,46 @@ pub(super) fn save_startup_selection(root: &Path, label: &str) -> Result<u64> {
     Ok(generation)
 }
 
+/// A standalone native source for the exact embedded catalog only. The
+/// existing persistent/auto Linux sender guard remains unchanged. No download,
+/// installation or management server is started by this command.
+pub(super) async fn seed_once_archives(
+    selection: Selection,
+    archive_dir: PathBuf,
+    work_dir: PathBuf,
+    bind_ip: Option<std::net::Ipv4Addr>,
+    relay: bool,
+    seconds: u64,
+    min_ready_seconds: u64,
+) -> Result<()> {
+    absolute(&archive_dir)?;
+    check_directory(&fs::symlink_metadata(&archive_dir)?)?;
+    let work_parent = fs::canonicalize(work_dir.parent().context("seed work parent missing")?)?;
+    ensure!(
+        !work_parent.starts_with(fs::canonicalize(&archive_dir)?),
+        "leased source must not be inside original archive directory"
+    );
+    let pins = selection
+        .assets
+        .iter()
+        .map(|a| crate::p2p::once::SourcePin {
+            file: archive_dir.join(&a.name),
+            digest: format!("sha256:{}", a.sha256),
+            bytes: a.bytes,
+        })
+        .collect();
+    crate::p2p::once::run_leased_seed(
+        pins,
+        false,
+        work_dir,
+        bind_ip,
+        relay,
+        seconds,
+        min_ready_seconds,
+    )
+    .await
+}
+
 /// Auto-seeding is explicit and capped; no default public relay or Windows sender.
 pub(super) fn check_auto_seed_output(output: &Path, relay: bool) -> Result<()> {
     ensure!(
@@ -886,8 +961,7 @@ pub(super) async fn mirror_receive(
         let mut origin = 0;
         if exported.try_exists()? {
             drop(verified_archive(&exported, a)?);
-        } else if path.try_exists()? {
-            drop(verified_archive(&path, a)?);
+        } else if cache.complete_mirror_blob(a, &path)? {
             cache.export(a, &path, &exported)?;
         } else {
             // New private scratch only. Corrupt/incomplete mirror data is
@@ -896,7 +970,7 @@ pub(super) async fn mirror_receive(
             let candidate = temp.path().join("official-archive");
             fetch_mirror(a, &candidate, &urls[&a.name]).await?;
             drop(verified_archive(&candidate, a)?);
-            copy_exact(a, &candidate, &path)?;
+            cache.import_mirror(a, &candidate, &path)?;
             cache.export(a, &path, &exported)?;
             origin = size;
         }

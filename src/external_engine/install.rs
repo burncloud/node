@@ -793,6 +793,124 @@ async fn ensure_installed_from_selected_source(
     ))
 }
 
+/// An explicitly requested ephemeral follow-on source after a complete verified
+/// acquisition. No setting is persisted and no background source is started.
+#[derive(Args, Default)]
+pub(crate) struct NativeArchiveSeedOptions {
+    #[arg(long)]
+    seed_once_work_dir: Option<PathBuf>,
+    #[arg(long)]
+    seed_bind_ip: Option<std::net::Ipv4Addr>,
+    #[arg(long)]
+    seed_via_relay: bool,
+    #[arg(long, value_parser=clap::value_parser!(u64).range(60..=3600))]
+    seed_seconds: Option<u64>,
+    #[arg(long, value_parser=clap::value_parser!(u64).range(1..=3599))]
+    seed_min_ready_seconds: Option<u64>,
+}
+struct ArchiveLease {
+    work_dir: PathBuf,
+    bind_ip: Option<std::net::Ipv4Addr>,
+    relay: bool,
+    seconds: u64,
+    min_ready_seconds: u64,
+}
+impl ArchiveLease {
+    async fn start(self, selection: Selection, archives: PathBuf, cache_dir: &Path) -> Result<()> {
+        // Keep the fresh source outside the existing receiver cache. The
+        // canonical cache path returned by the receiver may use a verbatim drive prefix.
+        let parent = fs::canonicalize(self.work_dir.parent().context("seed work parent missing")?)?;
+        ensure!(
+            !parent.starts_with(fs::canonicalize(cache_dir)?),
+            "leased source must not be inside receiver cache"
+        );
+        peer::seed_once_archives(
+            selection,
+            archives,
+            self.work_dir,
+            self.bind_ip,
+            self.relay,
+            self.seconds,
+            self.min_ready_seconds,
+        )
+        .await
+    }
+}
+impl NativeArchiveSeedOptions {
+    fn checked(self, legacy: bool, cache_dir: &Path) -> Result<Option<ArchiveLease>> {
+        let Some(path) = self.seed_once_work_dir else {
+            ensure!(
+                self.seed_bind_ip.is_none()
+                    && !self.seed_via_relay
+                    && self.seed_seconds.is_none()
+                    && self.seed_min_ready_seconds.is_none(),
+                "seed options require explicit seed-once work directory"
+            );
+            return Ok(None);
+        };
+        ensure!(
+            !legacy,
+            "choose either legacy Linux or leased native source, not both"
+        );
+        ensure!(
+            path.is_absolute() && path.file_name().is_some() && !path.try_exists()?,
+            "new absolute leased source work directory required"
+        );
+        ensure!(
+            !path.starts_with(cache_dir) && !cache_dir.starts_with(&path),
+            "leased source and receiver cache must be separate"
+        );
+        let parent = path.parent().context("seed work parent missing")?;
+        ensure!(
+            parent.is_dir(),
+            "leased source work parent must already exist"
+        );
+        if cache_dir.try_exists()? {
+            ensure!(
+                !fs::canonicalize(parent)?.starts_with(fs::canonicalize(cache_dir)?),
+                "leased source must not be inside receiver cache"
+            );
+        }
+        let seconds = self.seed_seconds.unwrap_or(900);
+        let min = self.seed_min_ready_seconds.unwrap_or(15);
+        ensure!(
+            min < seconds,
+            "minimum ready window must be less than total lease"
+        );
+        ensure!(
+            self.seed_via_relay != self.seed_bind_ip.is_some(),
+            "choose exactly one explicit private bind or authenticated owner relay"
+        );
+        if let Some(ip) = self.seed_bind_ip {
+            ensure!(
+                ip.is_private() || ip.is_loopback(),
+                "one-shot sender requires private IPv4"
+            );
+        }
+        ensure!(
+            std::env::var("BURNCLOUD_P2P_UPLOAD_BPS")
+                .ok()
+                .and_then(|x| x.parse::<u64>().ok())
+                .is_some_and(|x| (16384..=(1 << 40)).contains(&x)),
+            "leased seed requires explicit capped upload rate"
+        );
+        if self.seed_via_relay {
+            ensure!(
+                crate::config::var_os("BURNCLOUD_P2P_RELAY_URLS").is_some()
+                    && std::env::var_os("BURNCLOUD_P2P_RELAY_AUTH_FILE").is_some(),
+                "leased relay requires explicit private owner authorization"
+            );
+        }
+        Ok(Some(ArchiveLease {
+            work_dir: path,
+            bind_ip: self.seed_bind_ip,
+            relay: self.seed_via_relay,
+            seconds,
+            min_ready_seconds: min,
+        }))
+    }
+}
+
 #[derive(Subcommand)]
 pub(crate) enum EngineCommand {
     /// Inspect local hardware and show a pinned official package plan (no download or launch)
@@ -876,6 +994,25 @@ pub(crate) enum EngineCommand {
         #[arg(long, value_enum)]
         backend: Backend,
     },
+    /// Explicit leased native source for an already available original catalog archive set.
+    SeedOnce {
+        #[arg(long, value_enum)]
+        backend: Backend,
+        #[arg(long, value_enum)]
+        target_os: Option<peer::TargetOs>,
+        #[arg(long)]
+        archive_dir: PathBuf,
+        #[arg(long)]
+        work_dir: PathBuf,
+        #[arg(long, conflicts_with = "relay", required_unless_present = "relay")]
+        bind_ip: Option<std::net::Ipv4Addr>,
+        #[arg(long, conflicts_with = "bind_ip", required_unless_present = "bind_ip")]
+        relay: bool,
+        #[arg(long, default_value_t=900, value_parser=clap::value_parser!(u64).range(60..=3600))]
+        seconds: u64,
+        #[arg(long, default_value_t=15, value_parser=clap::value_parser!(u64).range(1..=3599))]
+        min_ready_seconds: u64,
+    },
     /// Receive exact pinned original official archives by P2P; never execute them.
     PeerFetch {
         #[arg(long, value_enum)]
@@ -892,6 +1029,8 @@ pub(crate) enum EngineCommand {
         /// these exact archives and write new protected local ticket file.
         #[arg(long)]
         seed_ticket_output: Option<PathBuf>,
+        #[command(flatten)]
+        native_seed: NativeArchiveSeedOptions,
     },
     /// Read only HTTP HEAD metadata for explicitly approved exact catalog mirror URLs.
     /// No archives, cache, installation, or verified identity claim.
@@ -921,6 +1060,8 @@ pub(crate) enum EngineCommand {
         /// Explicit opt-in; new private local file, no plaintext stdout.
         #[arg(long)]
         seed_ticket_output: Option<PathBuf>,
+        #[command(flatten)]
+        native_seed: NativeArchiveSeedOptions,
     },
     /// Receive and verify exact archives over P2P, then install them offline.
     PeerInstall {
@@ -1070,6 +1211,29 @@ impl EngineCommand {
                         "scope":"local registration only; seed reachability not tested"})
                 );
             }
+            Self::SeedOnce {
+                backend,
+                target_os,
+                archive_dir,
+                work_dir,
+                bind_ip,
+                relay,
+                seconds,
+                min_ready_seconds,
+            } => {
+                let os = target_os.map_or(std::env::consts::OS, peer::TargetOs::label);
+                let selection = Selection::for_platform(os, "x86_64", backend)?;
+                peer::seed_once_archives(
+                    selection,
+                    archive_dir,
+                    work_dir,
+                    bind_ip,
+                    relay,
+                    seconds,
+                    min_ready_seconds,
+                )
+                .await?;
+            }
             Self::PeerFetch {
                 backend,
                 target_os,
@@ -1077,9 +1241,11 @@ impl EngineCommand {
                 cache_dir,
                 relay,
                 seed_ticket_output,
+                native_seed,
             } => {
                 let os = target_os.map_or(std::env::consts::OS, peer::TargetOs::label);
                 let selection = Selection::for_platform(os, "x86_64", backend)?;
+                let native_seed = native_seed.checked(seed_ticket_output.is_some(), &cache_dir)?;
                 if let Some(output) = &seed_ticket_output {
                     peer::check_auto_seed_output(output, relay)?;
                 }
@@ -1097,6 +1263,8 @@ impl EngineCommand {
                         Some(&output),
                     )
                     .await?;
+                } else if let Some(lease) = native_seed {
+                    lease.start(selection, receipt.archives, &cache_dir).await?;
                 }
             }
             Self::MirrorProbe {
@@ -1123,9 +1291,11 @@ impl EngineCommand {
                 cache_dir,
                 relay,
                 seed_ticket_output,
+                native_seed,
             } => {
                 let os = target_os.map_or(std::env::consts::OS, peer::TargetOs::label);
                 let selection = Selection::for_platform(os, "x86_64", backend)?;
+                let native_seed = native_seed.checked(seed_ticket_output.is_some(), &cache_dir)?;
                 if let Some(output) = &seed_ticket_output {
                     peer::check_auto_seed_output(output, relay)?;
                 }
@@ -1145,6 +1315,8 @@ impl EngineCommand {
                         Some(&output),
                     )
                     .await?;
+                } else if let Some(lease) = native_seed {
+                    lease.start(selection, receipt.archives, &cache_dir).await?;
                 }
             }
             Self::PeerInstall {

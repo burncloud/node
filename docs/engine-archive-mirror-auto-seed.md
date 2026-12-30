@@ -84,3 +84,33 @@ explicitly authorized `engine mirror-fetch` and full independent catalog size an
 SHA verification before any publication. A HEAD pass is not bandwidth or
 cross-border acceptance. The synthetic test uses the two CUDA catalog sizes but
 no actual upstream archives, CUDA, or model execution.
+
+## Native leased follow-on source after a completed acquisition
+
+The original archive set can be shared for a bounded session on native Windows
+(or Linux), with explicit owner opt-in, upload cap, private address or approved
+authenticated relay, and a new private work directory **outside** the receiver
+cache. Every selected official archive is independently verified before the
+source listener is opened; no extraction or execution. A directly verified
+archive directory can also be used with `engine seed-once`.
+
+For `engine mirror-fetch` or `engine peer-fetch`, add
+`--seed-once-work-dir <new-absolute-work-directory> --seed-bind-ip <private-IPv4>`
+(or `--seed-via-relay`, with explicit owner relay/auth settings), optionally
+`--seed-seconds 900 --seed-min-ready-seconds 420`. These flags opt into the
+separate foreground lease, not persistent background sharing. The exact
+archive receipt is produced first, and only after full re-verification does
+the lease publish a new protected local ticket file and remaining duration.
+No tickets appear on stdout. A source stopped or expired cannot serve
+subsequent requests; only fresh owned scratch is removed. No owner grant is
+restored on restart. Do not combine this option with legacy Linux
+`--seed-ticket-output`. Ordinary Windows server remains receive-only/off.
+
+Native mirror acquisition uses separate exact ownership recovery metadata for
+a protected blob copy; it never renames over a guarded Windows directory,
+never overwrites an unrelated file, and refuses a corrupt unmarked blob.
+The native regression verifies the official original Vulkan archive (not a
+real CUDA pair), mirror shutdown, B receives from A and auto-seeds, A expires,
+then C receives from B, downstream origin zero and full independent SHA;
+offline A cache reuse and both source cleanup. It is same-host controlled
+evidence, not physical WAN/GPU acceptance.
