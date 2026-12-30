@@ -33,9 +33,9 @@ def file_sha(path):
         return hashlib.file_digest(f, 'sha256').hexdigest()
 
 
-def request(host, path):
+def request(host, path, timeout=5):
     req = urllib.request.Request(host + path)
-    with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=5) as response:
+    with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=timeout) as response:
         return json.load(response)
 
 
@@ -71,6 +71,73 @@ def remove_own_file(path, identity):
         pass
 
 
+# Optional sender-side measurements use actual loopback application counters
+# and a specifically selected Linux interface's host-wide transmit counter.
+# Prepared application bytes are not a delivery ACK. Host-wide counters can
+# include unrelated traffic; neither is per-route wire telemetry.
+def interface_counter(name):
+    require(re.fullmatch(r"[A-Za-z0-9_.-]{1,15}", name) and name not in (".", ".."),
+            "invalid local interface name")
+    try:
+        data = Path("/proc/net/dev").read_text(encoding="ascii")
+    except OSError:
+        raise ValueError("selected interface transmit counter unavailable") from None
+    for line in data.splitlines()[2:]:
+        interface, sep, fields = line.partition(":")
+        if sep and interface.strip() == name:
+            values = fields.split()
+            require(len(values) == 16 and all(re.fullmatch(r"[0-9]{1,20}", x) for x in values),
+                    "invalid interface transmit counter")
+            return int(values[8])  # Linux /proc/net/dev, first TX column
+    raise ValueError("selected interface transmit counter unavailable")
+
+
+class SenderObservations:
+    def __init__(self, upload_limit, observe_interface, start):
+        self.upload_limit = upload_limit
+        self.observe_interface = observe_interface
+        self.start = start
+        self.samples = []
+        self.initial_tx = None
+        self.rejected = False
+
+    def record(self, state, tx, now):
+        uploaded = state.get("uploaded")
+        limit = state.get("upload_limit_bps")
+        require(type(uploaded) is int and 0 <= uploaded < 2**64 and
+                type(limit) is int and limit == self.upload_limit,
+                "invalid application upload counter or limit")
+        elapsed = round((now - self.start) * 1000)
+        require(elapsed >= 0 and len(self.samples) < 1000, "invalid sender sample time or count")
+        if self.observe_interface:
+            require(type(tx) is int and 0 <= tx < 2**64, "invalid interface transmit counter")
+        else:
+            require(tx is None, "unexpected interface counter")
+        if not self.samples:
+            require(uploaded == 0, "isolated sender counter not initially zero")
+            self.initial_tx = tx
+        delta = tx - self.initial_tx if self.observe_interface else None
+        require(delta is None or delta >= 0, "interface transmit counter regressed")
+        if self.samples:
+            last = self.samples[-1]
+            require(elapsed > last["elapsed_ms"] and
+                    uploaded >= last["prepared_application_bytes"] and
+                    (delta is None or delta >= last["host_interface_tx_delta_bytes"]),
+                    "sender observation counter or time regressed")
+        self.samples.append({"elapsed_ms": elapsed, "prepared_application_bytes": uploaded,
+                             "host_interface_tx_delta_bytes": delta})
+
+    def capture(self, state):
+        tx = interface_counter(self.observe_interface) if self.observe_interface else None
+        self.record(state, tx, time.monotonic())
+
+    def report(self):
+        return {"status": "incomplete-or-rejected" if self.rejected else "sampled",
+                "scope": "prepared application bytes, not receiver ACK; host-wide selected interface TX, not process or routed bytes",
+                "interface_counter_requested": bool(self.observe_interface),
+                "samples": self.samples}
+
+
 # Linux-only source helper: a killed Python owner must not leave an
 # unattended source serving the grant. Set PDEATHSIG in a fresh interpreter
 # before exec, and check parent PID again to close the setup race. No preexec_fn.
@@ -97,6 +164,9 @@ def main():
     p.add_argument('--hold-seconds', type=int, default=1200)
     p.add_argument('--upload-bps', type=int, default=0)
     p.add_argument('--port', type=int, default=0)
+    p.add_argument('--sample-interval-seconds', type=int, default=0,
+                   help='optional sender observations every 1–60 seconds; 0 disables')
+    p.add_argument('--observe-interface', help='optional local Linux interface TX counter (whole host, not Node only)')
     owned_relay.add_arguments(p)
     args = p.parse_args()
     config = owned_relay.load(args.owned_relay_config, args.owned_relay_sha256, args.mode)
@@ -104,6 +174,14 @@ def main():
     require(re.fullmatch(r'[0-9a-f]{64}', args.sha256) and
             re.fullmatch(r'[0-9a-f]{64}', args.binary_sha256), 'invalid SHA-256')
     require(1 <= args.hold_seconds <= 86400 and 0 <= args.port <= 65535, 'invalid hold time or UDP port')
+    require(args.sample_interval_seconds == 0 or
+            (1 <= args.sample_interval_seconds <= 60 and
+             args.hold_seconds // args.sample_interval_seconds + 2 <= 1000),
+            'invalid sender observation interval or maximum sample count')
+    require(args.observe_interface is None or args.sample_interval_seconds > 0,
+            'interface counter requires explicit sampling')
+    if args.observe_interface is not None:
+        interface_counter(args.observe_interface)  # refuse an unavailable explicit counter before publishing
     require(args.upload_bps == 0 or 16384 <= args.upload_bps <= 2**63 - 1, 'invalid upload limit')
     require(not args.ticket_file.exists() and not args.ticket_file.is_symlink(), 'ticket file already exists')
     require(not args.report.exists() and not args.report.is_symlink(), 'report already exists')
@@ -176,16 +254,41 @@ def main():
                 shared = True
                 require(ticket.startswith(('burncloud1_', 'olama1_')) and len(ticket.splitlines()) == 1,
                         'invalid private ticket')
+                observations = None
+                if args.sample_interval_seconds:
+                    observations = SenderObservations(args.upload_bps, args.observe_interface, time.monotonic())
+                    before = request(host, '/api/p2p')
+                    owned_relay.verify_policy(before, config)
+                    observations.capture(before)
                 identity = write_private_ticket(args.ticket_file, ticket)
                 del ticket
                 print(f'Source ready (pid={proc.pid}); transfer the ticket file using a private channel.', flush=True)
                 start = time.monotonic()
+                next_sample = start + args.sample_interval_seconds
                 while not stopping.is_set() and time.monotonic() - start < args.hold_seconds:
                     require(proc.poll() is None, 'source terminated unexpectedly')
+                    now = time.monotonic()
+                    remaining = args.hold_seconds - (now - start)
+                    if (observations is not None and not observations.rejected and
+                            now >= next_sample and remaining > 0):
+                        try:
+                            sample = request(host, '/api/p2p', timeout=min(2, remaining))
+                            owned_relay.verify_policy(sample, config)
+                            observations.capture(sample)
+                        except Exception:
+                            # A measurement defect must not be reported as a
+                            # network or delivery result; never save the exception.
+                            observations.rejected = True
+                        next_sample = time.monotonic() + args.sample_interval_seconds
                     stopping.wait(min(.5, max(0, args.hold_seconds - (time.monotonic() - start))))
                 hold = round(time.monotonic() - start, 3)
                 state = request(host, '/api/p2p')
                 owned_relay.verify_policy(state, config)
+                if observations is not None and not observations.rejected:
+                    try:
+                        observations.capture(state)
+                    except Exception:
+                        observations.rejected = True
                 cli('p2p', 'unshare', 'benchmark-seed')
                 require(not request(host, '/api/p2p').get('shares'), 'source share was not revoked')
                 shared = False
@@ -198,6 +301,8 @@ def main():
                           'uploaded_application_bytes': state.get('uploaded', 0),
                           'local_node_id': state.get('node_id'), 'share_revoked': True,
                           'note': 'Sender upload counts are not confirmed receiver bytes or wire-path accounting.'}
+                if observations is not None:
+                    report['sender_observations'] = observations.report()
                 if config is not None:
                     report.update(owned_relay_config_sha256=args.owned_relay_sha256, relay_policy='custom')
                 with args.report.open('x', encoding='utf-8') as out:

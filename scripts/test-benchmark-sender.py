@@ -32,12 +32,31 @@ def main():
     assert digest(fixture)==args.sha256
     sender=args.sender.resolve(strict=True)
     size=fixture.stat().st_size
+    # Actual CLI sampler tests below are backed by typed counter controls:
+    sampler=runpy.run_path(str(sender))['SenderObservations'](0, 'lo', 10.0)
+    sampler.record({'uploaded':0,'upload_limit_bps':0},100,10.1)
+    sampler.record({'uploaded':32,'upload_limit_bps':0},200,11.0)
+    assert sampler.report()['samples'][1] == {'elapsed_ms':1000,
+            'prepared_application_bytes':32,'host_interface_tx_delta_bytes':100}
+    for state,tx,now in [
+        ({'uploaded':True,'upload_limit_bps':0},300,12.0),
+        ({'uploaded':31,'upload_limit_bps':0},300,12.0),
+        ({'uploaded':33,'upload_limit_bps':1},300,12.0),
+        ({'uploaded':33,'upload_limit_bps':0},199,12.0),
+        ({'uploaded':33,'upload_limit_bps':0},300,10.9),
+    ]:
+        try: sampler.record(state,tx,now)
+        except ValueError: pass
+        else: raise AssertionError('false sender counter sample accepted')
+    assert len(sampler.report()['samples'])==2
+    print('sender observation counter controls: PASS',flush=True)
     with tempfile.TemporaryDirectory(prefix='node-wan-sender-loopback-') as temp:
         root=Path(temp);procs=[]
         def argv(name):
             return [sys.executable,str(sender),'--binary',str(binary),'--binary-sha256',digest(binary),
                     '--fixture',str(fixture),'--sha256',args.sha256,'--mode','direct',
                     '--upload-bps',str(2*1024*1024),'--hold-seconds','180',
+                    '--sample-interval-seconds','1','--observe-interface','lo',
                     '--ticket-file',str(root/f'{name}.ticket'),'--report',str(root/f'{name}.json')]
         bad=root/'existing.ticket';bad.write_text('keep intact')
         result=subprocess.run(argv('existing'),capture_output=True,text=True,timeout=15)
@@ -58,6 +77,10 @@ def main():
         result=subprocess.run(bad,capture_output=True,text=True,timeout=15)
         assert result.returncode!=0 and not (unsafe/'test.ticket').exists()
         print('unsafe writable ticket directory rejected before share: PASS',flush=True)
+        bad=argv('bad-interface');bad[bad.index('--observe-interface')+1]='no-such-dev-123'
+        result=subprocess.run(bad,capture_output=True,text=True,timeout=15)
+        assert result.returncode!=0 and not (root/'bad-interface.ticket').exists()
+        print('missing explicitly selected interface refused before share: PASS',flush=True)
         try:
             for name in ['a','b']:
                 f=(root/f'{name}.log').open('wb')
@@ -149,11 +172,23 @@ def main():
                 assert src['share_revoked'] and src['binary_sha256']==digest(binary)
                 assert src['weight_sha256']==args.sha256
                 assert src['uploaded_application_bytes']>0
+                observations=src['sender_observations']
+                assert observations['status']=='sampled' and observations['interface_counter_requested'] is True
+                samples=observations['samples']
+                assert len(samples)>=2 and samples[0]['prepared_application_bytes']==0
+                assert samples[0]['host_interface_tx_delta_bytes']==0
+                assert samples[-1]['prepared_application_bytes']==src['uploaded_application_bytes']
+                assert samples[-1]['host_interface_tx_delta_bytes']>0
+                assert all(a['elapsed_ms']<b['elapsed_ms'] and
+                           a['prepared_application_bytes']<=b['prepared_application_bytes'] and
+                           a['host_interface_tx_delta_bytes']<=b['host_interface_tx_delta_bytes']
+                           for a,b in zip(samples,samples[1:]))
                 assert ticket not in (root/f'{name}.log').read_text()
                 assert ticket not in (root/f'{name}.json').read_text()
                 senders.append(src)
             assert {x['local_node_id'] for x in senders}=={x['node_id'] for x in data['sources']}
             print('private grants removed, explicit revoke, no ticket logs: PASS',flush=True)
+            print('actual time-sampled sender preparation and host loopback TX counters: PASS; not routed bytes or receiver ACK',flush=True)
             print(json.dumps({'source_reports':senders,'receiver':data,'scope':'same host direct-only loopback, not WAN','receiver_mode':args.receiver_mode},indent=2))
             insufficient=root/'insufficient.json'
             bad=cmd[:]
