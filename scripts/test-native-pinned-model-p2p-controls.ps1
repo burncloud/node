@@ -110,6 +110,9 @@ $last=[pscustomobject]@{status='success';model=$name;digest=('sha256:'+$pin);tot
 $receipt=Transfer-Receipt $last $name $pin $len
 Require ($receipt.direct_bytes -eq 400 -and $receipt.relay_bytes -eq 100 -and $receipt.unknown_bytes -eq 100) 'Expected mixed sampled route'
 Require (($receipt | ConvertTo-Json -Compress) -notmatch 'private-node') 'Private node identity leaked'
+Require ($receipt.contributing_sources -eq 2 -and $receipt.source_contributions.Count -eq 2 -and
+    $receipt.source_contributions[0].verified_bytes -eq 400L -and $receipt.source_contributions[1].verified_bytes -eq 200L -and
+    $receipt.source_contributions[0].relay_bytes -eq 100L -and $receipt.source_contributions[1].unknown_bytes -eq 100L) 'Redacted source distribution mismatch';$passed++
 $passed++
 $last.origin_bytes=1
 Expect-Failure {Transfer-Receipt $last $name $pin $len} 'Non-peer origin'
@@ -306,6 +309,21 @@ Expect-Failure {Probe-Receipt $probe 300} 'Invalid anonymous relay endpoint slot
 $probe[-1].selected_relay_endpoint_slots=@(3L,7L,8L)
 Expect-Failure {Probe-Receipt $probe 300} 'Invalid relay endpoint sample count'
 $probe[-1].selected_relay_endpoint_slots=@(3L,7L)
+$missing=Probe-Receipt $probe 300 'Resume' $true
+Require ($missing.result -ceq 'fail' -and $missing.network_result -ceq 'pass' -and $missing.dual_relay_observation_result -ceq 'fail') 'Legacy missing contribution count falsely proved dual paths';$passed++
+foreach ($row in $probe) {$row['contributing_sources']=if ($row.peer_bytes -gt 0L) {2L} else {0L}}
+$dual=Probe-Receipt $probe 300 'Resume' $true
+Require ($dual.result -ceq 'pass' -and $dual.dual_relay_observation_result -ceq 'pass' -and $dual.final_contributing_sources -eq 2L -and $dual.required_distinct_relay_endpoints -eq 2L) 'Explicit dual endpoint diagnosis failed';$passed++
+$probe[-1].selected_relay_endpoint_slots=@(3L,3L)
+$oneEndpoint=Probe-Receipt $probe 300 'Resume' $true
+Require ($oneEndpoint.result -ceq 'fail' -and $oneEndpoint.network_result -ceq 'pass' -and $oneEndpoint.dual_relay_observation_result -ceq 'fail') 'Shared endpoint incorrectly passed explicit dual gate';$passed++
+$probe[-1].selected_relay_endpoint_slots=@(3L,7L)
+foreach ($row in $probe) {$row['contributing_sources']=if ($row.peer_bytes -gt 0L) {1L} else {0L}}
+$oneSource=Probe-Receipt $probe 300 'Resume' $true
+Require ($oneSource.result -ceq 'fail' -and $oneSource.network_result -ceq 'pass' -and $oneSource.dual_relay_observation_result -ceq 'fail') 'One contributing source incorrectly passed explicit dual gate';$passed++
+$probe[-1].contributing_sources=33L
+Expect-Failure {Probe-Receipt $probe 300 'Resume' $true} 'Invalid sampled contributor count'
+foreach ($row in $probe) {$row.Remove('contributing_sources')}
 $slow=@()
 for ($i=0;$i -le 20;$i++) {
     $slow+= [ordered]@{elapsed_ms=[long]($i*15000);peer_bytes=[long]($i*700000);reused_bytes=67108864L;origin_bytes=0L;direct_bytes=0L;relay_bytes=0L;unknown_bytes=0L;selected_path_kinds=@("relay")}

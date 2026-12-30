@@ -13,6 +13,7 @@ param(
     [string]$OwnedRelaySha256,
     [switch]$ProbeOnly,
     [ValidateSet('Resume','Cold')][string]$ProbeProfile='Resume',
+    [switch]$RequireTwoRelayEndpoints,
     [ValidateRange(60,14400)][int]$MaxTransferSeconds=7200
 )
 Set-StrictMode -Version Latest
@@ -253,20 +254,26 @@ function Transfer-Totals([object]$Last,[string]$Name,[string]$Hash,[long]$Length
     $origin=Count-Exact $Last.origin_bytes
     Require ($origin -eq 0 -and $peer -le $Length -and $reused -le $Length -and $peer+$reused -eq $completed) 'Non-peer origin or incomplete byte accounting'
     $direct=0L; $relayBytes=0L; $unknown=0L
+    $contributions=@()
+    Require (@($Last.sources).Count -le 32) 'Excessive source contribution rows'
     foreach ($source in @($Last.sources)) {
         $d=Count-Exact $source.sampled_route_bytes.direct
         $r=Count-Exact $source.sampled_route_bytes.relay
         $u=Count-Exact $source.sampled_route_bytes.unknown
         Require ($d -le $Length -and $r -le $Length -and $u -le $Length) 'Invalid route contribution'
-        Require ($d+$r+$u -eq (Count-Exact $source.bytes)) 'Route contribution mismatch'
+        $sourceBytes=Count-Exact $source.bytes
+        Require ($d+$r+$u -eq $sourceBytes) 'Route contribution mismatch'
         $direct+=$d; $relayBytes+=$r; $unknown+=$u
+        if ($sourceBytes -gt 0L) {
+            $contributions+=,[ordered]@{verified_bytes=$sourceBytes;direct_bytes=$d;relay_bytes=$r;unknown_bytes=$u}
+        }
     }
     Require ($direct+$relayBytes+$unknown -eq $peer) 'Sampled route totals mismatch'
     Require ((Count-Exact $Last.peers) -eq @($Last.sources).Count) 'Peer count differs from receipt'
     $phases=Phase-Observation $Last $peer (Count-Exact $Last.peers)
     # No node IDs, addresses, capabilities or local file paths enter the receipt.
     [ordered]@{phase_observation_status=$(if ($null -eq $phases) {'unavailable'} else {'available'});phases=$phases;peer_bytes=$peer;reused_bytes=$reused;origin_bytes=$origin;direct_bytes=$direct;relay_bytes=$relayBytes;unknown_bytes=$unknown;
-        peers=(Count-Exact $Last.peers);elapsed_ms=(Count-Exact $Last.elapsed_ms);speed_bps=(Count-Exact $Last.speed_bps);
+        peers=(Count-Exact $Last.peers);contributing_sources=$contributions.Count;source_contributions=@($contributions|Sort-Object -Property {$_.verified_bytes} -Descending);elapsed_ms=(Count-Exact $Last.elapsed_ms);speed_bps=(Count-Exact $Last.speed_bps);
         retries=(Count-Exact $Last.retries);hedges=(Count-Exact $Last.hedges)}
 }
 function Transfer-Receipt([object]$Last,[string]$Name,[string]$Hash,[long]$Length) {
@@ -305,16 +312,16 @@ function Partial-Observation([object]$State,[string]$Name,[string]$Hash,[long]$L
         status=$snapshot.status;completed_bytes=(Count-Exact $snapshot.completed);total_bytes=$Length;
         peer_bytes=$totals.peer_bytes;reused_bytes=$totals.reused_bytes;origin_bytes=$totals.origin_bytes;
         direct_bytes=$totals.direct_bytes;relay_bytes=$totals.relay_bytes;unknown_bytes=$totals.unknown_bytes;
-        peers=$totals.peers;sample_elapsed_ms=$totals.elapsed_ms;sample_speed_bps=$totals.speed_bps;
+        peers=$totals.peers;contributing_sources=$totals.contributing_sources;source_contributions=$totals.source_contributions;sample_elapsed_ms=$totals.elapsed_ms;sample_speed_bps=$totals.speed_bps;
         retries=$totals.retries;hedges=$totals.hedges;phase_observation_status=$totals.phase_observation_status;phases=$totals.phases}
 }
 # Short diagnostic only: a pass is NOT a complete model or GPU proof.
 # Use monotonic wall time and newly verified peer bytes, never cached/raw bytes.
-function Probe-Receipt([object[]]$Samples,[int]$RequestedSeconds,[string]$Profile='Resume') {
+function Probe-Receipt([object[]]$Samples,[int]$RequestedSeconds,[string]$Profile='Resume',[bool]$RequireTwoEndpoints=$false) {
     Require ($Profile -cin @('Resume','Cold')) 'Invalid probe profile' 
     Require ($RequestedSeconds -ge 300 -and $RequestedSeconds -le 600 -and $Samples.Count -ge 2) 'Invalid bounded probe'
     $priorTime=-1L;$priorBytes=0L;$firstProgress=$null;$lastProgress=$null;$maxGap=0L;$reused=0L
-    $safeSamples=@();$maxRelayEndpoints=$null;$priorRoute=@{direct_bytes=0L;relay_bytes=0L;unknown_bytes=0L}
+    $safeSamples=@();$maxRelayEndpoints=$null;$lastContributors=$null;$priorContributors=0L;$priorRoute=@{direct_bytes=0L;relay_bytes=0L;unknown_bytes=0L}
     foreach ($s in $Samples) {
         $ms=Count-Exact $s.elapsed_ms;$bytes=Count-Exact $s.peer_bytes;$reuse=Count-Exact $s.reused_bytes
         Require ((Count-Exact $s.origin_bytes) -eq 0 -and $ms -gt $priorTime -and $bytes -ge $priorBytes -and $reuse -ge $reused) 'Invalid monotonic probe accounting'
@@ -352,6 +359,16 @@ function Probe-Receipt([object[]]$Samples,[int]$RequestedSeconds,[string]$Profil
             $maxRelayEndpoints=if ($null -eq $maxRelayEndpoints) {$distinct} else {[Math]::Max($maxRelayEndpoints,$distinct)}
         }
         $safe.selected_relay_endpoint_slots=$safeSlots
+        $contributorCount=$null
+        if (($s -is [System.Collections.IDictionary] -and $s.Contains('contributing_sources')) -or
+            ($s -isnot [System.Collections.IDictionary] -and $null -ne $s.PSObject.Properties['contributing_sources'])) {
+            $contributorCount=Count-Exact $s.contributing_sources
+            Require ($contributorCount -le 32L -and $contributorCount -ge $priorContributors -and
+                (($bytes -gt 0L) -eq ($contributorCount -gt 0L))) 'Invalid sampled contributor count'
+            $priorContributors=$contributorCount
+        }
+        $safe.contributing_sources=$contributorCount
+        $lastContributors=$contributorCount
         $safeSamples+=,$safe
         $priorTime=$ms;$priorBytes=$bytes;$reused=$reuse
     }
@@ -370,11 +387,20 @@ function Probe-Receipt([object[]]$Samples,[int]$RequestedSeconds,[string]$Profil
     # start in a new cache and have zero reuse, not bypass this criterion.
     $resumePass=$reused -ge 67108864L
     $profilePass=if ($Profile -ceq 'Resume') {$resumePass} else {$reused -eq 0L}
-    $passes=$networkPass -and $profilePass
+    # Both contribution count and simultaneously observed endpoint groups
+    # are required in the explicit dual-relay diagnostic. They do not
+    # establish that the underlying ISP/physical paths are independent.
+    $pathPass=-not $RequireTwoEndpoints -or ($null -ne $lastContributors -and $lastContributors -ge 2L -and
+        $null -ne $maxRelayEndpoints -and $maxRelayEndpoints -ge 2L -and $priorRoute.direct_bytes -eq 0L -and
+        $priorRoute.unknown_bytes -eq 0L -and $priorRoute.relay_bytes -eq $priorBytes)
+    $passes=$networkPass -and $profilePass -and $pathPass
     return [ordered]@{scope='bounded verified-piece throughput only; NOT full-model verification';
         profile=$Profile;network_result=$(if ($networkPass) {'pass'} else {'fail'});
         resume_result=$(if ($Profile -ceq 'Cold') {'not-applicable'} elseif ($resumePass) {'pass'} else {'fail'});
         cache_profile_result=$(if ($profilePass) {'pass'} else {'fail'});
+        dual_relay_observation_result=$(if (-not $RequireTwoEndpoints) {'not-applicable'} elseif ($pathPass) {'pass'} else {'fail'});
+        final_contributing_sources=$lastContributors;required_contributing_sources=$(if ($RequireTwoEndpoints) {2L} else {$null});
+        required_distinct_relay_endpoints=$(if ($RequireTwoEndpoints) {2L} else {$null});
         result=$(if ($passes) {'pass'} else {'fail'});elapsed_ms=$priorTime;
         peer_bytes=$priorBytes;reused_bytes=$reused;origin_bytes=0L;verified_goodput_bps=$rate;
         recent_window_ms=$recentElapsed;recent_verified_goodput_bps=$recentRate;remaining_bytes=$remaining;recent_rate_eta_seconds=$eta;
@@ -455,6 +481,7 @@ function Local-Json([string]$Path,[object]$Body=$null,[int]$TimeoutMs=0) {
 Require (-not $ProbeOnly -or ($MaxTransferSeconds -ge 300 -and $MaxTransferSeconds -le 600)) 'ProbeOnly requires MaxTransferSeconds between 300 and 600'
 $ProbeProfile=if ($ProbeProfile -ieq 'Cold') {'Cold'} else {'Resume'}
 Require ($ProbeProfile -ceq 'Resume' -or $ProbeOnly) 'Cold profile is for bounded probes only'
+Require (-not $RequireTwoRelayEndpoints -or ($ProbeOnly -and $RelayOnly)) 'Two relay endpoint proof requires explicit forced-relay bounded probe'
 Require ($env:OS -eq 'Windows_NT' -and [Environment]::Is64BitOperatingSystem) 'Native x64 Windows required'
 $exe=(Local-File $Binary).FullName
 Require ((Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant() -ceq $BinarySha256) 'Binary SHA mismatch'
@@ -489,7 +516,7 @@ if (Test-Path -LiteralPath $modelRoot) { $null=Local-Directory $modelRoot }
 $work=Join-Path $cache ('attempt-'+[Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $work | Out-Null
 $reportPath=Join-Path $work 'p2p-model-report.json'
-$report=[ordered]@{result='fail';probe_profile=$ProbeProfile;scope='native pinned Qwen3-4B model acquisition only; no GPU or production claim';binary_sha256=$BinarySha256;source_sha=$SourceSha;model=$model;sha256=$pin;bytes=$bytes;relay_allowed=[bool]$Relay;requested_relay_policy=$relayPolicy;requested_relay_only=[bool]$RelayOnly;relay_only_route_proven=$false;start_utc=[DateTime]::UtcNow.ToString('o')}
+$report=[ordered]@{result='fail';probe_profile=$ProbeProfile;require_two_relay_endpoints=[bool]$RequireTwoRelayEndpoints;scope='native pinned Qwen3-4B model acquisition only; no GPU or production claim';binary_sha256=$BinarySha256;source_sha=$SourceSha;model=$model;sha256=$pin;bytes=$bytes;relay_allowed=[bool]$Relay;requested_relay_policy=$relayPolicy;requested_relay_only=[bool]$RelayOnly;relay_only_route_proven=$false;start_utc=[DateTime]::UtcNow.ToString('o')}
 if ($relayPolicy -ceq 'custom') { $report.owned_relay_config_sha256=$OwnedRelaySha256 }
 $stage='isolated-receiver'
 $probeStopped=$false
@@ -562,7 +589,7 @@ try {
         if ($ProbeOnly) {
             $timer=[Diagnostics.Stopwatch]::StartNew()
             $samples=New-Object 'System.Collections.Generic.List[object]'
-            $samples.Add([ordered]@{elapsed_ms=0L;peer_bytes=0L;reused_bytes=0L;origin_bytes=0L;direct_bytes=0L;relay_bytes=0L;unknown_bytes=0L;selected_path_kinds=@();selected_relay_endpoint_slots=@()})
+            $samples.Add([ordered]@{elapsed_ms=0L;peer_bytes=0L;reused_bytes=0L;origin_bytes=0L;direct_bytes=0L;relay_bytes=0L;unknown_bytes=0L;selected_path_kinds=@();selected_relay_endpoint_slots=@();contributing_sources=0L})
             $exited=$false
             while ($timer.ElapsedMilliseconds -lt $MaxTransferSeconds*1000L) {
                 $remaining=$MaxTransferSeconds*1000L-$timer.ElapsedMilliseconds
@@ -578,16 +605,16 @@ try {
                         $paths=@($selected | ForEach-Object {$_.kind})
                         $slots=@($selected | Where-Object {$_.Contains('relay_endpoint_slot')} | ForEach-Object {$_.relay_endpoint_slot})
                     }
-                    $samples.Add([ordered]@{elapsed_ms=[long]$timer.ElapsedMilliseconds;peer_bytes=$ob.peer_bytes;reused_bytes=$ob.reused_bytes;origin_bytes=$ob.origin_bytes;direct_bytes=$ob.direct_bytes;relay_bytes=$ob.relay_bytes;unknown_bytes=$ob.unknown_bytes;selected_path_kinds=$paths;selected_relay_endpoint_slots=$slots})
+                    $samples.Add([ordered]@{elapsed_ms=[long]$timer.ElapsedMilliseconds;peer_bytes=$ob.peer_bytes;reused_bytes=$ob.reused_bytes;origin_bytes=$ob.origin_bytes;direct_bytes=$ob.direct_bytes;relay_bytes=$ob.relay_bytes;unknown_bytes=$ob.unknown_bytes;selected_path_kinds=$paths;selected_relay_endpoint_slots=$slots;contributing_sources=$ob.contributing_sources})
                     if ($RelayOnly -and $ob.peer_bytes -gt 0L) { $report.relay_only_route_proven=$true }
                     $report.partial_observation=$ob
                     $report.network_observation=Network-Observation $state
                 } else {
-                    $samples.Add([ordered]@{elapsed_ms=[long]$timer.ElapsedMilliseconds;peer_bytes=0L;reused_bytes=0L;origin_bytes=0L;direct_bytes=0L;relay_bytes=0L;unknown_bytes=0L;selected_path_kinds=@();selected_relay_endpoint_slots=@()})
+                    $samples.Add([ordered]@{elapsed_ms=[long]$timer.ElapsedMilliseconds;peer_bytes=0L;reused_bytes=0L;origin_bytes=0L;direct_bytes=0L;relay_bytes=0L;unknown_bytes=0L;selected_path_kinds=@();selected_relay_endpoint_slots=@();contributing_sources=0L})
                 }
             }
             if (-not $exited -and -not $fetch.HasExited) {
-                $report.probe=Probe-Receipt $samples.ToArray() $MaxTransferSeconds $ProbeProfile
+                $report.probe=Probe-Receipt $samples.ToArray() $MaxTransferSeconds $ProbeProfile ([bool]$RequireTwoRelayEndpoints)
                 if ($RelayOnly -and $report.probe.result -ceq 'pass') { Require $report.relay_only_route_proven 'Forced relay proof absent' }
                 $report.result=if ($report.probe.result -ceq 'pass') {'probe-pass'} else {'probe-fail'}
                 $report.verified=$false
