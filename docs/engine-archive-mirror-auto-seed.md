@@ -174,3 +174,32 @@ the mirror is offline. Invalid or absent records still refuse replacement.
 The native end-to-end regression corrupts only its own synthetic test-cache
 export and marker, checks refusal and preservation, then restores the record
 and confirms the original official ZIP returns with zero source traffic.
+
+### Receiver cache capacity and scratch lifetime
+
+Cold archive acquisition now checks the caller-available space of the actual
+cache blob and export locations before starting the network transfer. A
+mirror acquisition also checks the actual temporary filesystem. Unix groups
+by filesystem device ID; Windows groups by the canonical local drive prefix.
+The same group includes both copies; separate groups check each location.
+Different Windows drive prefixes are not proof of physically separate volumes
+(e.g. aliases). Every actual publication rechecks caller-available bytes,
+so the grouping is only a conservative planning snapshot, not a reservation. Current snapshots include the
+full pinned size per copy, the P2P hash table where applicable, and a 16 MiB
+metadata allowance. These are planning snapshots rather than a reservation.
+The verified mirror scratch is released after the exact cache blob is
+independently verified and **before** exporting. Thus a single cold archive
+acquisition does not retain three simultaneous temporary/original copies. A
+separately requested one-shot source still needs its own extra copy, checked
+by the leased work-volume preflight.
+
+An owned resumable checkpoint can be sparse; its logical length is not proof
+of physical allocation. Existing checkpoints deliberately defer the cold
+estimate. The exact export is checked at the actual copy, using the verified
+source. On Windows a marked owned partial export may be reset for a local
+copy after its exact marker and complete independent source have been verified;
+wrong or absent markers remain refused. If a copy lacks storage, retain the
+verified original and use the cache again, rather than fetching it from the
+network. Results report the cold capacity snapshot or the explicit reuse /
+deferred mode. The native official archive chain checks actual cold plans for
+A/B/C, zero-origin warm reuse and scratch release before export.
