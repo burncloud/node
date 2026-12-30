@@ -1345,10 +1345,81 @@ async fn receive_native_engine_archive(relay: Option<iroh::RelayUrl>) -> Result<
                 .env("BURNCLOUD_P2P_RELAY_URLS", url.to_string());
         }
         let reused = timeout(TIMEOUT, cmd.output()).await??;
-        assert!(reused.status.success());
+        let safe = String::from_utf8_lossy(&reused.stderr)
+            .replace(&ticket, "[ticket]")
+            .replace(&cap, "[capability]")
+            .replace(&profile.display().to_string(), "[isolated profile]");
+        ensure!(
+            reused.status.success(),
+            "CLI reuse with explicit cache/route settings failed: {}",
+            safe.chars().take(500).collect::<String>()
+        );
+        let reused: Value = serde_json::from_slice(&reused.stdout)?;
+        assert_eq!(reused["already_verified"], true);
+        assert_eq!(reused["acquisition"]["source"], "verified-install");
+        assert_eq!(reused["acquisition"]["transfers"], json!([]));
+        // The copied GUI launch command retains owner environment settings,
+        // without requiring a live source or explicit ticket file again.
+        let owned = timeout(
+            TIMEOUT,
+            home_command()
+                .env("BURNCLOUD_ENGINE_PEER_CACHE_DIR", &cache)
+                .env(
+                    "BURNCLOUD_ENGINE_PEER_POLICY",
+                    if relay.is_some() { "relay" } else { "direct" },
+                )
+                .args(["engine", "install", "--backend", "vulkan"])
+                .output(),
+        )
+        .await??;
+        ensure!(
+            owned.status.success(),
+            "CLI reuse with owner cache/route configuration failed"
+        );
+        let owned: Value = serde_json::from_slice(&owned.stdout)?;
+        assert_eq!(owned["already_verified"], true);
+        assert_eq!(owned["acquisition"]["transfers"], json!([]));
+        // Preserve fresh CLI installation from the registered source and
+        // exact verified cache, without requesting any additional peer bytes.
+        let mut fresh_cli = home_command();
+        fresh_cli
+            .args([
+                "engine",
+                "install",
+                "--backend",
+                "vulkan",
+                "--peer-cache-dir",
+            ])
+            .arg(&cache)
+            .arg("--directory")
+            .arg(temp.path().join("cli-installed-engine"));
+        if let Some(url) = &relay {
+            fresh_cli
+                .arg("--peer-relay")
+                .env("BURNCLOUD_P2P_RELAY_URLS", url.to_string());
+        }
+        let fresh_cli = timeout(TIMEOUT, fresh_cli.output()).await??;
+        let safe = String::from_utf8_lossy(&fresh_cli.stderr)
+            .replace(&ticket, "[ticket]")
+            .replace(&cap, "[capability]")
+            .replace(&profile.display().to_string(), "[isolated profile]");
+        ensure!(
+            fresh_cli.status.success(),
+            "fresh CLI reuse of verified archive failed: {}",
+            safe.chars().take(500).collect::<String>()
+        );
+        let fresh_cli: Value = serde_json::from_slice(&fresh_cli.stdout)?;
+        assert_eq!(fresh_cli["already_verified"], false);
+        assert_eq!(fresh_cli["acquisition"]["source"], "p2p");
+        assert_eq!(fresh_cli["acquisition"]["registered_generation"], 1);
         assert_eq!(
-            serde_json::from_slice::<Value>(&reused.stdout)?["already_verified"],
-            true
+            fresh_cli["acquisition"]["transfers"][0]["reused_bytes"],
+            SIZE
+        );
+        assert_eq!(fresh_cli["acquisition"]["transfers"][0]["peer_bytes"], 0);
+        assert_eq!(fresh_cli["acquisition"]["transfers"][0]["origin_bytes"], 0);
+        eprintln!(
+            "Native installed engine reverify succeeds with CLI and owner cache/route settings; fresh CLI uses exact previously verified archive with zero new peer/origin bytes."
         );
         gui_report.context("missing native GUI installation receipt")?
     };

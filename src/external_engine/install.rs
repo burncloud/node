@@ -313,6 +313,7 @@ pub(crate) fn prepare_browser_install(backend: &str, generation: u64) -> Result<
         Some(registered.path.clone().into_os_string()),
         crate::config::var_os("BURNCLOUD_ENGINE_PEER_CACHE_DIR"),
         crate::config::var_os("BURNCLOUD_ENGINE_PEER_POLICY"),
+        true,
     )?
     .context("registered source required")?;
     Ok(BrowserInstall {
@@ -538,6 +539,7 @@ fn resolve_peer_source(
     configured_file: Option<std::ffi::OsString>,
     configured_cache: Option<std::ffi::OsString>,
     configured_relay: Option<std::ffi::OsString>,
+    fresh: bool,
 ) -> Result<Option<PeerSource>> {
     // Explicit offline archive selection must remain offline regardless of
     // an existing fleet source file. Conflicting explicit peer arguments
@@ -563,7 +565,8 @@ fn resolve_peer_source(
             "peer cache directory conflicts with owner configuration"
         );
     }
-    let Some(ticket_file) = args.peer_ticket_file.or(owner_file) else {
+    let ticket_file = args.peer_ticket_file.or(owner_file);
+    if ticket_file.is_none() && fresh {
         ensure!(
             args.peer_cache_dir.is_none()
                 && !args.peer_relay
@@ -572,11 +575,11 @@ fn resolve_peer_source(
             "peer options require an explicit or owner-configured peer ticket file"
         );
         return Ok(None);
-    };
-    ensure!(
-        ticket_file.is_absolute() && ticket_file.file_name().is_some(),
-        "engine peer ticket file must be an absolute file path"
-    );
+    }
+    // A verified installed engine must not depend on an expired or
+    // unavailable registered source, even when the owner keeps their cache
+    // and route configuration for future fresh installs. Validate the
+    // acquisition settings but never discover a source for local reuse.
     let relay = match configured_relay.as_deref().and_then(|v| v.to_str()) {
         Some("direct") => {
             ensure!(
@@ -589,7 +592,23 @@ fn resolve_peer_source(
         None if configured_relay.is_none() => args.peer_relay,
         _ => anyhow::bail!("BURNCLOUD_ENGINE_PEER_POLICY must be direct or relay"),
     };
-    let cache_dir = match args.peer_cache_dir.or(owner_cache) {
+    let configured_cache_dir = args.peer_cache_dir.or(owner_cache);
+    if let Some(path) = &configured_cache_dir {
+        ensure!(
+            path.is_absolute() && path.file_name().is_some(),
+            "engine peer cache must be an absolute non-root directory"
+        );
+    }
+    let Some(ticket_file) = ticket_file else {
+        // Only reached for an installed destination; the caller still
+        // independently verifies the entire bundle before reuse or launch.
+        return Ok(None);
+    };
+    ensure!(
+        ticket_file.is_absolute() && ticket_file.file_name().is_some(),
+        "engine peer ticket file must be an absolute file path"
+    );
+    let cache_dir = match configured_cache_dir {
         Some(path) => path,
         None => std::env::home_dir()
             .context("specify an absolute --peer-cache-dir")?
@@ -644,6 +663,7 @@ async fn ensure_installed_from_selected_source(
         configured.or_else(|| registered.as_ref().map(|r| r.path.clone().into_os_string())),
         crate::config::var_os("BURNCLOUD_ENGINE_PEER_CACHE_DIR"),
         crate::config::var_os("BURNCLOUD_ENGINE_PEER_POLICY"),
+        fresh,
     )?;
     if let Some(peer_source) = source {
         let selection = Selection::current(backend)?;
@@ -1740,6 +1760,7 @@ mod tests {
             Some(file.clone().into_os_string()),
             Some(cache.clone().into_os_string()),
             Some("direct".into()),
+            true,
         )?
         .unwrap();
         assert_eq!(selected.ticket_file, file);
@@ -1755,7 +1776,8 @@ mod tests {
                 Backend::Cpu,
                 Some(file.clone().into_os_string()),
                 Some(cache.clone().into_os_string()),
-                Some("direct".into())
+                Some("direct".into()),
+                true,
             )
             .is_err()
         );
@@ -1769,7 +1791,8 @@ mod tests {
                 Backend::Cpu,
                 Some(file.clone().into_os_string()),
                 None,
-                None
+                None,
+                true,
             )
             .is_err()
         );
@@ -1780,13 +1803,22 @@ mod tests {
                 Backend::Cpu,
                 Some(file.clone().into_os_string()),
                 Some(cache.clone().into_os_string()),
-                Some("relay".into())
+                Some("relay".into()),
+                true,
             )?
             .is_none()
         );
         assert!(
-            resolve_peer_source(PeerOptions::default(), None, Backend::Cpu, None, None, None)?
-                .is_none()
+            resolve_peer_source(
+                PeerOptions::default(),
+                None,
+                Backend::Cpu,
+                None,
+                None,
+                None,
+                true
+            )?
+            .is_none()
         );
         assert!(
             resolve_peer_source(
@@ -1798,10 +1830,115 @@ mod tests {
                 Backend::Cpu,
                 None,
                 None,
-                None
+                None,
+                true,
             )
             .is_err()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn installed_engine_accepts_valid_unused_acquisition_settings_without_ticket() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let cache = temp.path().join("cache");
+        for policy in [None, Some("direct"), Some("relay")] {
+            assert!(
+                resolve_peer_source(
+                    PeerOptions::default(),
+                    None,
+                    Backend::Cpu,
+                    None,
+                    Some(cache.clone().into_os_string()),
+                    policy.map(Into::into),
+                    false
+                )?
+                .is_none()
+            );
+            assert!(
+                resolve_peer_source(
+                    PeerOptions::default(),
+                    None,
+                    Backend::Cpu,
+                    None,
+                    Some(cache.clone().into_os_string()),
+                    policy.map(Into::into),
+                    true
+                )
+                .is_err()
+            );
+        }
+        assert!(
+            resolve_peer_source(
+                PeerOptions {
+                    peer_cache_dir: Some(cache.clone()),
+                    peer_relay: true,
+                    ..Default::default()
+                },
+                None,
+                Backend::Cpu,
+                None,
+                None,
+                None,
+                false
+            )?
+            .is_none()
+        );
+        assert!(
+            resolve_peer_source(
+                PeerOptions {
+                    peer_relay: true,
+                    ..Default::default()
+                },
+                None,
+                Backend::Cpu,
+                None,
+                None,
+                Some("direct".into()),
+                false
+            )
+            .is_err()
+        );
+        assert!(
+            resolve_peer_source(
+                PeerOptions::default(),
+                None,
+                Backend::Cpu,
+                None,
+                Some(cache.clone().into_os_string()),
+                Some("invalid".into()),
+                false
+            )
+            .is_err()
+        );
+        assert!(
+            resolve_peer_source(
+                PeerOptions::default(),
+                None,
+                Backend::Cpu,
+                None,
+                Some("relative-cache".into()),
+                None,
+                false
+            )
+            .is_err()
+        );
+        assert!(
+            resolve_peer_source(
+                PeerOptions {
+                    peer_cache_dir: Some(temp.path().join("other")),
+                    ..Default::default()
+                },
+                None,
+                Backend::Cpu,
+                None,
+                Some(cache.into_os_string()),
+                None,
+                false
+            )
+            .is_err()
+        );
+        assert!(!temp.path().join("cache").exists());
         Ok(())
     }
 
