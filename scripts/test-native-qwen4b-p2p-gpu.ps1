@@ -16,8 +16,12 @@ param(
     [string]$TicketFile,
     [string]$TicketSha256,
     [switch]$Relay,
+    [switch]$RelayOnly,
     [string]$OwnedRelayConfig,
     [string]$OwnedRelaySha256,
+    [string]$OwnedRelayAuthFile,
+    [switch]$WanAcceptance,
+    [ValidateRange(60,3600)][int]$SourceLeaseRemainingSeconds,
     [switch]$RequireNewPeerBytes,
     [string]$ExpectedGpuName='NVIDIA GeForce RTX 3060',
     [ValidateRange(60,86400)][int]$EnduranceSeconds=900
@@ -159,7 +163,7 @@ function Assert-ModelReceipt([object]$Record,[string]$ModelPin,[long]$Length,[bo
     if ($Record.acquisition -ceq 'verified-local-model') {
         Require (-not $Record.PSObject.Properties['transfer']) 'Unexpected transfer on local-only receipt'
         Require (-not $NewRequired) 'Fresh verified peer bytes required'
-        return [ordered]@{mode='verified-local-model';peer_bytes=0L;reused_bytes=$Length;new_peer_transfer=$false}
+        return [ordered]@{mode='verified-local-model';peer_bytes=0L;reused_bytes=$Length;origin_bytes=0L;direct_bytes=0L;relay_bytes=0L;unknown_bytes=0L;new_peer_transfer=$false}
     }
     Require ($Record.acquisition -ceq 'p2p-transfer-or-verified-resume') 'Unknown acquisition mode'
     $t=$Record.transfer
@@ -167,7 +171,75 @@ function Assert-ModelReceipt([object]$Record,[string]$ModelPin,[long]$Length,[bo
     $direct=Count-Exact $t.direct_bytes;$relayed=Count-Exact $t.relay_bytes;$unknown=Count-Exact $t.unknown_bytes
     Require ($origin -eq 0 -and $peer -le $Length -and $reuse -le $Length -and $peer+$reuse -eq $Length -and $direct -le $Length -and $relayed -le $Length -and $unknown -le $Length -and $direct+$relayed+$unknown -eq $peer -and ($AllowRelay -or $relayed -eq 0)) 'Invalid verified-byte accounting'
     Require (-not $NewRequired -or $peer -gt 0) 'Fresh verified peer bytes required'
-    return [ordered]@{mode=$Record.acquisition;peer_bytes=$peer;reused_bytes=$reuse;new_peer_transfer=($peer -gt 0)}
+    return [ordered]@{mode=$Record.acquisition;peer_bytes=$peer;reused_bytes=$reuse;origin_bytes=$origin;direct_bytes=$direct;relay_bytes=$relayed;unknown_bytes=$unknown;new_peer_transfer=($peer -gt 0)}
+}
+function Check-WanOptions([bool]$Wan,[bool]$HasLease,[bool]$HasTicket,[bool]$AllowRelay,[bool]$ForceRelay,[bool]$HasConfig,[bool]$HasConfigPin,[bool]$HasAuth,[int]$GpuSeconds,[string]$GpuName) {
+    Require ($HasConfig -eq $HasConfigPin) 'Owned relay config and SHA must be supplied together'
+    Require (-not ($HasConfig -or $HasAuth -or $ForceRelay) -or $AllowRelay) 'Owned or forced relay requires explicit Relay'
+    Require (-not ($HasAuth -or $ForceRelay) -or $HasConfig) 'Explicit custom relay configuration required'
+    Require ($HasLease -eq $Wan) 'Source lease remaining is required only with WanAcceptance'
+    if ($Wan) {
+        Require ($HasTicket -and $GpuSeconds -ge 900 -and $GpuName -ceq 'NVIDIA GeForce RTX 3060') 'WAN acceptance requires a fresh approved ticket and RTX 3060 endurance of at least 900 seconds'
+        Require (-not $AllowRelay -or ($HasConfig -and $HasConfigPin -and $HasAuth)) 'WAN acceptance permits only explicitly authorized owner relays'
+    }
+}
+function Assert-RelayReceipt([object]$Record,[bool]$AllowRelay,[bool]$ForceRelay,[string]$Policy,[string]$ConfigPin,[bool]$HasAuth,[bool]$StrictWan=$false) {
+    Require ($Record.relay_allowed -is [bool] -and $Record.relay_allowed -eq $AllowRelay -and $Record.requested_relay_policy -ceq $Policy -and $Record.confirmed_relay_policy -ceq $Policy) 'Actual relay policy mismatch'
+    Require ($Record.requested_relay_only -is [bool] -and $Record.requested_relay_only -eq $ForceRelay -and $Record.confirmed_relay_only -is [bool] -and $Record.confirmed_relay_only -eq $ForceRelay) 'Actual forced-relay policy mismatch'
+    Require ($Record.requested_relay_auth_configured -is [bool] -and $Record.requested_relay_auth_configured -eq $HasAuth) 'Actual owned relay authorization mismatch'
+    if ($StrictWan -or $HasAuth -or $null -ne $Record.confirmed_relay_auth_configured) {
+        Require ($Record.confirmed_relay_auth_configured -is [bool] -and $Record.confirmed_relay_auth_configured -eq $HasAuth) 'Actual owned relay authorization mismatch'
+    }
+    if ($Policy -ceq 'custom') {Require ($Record.owned_relay_config_sha256 -ceq $ConfigPin) 'Owned relay pin mismatch'}
+    if ($ForceRelay) {Require (True-Flag $Record.relay_only_route_proven) 'Forced relay route proof missing'}
+}
+function Assert-WanProbe([object]$Record,[string]$ModelPin,[long]$Length,[bool]$AllowRelay,[bool]$ForceRelay) {
+    Require ($Record.result -ceq 'probe-pass' -and (False-Flag $Record.verified) -and $Record.model -ceq 'qwen3-4b-pilot:q4_k_m' -and $Record.sha256 -ceq $ModelPin -and (Count-Exact $Record.bytes) -eq $Length -and $Record.probe_profile -ceq 'Resume') 'Passing bounded warm-cache probe required before full acquisition'
+    $p=$Record.probe
+    Require ($p.result -ceq 'pass' -and $p.profile -ceq 'Resume' -and $p.network_result -ceq 'pass' -and $p.resume_result -ceq 'pass' -and $p.cache_profile_result -ceq 'pass') 'WAN probe did not pass warm-cache and speed gates'
+    $samples=@($p.samples)
+    Require ($samples.Count -ge 2 -and $samples.Count -le 40) 'Invalid bounded WAN samples'
+    $priorTime=-1L;$peer=0L;$reuse=0L;$first=$null;$last=$null;$gap=0L
+    $priorDirect=0L;$priorRelayed=0L;$priorUnknown=0L
+    foreach ($s in $samples) {
+        $ms=Count-Exact $s.elapsed_ms;$b=Count-Exact $s.peer_bytes;$r=Count-Exact $s.reused_bytes
+        $direct=Count-Exact $s.direct_bytes;$relayed=Count-Exact $s.relay_bytes;$unknown=Count-Exact $s.unknown_bytes
+        Require ($ms -gt $priorTime -and $b -ge $peer -and $r -ge $reuse -and (Count-Exact $s.origin_bytes) -eq 0L -and $direct -le $Length -and $relayed -le $Length -and $unknown -le $Length -and $direct+$relayed+$unknown -eq $b -and $b -le $Length -and $r -le $Length -and $b+$r -le $Length) 'Invalid bounded WAN sample accounting'
+        Require ($direct -ge $priorDirect -and $relayed -ge $priorRelayed -and $unknown -ge $priorUnknown) 'WAN sampled routes regressed'
+        $priorDirect=$direct;$priorRelayed=$relayed;$priorUnknown=$unknown
+        Require ($AllowRelay -or $relayed -eq 0L) 'Direct-only probe used relay'
+        Require (-not $ForceRelay -or ($direct -eq 0L -and $unknown -eq 0L -and $relayed -eq $b)) 'Forced relay sample used a direct or unknown route'
+        if ($b -gt $peer) {
+            if ($null -eq $first) {$first=$ms}
+            if ($null -ne $last) {$gap=[Math]::Max($gap,$ms-$last)}
+            $last=$ms
+        }
+        $priorTime=$ms;$peer=$b;$reuse=$r
+    }
+    Require ($priorTime -ge 300000L -and $priorTime -le 330000L -and $null -ne $first -and $null -ne $last) 'WAN probe must observe the full 300 seconds'
+    $gap=[Math]::Max($gap,$priorTime-$last)
+    $rate=[long][Math]::Floor($peer*1000.0/$priorTime)
+    $baselines=@($samples | Where-Object {$_.elapsed_ms -le ($priorTime-120000L)})
+    Require ($baselines.Count -gt 0) 'Missing recent WAN sample window'
+    $baseline=$baselines[-1];$recentMs=$priorTime-(Count-Exact $baseline.elapsed_ms)
+    Require ($recentMs -ge 120000L -and $recentMs -le 150000L) 'Missing recent WAN sample window'
+    $recent=[long][Math]::Floor(($peer-(Count-Exact $baseline.peer_bytes))*1000.0/$recentMs)
+    $remaining=$Length-$peer-$reuse
+    Require ($rate -ge 524288L -and $recent -ge 524288L -and $reuse -ge 67108864L -and $first -le 60000L -and $gap -le 60000L -and $remaining -gt 0L) 'WAN throughput, resume, first-piece or stagnation gate failed'
+    Require ((Count-Exact $p.elapsed_ms) -eq $priorTime -and (Count-Exact $p.peer_bytes) -eq $peer -and (Count-Exact $p.reused_bytes) -eq $reuse -and (Count-Exact $p.origin_bytes) -eq 0L -and (Count-Exact $p.verified_goodput_bps) -eq $rate -and (Count-Exact $p.recent_window_ms) -eq $recentMs -and (Count-Exact $p.recent_verified_goodput_bps) -eq $recent -and (Count-Exact $p.first_verified_progress_ms) -eq $first -and (Count-Exact $p.max_sampled_progress_gap_ms) -eq $gap -and (Count-Exact $p.remaining_bytes) -eq $remaining) 'WAN aggregate does not match sampled proof'
+    return [ordered]@{network_result='pass';elapsed_ms=$priorTime;peer_bytes=$peer;reused_bytes=$reuse;origin_bytes=0L;direct_bytes=$priorDirect;relay_bytes=$priorRelayed;unknown_bytes=$priorUnknown;verified_goodput_bps=$rate;recent_verified_goodput_bps=$recent;first_verified_progress_ms=$first;max_sampled_progress_gap_ms=$gap;verified_cache_bytes=$peer+$reuse;remaining_bytes=$remaining}
+}
+function Plan-WanTransfer([object]$Probe,[int]$LeaseAtStart,[long]$ElapsedMs,[int]$RequestedMax) {
+    # The independently owner-reported source window is a planning ceiling,
+    # not a lease guarantee. Reserve two minutes for startup and verification.
+    $remaining=Count-Exact $Probe.remaining_bytes
+    $rate=[Math]::Min((Count-Exact $Probe.verified_goodput_bps),(Count-Exact $Probe.recent_verified_goodput_bps))
+    Require ($remaining -gt 0L -and $rate -ge 524288L -and $LeaseAtStart -ge 60 -and $LeaseAtStart -le 3600 -and $ElapsedMs -ge 0L) 'Invalid bounded source lease plan'
+    $left=$LeaseAtStart-[long][Math]::Ceiling($ElapsedMs/1000.0)-120L
+    $cap=[Math]::Min([long]$RequestedMax,$left)
+    $eta=[long][Math]::Ceiling($remaining/[double]$rate)
+    Require ($cap -ge 60L -and $eta -le $cap) 'Authorized source lease too short for measured remaining model; preserve cache'
+    return [ordered]@{transfer_timeout_seconds=$cap;estimated_remaining_seconds=$eta;lease_reserve_seconds=120L;scope='planning from owner-reported remaining lease, not a guarantee'}
 }
 function Assert-GpuReceipt([object]$Record,[string]$ModelPin,[string]$EmbeddingPin,[string]$GpuName,[int]$Seconds) {
     Require ($Record.result -ceq 'pass' -and $Record.chat_profile -ceq 'qwen3-4b-q4km' -and (True-Flag $Record.unload_proven)) 'Physical GPU or unload proof missing'
@@ -189,6 +261,7 @@ function Assert-ProductReceipt([object]$Record) {
     return $true
 }
 Require ($env:OS -eq 'Windows_NT' -and [Environment]::Is64BitOperatingSystem) 'Native x64 Windows required'
+$leaseClock=[Diagnostics.Stopwatch]::StartNew()
 $parent=Local-Directory $WorkParent
 $p2pScript=(Local-File (Join-Path $PSScriptRoot 'test-native-pinned-model-p2p.ps1')).FullName
 $gpuScript=(Local-File (Join-Path $PSScriptRoot 'test-native-official-cuda-pilot.ps1')).FullName
@@ -197,7 +270,7 @@ $p2pLock=$null;$gpuLock=$null;$ticketLock=$null
 $work=Join-Path $parent ('qwen4b-e2e-'+[Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $work | Out-Null
 $reportPath=Join-Path $work 'qwen4b-e2e-report.json'
-$summary=[ordered]@{result='fail';scope='owner-triggered native pinned 4B acquisition and GPU/answer acceptance only; no WAN, production or release claim';source_sha=$SourceSha;binary_sha256=$BinarySha256;start_utc=[DateTime]::UtcNow.ToString('o');p2p_receipt_sha256=$null;gpu_receipt_sha256=$null;hardware_pass=$false;product_answer_pass=$false}
+$summary=[ordered]@{result='fail';scope='owner-triggered native pinned 4B acquisition and GPU/answer acceptance; optional bounded receiver WAN observation, no physical path independence, reverse, production or release claim';wan_acceptance_requested=[bool]$WanAcceptance;source_sha=$SourceSha;binary_sha256=$BinarySha256;start_utc=[DateTime]::UtcNow.ToString('o');probe_receipt_sha256=$null;p2p_receipt_sha256=$null;gpu_receipt_sha256=$null;hardware_pass=$false;product_answer_pass=$false}
 $stage='preflight'
 try {
     $p2pLock=Hold-VerifiedFile $p2pScript $P2PScriptSha256 1000000
@@ -205,18 +278,39 @@ try {
     Require ((Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant() -ceq $BinarySha256) 'Candidate SHA mismatch'
     $embeddingFile=Local-File $Embed
     Require ((Get-FileHash -LiteralPath $embeddingFile.FullName -Algorithm SHA256).Hash.ToLowerInvariant() -ceq $embedPin) 'Embedding weight pin mismatch'
-    $summary.engine_preflight=Preflight-Engine $exe $EngineDirectory $ArchiveDirectory
     Require ($PSBoundParameters.ContainsKey('TicketFile') -eq $PSBoundParameters.ContainsKey('TicketSha256')) 'Ticket file and independent SHA must be supplied together'
+    $hasAuth=$PSBoundParameters.ContainsKey('OwnedRelayAuthFile')
+    Check-WanOptions ([bool]$WanAcceptance) ($PSBoundParameters.ContainsKey('SourceLeaseRemainingSeconds')) ($PSBoundParameters.ContainsKey('TicketFile')) ([bool]$Relay) ([bool]$RelayOnly) ($PSBoundParameters.ContainsKey('OwnedRelayConfig')) ($PSBoundParameters.ContainsKey('OwnedRelaySha256')) $hasAuth $EnduranceSeconds $ExpectedGpuName
     if ($PSBoundParameters.ContainsKey('TicketFile')) { $ticketLock=Hold-VerifiedFile $TicketFile $TicketSha256 65536 }
-    Require ($PSBoundParameters.ContainsKey('OwnedRelayConfig') -eq $PSBoundParameters.ContainsKey('OwnedRelaySha256')) 'Owned relay config and SHA must be supplied together'
-    Require (-not $PSBoundParameters.ContainsKey('OwnedRelayConfig') -or $Relay) 'Owned relay requires explicit Relay'
+    $summary.engine_preflight=Preflight-Engine $exe $EngineDirectory $ArchiveDirectory
     $cache=Join-Path $parent 'qwen3-4b-p2p-pilot-cache'
     $pattern='^attempt-[0-9a-f]{32}$'
     $prior=@(Child-Directories $cache $pattern)
     $argsP2P=@{Binary=$exe;BinarySha256=$BinarySha256;SourceSha=$SourceSha;WorkParent=$parent;MaxTransferSeconds=$MaxTransferSeconds}
     if ($Relay) { $argsP2P.Relay=$true }
+    if ($RelayOnly) { $argsP2P.RelayOnly=$true }
     if ($null -ne $ticketLock) { $argsP2P.TicketFile=$TicketFile }
     if ($PSBoundParameters.ContainsKey('OwnedRelayConfig')) { $argsP2P.OwnedRelayConfig=$OwnedRelayConfig;$argsP2P.OwnedRelaySha256=$OwnedRelaySha256 }
+    if ($hasAuth) { $argsP2P.OwnedRelayAuthFile=$OwnedRelayAuthFile }
+    $expectedPolicy=if ($PSBoundParameters.ContainsKey('OwnedRelayConfig')) {'custom'} elseif ($Relay) {'public'} else {'disabled'}
+    if ($WanAcceptance) {
+        $stage='bounded-wan-probe'
+        Require ($SourceLeaseRemainingSeconds-[long][Math]::Ceiling($leaseClock.ElapsedMilliseconds/1000.0) -ge 420L) 'Authorized source lease too short even for the 300-second probe'
+        $probeArgs=$argsP2P.Clone();$probeArgs.ProbeOnly=$true;$probeArgs.ProbeProfile='Resume';$probeArgs.MaxTransferSeconds=300
+        $probeStart=[DateTime]::UtcNow;$probeOk=$false
+        try { & $p2pScript @probeArgs; $probeOk=$true } catch { }
+        $probeEnd=[DateTime]::UtcNow
+        $probeReceipt=Read-Receipt (New-ReceiptPath $cache $pattern $prior 'p2p-model-report.json')
+        $summary.probe_receipt_sha256=$probeReceipt.sha256
+        Require $probeOk 'Bounded WAN probe failed; keep original cache and do not start full acquisition'
+        Assert-Binding $probeReceipt.record $BinarySha256 $SourceSha $probeStart $probeEnd
+        Assert-RelayReceipt $probeReceipt.record ([bool]$Relay) ([bool]$RelayOnly) $expectedPolicy $OwnedRelaySha256 $hasAuth $true
+        $summary.wan_probe=Assert-WanProbe $probeReceipt.record $pin $bytes ([bool]$Relay) ([bool]$RelayOnly)
+        $stage='source-lease-preflight'
+        $summary.source_lease_plan=Plan-WanTransfer $summary.wan_probe $SourceLeaseRemainingSeconds $leaseClock.ElapsedMilliseconds $MaxTransferSeconds
+        $argsP2P.MaxTransferSeconds=[int]$summary.source_lease_plan.transfer_timeout_seconds
+        $prior=@(Child-Directories $cache $pattern)
+    }
     $stage='pinned-acquisition'
     $start=[DateTime]::UtcNow
     $childOk=$false
@@ -226,10 +320,11 @@ try {
     $summary.p2p_receipt_sha256=$receipt.sha256
     Require $childOk 'Pinned acquisition failed; keep original cache'
     Assert-Binding $receipt.record $BinarySha256 $SourceSha $start $end
-    $expectedPolicy=if ($PSBoundParameters.ContainsKey('OwnedRelayConfig')) {'custom'} elseif ($Relay) {'public'} else {'disabled'}
-    Require ($receipt.record.requested_relay_policy -ceq $expectedPolicy) 'Actual requested relay policy mismatch'
-    if ($expectedPolicy -ceq 'custom') { Require ($receipt.record.owned_relay_config_sha256 -ceq $OwnedRelaySha256) 'Owned relay pin mismatch' }
-    $summary.acquisition=Assert-ModelReceipt $receipt.record $pin $bytes ([bool]$Relay) ([bool]$RequireNewPeerBytes)
+    Assert-RelayReceipt $receipt.record ([bool]$Relay) ([bool]$RelayOnly) $expectedPolicy $OwnedRelaySha256 $hasAuth ([bool]$WanAcceptance)
+    $summary.acquisition=Assert-ModelReceipt $receipt.record $pin $bytes ([bool]$Relay) ([bool]($RequireNewPeerBytes -or $WanAcceptance))
+    if ($WanAcceptance) {
+        Require ($summary.acquisition.reused_bytes -ge $summary.wan_probe.verified_cache_bytes) 'Full acquisition did not preserve the verified probe cache'
+    }
     $blob=Local-File (Join-Path $cache ('models\blobs\sha256-'+$pin))
     Require ($blob.Length -eq $bytes) 'Exact model file length mismatch'
     # GPU child independently hashes this same path before local model import.

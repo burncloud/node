@@ -92,15 +92,11 @@ owned relay configuration on both ends only for a separate approved contrast.
 
 Use the verified native client with independent-pin support and an isolated
 model directory; opt into receiving only. Keep the existing verified CUDA
-engine and small models unchanged. In PowerShell, in the receiver's normal
-local Node service, import only its approved ticket(s):
-
-```powershell
-$ticket = 'C:\approved-private\qwen3-4b.ticket'
-Get-Content -LiteralPath $ticket | .\burncloud.exe p2p fetch qwen3-4b-pilot:q4_k_m --sha256 7485fe6f11af29433bc51cab58009521f205840f5b4ae3a32fa7f92e8534fdf5 --bytes 2497280256 -
-.\burncloud.exe deploy qwen3-4b-pilot:q4_k_m --offline --verify-only --json
-.\burncloud.exe p2p status --json
-```
+engine and small models unchanged. For native Windows PowerShell 5.1 or 7,
+use the pinned acquisition helper
+rather than a text pipeline for the private ticket. It validates and forwards
+the exact no-BOM bytes to the native client in an isolated receive-only Node.
+Do not print the ticket or change console encoding.
 
 A valid transfer receipt must report zero origin bytes and an exact verified
 model digest and size. The separate status shows peer/reused bytes and sampled
@@ -135,3 +131,51 @@ Verify exact length and hash again before using this file for the already
 provided physical GPU pilot, with `-ChatProfile qwen3-4b-q4km`. Begin with
 900 seconds and retain the original JSON report. Physical 4B, long-duration,
 concurrent and production acceptance remain separate requirements.
+
+## Explicit combined WAN acceptance
+
+The combined native test has a separate opt-in `-WanAcceptance` branch. It
+runs a new 300-second warm-cache P2P probe from the same locally held approved
+ticket, with the same explicit transport policy, before starting the full
+model acquisition. A fresh receipt must reconcile monotonic sampled peer,
+reuse and route bytes, zero origin, both overall and recent verified goodput
+at least 524,288 B/s, first verified progress and maximum stagnation no
+greater than 60 seconds, and reuse at least 64 MiB. Any failure preserves the
+dedicated cache and prevents continuation into full acquisition or GPU test.
+If a very fast source unexpectedly completes the model before the full probe
+window, keep the verified cache but do not treat it as a passing 300-second
+proof. A successful probe is not a complete model verification.
+
+Supply `-SourceLeaseRemainingSeconds` as the actual remaining authorized
+source window at invocation (not the original lease duration; use the
+shortest authorized window if several tickets are supplied). The wrapper
+subtracts real elapsed time and a 120-second startup/verification reserve,
+and caps the full-transfer wait by the owner window. It refuses when the
+estimated remaining model cannot fit at the lower of the two observed
+rates. This is a planning ceiling, not a lease guarantee or an automatic
+renewal. The source must already be authorized, and expired grants require
+a new separately authorized source and a fresh probe; preserve old cache.
+
+The WAN branch requires a fresh private ticket and its independent hash, a
+native RTX 3060, at least 900 seconds of endurance, and new verified peer
+bytes on the full transfer with the probe's verified cache preserved.
+For a separately authorized custom relay use `-Relay -OwnedRelayConfig
+$relayMap -OwnedRelaySha256 $relayMapSha -OwnedRelayAuthFile $protectedAuth`;
+optionally add `-RelayOnly` to require forced-relay route proof. Public relay
+fallback is refused in this branch. The wrapper only passes the auth path
+to the protected native child; do not display the file. No relay or sharing
+is automatically started.
+
+Example with the already authorized direct source (all paths and hashes are
+owner-supplied and independently verified; no new source is created):
+
+```powershell
+& .\test-native-qwen4b-p2p-gpu.ps1 -Binary $exe -BinarySha256 $exeSha -SourceSha $sourceSha -P2PScriptSha256 $p2pScriptSha -GpuScriptSha256 $gpuScriptSha -WorkParent $existingWorkParent -MaxTransferSeconds 3600 -Embed $embed -EngineDirectory $engine -TicketFile $ticket -TicketSha256 $privateTicketSha -WanAcceptance -SourceLeaseRemainingSeconds $remainingLease -EnduranceSeconds 900
+```
+
+The combined report binds the fresh probe, completed acquisition, and GPU
+receipts by SHA. It is an owner-triggered receiver/physical GPU observation,
+not an independent geographical path proof or production release claim.
+After GPU unload, a separately approved reverse-direction source can use
+the native model source helper; do not serve during the timed GPU
+measurement. The reverse test remains a separate required observation.
