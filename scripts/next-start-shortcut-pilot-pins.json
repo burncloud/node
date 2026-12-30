@@ -1,0 +1,19 @@
+{
+  "version": "0.3.2",
+  "pilot": {
+    "artifact_id": 18214398988,
+    "run_id": "52686220270",
+    "outer_sha256": "a98395bd7956d7f0f0c1427c419e3292e68048e9c9564f11414891c2a4ffba8c",
+    "outer_bytes": 8645105,
+    "source_sha": "e5c2ad78294fd2af9d1bfb76bd1d63cafde80a2c",
+    "binary_sha256": "c1dc92d6cf3cf2924ba03f6ce18b19316d8e872ff2ff85df206acd2916fe9d0c",
+    "pilot_report_sha256": "fd2882bb3c3621c25dbdd85445b1b60bd468467c741fcae4c5677ec24e03ae05"
+  },
+  "runtime": {
+    "artifact_id": 18214249587,
+    "outer_sha256": "2b75a144259688cff62a70352c0a3bb4792948d2d5356cd3a4949ae178e5bee6",
+    "outer_bytes": 8310578,
+    "archive_sha256": "4bbcb3d268292d6bca605413d7daa72178654b8b876de0012c9f40bf8881e0b7",
+    "archive_bytes": 8323998
+  }
+}
