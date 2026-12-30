@@ -253,8 +253,11 @@ const PIECE_RAMP_TIME: Duration = Duration::from_secs(20);
 const PIECE_BACKOFF_TIME: Duration = Duration::from_secs(60);
 
 // Full-piece application cost after pacing, never RTT, raw bytes or ACKs.
-// Only compare fresh measurements from the same sampled route generation.
+// Keep the completed score fresh for 120s; do not count the time spent
+// receiving the next verified piece as idle history. Bound even continuous
+// observations to 300s so an arbitrarily old cost cannot be revived.
 const SOURCE_SCORE_MAX_AGE: Duration = Duration::from_secs(120);
+const SOURCE_SCORE_HISTORY_MAX_AGE: Duration = Duration::from_secs(300);
 const SOURCE_PREFERENCE_BYPASSES: u8 = 3;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -404,7 +407,13 @@ impl SenderSlot {
         }
         let ms = elapsed.as_millis().clamp(1, u64::MAX as u128) as u64;
         self.verified_cost = Some(match self.verified_cost {
-            Some(old) if now.saturating_duration_since(old.last) <= SOURCE_SCORE_MAX_AGE => {
+            Some(old)
+                if now.saturating_duration_since(old.last) <= SOURCE_SCORE_HISTORY_MAX_AGE
+                    && now
+                        .saturating_duration_since(old.last)
+                        .saturating_sub(elapsed)
+                        <= SOURCE_SCORE_MAX_AGE =>
+            {
                 VerifiedCost {
                     mean_ms: ((u128::from(old.mean_ms) * 3 + u128::from(ms)) / 4) as u64,
                     observations: old.observations.saturating_add(1),
@@ -1323,12 +1332,70 @@ mod sender_slots_tests {
         let now = Instant::now();
         let mut slot = SenderSlot::new(true);
         score(&mut slot, "relay", 75_000, now);
-        let recent = now + Duration::from_secs(121);
-        // Old observation is no longer a live cost. After a fresh pair of
-        // verified pieces the recovered source is eligible again.
+        let recent = now + Duration::from_secs(125);
+        // Old observation is no longer a live cost. The next download starts
+        // after 121s of inactivity: it must not revive the old history.
         assert!(slot.fresh_cost(recent).is_none());
-        score(&mut slot, "relay", 4_000, recent);
-        assert_eq!(slot.fresh_cost(recent), Some(4_000));
+        let probe = slot.capacity_probe();
+        slot.observe_verified_cost(probe, Duration::from_secs(4), PIECE, recent);
+        assert!(slot.fresh_cost(recent).is_none());
+        let later = recent + Duration::from_secs(4);
+        slot.observe_verified_cost(probe, Duration::from_secs(4), PIECE, later);
+        assert_eq!(slot.fresh_cost(later), Some(4_000));
+    }
+
+    #[test]
+    fn continuous_135_second_pieces_score_and_prefer_a_faster_authorized_peer() {
+        let start = Instant::now();
+        let first = start + Duration::from_secs(135);
+        let second = start + Duration::from_secs(270);
+        let mut slots = vec![SenderSlot::new(true), SenderSlot::new(true)];
+        for slot in &mut slots {
+            slot.observe_route("relay");
+            slot.attempted = true;
+        }
+        let slow = slots[0].capacity_probe();
+        slots[0].observe_verified_cost(slow, Duration::from_secs(135), PIECE, first);
+        assert!(slots[0].fresh_cost(first).is_none());
+        slots[0].observe_verified_cost(slow, Duration::from_secs(135), PIECE, second);
+        assert_eq!(slots[0].fresh_cost(second), Some(135_000));
+
+        let fast = slots[1].capacity_probe();
+        let decision = second + Duration::from_secs(10);
+        slots[1].observe_verified_cost(
+            fast,
+            Duration::from_secs(5),
+            PIECE,
+            second + Duration::from_secs(5),
+        );
+        slots[1].observe_verified_cost(fast, Duration::from_secs(5), PIECE, decision);
+        assert_eq!(
+            ranked_next_source(&mut slots, 0, false, decision),
+            Some((1, true))
+        );
+        // Even a verified slow source still gets the existing exploration turn.
+        slots[0].preference_bypasses = SOURCE_PREFERENCE_BYPASSES;
+        assert_eq!(
+            ranked_next_source(&mut slots, 0, false, decision),
+            Some((0, false))
+        );
+        assert!(
+            slots[0]
+                .fresh_cost(second + Duration::from_secs(121))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn very_old_history_does_not_revive_even_after_long_verified_transfer() {
+        let first = Instant::now();
+        let mut slot = SenderSlot::new(true);
+        slot.observe_route("relay");
+        let probe = slot.capacity_probe();
+        slot.observe_verified_cost(probe, Duration::from_secs(135), PIECE, first);
+        let later = first + Duration::from_secs(301);
+        slot.observe_verified_cost(probe, Duration::from_secs(181), PIECE, later);
+        assert!(slot.fresh_cost(later).is_none());
     }
 
     #[test]
