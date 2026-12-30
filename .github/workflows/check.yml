@@ -49,6 +49,7 @@ jobs:
           python3 scripts/test-ci-linux-dependency-cache.py
           bash scripts/test-ci-qemu-setup.sh
           python3 scripts/test-wan-congestion-ab.py --self-test
+          python3 scripts/test-wan-hostile-matrix.py --self-test
       - name: Offline parallel CI routing and final-gate controls
         if: github.event_name == 'pull_request'
         run: |

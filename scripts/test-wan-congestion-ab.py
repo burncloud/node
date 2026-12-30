@@ -46,14 +46,20 @@ def fixture(path):
 
 
 class Node:
-    def __init__(self, root, binary, mode, cc=None):
+    def __init__(self, root, binary, mode, cc=None, parallelism=1, download_cap=0, local_relay=None):
         root.mkdir(mode=0o700)
         self.root=root
         self.binary=binary
         self.env={"PATH":os.environ["PATH"],"HOME":str(root),"BURNCLOUD_MODELS":str(root/"models"),
                   "BURNCLOUD_REGISTRY":"off","BURNCLOUD_LLAMA_ENGINE_DIR":"off",
-                  "BURNCLOUD_P2P":mode,"BURNCLOUD_P2P_PARALLELISM":"1","BURNCLOUD_HOST":"127.0.0.1:0",
+                  "BURNCLOUD_P2P":mode,"BURNCLOUD_P2P_PARALLELISM":str(parallelism),"BURNCLOUD_HOST":"127.0.0.1:0",
                   "TOKIO_WORKER_THREADS":"2"}
+        if download_cap:self.env["BURNCLOUD_P2P_DOWNLOAD_BPS"]=str(download_cap)
+        if local_relay is not None:
+            match=re.fullmatch(r"http://127\.0\.0\.1:([0-9]{1,5})/",local_relay)
+            need(mode in ("relay","receive-relay") and match is not None and 1<=int(match.group(1))<=65535,
+                 "local test relay must be explicit numeric loopback")
+            self.env["BURNCLOUD_P2P_RELAY_URLS"]=local_relay
         if cc:
             self.env.update(BURNCLOUD_P2P_SENDER_CC=cc,BURNCLOUD_P2P_UPLOAD_BPS=str(UPLOAD_CAP))
         log=root/"node.log"
