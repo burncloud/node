@@ -22,3 +22,12 @@ particular verified pieces. It is a conservative diagnostic to catch
 one-source or shared-endpoint results, not an excuse to lower the original
 acceptance criteria. No real new source, grant or external connection is
 authorized by this option.
+
+The explicit dual-relay probe also fixes the receiver to the same bounded
+two concurrent stream ceiling (2) and 2 MiB/s aggregate byte-rate pacing
+used by the controlled dual-owner relay comparison. The Windows script
+clears ambient source settings, sets these two variables itself, then checks
+the Node's actual reported parallelism and download_limit_bps at initial
+readiness and every sampled receipt. Missing or mismatched limits fail
+closed before a transfer can pass. The default single/warm/cold probe
+remains unchanged; the cap is not a claim about measured actual goodput.

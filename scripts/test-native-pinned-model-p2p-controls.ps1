@@ -358,6 +358,17 @@ $forced=[pscustomobject]@{enabled=$true;receive_only=$true;relay=$true;relay_pol
 Expect-Failure {Check-ReceiverStatus $forced $true 'custom' $true} 'Explicit relay-only mode'
 $forced|Add-Member -NotePropertyName relay_only -NotePropertyValue $true
 Check-ReceiverStatus $forced $true 'custom' $true;$passed++
+Expect-Failure {Check-ReceiverStatus $forced $true 'custom' $true $true} 'Missing actual dual-stream limit observation'
+$forced|Add-Member -NotePropertyName parallelism -NotePropertyValue 2L
+$forced|Add-Member -NotePropertyName download_limit_bps -NotePropertyValue 2097152L
+Check-ReceiverStatus $forced $true 'custom' $true $true;$passed++
+$forced.parallelism=6L
+Expect-Failure {Check-ReceiverStatus $forced $true 'custom' $true $true} 'Actual dual-stream limits differ'
+Check-ReceiverStatus $forced $true 'custom' $true;$passed++
+$forced.parallelism=2L;$forced.download_limit_bps=0L
+Expect-Failure {Check-ReceiverStatus $forced $true 'custom' $true $true} 'Actual dual-stream limits differ'
+$forced.download_limit_bps=2097152L
+
 Expect-Failure {Check-ReceiverStatus $forced $true 'custom' $false} 'Unexpected relay-only mode'
 $goodRoute=[ordered]@{peer_bytes=600L;origin_bytes=0L;direct_bytes=0L;relay_bytes=600L;unknown_bytes=0L}
 Expect-Failure {Check-ForcedRoute $goodRoute $forced $true} 'no direct IP socket observation'
