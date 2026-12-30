@@ -98,7 +98,7 @@ function Decode-OwnedRelayConfig([byte[]]$Raw,[string]$Pin) {
     # port, duplicates, allowlist size and transport policy.
     return [Text.Encoding]::ASCII.GetString($Raw)
 }
-function Check-ReceiverStatus([object]$State,[bool]$AllowRelay,[string]$ExpectedPolicy,[bool]$ForceRelay=$false) {
+function Check-ReceiverStatus([object]$State,[bool]$AllowRelay,[string]$ExpectedPolicy,[bool]$ForceRelay=$false,[bool]$DualLimits=$false) {
     Require ($State.enabled -is [bool] -and $State.enabled -and $State.receive_only -is [bool] -and $State.receive_only) 'Not receiver-only'
     Require ($State.relay -is [bool] -and $State.relay -eq $AllowRelay) 'Unexpected relay policy'
     Require ($State.relay_policy -is [string] -and $State.relay_policy -ceq $ExpectedPolicy) 'Actual receiver relay policy differs from requested policy'
@@ -113,6 +113,13 @@ function Check-ReceiverStatus([object]$State,[bool]$AllowRelay,[string]$Expected
         if ($null -ne $obs) {
             Require (-not $obs.bound_ipv4 -and -not $obs.bound_ipv6) 'Forced relay receiver bound a direct IP socket'
         }
+    }
+    if ($DualLimits) {
+        Require ($ForceRelay -and $ExpectedPolicy -ceq 'custom') 'Dual-stream limits require forced owner relay'
+        Require ($null -ne $State.PSObject.Properties['parallelism'] -and
+                 $null -ne $State.PSObject.Properties['download_limit_bps']) 'Missing actual dual-stream limit observation'
+        Require ((Count-Exact $State.parallelism) -eq 2L -and
+                 (Count-Exact $State.download_limit_bps) -eq 2097152L) 'Actual dual-stream limits differ from controlled fixture'
     }
     Require ($State.source_file -is [bool] -and -not $State.source_file) 'Unexpected persisted source configuration'
     Require ((Count-Exact $State.uploaded) -eq 0 -and @($State.shares).Count -eq 0 -and @($State.peers).Count -eq 0) 'Receiver shared data or saved peers'
@@ -533,6 +540,12 @@ try {
     $settings=@{BURNCLOUD_HOST='127.0.0.1:0';BURNCLOUD_MODELS=$modelRoot;BURNCLOUD_REGISTRY='off';BURNCLOUD_P2P=$(if ($Relay) {'receive-relay'} else {'receive-direct'});BURNCLOUD_LLAMA_ENGINE_DIR='off'}
     if ($relayPolicy -ceq 'custom') { $settings['BURNCLOUD_P2P_RELAY_URLS']=$relayConfig }
     if ($RelayOnly) { $settings['BURNCLOUD_P2P_RELAY_ONLY']='1' }
+    if ($RequireTwoRelayEndpoints) {
+        $settings['BURNCLOUD_P2P_PARALLELISM']='2'
+        $settings['BURNCLOUD_P2P_DOWNLOAD_BPS']='2097152'
+        $report.requested_parallelism=2L
+        $report.requested_download_limit_bps=2097152L
+    }
     foreach ($key in $settings.Keys) {
         if (-not $changed.ContainsKey($key)) { $changed[$key]=$null }
         [Environment]::SetEnvironmentVariable($key,$settings[$key],'Process')
@@ -556,7 +569,12 @@ try {
     $http.Timeout=[TimeSpan]::FromSeconds(180)
     $runtime=Local-Json '/api/runtime'
     Require ($runtime.runtime -ceq 'burncloud-node' -and -not $runtime.inference) 'Expected Node without inference engine'
-    Check-ReceiverStatus (Local-Json '/api/p2p') ([bool]$Relay) $relayPolicy ([bool]$RelayOnly)
+    $initialReceiver=Local-Json '/api/p2p'
+    Check-ReceiverStatus $initialReceiver ([bool]$Relay) $relayPolicy ([bool]$RelayOnly) ([bool]$RequireTwoRelayEndpoints)
+    if ($RequireTwoRelayEndpoints) {
+        $report.confirmed_parallelism=Count-Exact $initialReceiver.parallelism
+        $report.confirmed_download_limit_bps=Count-Exact $initialReceiver.download_limit_bps
+    }
     $report.confirmed_relay_policy=$relayPolicy
     $report.confirmed_relay_only=[bool]$RelayOnly
     $stage='model-acquisition'
@@ -596,7 +614,7 @@ try {
                 $exited=$fetch.WaitForExit([int][Math]::Max(1,[Math]::Min(15000,$remaining)))
                 if ($exited) {break}
                 $state=Local-Json '/api/p2p' $null 3000
-                Check-ReceiverStatus $state ([bool]$Relay) $relayPolicy ([bool]$RelayOnly)
+                Check-ReceiverStatus $state ([bool]$Relay) $relayPolicy ([bool]$RelayOnly) ([bool]$RequireTwoRelayEndpoints)
                 if (@($state.active).Count -gt 0 -or $null -ne $state.last) {
                     $ob=Partial-Observation $state $model $pin $bytes ([bool]$Relay) $relayPolicy ([bool]$RelayOnly)
                     $paths=@();$slots=@()
@@ -627,7 +645,7 @@ try {
             Require $exited 'P2P transfer timed out; rerun the same dedicated cache to resume'
             Require ($fetch.ExitCode -eq 0 -and -not $node.HasExited) 'P2P fetch failed; no origin fallback'
             $state=Local-Json '/api/p2p'
-            Check-ReceiverStatus $state ([bool]$Relay) $relayPolicy ([bool]$RelayOnly)
+            Check-ReceiverStatus $state ([bool]$Relay) $relayPolicy ([bool]$RelayOnly) ([bool]$RequireTwoRelayEndpoints)
             $report.network_observation=Network-Observation $state
             $report.transfer=Transfer-Receipt $state.last $model $pin $bytes
             Require ($Relay -or $report.transfer.relay_bytes -eq 0L) 'Unexpected relay bytes'
