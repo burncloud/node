@@ -102,6 +102,44 @@ def run(browser_path):
         check_relay_notice(False, 'public', True, None)
         state.pop('relay_policy', None)
 
+        # The current physical slow-link shape, but a synthetic browser
+        # fixture: estimates use verified payload, not reused/sparse bytes.
+        state['relay'] = True
+        phase = {'observed_elapsed_ms': 300000, 'verified_table_sources': 1,
+                 'first_handshake_ms': 800, 'first_verified_table_ms': 2000,
+                 'cache_scan_complete_ms': 15000, 'first_peer_payload_ms': 16000,
+                 'first_verified_peer_piece_ms': 105000}
+        slow = {'model':'synthetic-4b', 'digest':'sha256:'+'a'*64,
+                'status':'downloading verified pieces', 'total':2497280256,
+                'completed':67108864, 'peer_bytes':12582912, 'origin_bytes':0,
+                'reused_bytes':54525952,'speed_bps':46528,'elapsed_ms':270434,
+                'peers':1,'retries':0,'phases':phase}
+        def check_progress(p, english, active, expected, absent):
+            state['active'] = [p] if active else []
+            state['last'] = None if active else p
+            if (page.locator('html').get_attribute('lang') == 'en') != english:
+                page.locator('#lang').click()
+            page.locator('#peerMenu').click()
+            page.locator('#peerContent').wait_for(state='visible')
+            target=page.locator('#peerTransfers')
+            expect(target).to_contain_text(p['model'])
+            for word in expected: expect(target).to_contain_text(word)
+            for word in absent: assert word not in target.text_content(), word
+            page.locator('#peerManager .close').click()
+
+        check_progress(slow,True,True,['Estimated remaining at verified average: 15 h',
+                       'Estimated time exceeds one hour','Handshake','First verified piece'],[])
+        check_progress(slow,False,True,['按已验证平均速度估计剩余 15 小时','预计仍需一小时以上','身份握手','首个已校验分片'],[])
+        cache_only={**slow,'completed':54525952,'peer_bytes':0,'peers':0,'speed_bps':0,
+                    'phases':{**phase,'first_verified_peer_piece_ms':None}}
+        check_progress(cache_only,True,True,['Waiting for a complete verified piece','First unverified payload'],['Estimated remaining','First verified piece'])
+        check_progress({**slow,'status':'interrupted'},True,False,['Interrupted'],['Estimated remaining','Estimated time exceeds one hour'])
+        check_progress({**slow,'status':'success','completed':slow['total']},True,False,['Last'],['Estimated remaining'])
+        check_progress({**slow,'origin_bytes':1},True,True,['synthetic-4b'],['Estimated remaining'])
+        check_progress({**slow,'phases':{**phase,'first_peer_payload_ms':400000}},True,True,['Estimated remaining'],['Handshake','First unverified payload'])
+        check_progress({**slow,'speed_bps':0},True,True,['First verified piece'],['Estimated remaining'])
+        state['active']=[]; state.pop('last',None)
+
         en = attempt(False, True)
         assert 'No authorized source was reachable.' in en and 'direct connections only' in en
         assert 'If all device owners and network policies permit it' in en and 'No automatic switch.' in en
@@ -156,7 +194,7 @@ def run(browser_path):
         assert TICKET not in storage and pin not in storage
         context.close()
         browser.close()
-    print('PASS 14 controlled browser UI cases; relay policy, errors and independent proof, no real network or transfer')
+    print('PASS 22 controlled browser UI cases; relay policy, estimates, phases, errors and independent proof, no real network or transfer')
 
 
 if __name__ == '__main__':
