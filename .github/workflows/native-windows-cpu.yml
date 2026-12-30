@@ -304,6 +304,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'external engine credential lifecycle failed' }
           cargo test --locked --release external_engine::install::peer::tests::engine_cache_is_separate_and_identity_bound -- --exact
           if ($LASTEXITCODE -ne 0) { throw 'native isolated engine archive cache controls failed' }
+          cargo test --locked --release external_engine::install::peer::tests::mirror_native_copy_recovers_only_exact_marked_partial -- --exact
+          if ($LASTEXITCODE -ne 0) { throw 'native mirror export interruption recovery failed' }
           cargo test --locked --release external_engine::install::peer::tests::engine_ticket_file_requires_protected_owner_access -- --exact
           if ($LASTEXITCODE -ne 0) { throw 'native engine ticket ACL controls failed' }
           cargo test --locked --release external_engine::install::peer::tests::import_tickets_requires_exact_pins_and_never_overwrites -- --exact
