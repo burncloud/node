@@ -16,6 +16,17 @@ interrupted downloads retain the dedicated cache and are resumed using the
 same WorkParent. A conflicting model or invalid cache fails, not overwrites.
 No GPU availability or performance is claimed by this acquisition report.
 
+If a transfer fails or reaches the bounded timeout, the report remains
+`result: fail`. If the isolated receiver is still available, the helper reads
+one bounded loopback progress snapshot before cleanup, validates the pinned
+identity and byte conservation, and records `partial_observation` with redacted
+verified-piece bytes, reuse, sampled direct/relay/unknown route totals, elapsed
+time, speed and retry counts. No peer IDs, addresses, bearer tickets or local
+paths are recorded. This is a sampled observation, not final model verification
+or attestation of network throughput; preserve the same cache for a later
+authorized attempt. An unavailable or inconsistent snapshot is explicitly
+marked, not fabricated. A timeout is marked `transfer_timeout: true`.
+
 Example (PowerShell 5.1 or later):
 
 ```powershell

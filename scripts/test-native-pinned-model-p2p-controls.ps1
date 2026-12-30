@@ -5,7 +5,7 @@ $source=Join-Path $PSScriptRoot 'test-native-pinned-model-p2p.ps1'
 $tokens=$null;$errors=$null
 $ast=[Management.Automation.Language.Parser]::ParseFile($source,[ref]$tokens,[ref]$errors)
 if ($errors.Count -gt 0) { throw ($errors | Out-String) }
-$wanted=@('Require','Count-Exact','Check-ReceiverStatus','Check-ModelProof','Transfer-Receipt')
+$wanted=@('Require','Count-Exact','Check-ReceiverStatus','Check-ModelProof','Transfer-Totals','Transfer-Receipt','Partial-Observation')
 $defs=@($ast.EndBlock.Statements | Where-Object {$_ -is [Management.Automation.Language.FunctionDefinitionAst] -and $_.Name -in $wanted})
 if ($defs.Count -ne $wanted.Count) { throw 'Missing receipt functions' }
 . ([ScriptBlock]::Create(($defs | ForEach-Object {$_.Extent.Text}) -join "`n"))
@@ -60,4 +60,38 @@ $last.status='success';$last.peer_bytes=0L;$last.reused_bytes=$len;$last.sources
 $receipt=Transfer-Receipt $last $name $pin $len
 Require ($receipt.peer_bytes -eq 0 -and $receipt.reused_bytes -eq $len) 'Verified resume-only accounting mismatch'
 $passed++
+# An interrupted/timed probe has useful verified-piece accounting but is
+# never a completed-model PASS. Use only redacted numeric route samples.
+$state.source_file=$false;$state.relay=$true
+$partial=[pscustomobject]@{status='retrying interrupted peer stream serially';model=$name;digest=('sha256:'+$pin);total=$len;completed=700L;peer_bytes=600L;reused_bytes=100L;origin_bytes=0L;peers=2;elapsed_ms=2000L;speed_bps=300L;retries=2;hedges=0;sources=@($sourceA,$sourceB)}
+$state | Add-Member -NotePropertyName active -NotePropertyValue @($partial)
+$state | Add-Member -NotePropertyName last -NotePropertyValue $null
+$observation=Partial-Observation $state $name $pin $len $true
+Require ($observation.snapshot -ceq 'active' -and $observation.completed_bytes -eq 700 -and $observation.relay_bytes -eq 100 -and $observation.sample_speed_bps -eq 300) 'Expected partial verified-piece accounting'
+Require (($observation | ConvertTo-Json -Compress) -notmatch 'private-node') 'Private node identity leaked'
+$passed++
+Expect-Failure {Transfer-Receipt $partial $name $pin $len} 'Exact completed transfer absent'
+$state.active=@();$state.last=$partial;$partial.status='interrupted'
+$observation=Partial-Observation $state $name $pin $len $true
+Require ($observation.snapshot -ceq 'last' -and $observation.status -ceq 'interrupted') 'Expected interrupted snapshot'
+$passed++
+$partial.origin_bytes=1L
+Expect-Failure {Partial-Observation $state $name $pin $len $true} 'Non-peer origin'
+$partial.origin_bytes=0L;$partial.completed=701L
+Expect-Failure {Partial-Observation $state $name $pin $len $true} 'incomplete byte accounting'
+$partial.completed=700L;$sourceA.sampled_route_bytes.direct=299L
+Expect-Failure {Partial-Observation $state $name $pin $len $true} 'Route contribution mismatch'
+$sourceA.sampled_route_bytes.direct=300L;$partial.digest='sha256:'+('b'*64)
+Expect-Failure {Partial-Observation $state $name $pin $len $true} 'Transfer model identity mismatch'
+$partial.digest='sha256:'+$pin;$partial.status='private-token-not-an-enum'
+Expect-Failure {Partial-Observation $state $name $pin $len $true} 'Unknown transfer snapshot status'
+$partial.status='interrupted';$state.active=@($partial,$partial)
+Expect-Failure {Partial-Observation $state $name $pin $len $true} 'Ambiguous isolated receiver'
+$state.active=@();$state.relay=$false
+Expect-Failure {Partial-Observation $state $name $pin $len $false} 'Unexpected relay bytes'
+$state.relay=$true;$state.last=$null
+Expect-Failure {Partial-Observation $state $name $pin $len $true} 'No transfer observation'
+$state.active=@($partial);$state.last=$partial;$partial.peer_bytes='600'
+Expect-Failure {Partial-Observation $state $name $pin $len $true} 'Expected integer'
+$partial.peer_bytes=600L
 Write-Output "Native pinned model receipt parser and synthetic controls: $passed passed; no model/network/GPU."
