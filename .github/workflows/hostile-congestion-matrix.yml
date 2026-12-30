@@ -1,0 +1,92 @@
+name: Hostile network sender congestion A/B (test-only)
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/hostile-congestion-matrix.yml'
+      - 'scripts/test-wan-hostile-matrix.py'
+      - 'scripts/test-wan-kernel-congestion.py'
+permissions:
+  contents: read
+  actions: read
+jobs:
+  congestion-300s:
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        case: [rtt200-loss5, rtt300-loss10, rtt400-loss15]
+        cc: [cubic, bbr3]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Offline controls including verified health invariants
+        run: |
+          python3 scripts/test-wan-hostile-matrix.py --self-test
+          python3 scripts/test-wan-kernel-congestion.py --self-test
+      - name: Verify identical stored telemetry candidate for both algorithms
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib,io,os,pathlib,runpy,tarfile,zipfile
+          d=pathlib.Path(os.environ["RUNNER_TEMP"])/"hostile-cc-candidate"
+          d.mkdir(mode=0o700);artifact=d/"candidate.zip"
+          raw="4ec62241b5e1c283f9ad7a4a9931cc4819d5feb7578a2c1ada9bf4b75a5bf803"
+          source="e294f4885ff9dbe5f9e2822bf9dee0a9170cd889"
+          archive="f58b836ebbc8aa7ce626faf79061526678b56796593f2a4881737c148b2aa59b"
+          binary="397599fb2dcaa78e96ed315ceb2dba08870a7fa952f181a94488ab7a79641f1e"
+          fetch=runpy.run_path("scripts/verify-uploaded-candidate.py")["fetch_exact"]
+          fetch("https://api.github.com/repos/burncloud/node/actions/artifacts/18233405594",
+                os.environ["GH_TOKEN"],"18233405594","52731510366",raw,artifact,
+                artifact_name="burncloud-node-linux-x86_64")
+          verify=runpy.run_path("scripts/verify-release-candidate.py")["verify_artifact"]
+          m=verify(artifact,raw,source,"0.3.2",archive,"52731510366")
+          assert m["binary_sha256"]==binary
+          with zipfile.ZipFile(artifact) as z:
+              with tarfile.open(fileobj=io.BytesIO(z.read("burncloud-node-0.3.2-linux-x86_64.tar.gz"))) as t:
+                  exe=d/"burncloud";exe.write_bytes(t.extractfile("burncloud-node-0.3.2-linux-x86_64/burncloud").read())
+                  assert hashlib.sha256(exe.read_bytes()).hexdigest()==binary;exe.chmod(0o700)
+          print("Identical exact verified candidate; no duplicate Node build.")
+          PY
+      - name: Real 300-second direct goodput case and health proof
+        env:
+          CASE: ${{ matrix.case }}
+          CC: ${{ matrix.cc }}
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/hostile-cc-results"
+          mkdir -m 700 "$out"
+          case "$CASE" in
+            rtt200-loss5) rtt=200; loss=5 ;;
+            rtt300-loss10) rtt=300; loss=10 ;;
+            rtt400-loss15) rtt=400; loss=15 ;;
+            *) exit 1 ;;
+          esac
+          # The direct peer may discover its real local address rather than
+          # the synthetic proxy. Impair all UDP on both IP families inside
+          # this disposable private namespace, not the host or a device.
+          sudo unshare --net -- bash -c '
+            set -euo pipefail
+            ip link set lo up
+            test "$(ip -o link show | wc -l)" -eq 1
+            tc qdisc add dev lo root handle 1: prio bands 3
+            tc qdisc add dev lo parent 1:3 handle 30: netem limit 20000 delay "$(($3/2))ms" loss "$4%"
+            tc filter add dev lo parent 1: protocol ip prio 1 flower ip_proto udp classid 1:3
+            tc filter add dev lo parent 1: protocol ipv6 prio 2 flower ip_proto udp classid 1:3
+            tc filter add dev lo parent 1: protocol all prio 100 matchall classid 1:1
+            tc -j filter show dev lo parent 1: > "$7"
+            runuser -u "$1" -- python3 "$2" --rtt "$3" --loss "$4" --cc "$5" \
+              --binary "$6" --binary-sha256 397599fb2dcaa78e96ed315ceb2dba08870a7fa952f181a94488ab7a79641f1e --report "$8"
+          ' _ "$(id -un)" "$PWD/scripts/test-wan-kernel-congestion.py" "$rtt" "$loss" "$CC" "$RUNNER_TEMP/hostile-cc-candidate/burncloud" "$out/filters.json" "$out/result.json"
+      - name: Publish redacted actual receipts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: burncloud-hostile-cc-${{ matrix.case }}-${{ matrix.cc }}
+          path: ${{ runner.temp }}/hostile-cc-results/
+          if-no-files-found: warn
+          retention-days: 7

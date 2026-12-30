@@ -65,6 +65,29 @@ def disk_check(root,p,pin,size,peer,complete):
     return checked
 
 
+
+def verified_route_health(frame):
+    """Check new optional receiver telemetry without crediting raw or reused bytes."""
+    h=frame.get("verified_route_health")
+    if h is None:return None # Earlier pinned binaries remain comparable.
+    need(isinstance(h,dict),"invalid health frame")
+    keys=("observed_elapsed_ms","recent_window_ms","peer_bytes","recent_peer_bytes",
+          "overall_bps","recent_bps","current_gap_ms","max_gap_ms")
+    need(all(type(h.get(k)) is int and h[k]>=0 for k in keys),"invalid health counters")
+    parts=h.get("recent_sampled_route_bytes",{})
+    need(set(parts)=={"direct","relay","unknown"} and all(type(v) is int and v>=0 for v in parts.values()),
+         "invalid health route accounting")
+    need(h["peer_bytes"]==int(frame.get("peer_bytes",0)) and h["recent_peer_bytes"]<=h["peer_bytes"]
+         and sum(parts.values())==h["recent_peer_bytes"] and h["recent_window_ms"]<=120000
+         and h["current_gap_ms"]<=h["max_gap_ms"],"inconsistent verified health accounting")
+    need(h.get("assessment") in ("observing","stalled","low-goodput","healthy-observed"),
+         "invalid health assessment")
+    if h["assessment"]=="healthy-observed":
+        need(h["observed_elapsed_ms"]>=300000 and h["overall_bps"]>=524288
+             and h["recent_bps"]>=524288 and h["max_gap_ms"]<=60000,"false healthy assessment")
+    return h
+
+
 def candidate_counts(frame,ids):
     counts=[0]*len(ids)
     for src in frame.get("sources",[]):
@@ -104,6 +127,7 @@ def run_case(binary,case,cc,seed):
                 upstream_ticket=upstream.cli("p2p","share","seed")
                 upstream_id=upstream.status()["node_id"]
             for i,profile in enumerate(case.paths):
+                phase="source-isolated-readiness"
                 src=Node(d/f"source-{i}",binary,"direct",cc);nodes.append(src)
                 mf=d/f"source-{i}.Modelfile";mf.write_text("FROM "+str(model)+"\n")
                 if upstream:
@@ -116,15 +140,19 @@ def run_case(binary,case,cc,seed):
                     warmup["elapsed_ms"]=int((time.monotonic()-started)*1000)
                     warmup["upstream_upload_cap_bps"]=8*1024*1024
                 else:
+                    phase="source-import"
                     src.cli("create","seed","-f",str(mf))
+                phase="source-content-pin"
                 proof=src.api("/api/verify",{"model":"seed"},timeout=60)
                 need(proof.get("verified") is True and proof.get("digest")=="sha256:"+pin and proof.get("size")==size,
                      "source content pin failed")
+                phase="source-share"
                 own=src.cli("p2p","share","seed");st=src.status()
                 need(st.get("sender_congestion_control")==cc,"unexpected source algorithm")
                 ids.append(st["node_id"])
                 # Generated synthetic local capability only. No real/user ticket
                 # input. Preserve authentication and exact content when rewriting.
+                phase="source-exact-loopback-validation"
                 proxy=HostileProxy(rewrite(own,sha=pin,size=size,allow_loopback_ipv6=True),profile,seed+i,shared=shared)
                 proxies.append(proxy)
                 tickets.append(rewrite(own,proxy.address,sha=pin,size=size,allow_loopback_ipv6=True))
@@ -155,7 +183,7 @@ def run_case(binary,case,cc,seed):
                 raw=last.get("phases",{}).get("peer_payload_observation",{}).get("raw_body_bytes")
                 row={"elapsed_ms":now,"peer_bytes":int(last.get("peer_bytes",0)),
                      "origin_bytes":int(last.get("origin_bytes",0)),"raw_peer_bytes":raw,
-                     "per_source_verified":candidate_counts(last,ids)}
+                     "per_source_verified":candidate_counts(last,ids),"verified_route_health":verified_route_health(last)}
                 samples.append(row)
                 if now>=next_sample:
                     timelines.append({"elapsed_ms":now,"receiver":row,"sources":[M["sender_counts"](n.status()) for n in nodes]})
@@ -167,7 +195,8 @@ def run_case(binary,case,cc,seed):
             peer=int(last.get("peer_bytes",0));origin=int(last.get("origin_bytes",0));reused=int(last.get("reused_bytes",0));per=candidate_counts(last,ids)
             need(sum(per)==peer and origin==0 and reused==0,"unexpected source or reused data")
             samples.append({"elapsed_ms":elapsed,"peer_bytes":peer,"origin_bytes":origin,
-                 "raw_peer_bytes":last.get("phases",{}).get("peer_payload_observation",{}).get("raw_body_bytes"),"per_source_verified":per})
+                 "raw_peer_bytes":last.get("phases",{}).get("peer_payload_observation",{}).get("raw_body_bytes"),"per_source_verified":per,
+                 "verified_route_health":verified_route_health(last)})
             full=result.get("response",{}).get("status")=="success" and peer==size
             sender=[M["sender_counts"](n.status()) for n in nodes];timelines.append({"elapsed_ms":elapsed,"receiver":samples[-1],"sources":sender})
             rx.stop();worker.join(5)
@@ -263,7 +292,17 @@ def self_test():
     need(all(early.loss(n,rng) for n in range(1,14)),"startup burst control")
     need(not any(ongoing.loss(n,rng) for n in range(1,51)),"handshake grace must deliver")
     need(sum(ongoing.loss(n,rng) for n in range(1,101))==15,"ongoing burst ratio")
-    print("20 offline hostile matrix, shared queue, neighbor provenance and burst controls passed")
+    health={"observed_elapsed_ms":300000,"recent_window_ms":120000,"peer_bytes":10,
+            "recent_peer_bytes":4,"overall_bps":0,"recent_bps":0,"current_gap_ms":100,
+            "max_gap_ms":500,"assessment":"low-goodput","recent_sampled_route_bytes":{"direct":4,"relay":0,"unknown":0}}
+    need(verified_route_health({"peer_bytes":10,"verified_route_health":health})==health,"valid health rejected")
+    need(verified_route_health({"peer_bytes":10}) is None,"legacy optional health")
+    for bad in (dict(health,peer_bytes=11),dict(health,recent_peer_bytes=11),
+                dict(health,assessment="healthy-observed")):
+        try:verified_route_health({"peer_bytes":10,"verified_route_health":bad})
+        except ValueError:pass
+        else:raise ValueError("invalid health accepted")
+    print("25 offline hostile matrix, shared queue, neighbor, burst and health controls passed")
 
 
 def main():
