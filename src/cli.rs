@@ -95,6 +95,9 @@ enum Command {
         /// Expected file SHA-256 from a trusted source
         #[arg(long, value_name = "HEX", requires = "source_url")]
         sha256: Option<String>,
+        /// Independently trusted file size; paired with URL+SHA to enable verified mirror seeding
+        #[arg(long, requires = "source_url")]
+        bytes: Option<u64>,
         /// Use a private ticket for this download. Repeat for more peers or use - for stdin
         #[arg(long, value_name = "TICKET", conflicts_with = "no_p2p")]
         peer: Vec<String>,
@@ -397,9 +400,19 @@ async fn dispatch(client: &Client, command: Command) -> Result<()> {
             no_p2p,
             source_url,
             sha256,
+            bytes,
         } => {
             let body = if let Some(source) = source_url {
-                direct_request(&model, &source, &sha256.context("missing --sha256")?)?
+                let mut body =
+                    direct_request(&model, &source, &sha256.context("missing --sha256")?)?;
+                if let Some(size) = bytes {
+                    ensure!(
+                        (24..=(1 << 40)).contains(&size),
+                        "invalid independent GGUF byte count"
+                    );
+                    body["expected_bytes"] = json!(size);
+                }
+                body
             } else {
                 download_request(&model, peer, no_p2p)?
             };
@@ -1440,6 +1453,8 @@ mod tests {
             &hash,
         ];
         assert!(Cli::try_parse_from(input).is_ok());
+        assert!(Cli::try_parse_from(input.into_iter().chain(["--bytes", "24"])).is_ok());
+        assert!(Cli::try_parse_from(["burncloud", "pull", "demo", "--bytes", "24"]).is_err());
         assert!(Cli::try_parse_from(&input[..5]).is_err());
         assert!(Cli::try_parse_from(input.into_iter().chain(["--peer", "-"])).is_err());
         assert!(Cli::try_parse_from(input.into_iter().chain(["--no-p2p"])).is_err());

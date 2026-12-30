@@ -560,6 +560,25 @@ jobs:
           path: ${{ runner.temp }}/verified-cache-auto-seed.json
           if-no-files-found: error
           retention-days: 7
+      - name: Actual independently pinned mirror resume and local auto-seeding
+        if: matrix.group == 'peer-systemd'
+        timeout-minutes: 4
+        run: |
+          set -euo pipefail
+          sudo unshare --net -- bash -c '
+            set -euo pipefail
+            ip link set lo up
+            [[ $(ip -o link show | wc -l) == 1 ]]
+            runuser -u "$1" -- python3 "$2" --binary "$3" --manifest "$4" --report "$5"
+          ' _ "$(id -un)" "$PWD/scripts/test-verified-mirror-auto-seed.py" "$PWD/target/release/burncloud" "$PWD/dist/release-candidate.json" "$RUNNER_TEMP/verified-mirror-auto-seed.json"
+      - name: Publish verified mirror auto-seed evidence
+        if: matrix.group == 'peer-systemd'
+        uses: actions/upload-artifact@v4
+        with:
+          name: burncloud-node-verified-mirror-auto-seed-evidence
+          path: ${{ runner.temp }}/verified-mirror-auto-seed.json
+          if-no-files-found: error
+          retention-days: 7
       - name: Publish exact UI evidence
         uses: actions/upload-artifact@v4
         if: matrix.group == 'browser'
@@ -668,3 +687,4 @@ jobs:
             flags+=(--frozen-transition)
           fi
           python3 scripts/ci-acceptance-gate.py --jobs "$jobs" --run "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT" --head "$EXPECTED_JOB_HEAD" "${flags[@]}"
+

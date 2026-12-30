@@ -790,7 +790,12 @@ impl Network {
     /// Only a completed independently pinned model fetch can call this.
     /// The owner can inspect the status and explicitly obtain/share a ticket;
     /// no capability is emitted into the download response or public discovery.
-    async fn auto_seed_verified(&self, store: &Store, name: &str, digest: &str) -> &'static str {
+    pub(crate) async fn auto_seed_verified(
+        &self,
+        store: &Store,
+        name: &str,
+        digest: &str,
+    ) -> &'static str {
         let s = &self.service.0;
         if !s.auto_seed.contains(digest) {
             return "not-authorized";
