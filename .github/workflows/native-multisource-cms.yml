@@ -1,0 +1,37 @@
+name: Native multiseed sealed envelope assembly (synthetic only)
+on:
+  pull_request:
+    paths:
+      - 'scripts/prepare-native-p2p-recipient.ps1'
+      - 'scripts/test-native-multisource-cms.ps1'
+      - '.github/workflows/native-multisource-cms.yml'
+permissions:
+  contents: read
+jobs:
+  native-multisource-cms:
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: windows-2025
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Native PowerShell 5.1 synthetic CMS assembly
+        shell: powershell
+        run: |
+          $out=Join-Path $env:RUNNER_TEMP 'native-multicms-evidence'
+          New-Item -ItemType Directory -Path $out -ErrorAction Stop | Out-Null
+          & scripts/test-native-multisource-cms.ps1 -Report (Join-Path $out 'ps51.json')
+      - name: Native PowerShell 7 synthetic CMS assembly
+        shell: pwsh
+        run: |
+          $out=Join-Path $env:RUNNER_TEMP 'native-multicms-evidence'
+          & scripts/test-native-multisource-cms.ps1 -Report (Join-Path $out 'ps7.json')
+      - name: Upload redacted synthetic receipts only
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-multiseed-cms-evidence
+          path: ${{ runner.temp }}/native-multicms-evidence/*.json
+          if-no-files-found: warn
+          retention-days: 7
