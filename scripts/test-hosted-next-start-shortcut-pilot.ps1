@@ -27,8 +27,9 @@ $browser=@(
 if (-not $browser) {throw 'Installed native browser unavailable'}
 $suffix=[Guid]::NewGuid().ToString('N')
 $userName='bcs'+$suffix.Substring(0,12)
-$root=Join-Path $env:SystemDrive ('BurnCloudNextStartPilot-'+$suffix)
+$root=Join-Path $env:SystemDrive ('BCNS-'+$suffix)
 $user=$null
+$rootCreated=$false
 $scriptRoot=Split-Path -Parent $PSCommandPath
 try {
     $password=ConvertTo-SecureString ('Aa1!'+[Guid]::NewGuid().ToString('N')+[Guid]::NewGuid().ToString('N')) -AsPlainText -Force
@@ -39,6 +40,7 @@ try {
     if (Get-LocalGroupMember -SID 'S-1-5-32-544' | Where-Object {$_.SID -eq $sid}) {throw 'Test user is administrator'}
     if (Test-Path -LiteralPath $root) {throw 'Fixture collision'}
     New-Item -ItemType Directory -Path $root | Out-Null
+    $rootCreated=$true
     $acl=[Security.AccessControl.DirectorySecurity]::new()
     $acl.SetAccessRuleProtection($true,$false)
     $inherit=[Security.AccessControl.InheritanceFlags]'ContainerInherit, ObjectInherit'
@@ -70,6 +72,10 @@ try {
         '--report',$child,'--source-sha',$SourceSha,'--run-id',$RunId,'--binary-sha',$BinarySha,'--expected-sid',$sid.Value)
     if ($argv | Where-Object {$_ -match '["\r\n]'}) {throw 'Unsupported argument'}
     $line=($argv | ForEach-Object {'"'+$_+'"'}) -join ' '
+    # CreateProcessWithLogonW limits the entire command line, including the executable, to 1024 characters.
+    $commandLineLength=('"'+$py+'" '+$line).Length
+    Write-Host "Standard-user command line length (characters): $commandLineLength"
+    if ($commandLineLength -ge 1000) {throw 'Standard-user command line exceeds safe length'}
     $credential=[Management.Automation.PSCredential]::new("$env:COMPUTERNAME\$userName",$password)
     $proc=Start-Process -FilePath $py -ArgumentList $line -WorkingDirectory (Join-Path $root 'work') -Credential $credential -LoadUserProfile -UseNewEnvironment -PassThru -Wait -RedirectStandardOutput (Join-Path $root 'stdout.log') -RedirectStandardError (Join-Path $root 'stderr.log')
     if ($proc.ExitCode -ne 0) {Get-Content -LiteralPath (Join-Path $root 'stderr.log') -Tail 20;throw 'Native ordinary-user shortcut pilot failed'}
@@ -89,7 +95,7 @@ try {
     }
 } finally {
     if ($user) {Remove-LocalUser -SID $user.SID}
-    if ($root -eq (Join-Path $env:SystemDrive ('BurnCloudNextStartPilot-'+$suffix)) -and (Test-Path -LiteralPath $root -PathType Container)) {
+    if ($rootCreated -and $root -eq (Join-Path $env:SystemDrive ('BCNS-'+$suffix)) -and (Test-Path -LiteralPath $root -PathType Container)) {
         Remove-Item -LiteralPath $root -Recurse -Force
     }
 }

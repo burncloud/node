@@ -291,6 +291,9 @@ def main():
                     page.locator("#settings button.primary").click()
                     page.locator("#prompt").fill("What is the capital of France?");page.locator("#send").click()
                     expect(page.locator("#thread .answer .tools")).to_be_visible(timeout=90000)
+                    body=page.locator("#thread .answer").last.locator(":scope > div:not(.head):not(.tools)")
+                    expect(body).to_be_visible(timeout=10000)
+                    need(bool(body.inner_text().strip()),"first answer body not visibly rendered")
                     need(page.locator("#alert").is_hidden(),"actual chat error")
                     history=page.evaluate("JSON.parse(localStorage.getItem('burncloud.node.history'))")
                     answer=history[0]["messages"][-1]
