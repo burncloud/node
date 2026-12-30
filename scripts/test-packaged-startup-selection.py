@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Disposable standard-user test: exact portable package -> shell shortcut -> GUI choice and first answer.
-Offline CPU archive fixture; actual archive P2P acceptance is separate. Not signed Setup or GPU proof.
+Optional exact unsigned Setup mode uses the installer-created shortcut and proves uninstall preservation.
+Offline CPU archive fixture; actual archive P2P acceptance is separate. Not signed delivery or GPU proof.
 """
 import argparse
 import csv
@@ -34,6 +35,10 @@ ARCHIVE = "llama-b13799-bin-win-cpu-x64.zip"
 ARCHIVE_SHA = "39fec3843d82ad1c0ee7adbcadd5e784af62a380630e02a61325ba42fe9a13f5"
 ENGINE_SHA = "3505b00b7efecec68f0141e8e0714ee5ed2343e57d59edd15c69028454c958d6"
 CHAT_SHA = "f535f83ec568d040f88ddc04a199fa6da90923bbb41d4dcaed02caa924d6ef57"
+SETUP_SHA = "4da10cd4d19bdb8eb453855c9e637ae094dfa3149bf2b7b1c4637f7d017d5c08"
+SETUP_SIZE = 8417463
+SETUP_ID = "c1dc92d6cf3c"
+SETUP_NOTICE_SHA = "4201cfcc4e67594bdb0fafca2b90d74367a3076aac820bc1226247a9d59eb1db"
 
 
 def need(ok, message):
@@ -93,6 +98,144 @@ def make_link(link,binary,work):
     need(Path(result["Target"]).resolve()==binary and result["Args"]=="serve"
          and Path(result["Working"]).resolve()==work,"shell shortcut target/args mismatch")
     return sha(link)
+
+
+def inspect_installed_link(link, binary):
+    plain(link)
+    env={**os.environ,"BC_LINK":str(link)}
+    powershell=Path(os.environ["SystemRoot"])/"System32/WindowsPowerShell/v1.0/powershell.exe"
+    cmd=("$ErrorActionPreference='Stop';$x=(New-Object -ComObject WScript.Shell).CreateShortcut($env:BC_LINK);"
+         "@{Target=$x.TargetPath;Args=$x.Arguments;Working=$x.WorkingDirectory}|ConvertTo-Json -Compress")
+    readback=json.loads(subprocess.check_output([str(powershell),"-NoProfile","-NonInteractive","-STA","-Command",cmd],
+                                                env=env,timeout=45).decode("utf-8-sig"))
+    need(Path(readback["Target"]).resolve()==binary and readback["Args"]=="serve",
+         "installer shortcut must target exact EXE and ordinary serve")
+    need(not readback["Working"] or Path(readback["Working"]).resolve()==binary.parent,
+         "installer shortcut unexpected working directory")
+    return sha(link)
+
+
+def registry():
+    import winreg
+    key="Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\BurnCloud-Node-External-Pilot-"+SETUP_ID
+    try:
+        handle=winreg.OpenKey(winreg.HKEY_CURRENT_USER,key,0,winreg.KEY_READ|winreg.KEY_WOW64_64KEY)
+    except FileNotFoundError:
+        return None
+    with handle:
+        names=("DisplayName","DisplayVersion","InstallLocation","UninstallString","Publisher","NoModify","NoRepair")
+        return {n:winreg.QueryValueEx(handle,n)[0] for n in names}
+
+
+def no_node_processes():
+    tasklist=Path(os.environ["SystemRoot"])/"System32/tasklist.exe"
+    for name in ("burncloud.exe","llama-server.exe"):
+        raw=subprocess.check_output([str(tasklist),"/FI","IMAGENAME eq "+name,"/FO","CSV","/NH"],
+                                    text=True,timeout=15)
+        need(not any(r and r[0].lower()==name for r in csv.reader(raw.splitlines())),
+             "unexpected Node or engine process on fresh fixture")
+
+
+def snapshot(path):
+    plain(path,True)
+    files={}
+    for child in sorted(path.rglob("*")):
+        if child.is_dir():
+            plain(child,True)
+        else:
+            plain(child)
+            files[child.relative_to(path).as_posix()]=sha(child)
+    return files
+
+
+class InstalledSetup:
+    """Exact pinned unsigned Setup on a fresh disposable profile; never edit the link."""
+    def __init__(self,a,profile):
+        self.setup=a.archive_dir/"setup.exe"
+        self.root=profile/"AppData/Local/BurnCloud-Node-External-Setup-Pilot"
+        self.path=self.root/SETUP_ID
+        self.binary=self.path/"burncloud.exe"
+        self.link=profile/"AppData/Roaming/Microsoft/Windows/Start Menu/Programs"/(
+            "BurnCloud Node External Engine Pilot "+SETUP_ID+".lnk")
+        self.payload=a.binary.parent
+        self.port=None
+        plain(self.setup)
+        need(self.setup.stat().st_size==SETUP_SIZE and sha(self.setup)==SETUP_SHA
+             and a.binary_sha.startswith(SETUP_ID),"wrong exact unsigned Setup")
+        need(not os.path.lexists(self.root) and not os.path.lexists(self.link) and registry() is None,
+             "existing setup fixture or registry")
+        self.expected={p.name:sha(p) for p in self.payload.iterdir()}
+        self.expected["NSIS-NOTICES.txt"]=SETUP_NOTICE_SHA
+
+    def install(self,port):
+        self.port=port
+        no_node_processes()
+        need(not listener_pids(port),"unexpected fixture listener")
+        subprocess.run([str(self.setup),"/S"],check=True,capture_output=True,timeout=90)
+        plain(self.root,True);plain(self.path,True)
+        need({p.name for p in self.path.iterdir()}==set(self.expected)|{"Uninstall.exe"},
+             "unexpected Setup payload, possibly bundled engine")
+        for name,digest in self.expected.items():
+            p=self.path/name;plain(p)
+            need(sha(p)==digest,"installed payload differs from pinned original")
+        plain(self.path/"Uninstall.exe")
+        self.uninstall_sha=sha(self.path/"Uninstall.exe")
+        reg=registry()
+        need(reg is not None and Path(reg["InstallLocation"]).resolve()==self.path.resolve()
+             and reg["UninstallString"]=='"'+str(self.path/"Uninstall.exe")+'"'
+             and reg["Publisher"]=="BurnCloud" and reg["DisplayVersion"]=="0.3.2"
+             and reg["DisplayName"]=="BurnCloud Node External Engine Pilot "+SETUP_ID
+             and reg["NoModify"]==reg["NoRepair"]==1,"wrong per-user installed registration")
+        self.link_sha=inspect_installed_link(self.link,self.binary.resolve())
+        need(not listener_pids(port),"installer silently started Node")
+        no_node_processes()
+        # Repeat install must refuse without changing any of the existing package.
+        before=snapshot(self.path)
+        duplicate=subprocess.run([str(self.setup),"/S"],capture_output=True,timeout=90)
+        need(duplicate.returncode==11 and snapshot(self.path)==before and registry()==reg
+             and sha(self.link)==self.link_sha,"duplicate setup did not safely refuse")
+        no_node_processes()
+        need(not listener_pids(port),"duplicate installer started a listener")
+        return self.binary.resolve(),self.link,self.link_sha
+
+    def uninstall(self,models,bundle,selection):
+        need(not listener_pids(self.port),"unexpected live listener before uninstall")
+        no_node_processes()
+        before_models=snapshot(models);before_engine=snapshot(bundle)
+        need(CHAT_SHA in before_models.values() and ENGINE_SHA in before_engine.values(),
+             "persisted exact model or official engine missing before uninstall")
+        # The startup selection is user state, not an installer-owned file.
+        before_selection=snapshot(selection)
+        need(bool(before_selection),"saved user selection missing before uninstall")
+        sentinel=self.path/"user-owned-sentinel.txt"
+        need(not os.path.lexists(sentinel),"fixture sentinel collision")
+        sentinel.write_text("unrelated synthetic user data",encoding="utf-8")
+        uninstaller=self.path/"Uninstall.exe"
+        plain(uninstaller)
+        need(sha(uninstaller)==self.uninstall_sha and sha(self.link)==self.link_sha,
+             "installer-owned entry changed before uninstall")
+        subprocess.run([str(uninstaller),"/S"],check=True,capture_output=True,timeout=90)
+        deadline=time.monotonic()+30
+        while time.monotonic()<deadline:
+            if (registry() is None and not os.path.lexists(self.link)
+                    and {p.name for p in self.path.iterdir()}=={sentinel.name}):
+                break
+            time.sleep(.2)
+        else:raise ValueError("native uninstall did not remove exact registration, shortcut and payload")
+        plain(sentinel)
+        need(sentinel.read_text(encoding="utf-8")=="unrelated synthetic user data"
+             and snapshot(models)==before_models and snapshot(bundle)==before_engine,
+             "uninstall changed unrelated user, model or engine bytes")
+        after_selection=snapshot(selection)
+        need(after_selection==before_selection,"uninstall changed saved user selection")
+        no_node_processes()
+        return {"setup_sha256":SETUP_SHA,"setup_bytes":SETUP_SIZE,
+                "uninstaller_sha256":self.uninstall_sha,"installed_shortcut":True,
+                "exact_installed_payload":True,"per_user_registration":True,
+                "no_auto_start":True,"duplicate_install_refused":True,
+                "per_user_uninstalled":True,"unknown_user_file_preserved":True,
+                "model_engine_selection_preserved":True,
+                "model_files":len(before_models),"engine_files":len(before_engine)}
 
 
 class SHELLEXECUTEINFO(ctypes.Structure):
@@ -209,6 +352,7 @@ def main():
         parser.add_argument("--"+key,type=Path,required=True)
     for key in ("source-sha","run-id","binary-sha","expected-sid"):
         parser.add_argument("--"+key,required=True)
+    parser.add_argument("--installed-setup",action="store_true")
     a=parser.parse_args()
     need(sys.platform=="win32" and not ctypes.windll.shell32.IsUserAnAdmin(),"disposable Windows standard user required")
     row=list(csv.reader(subprocess.check_output(["whoami","/user","/fo","csv","/nh"],text=True).splitlines()))
@@ -245,10 +389,15 @@ def main():
     port=local_port();url=f"http://127.0.0.1:{port}"
     os.environ.update(BURNCLOUD_HOST=f"127.0.0.1:{port}",BURNCLOUD_P2P="off",BURNCLOUD_REGISTRY="off",
                       BURNCLOUD_MODELS=str(a.work/"models"),TOKIO_WORKER_THREADS="2",BURNCLOUD_NUM_THREAD="1")
+    setup=InstalledSetup(a,profile) if a.installed_setup else None
+    if setup:
+        a.binary,link,link_sha=setup.install(port)
+        need(not bundle.exists() and not selection.exists(),"Setup bundled or started an engine")
     result=subprocess.run([str(a.binary),"engine","install","--backend","cpu","--archive-dir",str(a.archive_dir)],
                           cwd=a.work,capture_output=True,text=True,timeout=90,check=True)
     need(json.loads(result.stdout)["verified"] is True and sha(bundle/"llama-server.exe")==ENGINE_SHA,"offline fixture failed")
-    link_sha=make_link(link,a.binary,a.work);captures=[]
+    if not setup:link_sha=make_link(link,a.binary,a.work)
+    captures=[]
     try:
         with sync_playwright() as pw:
             browser=pw.chromium.launch(executable_path=str(a.browser),headless=True,args=["--disable-dev-shm-usage"])
@@ -310,12 +459,17 @@ def main():
                     capture(page,"next-start-first-answer.png");page.close()
                 need(not listener_pids(port) and not external and not errors,"fixture listener or browser errors")
             finally:browser.close()
-        a.report.write_text(json.dumps({"result":"packed-runtime-actual-shell-next-start-pass","scope":"unsigned portable runtime, offline official CPU archive fixture; P2P separately; no signed Setup/GPU/WAN/release",
+        setup_evidence=setup.uninstall(a.work/"models",bundle,selection) if setup else None
+        report={"result":"installed-setup-actual-shell-next-start-pass" if setup else "packed-runtime-actual-shell-next-start-pass",
+            "scope":"unsigned silent per-user Setup, actual installed shortcut; offline official CPU archive fixture; no signed delivery/GPU/WAN/release"
+                if setup else "unsigned portable runtime, offline official CPU archive fixture; P2P separately; no signed Setup/GPU/WAN/release",
             "source_sha":a.source_sha,"ci_run_id":a.run_id,"binary_sha256":a.binary_sha,"actual_ordinary_user_sid":a.expected_sid,
             "link_sha256":link_sha,"actual_shell_execution":True,"real_gui_selection":True,"missing_selected_refused":True,
-            "actual_first_answer_nonempty":True,"runtime":receipt,"captures":captures},indent=2)+"\n",encoding="utf-8")
+            "actual_first_answer_nonempty":True,"runtime":receipt,"captures":captures}
+        if setup:report["setup"]=setup_evidence
+        a.report.write_text(json.dumps(report,indent=2)+"\n",encoding="utf-8")
     finally:
-        if link.exists() and sha(link)==link_sha:link.unlink()
+        if not setup and link.exists() and sha(link)==link_sha:link.unlink()
 
 
 if __name__=="__main__":
