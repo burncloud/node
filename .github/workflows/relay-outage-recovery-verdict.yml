@@ -1,0 +1,93 @@
+name: Owned relay recovery verdict (offline)
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/relay-outage-recovery-verdict.yml'
+      - 'scripts/verify-relay-outage-recovery.py'
+  workflow_run:
+    workflows: ['Controlled authorized relay outage recovery (test-only)']
+    types: [completed]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  recovery-verdict:
+    if: >-
+      (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) ||
+      (github.event_name == 'workflow_run' && github.event.workflow_run.head_repository.full_name == github.repository &&
+      github.event.workflow_run.event == 'pull_request')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify and classify original receipts; no live rerun
+        env:
+          GH_TOKEN: ${{ github.token }}
+          UPSTREAM_RUN: ${{ github.event.workflow_run.id }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json,os,pathlib,re,runpy,subprocess,sys,tempfile,urllib.request
+          out=pathlib.Path(os.environ["RUNNER_TEMP"])/"relay-recovery-verdict"
+          out.mkdir(mode=0o700)
+          helper=runpy.run_path("scripts/verify-uploaded-candidate.py")
+          repo=os.environ["GITHUB_REPOSITORY"]
+          assert re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+",repo)
+          token=os.environ["GH_TOKEN"]
+          event=os.environ["GITHUB_EVENT_NAME"]
+          names={case:"burncloud-controlled-relay-outage-"+case for case in ("one","both")}
+          if event=="pull_request":
+              # Previously measured #156 original artifacts, no reconstruction.
+              run="52749350436"
+              records={
+                  "one":(18239553829,"0c10b20770ef9f2050a479e283a18acf8aab8ae00791a65c37e97d51163f228e"),
+                  "both":(18240871607,"de1ad7fb034c3f15c0fa6bb7a79ffd1c78377ed0fc26651f989ae0bf61478473")}
+          else:
+              assert event=="workflow_run"
+              run=os.environ["UPSTREAM_RUN"]
+              assert re.fullmatch(r"[0-9]+",run)
+              # Fetch only artifact metadata from this same-repository completed
+              # workflow. Never execute/download candidate code from artifacts.
+              opener=urllib.request.build_opener(helper["NoRedirect"]())
+              endpoint=f"https://api.github.com/repos/{repo}/actions/runs/{run}/artifacts?per_page=20"
+              req=urllib.request.Request(endpoint,headers=helper["api_headers"](token))
+              with helper["open_response"](opener,req) as resp:
+                  meta=json.loads(helper["read_bounded"](resp,128*1024))
+              records={}
+              for case,name in names.items():
+                  matches=[x for x in meta.get("artifacts",[]) if x.get("name")==name]
+                  if len(matches)==1:
+                      x=matches[0];digest=x.get("digest","")
+                      if (type(x.get("id")) is int and 0<x.get("size_in_bytes",0)<=1024*1024
+                          and re.fullmatch(r"sha256:[0-9a-f]{64}",digest) and x.get("expired") is False):
+                          records[case]=(x["id"],digest[7:])
+          passed=True
+          with tempfile.TemporaryDirectory(prefix="bc-outage-verdict-") as tmp:
+              for case,name in names.items():
+                  result=out/(case+".json")
+                  try:
+                      aid,digest=records[case]
+                      zip_path=pathlib.Path(tmp)/(case+".zip")
+                      helper["fetch_exact"](f"https://api.github.com/repos/{repo}/actions/artifacts/{aid}",
+                              token,str(aid),run,digest,zip_path,artifact_name=name)
+                      cmd=[sys.executable,"scripts/verify-relay-outage-recovery.py","--archive",str(zip_path),
+                           "--sha256",digest,"--case",case,"--report",str(result),"--require-recovery"]
+                      if event=="pull_request" and case=="one":cmd.append("--regression-control")
+                      passed=(subprocess.run(cmd).returncode==0) and passed
+                  except Exception as exc:
+                      passed=False
+                      if not result.exists():
+                          result.write_text(json.dumps({"case":case,"fixture_valid":False,"recovery_pass":None,
+                              "strict_transfer_pass":None,"error_type":type(exc).__name__}))
+          if not passed:raise SystemExit(1)
+          PY
+      - name: Publish independent verdicts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: burncloud-offline-relay-recovery-verdict
+          path: ${{ runner.temp }}/relay-recovery-verdict/
+          if-no-files-found: error
+          retention-days: 7
