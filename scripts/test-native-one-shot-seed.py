@@ -158,6 +158,12 @@ def mirror_follow_source(root,binary,model,pin,size,follow_work):
         def do_HEAD(self):self.respond(False)
         def do_GET(self):self.respond(True)
         def respond(self,body):
+            if self.path=="/wrong-size.gguf":
+                with lock:counter["requests"]+=1
+                if body:
+                    with lock:counter["body"]+=1
+                    self.send_error(405);return
+                self.send_response(200);self.send_header("Content-Length",str(len(data)+1));self.end_headers();return
             if self.path!="/model.gguf":self.send_error(404);return
             with lock:counter["requests"]+=1
             begin,end=0,len(data)-1;interval=self.headers.get("Range")
@@ -178,6 +184,12 @@ def mirror_follow_source(root,binary,model,pin,size,follow_work):
     e=env(root);e["SSL_CERT_FILE"]=str(tls/"ca.pem")
     log=root/"receiver.log";daemon=None;follow=None;handoff=False
     try:
+        # Real HTTPS HEAD-only selection before starting any receiving daemon.
+        base_url=f"https://127.0.0.1:{server.server_port}"
+        probed=subprocess.run([str(binary),"model-mirror-probe","--url",base_url+"/model.gguf","--url",base_url+"/wrong-size.gguf","--sha256",pin,"--bytes",str(size)],cwd=root,env=e,stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,timeout=25)
+        need(probed.returncode==0,"HTTPS mirror metadata CLI did not succeed")
+        probe=json.loads(probed.stdout);candidates=probe.get("candidates",[])
+        need(probe.get("verified") is False and probe.get("payload_bytes")==0 and probe.get("origin_bytes")==0 and len(candidates)==2 and candidates[0].get("candidate_index")==1 and candidates[0].get("metadata_eligible") is True and candidates[1].get("candidate_index")==2 and candidates[1].get("metadata_eligible") is False and counter["requests"]==2 and counter["body"]==0 and not (root/"models").exists() and b"https://" not in probed.stdout,"metadata probe transferred a body, leaked URL or wrote cache")
         with log.open("wb") as out:
             daemon=subprocess.Popen([str(binary),"serve"],cwd=root,env=e,stdin=subprocess.DEVNULL,stdout=out,stderr=out)
         opener=urllib.request.build_opener(urllib.request.ProxyHandler({}));deadline=time.monotonic()+25;host=None
@@ -331,6 +343,9 @@ def run(binary,receipt,report,follow_on=False):
                 "follow_on_after_original_expiry":True if follow_on else None,
                 "follow_on_expired_ticket_refused":True if follow_on else None,
                 "mirror_follow_on_https":True if follow_on else None,
+                "mirror_head_only_probe":True if follow_on else None,
+                "mirror_head_payload_bytes":0 if follow_on else None,
+                "mirror_head_mismatch_refused":True if follow_on else None,
                 "mirror_follow_on_origin_bytes":size if follow_on else None,
                 "mirror_follow_on_downstream_peer_bytes":size if follow_on else None,
                 "mirror_follow_on_downstream_origin_bytes":0 if follow_on else None,

@@ -192,6 +192,10 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'native HTTP partial reset regression failed' }
           cargo test --locked --release store::download::tests::wrong_digest_resets_partial_and_never_publishes -- --exact
           if ($LASTEXITCODE -ne 0) { throw 'native HTTP checksum reset regression failed' }
+          cargo test --locked --release store::direct::tests::model_mirror_metadata_probe_is_head_only_and_refuses_wrong_length -- --exact
+          if ($LASTEXITCODE -ne 0) { throw 'native model mirror metadata probe regression failed' }
+          cargo test --locked --release cli::tests::model_mirror_probe_validates_every_candidate_before_network -- --exact
+          if ($LASTEXITCODE -ne 0) { throw 'native model mirror candidate validation regression failed' }
       - name: Verify exact native short-lived private P2P source
         shell: pwsh
         timeout-minutes: 4

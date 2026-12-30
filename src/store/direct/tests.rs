@@ -131,6 +131,48 @@ async fn source() -> Result<(String, Arc<AtomicUsize>, tokio::task::JoinHandle<(
 }
 
 #[tokio::test]
+async fn model_mirror_metadata_probe_is_head_only_and_refuses_wrong_length() -> Result<()> {
+    let (base, calls, server) = source().await?;
+    let size = test_gguf().len() as u64;
+    let url = format!("{base}/file?sig={SECRET}");
+    let good = Store::probe_model_mirror_metadata(&url, size).await?;
+    assert_eq!(good["metadata_eligible"], true);
+    assert_eq!(good["verified"], false);
+    assert_eq!(good["payload_bytes"], 0);
+    assert_eq!(good["origin_bytes"], 0);
+    assert_eq!(good["advertised_bytes"], size);
+    assert_eq!(good["failed_checks"], serde_json::json!([]));
+    assert!(!good.to_string().contains(SECRET));
+    assert_eq!(calls.load(SeqCst), 1);
+    let mismatch = Store::probe_model_mirror_metadata(&url, size + 1).await?;
+    assert_eq!(mismatch["metadata_eligible"], false);
+    assert_eq!(mismatch["verified"], false);
+    assert_eq!(
+        mismatch["failed_checks"],
+        serde_json::json!(["pinned_length_matches"])
+    );
+    assert_eq!(calls.load(SeqCst), 2);
+    assert!(
+        Store::probe_model_mirror_metadata(&format!("{base}/no-head?sig={SECRET}"), size)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        calls.load(SeqCst),
+        3,
+        "HEAD rejection must not fall back to GET"
+    );
+    assert!(Store::probe_model_mirror_metadata(&url, 23).await.is_err());
+    assert_eq!(
+        calls.load(SeqCst),
+        3,
+        "invalid independent size must refuse before networking"
+    );
+    server.abort();
+    Ok(())
+}
+
+#[tokio::test]
 async fn signed_gguf_download_resumes_without_registry_or_credentials() -> Result<()> {
     let (base, calls, server) = source().await?;
     for path in ["file", "redirect"] {
