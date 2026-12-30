@@ -1,0 +1,7 @@
+# When both independent authorized relay paths are degraded
+
+Prior #142 proved a mixed 400 ms / 15% and 200 ms / 5% pair; #154 proved no regression on two 200 ms / 5% paths. This experiment asks whether two independent, similarly degraded paths can still meet the strict 300-second verified-throughput and stall thresholds when neither is healthy. Use exact original #153 candidate, no duplicate Node build, pinned official local Iroh relay, two distinct loopback endpoints and two explicit allowed source grants, two-stream ceiling, each sender and aggregate receiver cap 2 MiB/s.
+
+Two separate 300-second jobs: both paths nominal 300 ms / 10%, then both nominal 400 ms / 15%. Actual port-specific qdisc delay/loss settings, packet drops and TCP connect observations, receiver no-IP proof while UDP remains reachable, both verified contributors and independent disk pieces, exact candidate, no direct/unknown/origin/reuse, both grants revoked. No public relay, external device, WAN, production, full-hash or GPU claim. Same-host independent artificial lanes are not equivalent to a shared customer bottleneck.
+
+Report actual verified goodput, recent speed, first verified piece, longest gap, and per-source contributions using the existing strict gate. Test validity and performance are **separate**: a valid slow measurement is preserved, not an acceptance pass; missing qdisc or source/path evidence fails the fixture. No automatic retry.
