@@ -31,6 +31,16 @@ def proxy_controls():
         try:rewrite(pack(bad))
         except RuntimeError:pass
         else:raise AssertionError("accepted nonloopback/invalid endpoint")
+    dual=copy.deepcopy(obj)
+    dual["addr"]["addrs"] += [{"Ip":"[::1]:34568"}]
+    assert rewrite(pack(dual),allow_loopback_ipv6=True)==("127.0.0.1",34567)
+    try:rewrite(pack(dual))
+    except RuntimeError:pass
+    else:raise AssertionError("legacy single-address contract changed")
+    bad=copy.deepcopy(dual);bad["addr"]["addrs"][1]["Ip"]="[2001:db8::1]:34568"
+    try:rewrite(pack(bad),allow_loopback_ipv6=True)
+    except RuntimeError:pass
+    else:raise AssertionError("accepted nonloopback IPv6")
     s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM)
     r=socket.socket(socket.AF_INET,socket.SOCK_DGRAM)
     for sock in (s,r):

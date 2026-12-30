@@ -38,6 +38,10 @@ const IDLE: Duration = Duration::from_secs(30);
 // A trickle can keep the idle timer alive indefinitely. Bound the body of a
 // 4 MiB piece independently, after READY (not intentional sender admission).
 const PIECE_BODY_DEADLINE: Duration = Duration::from_secs(180);
+// Bound ACK observation from READY, not from queue submission. A FIN can
+// be queued while much of the body is still in flight. Allow the receiver's
+// existing piece deadline plus a bounded ACK margin; do not loosen receive.
+const PIECE_ACK_DEADLINE: Duration = Duration::from_secs(210);
 const HEARTBEAT: Duration = Duration::from_secs(8);
 const PENDING: u8 = 2;
 const DENIED: u8 = 1;
@@ -234,10 +238,43 @@ fn checked_destination(mut address: EndpointAddr, allowed: &RelayMap) -> Result<
     Ok(address)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SenderCc {
+    Cubic,
+    Bbr3,
+}
+impl SenderCc {
+    fn parse(value: &str, relay: bool) -> Result<Self> {
+        match value {
+            "cubic" => Ok(Self::Cubic),
+            "bbr3" if !relay => Ok(Self::Bbr3),
+            "bbr3" => bail!("experimental BBR3 sender is restricted to direct-only evaluation"),
+            _ => bail!("BURNCLOUD_P2P_SENDER_CC must be cubic or bbr3"),
+        }
+    }
+    fn selected(relay: bool) -> Result<Self> {
+        let value = match crate::config::var("BURNCLOUD_P2P_SENDER_CC") {
+            Ok(value) => value,
+            Err(std::env::VarError::NotPresent) => "cubic".into(),
+            Err(std::env::VarError::NotUnicode(_)) => {
+                bail!("BURNCLOUD_P2P_SENDER_CC must be UTF-8")
+            }
+        };
+        Self::parse(&value, relay)
+    }
+    fn label(self) -> &'static str {
+        match self {
+            Self::Cubic => "cubic",
+            Self::Bbr3 => "bbr3",
+        }
+    }
+}
+
 struct State {
     endpoint: Endpoint,
     allowed_relays: RelayMap,
     listener: Option<JoinHandle<()>>,
+    sender_cc: Option<SenderCc>,
 }
 
 impl Drop for State {
@@ -261,6 +298,7 @@ impl Node {
     ) -> Result<Self> {
         let allowed_relays = relay_mode.relay_map();
         let relay = !allowed_relays.is_empty();
+        let sender_cc = SenderCc::selected(relay)?;
         fs::create_dir_all(root)?;
         let (port_v4, port_v6) = if ephemeral {
             (0, 0)
@@ -272,8 +310,15 @@ impl Node {
             .max_concurrent_uni_streams(0u32.into())
             .datagram_receive_buffer_size(None)
             .receive_window((16u32 << 20).into())
-            .send_window(16 << 20)
-            .build();
+            .send_window(16 << 20);
+        let config = match sender_cc {
+            SenderCc::Cubic => config.build(),
+            SenderCc::Bbr3 => config
+                .congestion_controller_factory(Arc::new(
+                    noq_proto::congestion::Bbr3Config::default(),
+                ))
+                .build(),
+        };
         let mut builder = Endpoint::builder(presets::Minimal)
             .secret_key(identity(root)?)
             .alpns(vec![ALPN.to_vec(), LEGACY_ALPN.to_vec()])
@@ -333,6 +378,7 @@ impl Node {
             endpoint,
             allowed_relays,
             listener: Some(listener),
+            sender_cc: Some(sender_cc),
         })))
     }
 
@@ -380,6 +426,7 @@ impl Node {
             endpoint,
             allowed_relays,
             listener: None,
+            sender_cc: None,
         })))
     }
 
@@ -418,6 +465,10 @@ impl Node {
             "https_relay_min_ms":minimum(Probe::Https),
             "qad_ipv4_min_ms":minimum(Probe::QadIpv4),
             "qad_ipv6_min_ms":minimum(Probe::QadIpv6)})
+    }
+
+    pub(crate) fn sender_congestion_control(&self) -> Option<&'static str> {
+        self.0.sender_cc.map(SenderCc::label)
     }
 
     pub fn address(&self) -> EndpointAddr {
@@ -739,6 +790,7 @@ async fn answer(
         observation.authorized_table();
         None
     };
+    let ready_at = tokio::time::Instant::now();
     timeout(IDLE, response.stream.write_all(&[READY])).await??;
     // Ownership of the object moves to QUIC without copying the whole piece.
     let mut chunks = &mut [data.into()][..];
@@ -752,11 +804,34 @@ async fn answer(
     // Keep the upload slot until the receiver acknowledges or cancels.
     // NOQ returns None only after all stream bytes were transport-ACKed;
     // Some(code) is STOP_SENDING. Neither proves application checksum/commit.
-    let stopped = timeout(IDLE, stopped).await??;
-    if stopped.is_none()
-        && let Some(piece) = &mut piece_observation
-    {
-        piece.transport_acked();
+    let deadline = if piece.is_some() {
+        ready_at + PIECE_ACK_DEADLINE
+    } else {
+        tokio::time::Instant::now() + IDLE
+    };
+    match tokio::time::timeout_at(deadline, stopped).await {
+        Ok(Ok(None)) => {
+            if let Some(piece) = &mut piece_observation {
+                piece.transport_acked();
+            }
+        }
+        Ok(Ok(Some(_))) => {
+            if let Some(piece) = &mut piece_observation {
+                piece.peer_stopped();
+            }
+        }
+        Ok(Err(error)) => {
+            if let Some(piece) = &mut piece_observation {
+                piece.ack_wait_error();
+            }
+            return Err(error.into());
+        }
+        Err(error) => {
+            if let Some(piece) = &mut piece_observation {
+                piece.ack_wait_timeout();
+            }
+            return Err(error.into());
+        }
     }
     Ok(())
 }
@@ -804,6 +879,24 @@ async fn accept(endpoint: Endpoint, service: Service) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn sender_cc_requires_explicit_direct_only_opt_in() {
+        assert_eq!(
+            super::SenderCc::parse("cubic", true).unwrap(),
+            super::SenderCc::Cubic
+        );
+        assert_eq!(
+            super::SenderCc::parse("bbr3", false).unwrap(),
+            super::SenderCc::Bbr3
+        );
+        assert!(super::SenderCc::parse("bbr3", true).is_err());
+        assert!(super::SenderCc::parse("unknown", false).is_err());
+        assert_eq!(
+            super::PIECE_ACK_DEADLINE - super::PIECE_BODY_DEADLINE,
+            super::IDLE
+        );
+    }
+
     use super::*;
     #[test]
     fn stable_identity_does_not_replace_damaged_keys() -> Result<()> {

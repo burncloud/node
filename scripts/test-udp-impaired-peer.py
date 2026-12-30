@@ -34,16 +34,18 @@ def need(condition, reason):
 
 
 class Proxy:
-    def __init__(self, source, *, delay=DELAY_SECONDS, drop_every=DROP_EVERY):
+    def __init__(self, source, *, delay=DELAY_SECONDS, drop_every=DROP_EVERY, forward_only_loss=False, bind_port=0):
         need(source[0] == "127.0.0.1" and 1 <= source[1] <= 65535, "not a test loopback source")
-        need(0 <= delay <= .1 and 2 <= drop_every <= 1000, "invalid impairment")
+        need(0 <= delay <= .15 and 2 <= drop_every <= 1000 and type(forward_only_loss) is bool, "invalid impairment")
+        need(type(bind_port) is int and (bind_port == 0 or 1024 <= bind_port <= 65535), "invalid loopback proxy port")
         self.source = source
         self.receiver = None
         self.delay = delay
         self.drop_every = drop_every
+        self.forward_only_loss = forward_only_loss
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4*1024*1024)
-        self.sock.bind(("127.0.0.1", 0))
+        self.sock.bind(("127.0.0.1", bind_port))
         self.sock.setblocking(False)
         self.address = self.sock.getsockname()
         self.stop_event = threading.Event()
@@ -93,7 +95,7 @@ class Proxy:
                         direction, dst = DIRECTIONS[0], self.source
                     row = self.metrics[direction]
                     row["received_packets"] += 1
-                    if row["received_packets"] % self.drop_every == 0:
+                    if row["received_packets"] % self.drop_every == 0 and (not self.forward_only_loss or direction == DIRECTIONS[1]):
                         row["intentionally_dropped"] += 1
                         continue
                     serial += 1
@@ -119,7 +121,7 @@ class Proxy:
                 "unexpected_datagrams": self.unexpected, "proxy_failure": self.failure}
 
 
-def rewrite_owned_ticket(ticket, proxy_address=None):
+def rewrite_owned_ticket(ticket, proxy_address=None, *, sha=SHA, size=SIZE, allow_loopback_ipv6=False):
     # The test source is owned by this harness. Only the local IP address
     # changes. The authenticated identity, capability and weight/piece pin stay
     # byte-for-byte equal. Never modify any externally supplied capability.
@@ -130,11 +132,25 @@ def rewrite_owned_ticket(ticket, proxy_address=None):
          re.fullmatch(r"[0-9a-f]{64}", obj["addr"]["id"]) and
          re.fullmatch(r"[0-9a-f]{64}", obj["cap"]), "unexpected owned ticket identity")
     addrs = obj["addr"]["addrs"]
-    need(len(addrs) == 1 and set(addrs[0]) == {"Ip"} and
-         re.fullmatch(r"127\.0\.0\.1:[0-9]{1,5}", addrs[0]["Ip"]), "test source not exact loopback")
-    source = ("127.0.0.1", int(addrs[0]["Ip"].split(":")[1]))
-    need(1 <= source[1] <= 65535, "wrong source port")
-    need(obj["content"]["digest"] == "sha256:"+SHA and obj["content"]["size"] == SIZE, "wrong weight pin")
+    need(type(allow_loopback_ipv6) is bool and isinstance(addrs,list)
+         and 1<=len(addrs)<=(2 if allow_loopback_ipv6 else 1),
+         "test source not exact loopback")
+    v4=[];v6=[]
+    for item in addrs:
+        need(isinstance(item,dict) and set(item)=={"Ip"}
+             and isinstance(item["Ip"],str),"test source not exact loopback")
+        a=item["Ip"]
+        m=re.fullmatch(r"127\.0\.0\.1:([0-9]{1,5})",a)
+        if m:
+            v4.append(int(m.group(1)))
+        else:
+            m=re.fullmatch(r"\[::1\]:([0-9]{1,5})",a) if allow_loopback_ipv6 else None
+            need(m is not None,"test source not exact loopback")
+            v6.append(int(m.group(1)))
+    need(len(v4)==1 and len(v6)<=1 and all(1<=port<=65535 for port in v4+v6),
+         "wrong source port")
+    source=("127.0.0.1",v4[0])
+    need(obj["content"]["digest"] == "sha256:"+sha and obj["content"]["size"] == size, "wrong weight pin")
     if proxy_address is None:
         return source
     need(proxy_address[0]=="127.0.0.1" and 1<=proxy_address[1]<=65535 and proxy_address != source,
