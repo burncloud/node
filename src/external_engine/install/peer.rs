@@ -165,6 +165,106 @@ fn mutable_file(path: &Path) -> Result<File> {
     }
 }
 
+// Archive receive space is a caller-available snapshot, not disk reservation.
+// Do not infer allocation from partial file length (sparse files can have a
+// full logical size). Cold paths are planned before acquiring network bytes;
+// existing owned partial paths are rechecked at the actual publication copy.
+const ARCHIVE_SPACE_ALLOWANCE: u64 = 16 * 1024 * 1024;
+
+fn archive_capacity(bytes: u64, copies: u64, piece_table: bool) -> Result<u64> {
+    let index = if piece_table {
+        bytes
+            .div_ceil(crate::p2p::PIECE)
+            .checked_mul(32)
+            .context("archive table size overflow")?
+    } else {
+        0
+    };
+    bytes
+        .checked_mul(copies)
+        .and_then(|n| n.checked_add(index))
+        .and_then(|n| n.checked_add(ARCHIVE_SPACE_ALLOWANCE))
+        .context("archive receive size overflow")
+}
+
+fn check_archive_capacity(required: u64, available: u64, stage: &str) -> Result<()> {
+    ensure!(
+        available >= required,
+        "insufficient archive {stage} capacity: requires at least {required} additional bytes, {available} available to caller; retain verified cache and choose adequate storage"
+    );
+    Ok(())
+}
+
+fn archive_space_snapshot(
+    dir: &Path,
+    bytes: u64,
+    copies: u64,
+    piece_table: bool,
+    stage: &str,
+) -> Result<serde_json::Value> {
+    let required = archive_capacity(bytes, copies, piece_table)?;
+    let available = crate::p2p::once::available_workspace_bytes(dir)
+        .context("cannot determine caller-available archive storage space")?;
+    check_archive_capacity(required, available, stage)?;
+    Ok(
+        json!({"stage":stage,"required_additional_bytes":required,"available_bytes_at_preflight":available,"space_is_snapshot":true}),
+    )
+}
+
+fn same_archive_capacity_group(first: &Path, second: &Path) -> Result<bool> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Ok(fs::metadata(first)?.dev() == fs::metadata(second)?.dev())
+    }
+    #[cfg(windows)]
+    {
+        use std::path::{Component, Prefix};
+        let drive = |path: &Path| -> Result<u8> {
+            let canonical = fs::canonicalize(path)?;
+            match canonical.components().next() {
+                Some(Component::Prefix(p)) => match p.kind() {
+                    Prefix::Disk(d) | Prefix::VerbatimDisk(d) => Ok(d.to_ascii_uppercase()),
+                    _ => anyhow::bail!("archive capacity requires an ordinary local Windows drive"),
+                },
+                _ => anyhow::bail!("archive capacity requires an ordinary local Windows drive"),
+            }
+        };
+        // Canonical local DOS drive grouping is only a planning heuristic.
+        // Alternate drive aliases are not proof of distinct physical storage;
+        // each actual publication is independently capacity-checked again.
+        Ok(drive(first)? == drive(second)?)
+    }
+}
+
+/// Two simultaneous copies may live on separate storage (for example TEMP
+/// and the receiver cache). Same-device / same canonical-drive plans include
+/// their sum. Different drive prefixes on Windows do not prove physical
+/// independence, so the later actual copy always rechecks available space.
+/// Query both locations since caller quotas may differ. The piece table
+/// belongs to the first location.
+fn archive_two_copy_plan(
+    first: &Path,
+    second: &Path,
+    bytes: u64,
+    piece_table: bool,
+    stage: &str,
+) -> Result<serde_json::Value> {
+    let shared = same_archive_capacity_group(first, second)?;
+    let first_check =
+        archive_space_snapshot(first, bytes, if shared { 2 } else { 1 }, piece_table, stage)?;
+    let second_check = archive_space_snapshot(
+        second,
+        bytes,
+        if shared { 2 } else { 1 },
+        shared && piece_table,
+        stage,
+    )?;
+    Ok(
+        json!({"shared_capacity_group":shared,"grouping_basis":if cfg!(windows) {"canonical-local-drive-prefix"} else {"filesystem-device-id"},"first":first_check,"second":second_check}),
+    )
+}
+
 fn copy_exact(a: &super::Asset, from: &Path, to: &Path) -> Result<()> {
     if fs::symlink_metadata(to).is_ok() {
         verified_archive(to, a)?;
@@ -172,6 +272,7 @@ fn copy_exact(a: &super::Asset, from: &Path, to: &Path) -> Result<()> {
     }
     let mut input = verified_archive(from, a)?;
     let parent = to.parent().context("archive parent missing")?;
+    archive_space_snapshot(parent, a.bytes, 1, false, "verified copy")?;
     let mut temp = tempfile::NamedTempFile::new_in(parent)?;
     std::io::copy(&mut input, &mut temp)?;
     temp.as_file().sync_all()?;
@@ -212,6 +313,7 @@ fn verify_export_marker(a: &super::Asset, state: &Path) -> Result<()> {
 #[cfg(windows)]
 fn copy_exact_windows(a: &super::Asset, from: &Path, to: &Path, state: &Path) -> Result<()> {
     let mut input = verified_archive(from, a)?;
+    let parent = to.parent().context("archive parent missing")?;
     let mut output = if to.try_exists()? {
         if verified_archive(to, a).is_ok() {
             return Ok(());
@@ -221,12 +323,18 @@ fn copy_exact_windows(a: &super::Asset, from: &Path, to: &Path, state: &Path) ->
         // The pinned cache and its exact marker belong to this archive. A
         // previous process could have stopped mid-copy. No new network read.
         output.set_len(0)?;
+        output.sync_all()?;
+        // Only the exact-marker owned partial was reset, with a complete
+        // independent original still held. Check after actual reclamation,
+        // never guess free bytes from a logical partial file length.
+        archive_space_snapshot(parent, a.bytes, 1, false, "verified recovery copy")?;
         output
     } else {
         let marked = state.try_exists()?;
         if marked {
             verify_export_marker(a, state)?;
         }
+        archive_space_snapshot(parent, a.bytes, 1, false, "verified copy")?;
         let output = cigar_windows_ipc::create_owner_only_credential_file(to)?;
         if !marked {
             let mut marker = cigar_windows_ipc::create_owner_only_credential_file(state)?;
@@ -1008,26 +1116,45 @@ pub(super) async fn mirror_receive(
         let exported = cache.archives.join(&a.name);
         let path = cache.store.path(&digest)?;
         let mut origin = 0;
+        let receiver_space;
         if cache.complete_export(a, &exported)? {
             // Exact exported original already verified above.
+            receiver_space = json!({"mode":"verified-export"});
         } else if cache.complete_mirror_blob(a, &path)? {
             cache.export(a, &path, &exported)?;
+            receiver_space = json!({"mode":"verified-blob-local-copy"});
         } else {
             // New private scratch only. Corrupt/incomplete mirror data is
             // discarded by TempDir; existing cache files are never overwritten.
             let temp = tempfile::tempdir()?;
             let candidate = temp.path().join("official-archive");
+            let blob_parent = path.parent().context("archive blob parent missing")?;
+            let export_parent = exported.parent().context("archive export parent missing")?;
+            let cold = !path.try_exists()? && !exported.try_exists()?;
+            let mut planning = if cold {
+                json!({"mode":"cold","scratch_to_blob":archive_two_copy_plan(temp.path(),blob_parent,size,false,"mirror scratch and blob")?,"blob_to_export":archive_two_copy_plan(blob_parent,export_parent,size,false,"mirror blob and export")?})
+            } else {
+                // An owned partial may reclaim physical space on a later
+                // copy. Do not overstate its true allocation from file length.
+                json!({"mode":"owned-partial-deferred","scratch":archive_space_snapshot(temp.path(),size,1,false,"mirror scratch")?})
+            };
             fetch_mirror(a, &candidate, &urls[&a.name]).await?;
             drop(verified_archive(&candidate, a)?);
             cache.import_mirror(a, &candidate, &path)?;
+            // Import independently verified the final cache blob. Release
+            // the owned mirror staging copy *before* exporting; a cold cache
+            // needs at most two simultaneous archive copies, not three.
+            temp.close().context("cannot release verified mirror scratch; retained original cache blob can be exported offline")?;
+            planning["scratch_released_before_export"] = json!(true);
             cache.export(a, &path, &exported)?;
             origin = size;
+            receiver_space = planning;
         }
         drop(verified_archive(&exported, a)?);
         transfers.push(
             json!({"archive":a.name,"digest":digest,"total":size,"completed":size,
             "origin_bytes":origin,"peer_bytes":0,"reused_bytes":size-origin,"status":"success",
-            "source":if origin == 0 {"verified-cache"} else {"explicit-mirror"}}),
+            "source":if origin == 0 {"verified-cache"} else {"explicit-mirror"},"receiver_space":receiver_space}),
         );
     }
     Ok(ReceiveResult {
@@ -1070,7 +1197,7 @@ pub(super) async fn receive_links_observed(
         let exported = cache.archives.join(&a.name);
         if cache.complete_export(a, &exported)? {
             eprintln!("Reusing verified original {}", a.name);
-            transfers.push(json!({"archive":a.name,"digest":digest,"total":size,"completed":size,"origin_bytes":0,"peer_bytes":0,"reused_bytes":size,"speed_bps":0,"elapsed_ms":0,"status":"success","source":"verified-export"}));
+            transfers.push(json!({"archive":a.name,"digest":digest,"total":size,"completed":size,"origin_bytes":0,"peer_bytes":0,"reused_bytes":size,"speed_bps":0,"elapsed_ms":0,"status":"success","source":"verified-export","receiver_space":{"mode":"verified-export"}}));
             continue;
         }
         let path = cache.store.path(&digest)?;
@@ -1094,9 +1221,20 @@ pub(super) async fn receive_links_observed(
         };
         if let Some(existing) = existing {
             cache.export(a, existing, &exported)?;
-            transfers.push(json!({"archive":a.name,"digest":digest,"total":size,"completed":size,"origin_bytes":0,"peer_bytes":0,"reused_bytes":size,"speed_bps":0,"elapsed_ms":0,"status":"success","source":"verified-cache"}));
+            transfers.push(json!({"archive":a.name,"digest":digest,"total":size,"completed":size,"origin_bytes":0,"peer_bytes":0,"reused_bytes":size,"speed_bps":0,"elapsed_ms":0,"status":"success","source":"verified-cache","receiver_space":{"mode":"verified-blob-local-copy"}}));
             continue;
         }
+        let receiver_space = if !path.try_exists()?
+            && !path.with_extension("swarm.part").try_exists()?
+            && !exported.try_exists()?
+        {
+            json!({"mode":"cold","blob_to_export":archive_two_copy_plan(path.parent().context("archive blob parent missing")?,exported.parent().context("archive export parent missing")?,size,true,"P2P blob and export")?})
+        } else {
+            // Sparse checkpoint lengths are not reliably allocated bytes.
+            // Preserve genuine resumable state; the final copy is separately
+            // capacity-checked once its full source has been verified.
+            json!({"mode":"resume-allocation-deferred"})
+        };
         // These are the only in-place mutable files used by the generic piece
         // scheduler. Each is validated inside the locked owner-private cache.
         for ext in ["swarm.part", "swarm.map", "transfer.lock"] {
@@ -1147,7 +1285,7 @@ pub(super) async fn receive_links_observed(
         };
         let result = tokio::select! { result=work=>result, _=drain=>anyhow::bail!("engine archive progress channel closed") };
         result?;
-        let progress = cache.store.network.status()["last"].clone();
+        let mut progress = cache.store.network.status()["last"].clone();
         ensure!(
             progress["status"] == "success"
                 && progress["origin_bytes"] == 0
@@ -1155,9 +1293,10 @@ pub(super) async fn receive_links_observed(
             "archive transfer receipt mismatch"
         );
         observe(&progress);
-        transfers.push(progress);
         drop(verified_archive(&completed, a)?);
         cache.export(a, &completed, &exported)?;
+        progress["receiver_space"] = receiver_space;
+        transfers.push(progress);
         eprintln!("Exact official P2P archive verified: {}", a.name);
     }
     Ok(ReceiveResult {
@@ -1169,6 +1308,35 @@ pub(super) async fn receive_links_observed(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cold_archive_capacity_is_checked_by_actual_filesystem_without_allocation() -> Result<()> {
+        let bytes = 230_873_930_u64;
+        let two = archive_capacity(bytes, 2, true)?;
+        assert_eq!(two, 2 * bytes + 56 * 32 + ARCHIVE_SPACE_ALLOWANCE);
+        assert_eq!(
+            archive_capacity(bytes, 1, false)?,
+            bytes + ARCHIVE_SPACE_ALLOWANCE
+        );
+        assert!(archive_capacity(u64::MAX, 2, true).is_err());
+        assert!(check_archive_capacity(two, two - 1, "fixture").is_err());
+        check_archive_capacity(two, two, "fixture")?;
+        let root = tempfile::tempdir()?;
+        let a = root.path().join("a");
+        let b = root.path().join("b");
+        fs::create_dir(&a)?;
+        fs::create_dir(&b)?;
+        let tiny = archive_two_copy_plan(&a, &b, 24, true, "fixture")?;
+        assert_eq!(tiny["shared_capacity_group"], true);
+        assert_eq!(
+            tiny["first"]["required_additional_bytes"],
+            48 + 32 + ARCHIVE_SPACE_ALLOWANCE
+        );
+        assert_eq!(tiny["second"]["space_is_snapshot"], true);
+        assert!(fs::read_dir(&a)?.next().is_none() && fs::read_dir(&b)?.next().is_none());
+        Ok(())
+    }
+
     // Native fault controls for interruption boundaries. No model, real owner
     // cache, network, or test credentials. An unmarked output is ambiguous,
     // even if empty; never infer that it belongs to the interrupted copy.

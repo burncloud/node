@@ -306,7 +306,7 @@ fn required_workspace_bytes(pins: &[SourcePin]) -> Result<u64> {
     })
 }
 
-fn available_workspace_bytes(parent: &Path) -> Result<u64> {
+pub(crate) fn available_workspace_bytes(parent: &Path) -> Result<u64> {
     // Use caller-available bytes, not volume-wide bytes. On Windows fs4
     // 1.1.1 calls GetDiskFreeSpaceExW through a safe API and distinguishes
     // the caller-scoped quota from the volume-wide unallocated space.
