@@ -21,10 +21,11 @@ class Profile:
     rates:tuple=()
     variable_delays:tuple=()
     blocked:bool=False
+    burst_offset:int=0
 
     def __post_init__(self):
         if not(200<=self.rtt_ms<=400 and 0<=self.loss_percent<=15 and
-               self.distribution in ("random","periodic","burst")):
+               self.distribution in ("random","periodic","burst") and 0<=self.burst_offset<100):
             raise ValueError("invalid synthetic impairment profile")
         for lo,hi in self.pauses:
             if not(0<=lo<hi<=DURATION):raise ValueError("invalid outage interval")
@@ -51,7 +52,7 @@ class Profile:
         # Deterministic period of 100 datagrams with distributed or burst loss.
         if self.distribution=="periodic":
             return int(n*p)!=int((n-1)*p)
-        return (n-1)%100 < round(self.loss_percent)
+        return (n-1+self.burst_offset)%100 < round(self.loss_percent)
 
 
 @dataclass(frozen=True)
@@ -79,7 +80,8 @@ SCENARIOS={
     "rtt200-loss5":Scenario("rtt200-loss5",(Profile(200,5),)),
     "rtt300-loss10":Scenario("rtt300-loss10",(Profile(300,10),)),
     "rtt400-loss15":Scenario("rtt400-loss15",(Profile(400,15),)),
-    "rtt400-burst15":Scenario("rtt400-burst15",(Profile(400,15,"burst"),)),
+    "rtt400-burst15-startup":Scenario("rtt400-burst15-startup",(Profile(400,15,"burst"),),description="burst starts with first packet; handshake starvation may occur"),
+    "rtt400-burst15":Scenario("rtt400-burst15",(Profile(400,15,"burst",burst_offset=50),),description="first 50 packets can pass, then 15-packet burst per 100"),
     "mixed-path":Scenario("mixed-path",(Profile(210,6.25),Profile(210,1)),description="one high-loss and one healthy independent synthetic path"),
     "long-outage":Scenario("long-outage",(Profile(300,10,pauses=((55,130),)),Profile(210,1)),description="75s primary outage and independently healthy alternative"),
     "udp-throttled":Scenario("udp-throttled",(Profile(300,5,rates=((0,300,128*1024),)),),False,"sole controlled route physically below minimum"),

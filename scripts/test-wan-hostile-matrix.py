@@ -257,7 +257,13 @@ def self_test():
         try:verify_neighbor_warmup(dict(warm,**change),"synthetic-upstream",PIECE)
         except ValueError:pass
         else:raise ValueError("unverified neighbor accepted")
-    print("17 offline hostile matrix, shared queue and neighbor provenance controls passed")
+    import random
+    rng=random.Random(3060)
+    early=Profile(400,15,"burst");ongoing=Profile(400,15,"burst",burst_offset=50)
+    need(all(early.loss(n,rng) for n in range(1,14)),"startup burst control")
+    need(not any(ongoing.loss(n,rng) for n in range(1,51)),"handshake grace must deliver")
+    need(sum(ongoing.loss(n,rng) for n in range(1,101))==15,"ongoing burst ratio")
+    print("20 offline hostile matrix, shared queue, neighbor provenance and burst controls passed")
 
 
 def main():
