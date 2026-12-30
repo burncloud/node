@@ -8,6 +8,8 @@ param(
     [Parameter(Mandatory=$true)][string]$WorkParent,
     [string]$TicketFile,
     [switch]$Relay,
+    [string]$OwnedRelayConfig,
+    [string]$OwnedRelaySha256,
     [ValidateRange(60,14400)][int]$MaxTransferSeconds=7200
 )
 Set-StrictMode -Version Latest
@@ -23,9 +25,34 @@ function Count-Exact([object]$Value) {
     Require ($Value -ge 0 -and $Value -le [long]::MaxValue) 'Invalid metric range'
     return [long]$Value
 }
-function Check-ReceiverStatus([object]$State,[bool]$AllowRelay) {
+# Configuration is deliberately supplied through a local file, never argv URLs,
+# ambient settings, a ticket-selected relay, or an implicit public fallback.
+function Expected-RelayPolicy([bool]$AllowRelay,[bool]$HaveConfig,[bool]$HavePin) {
+    Require ($HaveConfig -eq $HavePin) 'Owned relay configuration and SHA-256 must be supplied together'
+    Require (-not $HaveConfig -or $AllowRelay) 'Owned relay configuration requires explicit Relay'
+    if ($HaveConfig) { return 'custom' }
+    if ($AllowRelay) { return 'public' }
+    return 'disabled'
+}
+function Decode-OwnedRelayConfig([byte[]]$Raw,[string]$Pin) {
+    Require ($Pin -cmatch '^[0-9a-f]{64}$') 'Invalid owned relay SHA-256'
+    Require ($null -ne $Raw -and $Raw.Length -gt 0 -and $Raw.Length -le 4096) 'Invalid owned relay configuration length'
+    $sha=[Security.Cryptography.SHA256]::Create()
+    try {
+        $actual=([BitConverter]::ToString($sha.ComputeHash($Raw))).Replace('-','').ToLowerInvariant()
+    } finally { $sha.Dispose() }
+    Require ($actual -ceq $Pin) 'Owned relay configuration SHA-256 mismatch'
+    foreach ($b in $Raw) {
+        Require ($b -ge 32 -and $b -le 126) 'Owned relay configuration must be one printable ASCII line'
+    }
+    # The actual Rust Node validates URL scheme, credentials, host, path,
+    # port, duplicates, allowlist size and transport policy.
+    return [Text.Encoding]::ASCII.GetString($Raw)
+}
+function Check-ReceiverStatus([object]$State,[bool]$AllowRelay,[string]$ExpectedPolicy) {
     Require ($State.enabled -is [bool] -and $State.enabled -and $State.receive_only -is [bool] -and $State.receive_only) 'Not receiver-only'
     Require ($State.relay -is [bool] -and $State.relay -eq $AllowRelay) 'Unexpected relay policy'
+    Require ($State.relay_policy -is [string] -and $State.relay_policy -ceq $ExpectedPolicy) 'Actual receiver relay policy differs from requested policy'
     Require ($State.source_file -is [bool] -and -not $State.source_file) 'Unexpected persisted source configuration'
     Require ((Count-Exact $State.uploaded) -eq 0 -and @($State.shares).Count -eq 0 -and @($State.peers).Count -eq 0) 'Receiver shared data or saved peers'
 }
@@ -62,8 +89,8 @@ function Transfer-Receipt([object]$Last,[string]$Name,[string]$Hash,[long]$Lengt
     Require ((Count-Exact $Last.completed) -eq $Length) 'Transfer length mismatch'
     Transfer-Totals $Last $Name $Hash $Length
 }
-function Partial-Observation([object]$State,[string]$Name,[string]$Hash,[long]$Length,[bool]$AllowRelay) {
-    Check-ReceiverStatus $State $AllowRelay
+function Partial-Observation([object]$State,[string]$Name,[string]$Hash,[long]$Length,[bool]$AllowRelay,[string]$ExpectedPolicy) {
+    Check-ReceiverStatus $State $AllowRelay $ExpectedPolicy
     $active=@($State.active)
     Require ($active.Count -le 1) 'Ambiguous isolated receiver transfer'
     if ($active.Count -eq 1) {
@@ -100,6 +127,22 @@ function Local-File([string]$Path) {
     Require (-not $item.PSIsContainer -and -not ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) 'Expected regular file'
     $null=Local-Directory $item.DirectoryName
     return $item
+}
+function Read-OwnedRelayConfig([string]$Path,[string]$Pin) {
+    $file=Local-File $Path
+    $stream=[IO.File]::Open($file.FullName,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read)
+    try {
+        Require ($stream.Length -gt 0 -and $stream.Length -le 4096) 'Invalid owned relay configuration length'
+        $raw=[byte[]]::new([int]$stream.Length)
+        $offset=0
+        while ($offset -lt $raw.Length) {
+            $n=$stream.Read($raw,$offset,$raw.Length-$offset)
+            Require ($n -gt 0) 'Owned relay configuration changed during read'
+            $offset+=$n
+        }
+        Require ($stream.ReadByte() -eq -1) 'Owned relay configuration changed during read'
+        return (Decode-OwnedRelayConfig $raw $Pin)
+    } finally { $stream.Dispose() }
 }
 function Read-StartupLog([string]$Path) {
     $stream=$null; $reader=$null
@@ -146,6 +189,12 @@ Require ($env:OS -eq 'Windows_NT' -and [Environment]::Is64BitOperatingSystem) 'N
 $exe=(Local-File $Binary).FullName
 Require ((Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant() -ceq $BinarySha256) 'Binary SHA mismatch'
 $parent=Local-Directory $WorkParent
+$relayPolicy=Expected-RelayPolicy ([bool]$Relay) ($PSBoundParameters.ContainsKey('OwnedRelayConfig')) ($PSBoundParameters.ContainsKey('OwnedRelaySha256'))
+$relayConfig=$null
+if ($relayPolicy -ceq 'custom') {
+    Require (-not [string]::IsNullOrWhiteSpace($OwnedRelayConfig)) 'Owned relay configuration file required'
+    $relayConfig=Read-OwnedRelayConfig $OwnedRelayConfig $OwnedRelaySha256
+}
 $cache=Join-Path $parent 'qwen3-4b-p2p-pilot-cache'
 $marker=Join-Path $cache 'pilot-model.json'
 if (-not (Test-Path -LiteralPath $cache)) {
@@ -167,7 +216,8 @@ if (Test-Path -LiteralPath $modelRoot) { $null=Local-Directory $modelRoot }
 $work=Join-Path $cache ('attempt-'+[Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $work | Out-Null
 $reportPath=Join-Path $work 'p2p-model-report.json'
-$report=[ordered]@{result='fail';scope='native pinned Qwen3-4B model acquisition only; no GPU or production claim';binary_sha256=$BinarySha256;source_sha=$SourceSha;model=$model;sha256=$pin;bytes=$bytes;relay_allowed=[bool]$Relay;start_utc=[DateTime]::UtcNow.ToString('o')}
+$report=[ordered]@{result='fail';scope='native pinned Qwen3-4B model acquisition only; no GPU or production claim';binary_sha256=$BinarySha256;source_sha=$SourceSha;model=$model;sha256=$pin;bytes=$bytes;relay_allowed=[bool]$Relay;requested_relay_policy=$relayPolicy;start_utc=[DateTime]::UtcNow.ToString('o')}
+if ($relayPolicy -ceq 'custom') { $report.owned_relay_config_sha256=$OwnedRelaySha256 }
 $stage='isolated-receiver'
 $node=$null;$fetch=$null;$http=$null
 $changed=@{}
@@ -180,6 +230,7 @@ try {
         }
     }
     $settings=@{BURNCLOUD_HOST='127.0.0.1:0';BURNCLOUD_MODELS=$modelRoot;BURNCLOUD_REGISTRY='off';BURNCLOUD_P2P=$(if ($Relay) {'receive-relay'} else {'receive-direct'});BURNCLOUD_LLAMA_ENGINE_DIR='off'}
+    if ($relayPolicy -ceq 'custom') { $settings['BURNCLOUD_P2P_RELAY_URLS']=$relayConfig }
     foreach ($key in $settings.Keys) {
         if (-not $changed.ContainsKey($key)) { $changed[$key]=$null }
         [Environment]::SetEnvironmentVariable($key,$settings[$key],'Process')
@@ -203,7 +254,8 @@ try {
     $http.Timeout=[TimeSpan]::FromSeconds(180)
     $runtime=Local-Json '/api/runtime'
     Require ($runtime.runtime -ceq 'burncloud-node' -and -not $runtime.inference) 'Expected Node without inference engine'
-    Check-ReceiverStatus (Local-Json '/api/p2p') ([bool]$Relay)
+    Check-ReceiverStatus (Local-Json '/api/p2p') ([bool]$Relay) $relayPolicy
+    $report.confirmed_relay_policy=$relayPolicy
     $stage='model-acquisition'
     $tags=Local-Json '/api/tags'
     $existing=@($tags.models | Where-Object {$_.name -ceq $model})
@@ -228,8 +280,9 @@ try {
         Require $exited 'P2P transfer timed out; rerun the same dedicated cache to resume'
         Require ($fetch.ExitCode -eq 0 -and -not $node.HasExited) 'P2P fetch failed; no origin fallback'
         $state=Local-Json '/api/p2p'
-        Check-ReceiverStatus $state ([bool]$Relay)
+        Check-ReceiverStatus $state ([bool]$Relay) $relayPolicy
         $report.transfer=Transfer-Receipt $state.last $model $pin $bytes
+        Require ($Relay -or $report.transfer.relay_bytes -eq 0L) 'Unexpected relay bytes'
         $report.acquisition='p2p-transfer-or-verified-resume'
     } else {
         Require ($existing[0].digest -ceq $pin -and (Count-Exact $existing[0].size) -eq $bytes) 'Existing model differs; never replace'
@@ -250,7 +303,7 @@ try {
         # probe may still be active; this is read-only and time-bounded.
         try {
             $state=Local-Json '/api/p2p' $null 3000
-            $report.partial_observation=Partial-Observation $state $model $pin $bytes ([bool]$Relay)
+            $report.partial_observation=Partial-Observation $state $model $pin $bytes ([bool]$Relay) $relayPolicy
             $report.partial_observation_status='available'
         } catch {
             # Never save raw exceptions, local paths, identities or tickets.

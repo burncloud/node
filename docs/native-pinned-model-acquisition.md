@@ -35,8 +35,30 @@ Example (PowerShell 5.1 or later):
     -WorkParent $pilotRoot -TicketFile $privateTicket
 ```
 
-Add `-Relay` only if the owner explicitly allows the configured default relay
-discovery route. Direct is default. The script waits up to 7200 seconds by
+Add `-Relay` only if the owner explicitly allows the public development relay
+discovery route. Direct is default. An existing, owner-approved private relay
+may instead be used by supplying **both** `-OwnedRelayConfig` and
+`-OwnedRelaySha256` with `-Relay`. Supply a regular local file in an
+owner-controlled directory, containing the exact single-line, printable ASCII
+comma-separated HTTPS relay URL configuration (no BOM or trailing newline).
+Obtain the SHA-256 independently from the owner; the file must be 1–4096 bytes.
+Use the same independently pinned configuration on the approved source.
+The Node runtime applies its existing URL validation and configured allowlist;
+the helper rejects any mismatch with the requested `custom` policy. It never
+inherits an ambient relay URL or silently falls back to the public relay.
+The report records requested/confirmed policy and the custom configuration
+SHA-256, not the URLs. Treat the digest as integrity evidence, not secrecy.
+A relay policy is not a route or throughput proof; actual route samples remain
+separate. This does not deploy a relay or authorize a new external endpoint.
+
+```powershell
+& .\test-native-pinned-model-p2p.ps1 `
+    -Binary $exe -BinarySha256 $verifiedExeSha -SourceSha $verifiedSourceSha `
+    -WorkParent $pilotRoot -TicketFile $privateTicket -Relay `
+    -OwnedRelayConfig $approvedLocalConfig -OwnedRelaySha256 $independentConfigSha
+```
+
+The script waits up to 7200 seconds by
 default; if a source expires or cannot be reached, obtain a new approved ticket
 and retry using the same cache. No automatically prolonged seed lease is implied.
 
