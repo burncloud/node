@@ -17,6 +17,7 @@ import runpy
 import shutil
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import tarfile
@@ -94,8 +95,9 @@ def transport(value):
     return row
 
 
-def observation(state):
-    need(state["enabled"] is True and state["relay_policy"] == "public"
+def observation(state, expected_policy="public"):
+    need(expected_policy in ("public","custom"), "invalid expected seed relay policy")
+    need(state["enabled"] is True and state["relay_policy"] == expected_policy
          and state["receive_only"] is False and state["source_file"] is False
          and integer(state["upload_limit_bps"]) == 8*1024**2,
          "unexpected seed mode")
@@ -152,7 +154,33 @@ def request():
     for k in ("zip_sha","archive_sha","binary_sha","certificate_sha"):
         need(re.fullmatch(r"[0-9a-f]{64}", req[k]) is not None, "invalid exact digest")
     need(re.fullmatch(r"[0-9a-f]{40}", req["source_sha"]) is not None, "invalid exact source")
+    have_file="WAN_OWNED_RELAY_CONFIG_FILE" in os.environ
+    have_pin="WAN_OWNED_RELAY_CONFIG_SHA256" in os.environ
+    need(have_file==have_pin, "owned relay configuration and digest must be paired")
+    if have_file:
+        pin=os.environ["WAN_OWNED_RELAY_CONFIG_SHA256"]
+        need(bool(os.environ["WAN_OWNED_RELAY_CONFIG_FILE"]) and re.fullmatch(r"[0-9a-f]{64}",pin) is not None,
+             "invalid owned relay config reference")
+        req["relay_policy"]="custom"
+        req["owned_relay_config_sha256"]=pin
     return req
+
+def read_owned_relay_config(path, expected_sha):
+    # Only an explicit, local owner-provisioned private regular file. Do not
+    # accept relay URLs from dispatch text, ticket bodies, or ambient settings.
+    need(re.fullmatch(r"[0-9a-f]{64}",expected_sha) is not None,"invalid owned relay digest")
+    try:
+        fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
+        with os.fdopen(fd,"rb") as f:
+            st=os.fstat(f.fileno())
+            need(stat.S_ISREG(st.st_mode) and st.st_uid==os.geteuid() and (st.st_mode&0o077)==0
+                 and 0<st.st_size<=4096,"owned relay config must be a private regular file")
+            raw=f.read(4097)
+    except OSError:
+        raise ValueError("cannot read explicit owned relay configuration") from None
+    need(0<len(raw)<=4096 and all(32<=b<=126 for b in raw),"invalid owned relay ASCII line")
+    need(hashlib.sha256(raw).hexdigest()==expected_sha,"owned relay configuration digest mismatch")
+    return raw
 
 
 def decode_public_certificate(encoded, expected_sha):
@@ -179,6 +207,11 @@ def prepare(root, req):
     age=(datetime.now(timezone.utc)-issued).total_seconds()
     need(-60<=age<=1200,"stale one-shot dispatch")
     root.mkdir(mode=0o700)
+    if req.get("relay_policy")=="custom":
+        raw=read_owned_relay_config(os.environ["WAN_OWNED_RELAY_CONFIG_FILE"],req["owned_relay_config_sha256"])
+        with (root/"owned-relay.cfg").open("xb") as f:
+            f.write(raw)
+        (root/"owned-relay.cfg").chmod(0o600)
     cert = root/"recipient.pem"
     pem = decode_public_certificate(os.environ["WAN_CERTIFICATE_BASE64"], req["certificate_sha"])
     cert.write_bytes(pem)
@@ -212,12 +245,19 @@ def prepare(root, req):
     print("Exact original seed binary and pinned public model verified.")
 
 
-def seed_env(root, port):
-    return {"PATH":os.environ["PATH"],"HOME":str(root),"TOKIO_WORKER_THREADS":"2",
+def seed_env(root, port, req=None):
+    req=req or {}
+    result={"PATH":os.environ["PATH"],"HOME":str(root),"TOKIO_WORKER_THREADS":"2",
             "BURNCLOUD_HOST":f"127.0.0.1:{port}","BURNCLOUD_MODELS":str(root/"models"),
             "BURNCLOUD_REGISTRY":"off","BURNCLOUD_LLAMA_ENGINE_DIR":"off",
             "BURNCLOUD_P2P":"relay","BURNCLOUD_P2P_UPLOAD_BPS":str(8*1024**2),
             "BURNCLOUD_P2P_PARALLELISM":"1","RUNNER_TRACKING_ID":os.environ.get("RUNNER_TRACKING_ID","")}
+    policy=req.get("relay_policy","public")
+    need(policy in ("public","custom"),"invalid expected relay policy")
+    if policy=="custom":
+        raw=read_owned_relay_config(root/"owned-relay.cfg",req["owned_relay_config_sha256"])
+        result["BURNCLOUD_P2P_RELAY_URLS"]=raw.decode("ascii")
+    return result
 
 
 def process_stat(pid):
@@ -269,7 +309,7 @@ def start(root, req):
          "candidate or public model changed")
     with socket.socket(socket.AF_INET,socket.SOCK_STREAM) as sock:
         sock.bind(("127.0.0.1",0));port=sock.getsockname()[1]
-    env=seed_env(root,port)
+    env=seed_env(root,port,req)
     checkpoint(root,"launch")
     with (root/"seed.log").open("xb") as log:
         p=subprocess.Popen(["timeout","--signal=TERM","--kill-after=30s",str(HOLD),str(binary),"serve"],
@@ -308,7 +348,7 @@ def start(root, req):
         need(len(state["shares"])==1 and state["shares"][0]["digest"]=="sha256:"+PIN
              and state["shares"][0]["size"]==SIZE,"unexpected seed share scope")
         checkpoint(root,"sender-observation")
-        initial=observation(state)
+        initial=observation(state,req.get("relay_policy","public"))
         delivery=root/"delivery";delivery.mkdir(mode=0o700)
         cipher=delivery/"ticket.cms"
         checkpoint(root,"ticket-encryption")
@@ -324,6 +364,9 @@ def start(root, req):
                  "seed_binary_sha256":req["binary_sha"],"cipher_sha256":sha(cipher),
                  "initial_observation":initial,
                  "scope":"bounded experimental seed; not transport, model or GPU acceptance"}
+        if req.get("relay_policy")=="custom":
+            receipt["relay_policy"]="custom"
+            receipt["owned_relay_config_sha256"]=req["owned_relay_config_sha256"]
         (delivery/"receipt.json").write_text(json.dumps(receipt,indent=2)+"\n")
         checkpoint(root,"receipt-ready")
         print("One opaque encrypted ticket and redacted receipt prepared.")
@@ -363,7 +406,7 @@ def hold(root, req):
             continue
         # A malformed/unsanitary local report fails closed rather than being
         # silently classified as no progress (the cleanup step still runs).
-        snap=observation(state)
+        snap=observation(state,req.get("relay_policy","public"))
         samples.append({"elapsed_ms":int((time.time()-rec["started_utc"])*1000),**snap})
         need(len(samples)<=800,"excessive observations")
         # Do not prolong a demonstrably unusable first transfer. Allow
@@ -384,9 +427,9 @@ def stop(root):
     if rec is not None and alive(rec):
         try:
             subprocess.run([str(root/"burncloud"),"p2p","unshare",MODEL],
-                           env=seed_env(root,rec["port"]),cwd=root,
+                           env=seed_env(root,rec["port"],json.loads((root/"request.json").read_text())),cwd=root,
                            stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=30,check=False)
-        except (OSError,subprocess.TimeoutExpired):
+        except (OSError,subprocess.TimeoutExpired,ValueError,KeyError):
             pass
         finally:
             if alive(rec):
@@ -395,6 +438,9 @@ def stop(root):
         while alive(rec) and time.monotonic()<deadline:
             time.sleep(.3)
         need(not alive(rec),"owned seed did not exit")
+    # Private test-only relay URL configuration is not a deliverable or log.
+    # Stop the owned process first, then discard the private local copy.
+    (root/"owned-relay.cfg").unlink(missing_ok=True)
     proof=root/"proof";proof.mkdir(mode=0o700)
     p=root/"samples.json"
     samples=json.loads(p.read_text()) if p.exists() else {"reason":"interrupted","samples":[]}

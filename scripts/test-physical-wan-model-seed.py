@@ -55,7 +55,10 @@ rejects(m["observation"],state)
 path["kind"]="relay"
 state["relay_policy"]="custom"
 rejects(m["observation"],state)
+assert m["observation"](state,"custom")["prepared_total_bytes"]==8388608
+passed+=1
 state["relay_policy"]="public"
+rejects(m["observation"],state,"custom")
 state["upload_observation"]["active"]=[sample,sample]
 rejects(m["observation"],state)
 state["upload_observation"]["active"]=[sample]
@@ -70,6 +73,29 @@ with patch.dict(os.environ,req,clear=True):
     passed+=1
 with patch.dict(os.environ,{**req,"WAN_REQUEST_ID":"arbitrary"},clear=True):
     rejects(m["request"])
+with patch.dict(os.environ,{**req,"WAN_OWNED_RELAY_CONFIG_FILE":"/synthetic"},clear=True):
+    rejects(m["request"])
+with TemporaryDirectory() as td:
+    root=Path(td);cfg=root/"owned-relay.cfg"
+    raw=b"https://relay.example.test/"
+    pin=hashlib.sha256(raw).hexdigest()
+    cfg.write_bytes(raw);cfg.chmod(0o600)
+    with patch.dict(os.environ,{**req,"WAN_OWNED_RELAY_CONFIG_FILE":str(cfg),"WAN_OWNED_RELAY_CONFIG_SHA256":pin,"PATH":"/usr/bin"},clear=True):
+        custom=m["request"]()
+        assert custom["relay_policy"]=="custom" and custom["owned_relay_config_sha256"]==pin
+        assert str(cfg) not in json.dumps(custom)
+        env=m["seed_env"](root,12345,custom)
+        assert env["BURNCLOUD_P2P_RELAY_URLS"]==raw.decode("ascii")
+        assert "BURNCLOUD_P2P_RELAY_URLS" not in m["seed_env"](root,12345,{})
+        passed+=1
+        rejects(m["read_owned_relay_config"],cfg,"0"*64)
+        cfg.chmod(0o644)
+        rejects(m["read_owned_relay_config"],cfg,pin)
+        cfg.chmod(0o600)
+        link=root/"link";link.symlink_to(cfg)
+        rejects(m["read_owned_relay_config"],link,pin)
+        cfg.write_bytes(raw+b"\n")
+        rejects(m["read_owned_relay_config"],cfg,hashlib.sha256(raw+b"\n").hexdigest())
 # Synthetic framing only; openssl validates actual public X.509 at prepare.
 pem=b"-----BEGIN CERTIFICATE-----\nYQ==\n-----END CERTIFICATE-----\n"
 enc=base64.b64encode(pem).decode("ascii")
