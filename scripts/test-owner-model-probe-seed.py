@@ -70,6 +70,9 @@ def actual(binary,relay,report):
                 time.sleep(.1)
             need(receipt.exists(),"owner readiness timeout")
             r=json.loads(receipt.read_text())
+            initial=json.loads((a.output_dir/"status.json").read_text())
+            need(initial["state"]=="awaiting-first-payload" and initial["prepared_total_bytes"]==0 and
+                 initial["cipher_sha256"]==r["cipher_sha256"],"initial clean source status")
             need(r["result"]=="ready" and r["model_sha256"]==pin and r["model_bytes"]==size
                  and r["first_probe_stop_ms"]==12000 and r["owner_relay_count"]==1,"fixture source receipt")
             # CI-owned synthetic grant only. Never inspect any real user ticket.
@@ -95,7 +98,11 @@ def actual(binary,relay,report):
             stop=json.loads((a.output_dir/"stop-receipt.json").read_text())
             need(stop["reason"]=="one-shot-probe-window-ended" and stop["grant_revoked"] and stop["owned_process_stopped"]
                  and stop["armed"] and stop["sample_count"]>0,"owned one-shot stop proof")
-            need(sorted(p.name for p in a.output_dir.iterdir())==["receipt.json","stop-receipt.json","ticket.cms"],
+            status=json.loads((a.output_dir/"status.json").read_text())
+            need(status["state"]=="stopped" and status["prepared_total_bytes"]>=size
+                 and status["first_prepared_elapsed_ms"] is not None and
+                 status["cipher_sha256"]==r["cipher_sha256"],"redacted final source status")
+            need(sorted(p.name for p in a.output_dir.iterdir())==["receipt.json","status.json","stop-receipt.json","ticket.cms"],
                  "unexpected owner output")
             need(not list(root.glob("bc-owner-source-*")),"source private scratch persisted")
             data={"result":"pass","scope":"isolated loopback owner synthetic source lifecycle, no live/WAN/GPU",
@@ -103,7 +110,7 @@ def actual(binary,relay,report):
                   "origin_bytes":0,"relay_bytes":size,"independent_full_sha256":True,
                   "owner_source_stop_reason":stop["reason"],"grant_revoked":True,
                   "owned_process_stopped":True,"private_scratch_removed":True,"only_cipher_and_redacted_receipts":True,
-                  "sender_sample_count":stop["sample_count"]}
+                  "sender_sample_count":stop["sample_count"],"initial_zero_prepared_proven":True,"final_status_stopped":True}
             report.write_text(json.dumps(data,indent=2))
             print("Actual isolated owner one-shot synthetic CMS -> verified relay transfer -> revoke/stop: PASS")
         finally:
