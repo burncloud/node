@@ -12,6 +12,7 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+pub(crate) use stats::UploadSession;
 use stats::{Limits, Stats};
 use std::{
     collections::BTreeMap,
@@ -303,6 +304,12 @@ impl Shared {
 }
 
 impl Service {
+    pub(crate) fn upload_session(
+        &self,
+        connection: iroh::endpoint::Connection,
+    ) -> Arc<UploadSession> {
+        self.0.stats.upload_session(connection)
+    }
     pub async fn serve(&self, cap: &str, piece: Option<u32>) -> Result<Vec<u8>> {
         let s = &self.0;
         let grant = s.grant(cap)?;
@@ -493,6 +500,7 @@ impl Network {
         };
         json!({"enabled":s.enabled,"relay":s.relay,"relay_policy":relay_policy,"receive_only":s.receive_only,"source_file":s.sources.is_some(),"node_id":self.node.get().map(|n|n.address().id.to_string()).unwrap_or_default(),
             "network_observation":self.node.get().map(Node::network_observation),
+            "upload_observation":s.stats.upload_observation(),
             "parallelism":s.parallelism,"upload_limit_bps":s.up.rate,"download_limit_bps":s.down.rate,
             "uploaded":s.stats.uploaded.load(Ordering::Relaxed),"downloaded":s.stats.downloaded.load(Ordering::Relaxed),
             "peers":peers,"shares":shares,"active":active,"last":last})

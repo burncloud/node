@@ -240,6 +240,7 @@ function Partial-Observation([object]$State,[string]$Name,[string]$Hash,[long]$L
 function Probe-Receipt([object[]]$Samples,[int]$RequestedSeconds) {
     Require ($RequestedSeconds -ge 300 -and $RequestedSeconds -le 600 -and $Samples.Count -ge 2) 'Invalid bounded probe'
     $priorTime=-1L;$priorBytes=0L;$firstProgress=$null;$lastProgress=$null;$maxGap=0L;$reused=0L
+    $safeSamples=@();$priorRoute=@{direct_bytes=0L;relay_bytes=0L;unknown_bytes=0L}
     foreach ($s in $Samples) {
         $ms=Count-Exact $s.elapsed_ms;$bytes=Count-Exact $s.peer_bytes;$reuse=Count-Exact $s.reused_bytes
         Require ((Count-Exact $s.origin_bytes) -eq 0 -and $ms -gt $priorTime -and $bytes -ge $priorBytes -and $reuse -ge $reused) 'Invalid monotonic probe accounting'
@@ -248,17 +249,38 @@ function Probe-Receipt([object[]]$Samples,[int]$RequestedSeconds) {
             if ($null -ne $lastProgress) {$maxGap=[Math]::Max($maxGap,$ms-$lastProgress)}
             $lastProgress=$ms
         }
+        $safe=[ordered]@{elapsed_ms=$ms;peer_bytes=$bytes;reused_bytes=$reuse;origin_bytes=0L}
+        $routeTotal=0L
+        foreach ($k in @('direct_bytes','relay_bytes','unknown_bytes')) {
+            $v=Count-Exact $s.$k
+            Require ($v -ge $priorRoute[$k] -and $v -le $bytes) 'Invalid sampled route progression'
+            $safe[$k]=$v;$priorRoute[$k]=$v;$routeTotal+=$v
+        }
+        Require ($routeTotal -eq $bytes) 'Invalid sampled route total'
+        $paths=@($s.selected_path_kinds)
+        Require ($paths.Count -le 32) 'Too many sampled path kinds'
+        foreach ($kind in $paths) { Require ($kind -is [string] -and $kind -cin @('direct_ipv4','direct_ipv6','relay','unknown')) 'Invalid path kind in probe sample' }
+        $safe.selected_path_kinds=$paths
+        $safeSamples+=,$safe
         $priorTime=$ms;$priorBytes=$bytes;$reused=$reuse
     }
     Require ($priorTime -ge $RequestedSeconds*1000L -and $priorTime -le ($RequestedSeconds+30)*1000L) 'Probe did not run requested duration'
     if ($null -ne $lastProgress) {$maxGap=[Math]::Max($maxGap,$priorTime-$lastProgress)}
     $rate=[long][Math]::Floor($priorBytes*1000.0/$priorTime)
-    $passes=$rate -ge 524288L -and $reused -ge 67108864L -and $maxGap -le 60000L -and $null -ne $firstProgress -and $firstProgress -le 60000L
+    $baseline=@($safeSamples | Where-Object {$_.elapsed_ms -le ($priorTime-120000L)})[-1]
+    $recentElapsed=$priorTime-$baseline.elapsed_ms
+    Require ($recentElapsed -ge 120000L -and $recentElapsed -le 150000L) 'Missing recent two-minute observation window'
+    $recentRate=[long][Math]::Floor(($priorBytes-$baseline.peer_bytes)*1000.0/$recentElapsed)
+    Require ($priorBytes+$reused -le 2497280256L) 'Probe progress exceeds pinned model length'
+    $remaining=2497280256L-$priorBytes-$reused
+    $eta=if ($recentRate -gt 0) {[long][Math]::Ceiling($remaining/[double]$recentRate)} else {$null}
+    $passes=$rate -ge 524288L -and $recentRate -ge 524288L -and $reused -ge 67108864L -and $maxGap -le 60000L -and $null -ne $firstProgress -and $firstProgress -le 60000L
     return [ordered]@{scope='bounded verified-piece throughput only; NOT full-model verification';
         result=$(if ($passes) {'pass'} else {'fail'});elapsed_ms=$priorTime;
         peer_bytes=$priorBytes;reused_bytes=$reused;origin_bytes=0L;verified_goodput_bps=$rate;
+        recent_window_ms=$recentElapsed;recent_verified_goodput_bps=$recentRate;remaining_bytes=$remaining;recent_rate_eta_seconds=$eta;
         minimum_goodput_bps=524288L;minimum_reused_bytes=67108864L;first_verified_progress_ms=$firstProgress;max_sampled_progress_gap_ms=$maxGap;
-        samples=$Samples}
+        path_scope='sampled routes at piece completion, not actual wire bytes';samples=$safeSamples}
 }
 function Local-Directory([string]$Path) {
     $item=Get-Item -LiteralPath $Path
@@ -426,7 +448,7 @@ try {
         if ($ProbeOnly) {
             $timer=[Diagnostics.Stopwatch]::StartNew()
             $samples=New-Object 'System.Collections.Generic.List[object]'
-            $samples.Add([ordered]@{elapsed_ms=0L;peer_bytes=0L;reused_bytes=0L;origin_bytes=0L})
+            $samples.Add([ordered]@{elapsed_ms=0L;peer_bytes=0L;reused_bytes=0L;origin_bytes=0L;direct_bytes=0L;relay_bytes=0L;unknown_bytes=0L;selected_path_kinds=@()})
             $exited=$false
             while ($timer.ElapsedMilliseconds -lt $MaxTransferSeconds*1000L) {
                 $remaining=$MaxTransferSeconds*1000L-$timer.ElapsedMilliseconds
@@ -436,11 +458,15 @@ try {
                 Check-ReceiverStatus $state ([bool]$Relay) $relayPolicy
                 if (@($state.active).Count -gt 0 -or $null -ne $state.last) {
                     $ob=Partial-Observation $state $model $pin $bytes ([bool]$Relay) $relayPolicy
-                    $samples.Add([ordered]@{elapsed_ms=[long]$timer.ElapsedMilliseconds;peer_bytes=$ob.peer_bytes;reused_bytes=$ob.reused_bytes;origin_bytes=$ob.origin_bytes})
+                    $paths=@()
+                    if ($null -ne $ob.phases -and $ob.phases.Contains('transport_observation')) {
+                        $paths=@($ob.phases.transport_observation.peers | Where-Object {$_.fresh -and $null -ne $_.observation -and $null -ne $_.observation.selected} | ForEach-Object {$_.observation.selected.kind})
+                    }
+                    $samples.Add([ordered]@{elapsed_ms=[long]$timer.ElapsedMilliseconds;peer_bytes=$ob.peer_bytes;reused_bytes=$ob.reused_bytes;origin_bytes=$ob.origin_bytes;direct_bytes=$ob.direct_bytes;relay_bytes=$ob.relay_bytes;unknown_bytes=$ob.unknown_bytes;selected_path_kinds=$paths})
                     $report.partial_observation=$ob
                     $report.network_observation=Network-Observation $state
                 } else {
-                    $samples.Add([ordered]@{elapsed_ms=[long]$timer.ElapsedMilliseconds;peer_bytes=0L;reused_bytes=0L;origin_bytes=0L})
+                    $samples.Add([ordered]@{elapsed_ms=[long]$timer.ElapsedMilliseconds;peer_bytes=0L;reused_bytes=0L;origin_bytes=0L;direct_bytes=0L;relay_bytes=0L;unknown_bytes=0L;selected_path_kinds=@()})
                 }
             }
             if (-not $exited -and -not $fetch.HasExited) {

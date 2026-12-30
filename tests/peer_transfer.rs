@@ -1897,6 +1897,46 @@ async fn receive_only_fetches_verified_pieces_without_persistent_capabilities() 
     assert_eq!(status["peers"], json!([]));
     assert_eq!(status["shares"], json!([]));
     assert!(!status.to_string().contains(&ticket));
+    assert_eq!(status["upload_observation"]["active"], json!([]));
+    assert_eq!(status["upload_observation"]["recent_closed"], json!([]));
+    // The sender's two distinct accounting stages are not peer verification.
+    // Wait for the transport's stream ACK after the receiver has independently
+    // validated the model; these counters contain no capability or address.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let seed_status = src.status().await?;
+        let upload = &seed_status["upload_observation"];
+        let sessions = upload["active"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .chain(upload["recent_closed"].as_array().unwrap());
+        if let Some(session) = sessions.into_iter().find(|v| {
+            v["transport_acked_body_bytes"] == json!(data.len()) && v["active_pieces"] == 0
+        }) {
+            assert_eq!(session["prepared_bytes"], data.len());
+            assert_eq!(session["quic_submitted_body_bytes"], data.len());
+            assert_eq!(session["transport_acked_body_bytes"], data.len());
+            assert_eq!(session["interrupted_pieces"], 0);
+            assert_eq!(session["active_pieces"], 0);
+            assert_eq!(session["authorized_tables"], 1);
+            assert!(
+                session["transport"]["connection_quic_tx_bytes"]
+                    .as_u64()
+                    .unwrap()
+                    >= data.len() as u64
+            );
+            assert!(!upload.to_string().contains(&ticket));
+            assert!(session.get("node_id").is_none());
+            assert!(session["transport"].get("remote_addr").is_none());
+            break;
+        }
+        ensure!(
+            tokio::time::Instant::now() < deadline,
+            "missing sender transport-ACK observation"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     let first_id = status["node_id"]
         .as_str()
         .context("receiver identity")?

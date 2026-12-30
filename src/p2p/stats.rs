@@ -1,9 +1,10 @@
-use crate::transport::{Peer, PeerObservation};
+use crate::transport::{Peer, PeerObservation, connection_observation};
+use iroh::endpoint::Connection;
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, Weak,
         atomic::{AtomicU64, Ordering},
     },
     time::{Duration, Instant},
@@ -48,6 +49,8 @@ pub(super) struct Stats {
     pub downloaded: AtomicU64,
     next: AtomicU64,
     history: Arc<Mutex<History>>,
+    upload_next: AtomicU64,
+    upload_history: Arc<Mutex<UploadHistory>>,
 }
 impl Stats {
     pub fn snapshots(&self) -> (Vec<Value>, Option<Value>) {
@@ -69,6 +72,33 @@ impl Stats {
             .collect();
         (active, s.last.clone())
     }
+    pub fn upload_session(&self, connection: Connection) -> Arc<UploadSession> {
+        Arc::new(UploadSession {
+            ordinal: self.upload_next.fetch_add(1, Ordering::Relaxed),
+            start: Instant::now(),
+            connection,
+            history: self.upload_history.clone(),
+            counts: Mutex::new(UploadCounts::default()),
+        })
+    }
+    pub fn upload_observation(&self) -> Value {
+        // Never upgrade or drop a strong session reference under the history
+        // lock; its Drop also takes that lock to save the final snapshot.
+        let (entries, last) = {
+            let history = self.upload_history.lock().unwrap();
+            (
+                history.active.values().cloned().collect::<Vec<_>>(),
+                history.last.clone(),
+            )
+        };
+        let active: Vec<_> = entries
+            .into_iter()
+            .filter_map(|weak| weak.upgrade())
+            .map(|session| session.snapshot("active"))
+            .collect();
+        json!({"active":active,"recent_closed":last})
+    }
+
     pub fn begin(&self, name: &str, digest: &str, size: u64) -> Progress {
         let start = Instant::now();
         let progress = Progress {
@@ -90,6 +120,124 @@ impl Stats {
         progress
     }
 }
+// Keep only a bounded anonymous history; no grant, node identity, model name,
+// address, path ID, or remote error belongs here.
+const MAX_RECENT_UPLOAD_SESSIONS: usize = 32;
+#[derive(Default)]
+struct UploadHistory {
+    active: BTreeMap<u64, Weak<UploadSession>>,
+    last: VecDeque<Value>,
+}
+#[derive(Default)]
+struct UploadCounts {
+    registered: bool,
+    tables: u64,
+    prepared_pieces: u64,
+    prepared_bytes: u64,
+    active_pieces: u64,
+    peak_active_pieces: u64,
+    submitted_bytes: u64,
+    acked_bytes: u64,
+    acked_pieces: u64,
+    interrupted_pieces: u64,
+}
+pub(crate) struct UploadSession {
+    ordinal: u64,
+    start: Instant,
+    connection: Connection,
+    history: Arc<Mutex<UploadHistory>>,
+    counts: Mutex<UploadCounts>,
+}
+impl UploadSession {
+    fn register(self: &Arc<Self>, counts: &mut UploadCounts) {
+        if !counts.registered {
+            self.history
+                .lock()
+                .unwrap()
+                .active
+                .insert(self.ordinal, Arc::downgrade(self));
+            counts.registered = true;
+        }
+    }
+    pub(crate) fn authorized_table(self: &Arc<Self>) {
+        let mut counts = self.counts.lock().unwrap();
+        self.register(&mut counts);
+        counts.tables = counts.tables.saturating_add(1);
+    }
+    pub(crate) fn begin_piece(self: &Arc<Self>, bytes: u64) -> UploadPiece {
+        let mut counts = self.counts.lock().unwrap();
+        self.register(&mut counts);
+        counts.prepared_pieces = counts.prepared_pieces.saturating_add(1);
+        counts.prepared_bytes = counts.prepared_bytes.saturating_add(bytes);
+        counts.active_pieces += 1;
+        counts.peak_active_pieces = counts.peak_active_pieces.max(counts.active_pieces);
+        UploadPiece {
+            session: self.clone(),
+            bytes,
+            submitted: false,
+            acked: false,
+        }
+    }
+    fn snapshot(&self, state: &str) -> Value {
+        let counts = self.counts.lock().unwrap();
+        json!({"attempt":self.ordinal,"state":state,
+            "elapsed_ms":self.start.elapsed().as_millis() as u64,
+            "authorized_tables":counts.tables,"prepared_pieces":counts.prepared_pieces,
+            "prepared_bytes":counts.prepared_bytes,"active_pieces":counts.active_pieces,
+            "peak_active_pieces":counts.peak_active_pieces,
+            "quic_submitted_body_bytes":counts.submitted_bytes,
+            "transport_acked_body_bytes":counts.acked_bytes,"transport_acked_pieces":counts.acked_pieces,
+            "interrupted_pieces":counts.interrupted_pieces,
+            "transport":connection_observation(&self.connection)})
+    }
+}
+impl Drop for UploadSession {
+    fn drop(&mut self) {
+        if !self.counts.lock().unwrap().registered {
+            return;
+        }
+        let last = self.snapshot("closed");
+        let mut history = self.history.lock().unwrap();
+        history.active.remove(&self.ordinal);
+        if history.last.len() >= MAX_RECENT_UPLOAD_SESSIONS {
+            history.last.pop_front();
+        }
+        history.last.push_back(last);
+    }
+}
+pub(crate) struct UploadPiece {
+    session: Arc<UploadSession>,
+    bytes: u64,
+    submitted: bool,
+    acked: bool,
+}
+impl UploadPiece {
+    pub(crate) fn submitted(&mut self) {
+        if !self.submitted {
+            self.submitted = true;
+            let mut counts = self.session.counts.lock().unwrap();
+            counts.submitted_bytes = counts.submitted_bytes.saturating_add(self.bytes);
+        }
+    }
+    pub(crate) fn transport_acked(&mut self) {
+        if self.submitted && !self.acked {
+            self.acked = true;
+            let mut counts = self.session.counts.lock().unwrap();
+            counts.acked_pieces = counts.acked_pieces.saturating_add(1);
+            counts.acked_bytes = counts.acked_bytes.saturating_add(self.bytes);
+        }
+    }
+}
+impl Drop for UploadPiece {
+    fn drop(&mut self) {
+        let mut counts = self.session.counts.lock().unwrap();
+        counts.active_pieces -= 1;
+        if !self.acked {
+            counts.interrupted_pieces = counts.interrupted_pieces.saturating_add(1);
+        }
+    }
+}
+
 pub(super) struct Progress {
     id: u64,
     history: Arc<Mutex<History>>,

@@ -1,0 +1,108 @@
+name: One-shot physical cross-border model acceptance seed
+on:
+  pull_request:
+    paths:
+      - 'scripts/physical-wan-model-seed.py'
+      - 'scripts/test-physical-wan-model-seed.py'
+      - '.github/workflows/physical-wan-model-seed.yml'
+  workflow_dispatch:
+    inputs:
+      request_id:
+        description: 'Explicit UTC one-shot ID wan-3060-YYYYMMDD-HHMMSS'
+        required: true
+        type: string
+      candidate_run_id:
+        description: Verified Linux CI run ID
+        required: true
+        type: string
+      candidate_artifact_id:
+        description: Verified original full Linux CI artifact ID
+        required: true
+        type: string
+      candidate_zip_sha:
+        description: Exact original artifact ZIP SHA-256
+        required: true
+        type: string
+      candidate_source_sha:
+        description: Exact tested commit SHA
+        required: true
+        type: string
+      candidate_archive_sha:
+        description: Exact nested Linux archive SHA-256
+        required: true
+        type: string
+      candidate_binary_sha:
+        description: Exact Linux executable SHA-256
+        required: true
+        type: string
+      recipient_public_certificate:
+        description: Ephemeral public X.509 certificate PEM, never private key
+        required: true
+        type: string
+      recipient_certificate_sha:
+        description: Exact public certificate PEM SHA-256
+        required: true
+        type: string
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: ${{ github.event_name == 'workflow_dispatch' && 'one-shot-physical-wan-model-seed' || format('physical-wan-seed-controls-{0}', github.event.pull_request.number) }}
+  cancel-in-progress: false
+jobs:
+  controls:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Offline privacy and authorization controls only
+        run: python3 scripts/test-physical-wan-model-seed.py
+  physical-wan-seed:
+    if: github.event_name == 'workflow_dispatch' && github.repository == 'burncloud/node' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 145
+    env:
+      WAN_REQUEST_ID: ${{ inputs.request_id }}
+      WAN_RUN_ID: ${{ inputs.candidate_run_id }}
+      WAN_ARTIFACT_ID: ${{ inputs.candidate_artifact_id }}
+      WAN_ZIP_SHA: ${{ inputs.candidate_zip_sha }}
+      WAN_SOURCE_SHA: ${{ inputs.candidate_source_sha }}
+      WAN_ARCHIVE_SHA: ${{ inputs.candidate_archive_sha }}
+      WAN_BINARY_SHA: ${{ inputs.candidate_binary_sha }}
+      WAN_CERTIFICATE_SHA: ${{ inputs.recipient_certificate_sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Offline privacy and authorization controls
+        run: python3 scripts/test-physical-wan-model-seed.py
+      - name: Verify exact original CI seed and pinned public 4B model
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WAN_CERTIFICATE_PEM: ${{ inputs.recipient_public_certificate }}
+        run: python3 scripts/physical-wan-model-seed.py prepare
+      - name: Create one bounded test share and encrypt opaque ticket
+        run: python3 scripts/physical-wan-model-seed.py start
+      - uses: actions/upload-artifact@v4
+        with:
+          name: physical-wan-encrypted-model-ticket
+          path: |
+            ${{ runner.temp }}/physical-wan-model-seed/delivery/ticket.cms
+            ${{ runner.temp }}/physical-wan-model-seed/delivery/receipt.json
+          if-no-files-found: error
+          retention-days: 7
+      - name: Hold only for the approved physical acceptance window
+        run: python3 scripts/physical-wan-model-seed.py hold
+      - name: Revoke and stop only owned seed
+        if: always()
+        run: python3 scripts/physical-wan-model-seed.py stop
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: physical-wan-redacted-sender-diagnostic
+          path: ${{ runner.temp }}/physical-wan-model-seed/proof/seed-diagnostic.json
+          if-no-files-found: warn
+          retention-days: 7
