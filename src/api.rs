@@ -877,9 +877,24 @@ async fn transfer(store: Store, name: String, path: &str, b: Value) -> Result<Re
         if push {
             store.push(&name, tx).await
         } else if !fetch && !b["url"].is_null() {
-            store
-                .pull_url(&name, field(&b, "url")?, field(&b, "digest")?, tx)
-                .await
+            let url = field(&b, "url")?;
+            let digest = field(&b, "digest")?;
+            match b.get("expected_bytes") {
+                Some(value) => {
+                    store
+                        .pull_url_pinned_size(
+                            &name,
+                            url,
+                            digest,
+                            value
+                                .as_u64()
+                                .context("expected bytes must be an unsigned integer")?,
+                            tx,
+                        )
+                        .await
+                }
+                None => store.pull_url(&name, url, digest, tx).await,
+            }
         } else if fetch {
             let pin = match (b.get("expected_digest"), b.get("expected_bytes")) {
                 (None, None) => None,

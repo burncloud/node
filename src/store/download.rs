@@ -131,6 +131,7 @@ struct Transfer<'a> {
     tx: &'a Sender<Value>,
     file: File,
     done: u64,
+    reused_prefix: u64,
     hash: Sha256,
 }
 
@@ -147,6 +148,7 @@ impl Transfer<'_> {
     async fn reset(&mut self) -> Result<()> {
         self.file.set_len(0).await?;
         self.done = 0;
+        self.reused_prefix = 0;
         self.hash = Sha256::new();
         Ok(())
     }
@@ -255,13 +257,21 @@ impl Transfer<'_> {
     }
 }
 
+/// Verified final payload accounting; does not count discarded retries,
+/// range probes, or HTTP/TLS framing. Never used as peer goodput.
+#[derive(Debug)]
+pub(super) struct DownloadReceipt {
+    pub(super) origin_bytes: u64,
+    pub(super) reused_bytes: u64,
+}
+
 impl Store {
     pub(super) async fn download(
         &self,
         origin: &Origin,
         layer: &Layer,
         tx: &Sender<Value>,
-    ) -> Result<()> {
+    ) -> Result<DownloadReceipt> {
         tokio::select! {
             biased;
             _ = tx.closed() => bail!("download cancelled"),
@@ -274,7 +284,7 @@ impl Store {
         origin: &Origin,
         layer: &Layer,
         tx: &Sender<Value>,
-    ) -> Result<()> {
+    ) -> Result<DownloadReceipt> {
         let path = self.path(&layer.digest)?;
         if let Ok(mut file) = File::open(&path).await
             && file.metadata().await?.len() == layer.size
@@ -283,7 +293,11 @@ impl Store {
             // The caller holds the transfer lock and cleans swarm sidecars.
             // A successful cache hit does not rename away the HTTP prefix.
             let _ = fs::remove_file(path.with_extension("partial")).await;
-            return progress(tx, layer, layer.size, 0).await;
+            progress(tx, layer, layer.size, 0).await?;
+            return Ok(DownloadReceipt {
+                origin_bytes: 0,
+                reused_bytes: layer.size,
+            });
         }
         let part = path.with_extension("partial");
         let raw = std::fs::OpenOptions::new()
@@ -305,6 +319,7 @@ impl Store {
             tx,
             file,
             done,
+            reused_prefix: done,
             hash,
         };
         // Only an existing prefix justifies one clean retry. A bad digest
@@ -327,7 +342,10 @@ impl Store {
         let _guard = self.writes.lock().await;
         self.require_worker_weight_mutable(&layer.digest)?;
         fs::rename(part, path).await?;
-        Ok(())
+        Ok(DownloadReceipt {
+            origin_bytes: layer.size - transfer.reused_prefix,
+            reused_bytes: transfer.reused_prefix,
+        })
     }
 }
 

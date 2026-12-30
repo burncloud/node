@@ -159,6 +159,32 @@ impl Store {
         digest: &str,
         tx: Sender<Value>,
     ) -> Result<()> {
+        self.pull_url_internal(name, url, digest, None, tx).await
+    }
+
+    /// Explicit trusted mirror import: independent SHA-256 AND expected
+    /// length. This is the only direct import eligible for auto-seeding.
+    pub async fn pull_url_pinned_size(
+        &self,
+        name: &str,
+        url: &str,
+        digest: &str,
+        expected_size: u64,
+        tx: Sender<Value>,
+    ) -> Result<()> {
+        checked_size(expected_size)?;
+        self.pull_url_internal(name, url, digest, Some(expected_size), tx)
+            .await
+    }
+
+    async fn pull_url_internal(
+        &self,
+        name: &str,
+        url: &str,
+        digest: &str,
+        expected_size: Option<u64>,
+        tx: Sender<Value>,
+    ) -> Result<()> {
         let name = normalize(name)?;
         let pin = digest.to_ascii_lowercase();
         let digest = format!("sha256:{}", pin.strip_prefix("sha256:").unwrap_or(&pin));
@@ -173,6 +199,12 @@ impl Store {
             _ = tx.closed() => bail!("download cancelled"),
             result = probe(&c,url.as_str()) => result.map_err(public_error)?,
         };
+        if let Some(expected) = expected_size {
+            ensure!(
+                size == expected,
+                "GGUF mirror length differs from independent pin"
+            );
+        }
         let origin = Origin {
             source: Source::Direct(c),
             url: url.into(),
@@ -183,7 +215,8 @@ impl Store {
             digest: digest.clone(),
             size,
         };
-        self.download(&origin, &layer, &tx)
+        let receipt = self
+            .download(&origin, &layer, &tx)
             .await
             .map_err(public_error)?;
         let path = self.path(&digest)?;
@@ -193,18 +226,31 @@ impl Store {
         tx.send(json!({"status":"writing manifest"})).await?;
         self.put_checked(
             Model {
-                name,
+                name: name.clone(),
                 license: crate::starter_notice::license(&digest, size)
                     .unwrap_or_default()
                     .into(),
-                digest,
+                digest: digest.clone(),
                 size,
                 ..Model::default()
             },
             false,
         )
         .await?;
-        tx.send(json!({"status":"success"})).await?;
+        let auto_seed = if expected_size.is_some() {
+            self.network.auto_seed_verified(self, &name, &digest).await
+        } else {
+            "not-independently-sized"
+        };
+        tx.send(json!({
+            "status":"success", "digest":digest, "bytes":size,
+            "source":"direct-http", "origin_bytes":receipt.origin_bytes,
+            "reused_bytes":receipt.reused_bytes, "peer_bytes":0,
+            "independent_size_verified":expected_size.is_some(),
+            "independent_pin_verified":true,
+            "origin_accounting":"verified retained HTTP payload; excludes probes, discarded retries and framing",
+            "auto_seed":auto_seed
+        })).await?;
         Ok(())
     }
 }

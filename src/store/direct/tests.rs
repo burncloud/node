@@ -8,6 +8,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::any,
 };
+use serde_json::Value;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use tempfile::tempdir;
@@ -195,6 +196,45 @@ async fn rejected_gguf_never_publishes_or_leaks_signed_targets() -> Result<()> {
         assert!(store.list().await?.is_empty());
         assert!(!store.path(&wrong)?.exists());
     }
+    server.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn trusted_mirror_requires_independent_length_and_reports_origin_and_reuse() -> Result<()> {
+    let (base, _, server) = source().await?;
+    let root = tempdir()?;
+    let store = Store::new(root.path().into())?;
+    let data = test_gguf();
+    let size = data.len() as u64;
+    let pin = digest(&data);
+    let url = format!("{base}/file?sig={SECRET}");
+    let (tx, _rx) = mpsc::channel(32);
+    let failure = store
+        .pull_url_pinned_size("wrong-size", &url, &pin, size + 1, tx)
+        .await;
+    assert!(failure.unwrap_err().to_string().contains("independent pin"));
+    assert!(store.list().await?.is_empty());
+    assert!(!store.path(&pin)?.exists());
+    let partial = store.path(&pin)?.with_extension("partial");
+    fs::write(&partial, &data[..13]).await?;
+    let (tx, mut rx) = mpsc::channel(32);
+    store
+        .pull_url_pinned_size("sample", &url, &pin, size, tx)
+        .await?;
+    let mut last = Value::Null;
+    while let Some(event) = rx.recv().await {
+        assert!(!event.to_string().contains(SECRET));
+        last = event;
+    }
+    assert_eq!(last["status"], "success");
+    assert_eq!(last["source"], "direct-http");
+    assert_eq!(last["peer_bytes"], 0);
+    assert_eq!(last["reused_bytes"], 13);
+    assert_eq!(last["origin_bytes"], size - 13);
+    assert_eq!(last["independent_size_verified"], true);
+    assert_eq!(last["independent_pin_verified"], true);
+    assert_eq!(fs::read(store.path(&pin)?).await?, data);
     server.abort();
     Ok(())
 }
