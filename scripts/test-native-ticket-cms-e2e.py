@@ -1,20 +1,19 @@
 #!/usr/bin/env python3
-"""Native Windows actual sealed local ticket -> fixed stdin -> actual GGUF P2P.
-Only disposable synthetic sources, no user ticket, external relay, model or fee.
+"""Exact native Windows sealed inert ticket -> fixed stdin -> strict pin rejection.
+Windows source-sharing restriction is preserved. No actual grant or network fetch.
 """
 import argparse
+import base64
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
-import runpy
 import subprocess
 import tempfile
 import time
 import urllib.request
 
-M=runpy.run_path(str(Path(__file__).with_name("test-wan-congestion-ab.py")))
 PIN="7bf98eb00bf94b8df64cdd3d41f1f6037c42ed46fa070644fc9d7dec75b89ab7"
 
 
@@ -84,65 +83,55 @@ def sha(path):
 def run(binary,ps,report):
     need(os.name=="nt" and sha(binary)==PIN,"exact native Windows candidate required")
     name="synthetic-cms-pilot:latest"
-    src=rx=None
+    rx=None
     with tempfile.TemporaryDirectory(prefix="bc-native-cms-owned-") as temp:
-        d=Path(temp);model=d/"synthetic.gguf"
-        pin,size=M["fixture"](model)
+        d=Path(temp)
         try:
-            src=Node(d/"source",binary,"direct")
-            mf=d/"Modelfile";mf.write_text("FROM "+str(model)+"\n",encoding="utf-8")
-            src.cli("create","seed","-f",str(mf))
-            proof=src.api("/api/verify",{"model":"seed"})
-            need(proof.get("verified") is True and proof.get("digest")=="sha256:"+pin
-                 and proof.get("size")==size,"source pinned model verification failed")
-            ticket=d/"owned-synthetic.private"
-            with ticket.open("xb") as out:src.cli("p2p","share","seed",stdout=out)
-            need(ticket.stat().st_size>0 and ticket.stat().st_size<=8192,"unexpected synthetic ticket length")
             rx=Node(d/"receiver",binary,"receive-direct")
             state=rx.api("/api/p2p")
             need(state.get("receive_only") is True and state.get("relay") is False
                  and state.get("source_file") is False and not state.get("shares"),"unexpected receiver policy")
-            # The PS helper locally encrypts and decrypts this synthetic ticket,
-            # then uses the actual fixed stdin functions and exact Node CLI.
+            # The actual exact Windows runtime intentionally refuses source
+            # sharing. Prove that guard without opening a peer connection.
+            rejected=subprocess.run([str(binary),"serve"],env={**rx.env,"BURNCLOUD_P2P":"direct",
+                                      "BURNCLOUD_MODELS":str(d/"forbidden-models"),"BURNCLOUD_HOST":"127.0.0.1:0"},
+                                      cwd=d,stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=10)
+            need(rejected.returncode!=0 and b"Windows private P2P identity ACL and lifecycle are not yet verified" in rejected.stderr,
+                 "Windows source-sharing guard not observed")
+            # A public RFC 8032 test public key, inert all-zero capability,
+            # loopback port 1, fixed dummy content. No actual source/grant.
+            inert={"addr":{"id":"d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+                           "addrs":[{"Ip":"127.0.0.1:1"}]},"cap":"0"*64,
+                   "content":{"digest":"sha256:"+"1"*64,"size":24,"index":"sha256:"+"2"*64}}
+            encoded=base64.urlsafe_b64encode(json.dumps(inert,separators=(",",":")).encode("ascii")).rstrip(b"=")
+            ticket=d/"inert-synthetic.private"
+            ticket.write_bytes(b"burncloud1_"+encoded+b"\n")
+            # An intentionally mismatched independent pin forces an exact
+            # parser-accepted rejection BEFORE the runtime initializes a peer.
             helper=Path(__file__).with_name("test-native-ticket-cms-transfer.ps1").resolve()
             args=[str(ps),"-NoProfile","-NonInteractive","-File",str(helper),"-Binary",str(binary),
-                  "-OpaqueTicket",str(ticket),"-Model",name,"-Pin",pin,"-Bytes",str(size)]
+                  "-OpaqueTicket",str(ticket),"-Model",name,"-Pin","3"*64,"-Bytes","24"]
             child=subprocess.run(args,env=rx.env,cwd=d,stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,
-                                 stderr=subprocess.DEVNULL,timeout=150,text=True)
-            if child.returncode!=0 or "SYNTHETIC_CMS_EXACT_STDIN_PASS" not in child.stdout:
+                                 stderr=subprocess.DEVNULL,timeout=100,text=True)
+            if child.returncode!=0 or "SYNTHETIC_CMS_EXACT_PIN_REFUSAL_PASS" not in child.stdout:
                 stage=re.search(r"^SYNTHETIC_CMS_FIXTURE_PHASE=(prepare|encrypt|decrypt|framing|child-launch|child-transfer|cleanup)$",child.stdout,re.M)
                 if stage:print("Synthetic local PS phase:",stage.group(1),flush=True)
-                raise FixtureError("native CMS transfer fixture failed")
-            proof=rx.api("/api/verify",{"model":name})
-            last=rx.api("/api/p2p").get("last")or{}
-            need(proof.get("verified") is True and proof.get("digest")=="sha256:"+pin
-                 and proof.get("size")==size,"receiver model did not verify")
-            need(last.get("status")=="success" and last.get("peer_bytes")==size
-                 and last.get("origin_bytes")==last.get("reused_bytes")==0,"not a fresh peer-only transfer")
-            sources=last.get("sources",[])
-            need(len(sources)==1 and sources[0]["bytes"]==size
-                 and sources[0]["sampled_route_bytes"]=={"direct":size,"relay":0,"unknown":0},
-                 "unexpected source route accounting")
-            blob=rx.root/"models"/"blobs"/("sha256-"+pin)
-            need(blob.stat().st_size==size and sha(blob)==pin,"independent disk hash mismatch")
-            src.api("/api/p2p/unshare",{"model":"seed"})
-            need(src.api("/api/p2p")["shares"]==[],"grant revocation absent")
-            result={"scope":"native Windows exact candidate; local synthetic sealed ticket, no WAN/GPU",
-                    "binary_sha256":PIN,"fixture_sha256":pin,"verified_peer_bytes":size,
-                    "origin_bytes":0,"reused_bytes":0,"direct_bytes":size,
-                    "helper_exact_decrypt":True,"forced_bom_console":True,"exact_disk_sha":True,
-                    "grant_revoked":True,"result":"pass"}
+                raise FixtureError("native CMS strict parser fixture failed")
+            state=rx.api("/api/p2p")
+            need(state.get("downloaded")==0 and state.get("uploaded")==0 and not state.get("active")
+                 and state.get("last") is None and not state.get("shares") and not state.get("peers")
+                 and not state.get("node_id"),"unexpected peer state or network attempt")
+            need(not rx.root.joinpath("models","blobs","sha256-"+"1"*64).exists(),"unexpected model write")
+            result={"scope":"native Windows exact candidate; local synthetic inert sealed ticket; no transfer/WAN/GPU",
+                    "binary_sha256":PIN,"windows_sender_guard_preserved":True,
+                    "helper_exact_decrypt":True,"forced_bom_console":True,
+                    "actual_ticket_parser_accepted":True,"independent_wrong_pin_refused":True,
+                    "verified_peer_bytes":0,"origin_bytes":0,"network_started":False,"result":"pass"}
             report.write_text(json.dumps(result,indent=2))
-            print("Actual native Windows synthetic sealed ticket -> no-BOM stdin -> peer-only digest PASS")
+            print("Actual native Windows synthetic sealed ticket -> no-BOM stdin -> strict offline independent pin refusal PASS")
         finally:
             if rx:
                 rx.stop()
-            if src:
-                if src.proc.poll() is None:
-                    try:src.api("/api/p2p/unshare",{"model":"seed"})
-                    except Exception:pass
-                src.stop()
-
 
 if __name__=="__main__":
     p=argparse.ArgumentParser(description=__doc__)

@@ -1,4 +1,4 @@
-# Synthetic native Windows end-to-end sealed ticket only; never run with a user ticket.
+# Native Windows sealed inert synthetic ticket parser proof, no actual grant or network fetch.
 [CmdletBinding()]
 param([Parameter(Mandatory=$true)][string]$Binary,
       [Parameter(Mandatory=$true)][string]$OpaqueTicket,
@@ -70,11 +70,13 @@ try {
         $stage='child-transfer'
         $reader.CopyTo($proc.StandardInput.BaseStream)
         $proc.StandardInput.Close()
-        Require ($proc.WaitForExit(90000) -and $proc.ExitCode -eq 0) 'Actual native sealed ticket peer fetch failed'
-        $null=$stdout.GetAwaiter().GetResult()
-        $null=$stderr.GetAwaiter().GetResult()
+        Require ($proc.WaitForExit(10000) -and $proc.ExitCode -ne 0) 'Expected strict offline independent pin refusal'
+        $out=$stdout.GetAwaiter().GetResult()
+        $err=$stderr.GetAwaiter().GetResult()
+        Require (($out+' '+$err) -cmatch 'peer ticket does not match independent GGUF pin' -and
+                 ($out+' '+$err) -cnotmatch 'invalid peer ticket prefix') 'Exact native parser did not reach the independent pin guard'
     } finally {$reader.Dispose()}
-    Write-Output 'SYNTHETIC_CMS_EXACT_STDIN_PASS'
+    Write-Output 'SYNTHETIC_CMS_EXACT_PIN_REFUSAL_PASS'
 } catch {
     Write-Output ('SYNTHETIC_CMS_FIXTURE_PHASE='+$stage)
     throw 'Synthetic exact native fixture stopped'

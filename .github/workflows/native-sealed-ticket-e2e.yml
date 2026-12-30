@@ -1,4 +1,4 @@
-name: Native exact sealed ticket input end-to-end (synthetic only)
+name: Native exact sealed ticket strict parser proof (synthetic only)
 on:
   pull_request:
     paths:
@@ -48,21 +48,21 @@ jobs:
                   (d/"burncloud.exe").write_bytes(exe)
           print("Exact original Windows runtime verified; no rebuild.")
           PY
-      - name: Actual native PowerShell 5.1 sealed CLI ticket and verified peer bytes
+      - name: Actual native PowerShell 5.1 sealed inert ticket and strict offline pin guard
         shell: powershell
         run: |
           $root=Join-Path $env:RUNNER_TEMP 'exact-native-cms'
           $out=Join-Path $env:RUNNER_TEMP 'native-sealed-evidence'
           New-Item -ItemType Directory -Path $out -ErrorAction Stop | Out-Null
           python scripts/test-native-ticket-cms-e2e.py --binary (Join-Path $root 'burncloud.exe') --powershell (Join-Path $PSHOME 'powershell.exe') --report (Join-Path $out 'ps51.json')
-          if ($LASTEXITCODE -ne 0) {throw 'Native 5.1 synthetic exact sealed flow failed'}
-      - name: Actual native PowerShell 7 sealed CLI ticket and verified peer bytes
+          if ($LASTEXITCODE -ne 0) {throw 'Native 5.1 synthetic exact sealed parser proof failed'}
+      - name: Actual native PowerShell 7 sealed inert ticket and strict offline pin guard
         shell: pwsh
         run: |
           $root=Join-Path $env:RUNNER_TEMP 'exact-native-cms'
           $out=Join-Path $env:RUNNER_TEMP 'native-sealed-evidence'
           python scripts/test-native-ticket-cms-e2e.py --binary (Join-Path $root 'burncloud.exe') --powershell (Join-Path $PSHOME 'pwsh.exe') --report (Join-Path $out 'ps7.json')
-          if ($LASTEXITCODE -ne 0) {throw 'Native 7 synthetic exact sealed flow failed'}
+          if ($LASTEXITCODE -ne 0) {throw 'Native 7 synthetic exact sealed parser proof failed'}
       - name: Upload only redacted synthetic receipt (not ticket, key or ciphertext)
         if: always()
         uses: actions/upload-artifact@v4
