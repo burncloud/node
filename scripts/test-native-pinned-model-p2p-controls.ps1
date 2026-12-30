@@ -277,6 +277,19 @@ for ($i=0;$i -le 20;$i++) {
     $probe[-1].relay_bytes=$probe[-1].peer_bytes
 }
 $good=Probe-Receipt $probe 300
+Require ($good.profile -ceq 'Resume' -and $good.network_result -ceq 'pass' -and $good.resume_result -ceq 'pass' -and $good.cache_profile_result -ceq 'pass' -and $good.minimum_reused_bytes -eq 67108864L) 'Warm default strict gate changed';$passed++
+$cold=@()
+for ($i=0;$i -le 75;$i++) {
+    $new=[long]($i*4194304L)
+    $cold+= [ordered]@{elapsed_ms=[long]($i*4000);peer_bytes=$new;reused_bytes=0L;origin_bytes=0L;direct_bytes=0L;relay_bytes=$new;unknown_bytes=0L;selected_path_kinds=@('relay')}
+}
+$clean=Probe-Receipt $cold 300 'Cold'
+Require ($clean.result -ceq 'pass' -and $clean.profile -ceq 'Cold' -and $clean.network_result -ceq 'pass' -and $clean.resume_result -ceq 'not-applicable' -and $clean.cache_profile_result -ceq 'pass' -and $clean.verified_goodput_bps -eq 1048576L -and $clean.recent_verified_goodput_bps -eq 1048576L -and $null -eq $clean.minimum_reused_bytes -and $clean.required_cold_reused_bytes -eq 0L) 'Cold fast correct verdict missing';$passed++
+$warmMissing=Probe-Receipt $cold 300
+Require ($warmMissing.result -ceq 'fail' -and $warmMissing.network_result -ceq 'pass' -and $warmMissing.resume_result -ceq 'fail') 'Warm insufficient cache incorrectly passed';$passed++
+$contaminated=Probe-Receipt $probe 300 'Cold'
+Require ($contaminated.result -ceq 'fail' -and $contaminated.network_result -ceq 'pass' -and $contaminated.cache_profile_result -ceq 'fail' -and $contaminated.resume_result -ceq 'not-applicable') 'Cold contaminated cache was accepted';$passed++
+Expect-Failure {Probe-Receipt $cold 300 'Unknown'} 'Invalid probe profile'
 Require ($good.result -ceq 'pass' -and $good.verified_goodput_bps -ge 524288L) 'Useful verified speed must pass';$passed++
 Require ($null -eq $good.max_sampled_distinct_relay_endpoints) 'Legacy probe invented endpoint diversity';$passed++
 foreach ($sampleRow in $probe) {
@@ -298,7 +311,11 @@ for ($i=0;$i -le 20;$i++) {
     $slow+= [ordered]@{elapsed_ms=[long]($i*15000);peer_bytes=[long]($i*700000);reused_bytes=67108864L;origin_bytes=0L;direct_bytes=0L;relay_bytes=0L;unknown_bytes=0L;selected_path_kinds=@("relay")}
     $slow[-1].relay_bytes=$slow[-1].peer_bytes
 }
-Require ((Probe-Receipt $slow 300).result -ceq 'fail') 'Old 46 KB/s route must not pass';$passed++
+$slowWarm=Probe-Receipt $slow 300
+Require ($slowWarm.result -ceq 'fail' -and $slowWarm.network_result -ceq 'fail' -and $slowWarm.resume_result -ceq 'pass') 'Warm low-rate condition mislabeled';$passed++
+foreach ($sample in $slow) {$sample.reused_bytes=0L}
+$slowCold=Probe-Receipt $slow 300 'Cold'
+Require ($slowCold.result -ceq 'fail' -and $slowCold.network_result -ceq 'fail' -and $slowCold.resume_result -ceq 'not-applicable' -and $slowCold.cache_profile_result -ceq 'pass') 'Cold low rate condition mislabeled';$passed++
 $stalled=@()
 for ($i=0;$i -le 20;$i++) {
     $stalled+= [ordered]@{elapsed_ms=[long]($i*15000);peer_bytes=[long]($(if ($i -lt 6) {0} else {$i*8388608}));reused_bytes=67108864L;origin_bytes=0L;direct_bytes=0L;relay_bytes=0L;unknown_bytes=0L;selected_path_kinds=@("relay")}
@@ -338,3 +355,4 @@ Expect-Failure {Check-ForcedRoute $goodRoute $forced $true} 'non-relay or unknow
 $goodRoute.unknown_bytes=0L;$goodRoute.relay_bytes=600L;$goodRoute.origin_bytes=1L
 Expect-Failure {Check-ForcedRoute $goodRoute $forced $true} 'non-relay or unknown'
 Write-Output "Bounded cross-border probe controls: $passed PASS total"
+
