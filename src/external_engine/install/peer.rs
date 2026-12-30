@@ -317,7 +317,8 @@ impl Cache {
                         ".swarm.hashes",
                         ".transfer.lock",
                         ".partial",
-                        ".export.state"
+                        ".export.state",
+                        ".mirror.state"
                     ]
                     .iter()
                     .any(|suffix| name == format!("{base}{suffix}"))),
@@ -350,6 +351,40 @@ impl Cache {
     #[cfg(windows)]
     fn export_state(&self, a: &super::Asset) -> Result<PathBuf> {
         Ok(self.store.path(&pin(a).0)?.with_extension("export.state"))
+    }
+
+    #[cfg(windows)]
+    fn mirror_state(&self, a: &super::Asset) -> Result<PathBuf> {
+        Ok(self.store.path(&pin(a).0)?.with_extension("mirror.state"))
+    }
+    fn import_mirror(&self, a: &super::Asset, from: &Path, to: &Path) -> Result<()> {
+        #[cfg(windows)]
+        {
+            copy_exact_windows(a, from, to, &self.mirror_state(a)?)
+        }
+        #[cfg(not(windows))]
+        {
+            copy_exact(a, from, to)
+        }
+    }
+    fn complete_mirror_blob(&self, a: &super::Asset, path: &Path) -> Result<bool> {
+        if !path.try_exists()? {
+            return Ok(false);
+        }
+        match verified_archive(path, a) {
+            Ok(_) => Ok(true),
+            Err(_error) => {
+                #[cfg(windows)]
+                {
+                    verify_export_marker(a, &self.mirror_state(a)?)?;
+                    Ok(false)
+                }
+                #[cfg(not(windows))]
+                {
+                    Err(_error)
+                }
+            }
+        }
     }
 
     fn export(&self, a: &super::Asset, from: &Path, to: &Path) -> Result<()> {
@@ -686,6 +721,46 @@ pub(super) fn save_startup_selection(root: &Path, label: &str) -> Result<u64> {
     Ok(generation)
 }
 
+/// A standalone native source for the exact embedded catalog only. The
+/// existing persistent/auto Linux sender guard remains unchanged. No download,
+/// installation or management server is started by this command.
+pub(super) async fn seed_once_archives(
+    selection: Selection,
+    archive_dir: PathBuf,
+    work_dir: PathBuf,
+    bind_ip: Option<std::net::Ipv4Addr>,
+    relay: bool,
+    seconds: u64,
+    min_ready_seconds: u64,
+) -> Result<()> {
+    absolute(&archive_dir)?;
+    check_directory(&fs::symlink_metadata(&archive_dir)?)?;
+    let work_parent = fs::canonicalize(work_dir.parent().context("seed work parent missing")?)?;
+    ensure!(
+        !work_parent.starts_with(fs::canonicalize(&archive_dir)?),
+        "leased source must not be inside original archive directory"
+    );
+    let pins = selection
+        .assets
+        .iter()
+        .map(|a| crate::p2p::once::SourcePin {
+            file: archive_dir.join(&a.name),
+            digest: format!("sha256:{}", a.sha256),
+            bytes: a.bytes,
+        })
+        .collect();
+    crate::p2p::once::run_leased_seed(
+        pins,
+        false,
+        work_dir,
+        bind_ip,
+        relay,
+        seconds,
+        min_ready_seconds,
+    )
+    .await
+}
+
 /// Auto-seeding is explicit and capped; no default public relay or Windows sender.
 pub(super) fn check_auto_seed_output(output: &Path, relay: bool) -> Result<()> {
     ensure!(
@@ -829,12 +904,16 @@ fn mirror_map(selection: &Selection, path: &Path) -> Result<BTreeMap<String, Str
     open_private_file(path)?
         .take(16385)
         .read_to_end(&mut data)?;
+    parse_mirror_map(selection, &data)
+}
+
+fn parse_mirror_map(selection: &Selection, data: &[u8]) -> Result<BTreeMap<String, String>> {
     ensure!(
         !data.is_empty() && data.len() <= 16384,
         "invalid engine mirror map size"
     );
     let entries: Vec<MirrorEntry> =
-        serde_json::from_slice(&data).map_err(|_| anyhow::anyhow!("invalid engine mirror map"))?;
+        serde_json::from_slice(data).map_err(|_| anyhow::anyhow!("invalid engine mirror map"))?;
     ensure!(
         entries.len() == selection.assets.len(),
         "mirror map must cover exact official selection"
@@ -852,6 +931,27 @@ fn mirror_map(selection: &Selection, path: &Path) -> Result<BTreeMap<String, Str
         );
     }
     Ok(urls)
+}
+
+/// Import only the explicit, exact, credential-free catalog map through stdin.
+/// Use the same native owner-protected file API as private source registration.
+/// Validation is completed before creating the destination, no network access.
+pub(super) fn import_mirror_map(
+    selection: &Selection,
+    dest: &Path,
+    input: impl Read,
+) -> Result<usize> {
+    absolute(dest)?;
+    let mut bytes = Vec::new();
+    input.take(16385).read_to_end(&mut bytes)?;
+    let urls = parse_mirror_map(selection, &bytes)?;
+    let parent = dest.parent().context("mirror map parent missing")?;
+    let guard = private_dir(parent)?;
+    let dest = guard
+        .path
+        .join(dest.file_name().context("mirror map filename missing")?);
+    write_private_new(&dest, &bytes)?;
+    Ok(urls.len())
 }
 
 /// Metadata preflight validates the exact independently pinned map before any
@@ -886,8 +986,7 @@ pub(super) async fn mirror_receive(
         let mut origin = 0;
         if exported.try_exists()? {
             drop(verified_archive(&exported, a)?);
-        } else if path.try_exists()? {
-            drop(verified_archive(&path, a)?);
+        } else if cache.complete_mirror_blob(a, &path)? {
             cache.export(a, &path, &exported)?;
         } else {
             // New private scratch only. Corrupt/incomplete mirror data is
@@ -896,7 +995,7 @@ pub(super) async fn mirror_receive(
             let candidate = temp.path().join("official-archive");
             fetch_mirror(a, &candidate, &urls[&a.name]).await?;
             drop(verified_archive(&candidate, a)?);
-            copy_exact(a, &candidate, &path)?;
+            cache.import_mirror(a, &candidate, &path)?;
             cache.export(a, &path, &exported)?;
             origin = size;
         }
@@ -1072,6 +1171,17 @@ mod tests {
         let path = guard.path.join("good.json");
         write_private_new(&path, &serde_json::to_vec(&good)?)?;
         assert_eq!(mirror_map(&selection, &path)?.len(), 2);
+        let imported = guard.path.join("imported.json");
+        let data = serde_json::to_vec(&good)?;
+        assert_eq!(
+            import_mirror_map(&selection, &imported, data.as_slice())?,
+            2
+        );
+        assert_eq!(mirror_map(&selection, &imported)?.len(), 2);
+        assert!(import_mirror_map(&selection, &imported, data.as_slice()).is_err());
+        let invalid_dest = guard.path.join("never-created.json");
+        assert!(import_mirror_map(&selection, &invalid_dest, b"[]".as_slice()).is_err());
+        assert!(!invalid_dest.exists());
         for (i, invalid) in [
             json!([good[0].clone(), good[0].clone()]),
             json!([good[0].clone()]),

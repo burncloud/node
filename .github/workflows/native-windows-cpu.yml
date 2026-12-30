@@ -45,6 +45,9 @@ on:
       - 'scripts/test-runtime-resilience.py'
       - 'scripts/test-router-worker.py'
       - 'src/p2p/mod.rs'
+      - 'src/p2p/once.rs'
+      - 'src/transport.rs'
+      - 'scripts/test-native-engine-one-shot-source.py'
       - 'src/p2p/download.rs'
       - 'tests/peer_transfer.rs'
       - 'scripts/test-worker-embedding-recovery.py'
@@ -108,6 +111,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+          fetch-depth: 2
       - name: Install pinned Rust and verify native tools
         shell: pwsh
         run: |
@@ -202,6 +206,33 @@ jobs:
           "BURNCLOUD_TEST_ENGINE_ARCHIVE=$fixture" >> $env:GITHUB_ENV
           cargo test --locked --release --test peer_transfer engine_archive_native_receiver_publishes_verified_piece_table -- --ignored --exact --nocapture --test-threads=1
           if ($LASTEXITCODE -ne 0) { throw 'actual native Windows archive download/resume failed' }
+      - name: Detect native leased engine source changes
+        id: engine_seed_changed
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_EVENT_NAME -ne 'pull_request') { 'yes=true' >> $env:GITHUB_OUTPUT; exit 0 }
+          $changed = @(git diff --name-only HEAD^1 HEAD)
+          if ($LASTEXITCODE -ne 0) { throw 'cannot check changed source paths' }
+          if (@($changed | Where-Object { $_ -match '^(src/external_engine/|src/p2p/(once|mod)\.rs$|src/transport\.rs$|scripts/test-native-engine-one-shot-source\.py$)' }).Count -gt 0) { 'yes=true' >> $env:GITHUB_OUTPUT } else { 'yes=false' >> $env:GITHUB_OUTPUT }
+      - name: Actual native mirror-to-P2P leased original archive chain (reuse existing fixture)
+        if: steps.engine_seed_changed.outputs.yes == 'true'
+        shell: pwsh
+        timeout-minutes: 6
+        run: |
+          $binary = Join-Path $env:RUNNER_TEMP 'BurnCloud Native 模型 Runtime\burncloud.exe'
+          $receipt = Join-Path $env:RUNNER_TEMP 'native-windows-runtime\runtime-verification.json'
+          $fixture = Join-Path $env:RUNNER_TEMP 'llama-b13799-bin-win-vulkan-x64.zip'
+          $report = Join-Path $env:RUNNER_TEMP 'native-engine-one-shot-source.json'
+          python scripts/test-native-engine-one-shot-source.py --binary $binary --archive $fixture --receipt $receipt --report $report
+          if ($LASTEXITCODE -ne 0) { throw 'native archive leased source chain failed' }
+      - name: Publish actual native leased engine archive source evidence
+        if: steps.engine_seed_changed.outputs.yes == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: burncloud-node-native-engine-one-shot-source-evidence
+          path: ${{ runner.temp }}/native-engine-one-shot-source.json
+          if-no-files-found: error
+          retention-days: 7
       - uses: actions/upload-artifact@v4
         with:
           name: burncloud-node-native-windows-p2p-test-bootstrap
