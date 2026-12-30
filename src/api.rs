@@ -1,5 +1,7 @@
 //! Management endpoints and local HTTP boundary.
 #[cfg(feature = "inference")]
+mod engine_install;
+#[cfg(feature = "inference")]
 use crate::{engine::Engine, prompt, protocol};
 use crate::{
     modelfile, options,
@@ -288,7 +290,13 @@ pub fn router(
     {
         app = app
             .route("/api/admission", get(admission_status).post(admission_set))
-            .route("/api/engine/source-register", post(engine_source_register));
+            .route("/api/engine/source-register", post(engine_source_register))
+            .route(
+                "/api/engine/install",
+                get(engine_install::status).post(engine_install::install),
+            )
+            .route("/api/engine/install-cancel", post(engine_install::cancel))
+            .layer(axum::Extension(engine_install::Jobs::default()));
         if worker.is_some() {
             app = app.route("/api/worker/consent", get(worker_status).post(worker_set));
         }
