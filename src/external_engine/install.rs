@@ -1032,6 +1032,15 @@ pub(crate) enum EngineCommand {
         #[command(flatten)]
         native_seed: NativeArchiveSeedOptions,
     },
+    /// Import an exact approved mirror URL map from stdin into a new native owner-private file.
+    MirrorMapImport {
+        #[arg(long, value_enum)]
+        backend: Backend,
+        #[arg(long, value_enum)]
+        target_os: Option<peer::TargetOs>,
+        #[arg(long)]
+        output: PathBuf,
+    },
     /// Read only HTTP HEAD metadata for explicitly approved exact catalog mirror URLs.
     /// No archives, cache, installation, or verified identity claim.
     MirrorProbe {
@@ -1266,6 +1275,19 @@ impl EngineCommand {
                 } else if let Some(lease) = native_seed {
                     lease.start(selection, receipt.archives, &cache_dir).await?;
                 }
+            }
+            Self::MirrorMapImport {
+                backend,
+                target_os,
+                output,
+            } => {
+                let os = target_os.map_or(std::env::consts::OS, peer::TargetOs::label);
+                let selection = Selection::for_platform(os, "x86_64", backend)?;
+                let count = peer::import_mirror_map(&selection, &output, std::io::stdin().lock())?;
+                println!(
+                    "{}",
+                    json!({"imported":true,"archive_count":count,"scope":"local protected explicit mirror map only; no network or archive verification"})
+                );
             }
             Self::MirrorProbe {
                 backend,

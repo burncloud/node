@@ -15,13 +15,17 @@ def env(root):
     keys=('SystemRoot','WINDIR','PATH','TEMP','TMP','COMSPEC','PATHEXT','ProgramFiles','ProgramFiles(x86)','OS','SystemDrive','PROGRAMDATA','ALLUSERSPROFILE','USERNAME','USERDOMAIN','COMPUTERNAME','HOMEDRIVE','HOMEPATH')
     e={k:os.environ[k] for k in keys if k in os.environ};e.update(HOME=str(root),USERPROFILE=str(root),APPDATA=str(root/'roaming'),LOCALAPPDATA=str(root/'local'),BURNCLOUD_MODELS=str(root/'models'),BURNCLOUD_REGISTRY='off',BURNCLOUD_LLAMA_ENGINE_DIR='off',BURNCLOUD_P2P='receive-direct',BURNCLOUD_HOST='127.0.0.1:0',BURNCLOUD_P2P_UPLOAD_BPS=str(16*1024**2),TOKIO_WORKER_THREADS='2');return e
 
-def protected_map(root,url):
-    root.mkdir();f=root/'map.json';f.write_text(json.dumps([{'name':NAME,'url':url}]))
-    if os.name=='nt':
-        e=os.environ.copy();e.update(BC_SYNTHETIC_MAP_DIR=str(root),BC_SYNTHETIC_MAP_FILE=str(f))
-        script='''$ErrorActionPreference='Stop';$owner=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value;$d=[Security.AccessControl.DirectorySecurity]::new();$d.SetSecurityDescriptorSddlForm(('O:{0}D:P(A;OICI;FA;;;{0})' -f $owner));Set-Acl -LiteralPath $env:BC_SYNTHETIC_MAP_DIR -AclObject $d;$a=[Security.AccessControl.FileSecurity]::new();$a.SetSecurityDescriptorSddlForm(('O:{0}D:P(A;;FA;;;{0})' -f $owner));Set-Acl -LiteralPath $env:BC_SYNTHETIC_MAP_FILE -AclObject $a'''
-        subprocess.run(['powershell.exe','-NoProfile','-NonInteractive','-Command',script],env=e,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,check=True,timeout=20)
-    else:root.chmod(0o700);f.chmod(0o600)
+def protected_map(binary,root,url,e):
+    f=root/'map.json';data=json.dumps([{'name':NAME,'url':url}]).encode('ascii')
+    invalid=root.parent/'invalid-map'/'map.json'
+    bad=subprocess.run([str(binary),'engine','mirror-map-import','--backend','vulkan','--target-os','windows','--output',str(invalid)],input=b'[]',env=e,cwd=root.parent,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=10)
+    need(bad.returncode!=0 and not invalid.parent.exists(),'bad map caused a filesystem side effect')
+    cmd=[str(binary),'engine','mirror-map-import','--backend','vulkan','--target-os','windows','--output',str(f)]
+    q=subprocess.run(cmd,input=data,env=e,cwd=root.parent,stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=15)
+    need(q.returncode==0,'native protected mirror-map import failed (exit '+str(q.returncode)+')')
+    r=json.loads(q.stdout);need(r.get('imported') is True and r.get('archive_count')==1 and f.exists(),'native map import receipt missing')
+    q=subprocess.run(cmd,input=data,env=e,cwd=root.parent,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=10)
+    need(q.returncode!=0,'native map import allowed replacement')
     return f
 
 def start(command,root,e,label,work):
@@ -31,7 +35,7 @@ def start(command,root,e,label,work):
     try:
         deadline=time.monotonic()+50;ready=None;receipt=None;ticket=work/'ticket.private'
         while time.monotonic()<deadline:
-            need(p.poll() is None,'source '+label+' exited before readiness')
+            need(p.poll() is None,'source '+label+' exited before readiness (exit '+str(p.poll())+')')
             try:
                 for line in out.read_text().splitlines():
                     r=json.loads(line)
@@ -80,7 +84,7 @@ def run(binary,archive,receipt,report):
                 with archive.open('rb') as f:shutil.copyfileobj(f,self.wfile)
         server=http.server.ThreadingHTTPServer(('127.0.0.1',0),Mirror);thread=threading.Thread(target=server.serve_forever,daemon=True);thread.start();mirror_stopped=False;procs=[]
         try:
-            mapfile=protected_map(root/'map-dir',f'http://127.0.0.1:{server.server_port}/{NAME}')
+            mapfile=protected_map(binary,root/'map-dir',f'http://127.0.0.1:{server.server_port}/{NAME}',e)
             common=['--backend','vulkan','--target-os','windows']
             # Without work directory an explicit seed flag is refused before
             # creating a cache or doing any HTTP or peer traffic.
@@ -99,7 +103,7 @@ def run(binary,archive,receipt,report):
             # Existing native mirror cache still reusable, without HTTP.
             q=subprocess.run([str(binary),'engine','mirror-fetch',*common,'--mirror-map',str(mapfile),'--cache-dir',str(ca)],env=e,cwd=root,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,timeout=20)
             need(q.returncode==0,'verified mirror cache not reusable');r=json.loads(q.stdout);need(r['verified'] is True and r['transfers'][0]['reused_bytes']==SIZE and r['transfers'][0]['origin_bytes']==0,'mirror cache reuse accounting')
-            report.write_text(json.dumps({'result':'pass','scope':'actual native loopback original official Vulkan archive; no CUDA or WAN claim','source_sha':m['source_sha'],'binary_sha256':m['binary_sha256'],'archive_sha256':PIN,'archive_bytes':SIZE,'mirror_origin_bytes':SIZE,'b_peer_bytes':SIZE,'c_peer_bytes':SIZE,'b_origin_bytes':0,'c_origin_bytes':0,'independent_full_sha256':True,'a_remaining_lease_ms':ready_a['remaining_lease_ms'],'b_remaining_lease_ms':ready_b['remaining_lease_ms'],'wrong_hash_refused':True,'incomplete_catalog_refused':True,'implicit_seed_flag_refused':True,'mirror_stopped_before_b':True,'a_stopped_before_c':True,'expired_ticket_refused':True,'owned_scratch_removed':True,'mirror_offline_reuse':True,'original_preserved':True,'no_token_in_logs':True},indent=2))
+            report.write_text(json.dumps({'result':'pass','scope':'actual native loopback original official Vulkan archive; no CUDA or WAN claim','source_sha':m['source_sha'],'binary_sha256':m['binary_sha256'],'archive_sha256':PIN,'archive_bytes':SIZE,'mirror_origin_bytes':SIZE,'b_peer_bytes':SIZE,'c_peer_bytes':SIZE,'b_origin_bytes':0,'c_origin_bytes':0,'independent_full_sha256':True,'a_remaining_lease_ms':ready_a['remaining_lease_ms'],'b_remaining_lease_ms':ready_b['remaining_lease_ms'],'native_protected_map_import':True,'invalid_map_refused_before_files':True,'map_overwrite_refused':True,'wrong_hash_refused':True,'incomplete_catalog_refused':True,'implicit_seed_flag_refused':True,'mirror_stopped_before_b':True,'a_stopped_before_c':True,'expired_ticket_refused':True,'owned_scratch_removed':True,'mirror_offline_reuse':True,'original_preserved':True,'no_token_in_logs':True},indent=2))
             print('Native official Vulkan mirror -> A -> B -> C: exact original SHA, no downstream origin, expiry, offline reuse and cleanup passed')
         finally:
             if not mirror_stopped:server.shutdown();server.server_close();thread.join(timeout=3)
@@ -111,4 +115,6 @@ if __name__=='__main__':
     for name in ('binary','archive','receipt','report'):p.add_argument('--'+name,type=Path,required=True)
     a=p.parse_args()
     try:run(a.binary.resolve(strict=True),a.archive.resolve(strict=True),a.receipt.resolve(strict=True),a.report)
-    except Exception as e:raise SystemExit('Native archive leased chain failed: '+str(e)[:100]) from None
+    except Exception as e:
+        label=str(e)[:160] if type(e) is ValueError else type(e).__name__
+        raise SystemExit('Native archive leased chain failed: '+label) from None

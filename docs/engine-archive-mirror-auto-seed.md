@@ -114,3 +114,9 @@ real CUDA pair), mirror shutdown, B receives from A and auto-seeds, A expires,
 then C receives from B, downstream origin zero and full independent SHA;
 offline A cache reuse and both source cleanup. It is same-host controlled
 evidence, not physical WAN/GPU acceptance.
+
+Use `engine mirror-map-import --target-os windows --backend cuda13 --output <new-absolute-private-map-file>`
+with the explicit approved JSON map on stdin. This validates all catalog names
+and URLs before creating an owner-protected file through the same checked
+native ACL API as private ticket registration. It refuses replacement, prints
+only the count, and performs no networking. No manual ACL scripting is needed.

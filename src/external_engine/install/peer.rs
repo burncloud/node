@@ -904,12 +904,16 @@ fn mirror_map(selection: &Selection, path: &Path) -> Result<BTreeMap<String, Str
     open_private_file(path)?
         .take(16385)
         .read_to_end(&mut data)?;
+    parse_mirror_map(selection, &data)
+}
+
+fn parse_mirror_map(selection: &Selection, data: &[u8]) -> Result<BTreeMap<String, String>> {
     ensure!(
         !data.is_empty() && data.len() <= 16384,
         "invalid engine mirror map size"
     );
     let entries: Vec<MirrorEntry> =
-        serde_json::from_slice(&data).map_err(|_| anyhow::anyhow!("invalid engine mirror map"))?;
+        serde_json::from_slice(data).map_err(|_| anyhow::anyhow!("invalid engine mirror map"))?;
     ensure!(
         entries.len() == selection.assets.len(),
         "mirror map must cover exact official selection"
@@ -927,6 +931,27 @@ fn mirror_map(selection: &Selection, path: &Path) -> Result<BTreeMap<String, Str
         );
     }
     Ok(urls)
+}
+
+/// Import only the explicit, exact, credential-free catalog map through stdin.
+/// Use the same native owner-protected file API as private source registration.
+/// Validation is completed before creating the destination, no network access.
+pub(super) fn import_mirror_map(
+    selection: &Selection,
+    dest: &Path,
+    input: impl Read,
+) -> Result<usize> {
+    absolute(dest)?;
+    let mut bytes = Vec::new();
+    input.take(16385).read_to_end(&mut bytes)?;
+    let urls = parse_mirror_map(selection, &bytes)?;
+    let parent = dest.parent().context("mirror map parent missing")?;
+    let guard = private_dir(parent)?;
+    let dest = guard
+        .path
+        .join(dest.file_name().context("mirror map filename missing")?);
+    write_private_new(&dest, &bytes)?;
+    Ok(urls.len())
 }
 
 /// Metadata preflight validates the exact independently pinned map before any
@@ -1146,6 +1171,17 @@ mod tests {
         let path = guard.path.join("good.json");
         write_private_new(&path, &serde_json::to_vec(&good)?)?;
         assert_eq!(mirror_map(&selection, &path)?.len(), 2);
+        let imported = guard.path.join("imported.json");
+        let data = serde_json::to_vec(&good)?;
+        assert_eq!(
+            import_mirror_map(&selection, &imported, data.as_slice())?,
+            2
+        );
+        assert_eq!(mirror_map(&selection, &imported)?.len(), 2);
+        assert!(import_mirror_map(&selection, &imported, data.as_slice()).is_err());
+        let invalid_dest = guard.path.join("never-created.json");
+        assert!(import_mirror_map(&selection, &invalid_dest, b"[]".as_slice()).is_err());
+        assert!(!invalid_dest.exists());
         for (i, invalid) in [
             json!([good[0].clone(), good[0].clone()]),
             json!([good[0].clone()]),
