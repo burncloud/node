@@ -22,6 +22,50 @@ $bytes=[long]2497280256
 function Require([bool]$Condition,[string]$Message) {
     if (-not $Condition) { throw $Message }
 }
+# Local private envelope only. Never print, return, or persist contents.
+function Check-TicketEnvelope([IO.Stream]$Reader) {
+    Require ($Reader.CanRead -and $Reader.CanSeek -and $Reader.Length -gt 0 -and $Reader.Length -le 1048576) 'Invalid private ticket file length'
+    $mem=New-Object IO.MemoryStream
+    try {
+        $Reader.Position=0
+        $Reader.CopyTo($mem)
+        $raw=$mem.ToArray()
+        try {
+            foreach ($b in $raw) {
+                Require ($b -eq 9 -or $b -eq 10 -or $b -eq 13 -or ($b -ge 32 -and $b -le 126)) 'Private ticket file must be ASCII without a BOM'
+            }
+            $lines=@([Text.Encoding]::ASCII.GetString($raw).Split([char]10) | ForEach-Object {$_.Trim()} | Where-Object {$_.Length -gt 0})
+            Require ($lines.Count -ge 1 -and $lines.Count -le 32) 'Invalid private ticket line count'
+            foreach ($line in $lines) {
+                Require ($line.Length -le 8192 -and $line -cmatch '^(burncloud1_|olama1_)[A-Za-z0-9_-]+$') 'Private ticket envelope prefix or encoding is invalid'
+            }
+        } finally { [Array]::Clear($raw,0,$raw.Length) }
+    } finally {
+        $Reader.Position=0
+        $mem.Dispose()
+    }
+}
+# .NET Framework's redirected Process stdin writer uses Console.InputEncoding
+# and AutoFlush may write a BOM before BaseStream copying. Framework lacks
+# StandardInputEncoding; set the no-preamble encoding for this dedicated
+# child launch and immediately restore the previous encoding.
+function Start-NoBomTicketChild([Diagnostics.Process]$Process) {
+    $encoding=New-Object Text.UTF8Encoding($false)
+    $info=$Process.StartInfo
+    Require ($info.RedirectStandardInput -and -not $info.UseShellExecute) 'Expected redirected private child input'
+    if ($null -ne $info.PSObject.Properties['StandardInputEncoding']) {
+        $info.StandardInputEncoding=$encoding
+        Require ($Process.Start()) 'Cannot launch owned P2P CLI'
+    } else {
+        $original=[Console]::InputEncoding
+        try {
+            [Console]::InputEncoding=$encoding
+            Require ([Console]::InputEncoding.GetPreamble().Length -eq 0) 'Cannot configure no-BOM private child input'
+            Require ($Process.Start()) 'Cannot launch owned P2P CLI'
+        } finally { [Console]::InputEncoding=$original }
+    }
+    Require ($Process.StandardInput.Encoding.GetPreamble().Length -eq 0) 'Private child stdin has an unexpected preamble'
+}
 function Count-Exact([object]$Value) {
     Require ($Value -is [int] -or $Value -is [long] -or $Value -is [uint32] -or $Value -is [uint64]) 'Expected integer metric'
     Require ($Value -ge 0 -and $Value -le [long]::MaxValue) 'Invalid metric range'
@@ -463,13 +507,21 @@ try {
         $info.FileName=$exe;$info.WorkingDirectory=$work
         $info.Arguments="p2p fetch $model --sha256 $pin --bytes $bytes -"
         $info.UseShellExecute=$false;$info.RedirectStandardInput=$true
-        $fetch=New-Object System.Diagnostics.Process
-        $fetch.StartInfo=$info
-        Require ($fetch.Start()) 'Cannot launch owned P2P CLI'
-        # Exact credential bytes flow only through the child stdin, not argv,
-        # shell history, report, or any copy to the model cache.
+        # Validate only local framing; exact bytes flow from the same locked
+        # handle through a preamble-free child stdin, never argv or reports.
+        $stage='ticket-input-preflight'
         $reader=[IO.File]::Open($ticket.FullName,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read)
-        try { $reader.CopyTo($fetch.StandardInput.BaseStream);$fetch.StandardInput.Close() } finally { $reader.Dispose() }
+        try {
+            Check-TicketEnvelope $reader
+            $report.ticket_envelope_validated=$true
+            $fetch=New-Object System.Diagnostics.Process
+            $fetch.StartInfo=$info
+            Start-NoBomTicketChild $fetch
+            $report.ticket_stdin_no_preamble=$true
+            $stage='model-acquisition'
+            $reader.CopyTo($fetch.StandardInput.BaseStream)
+            $fetch.StandardInput.Close()
+        } finally { $reader.Dispose() }
         if ($ProbeOnly) {
             $timer=[Diagnostics.Stopwatch]::StartNew()
             $samples=New-Object 'System.Collections.Generic.List[object]'
@@ -550,9 +602,13 @@ try {
     [Console]::Error.WriteLine("Pinned model acquisition failed at $stage. Preserve the cache and check the approved seed.")
 } finally {
     if ($null -ne $fetch) {
-        try {
-            if (-not $fetch.HasExited) { $fetch.Kill();Require ($fetch.WaitForExit(10000)) 'Owned CLI cleanup timed out' }
-        } catch { $report.result='fail';$report.failure_stage='owned-cli-cleanup' }
+        $fetchWasStarted=$false
+        try { $null=$fetch.Id;$fetchWasStarted=$true } catch {}
+        if ($fetchWasStarted) {
+            try {
+                if (-not $fetch.HasExited) { $fetch.Kill();Require ($fetch.WaitForExit(10000)) 'Owned CLI cleanup timed out' }
+            } catch { $report.result='fail';$report.failure_stage='owned-cli-cleanup' }
+        }
         $fetch.Dispose()
     }
     if ($null -ne $http) { $http.Dispose() }

@@ -5,7 +5,7 @@ $source=Join-Path $PSScriptRoot 'test-native-pinned-model-p2p.ps1'
 $tokens=$null;$errors=$null
 $ast=[Management.Automation.Language.Parser]::ParseFile($source,[ref]$tokens,[ref]$errors)
 if ($errors.Count -gt 0) { throw ($errors | Out-String) }
-$wanted=@('Require','Count-Exact','Expected-RelayPolicy','Decode-OwnedRelayConfig','Check-ReceiverStatus','Local-Directory','Local-File','Read-OwnedRelayConfig','Check-ModelProof','Phase-Observation','Network-Observation','Transport-Observation','Probe-Receipt','Transfer-Totals','Transfer-Receipt','Partial-Observation','Check-ForcedRoute')
+$wanted=@('Require','Check-TicketEnvelope','Start-NoBomTicketChild','Count-Exact','Expected-RelayPolicy','Decode-OwnedRelayConfig','Check-ReceiverStatus','Local-Directory','Local-File','Read-OwnedRelayConfig','Check-ModelProof','Phase-Observation','Network-Observation','Transport-Observation','Probe-Receipt','Transfer-Totals','Transfer-Receipt','Partial-Observation','Check-ForcedRoute')
 $defs=@($ast.EndBlock.Statements | Where-Object {$_ -is [Management.Automation.Language.FunctionDefinitionAst] -and $_.Name -in $wanted})
 if ($defs.Count -ne $wanted.Count) { throw 'Missing receipt functions' }
 . ([ScriptBlock]::Create(($defs | ForEach-Object {$_.Extent.Text}) -join "`n"))
@@ -18,6 +18,71 @@ function Expect-Failure([scriptblock]$Action,[string]$Message) {
     }
     Require $failed "Expected refusal: $Message"
     $script:passed++
+}
+# Synthetic local ticket framing and real child-stdin bytes. No real token,
+# network, private file or model is used by this regression.
+function Test-EnvelopeBytes([byte[]]$Bytes) {
+    $stream=[IO.MemoryStream]::new($Bytes)
+    try {
+        Check-TicketEnvelope $stream
+        Require ($stream.Position -eq 0) 'Ticket handle position was not restored'
+    } finally { $stream.Dispose() }
+}
+$raw=[Text.Encoding]::ASCII.GetBytes("burncloud1_Synthetic_Not_A_Real_Grant`n")
+Test-EnvelopeBytes $raw;$passed++
+Test-EnvelopeBytes ([Text.Encoding]::ASCII.GetBytes("burncloud1_AAAA`r`nolama1_BBBB`r`n"));$passed++
+$bom=[byte[]](@(239,187,191)+$raw)
+Expect-Failure {Test-EnvelopeBytes $bom} 'without a BOM'
+Expect-Failure {Test-EnvelopeBytes ([Text.Encoding]::ASCII.GetBytes("not-a-ticket`n"))} 'prefix or encoding'
+Expect-Failure {Test-EnvelopeBytes ([Text.Encoding]::ASCII.GetBytes("burncloud1_bad!`n"))} 'prefix or encoding'
+Expect-Failure {Test-EnvelopeBytes ([Text.Encoding]::ASCII.GetBytes("burncloud1_test`nextra-output`n"))} 'prefix or encoding'
+$stdinDir=Join-Path ([IO.Path]::GetTempPath()) ('bc-synthetic-stdin-'+[Guid]::NewGuid().ToString('N'))
+$null=New-Item -ItemType Directory -Path $stdinDir
+$child=Join-Path $stdinDir 'hash-input.ps1'
+$oldEncoding=[Console]::InputEncoding
+try {
+    [IO.File]::WriteAllText($child,@'
+$m=New-Object IO.MemoryStream
+[Console]::OpenStandardInput().CopyTo($m)
+$b=$m.ToArray()
+$sha=[Security.Cryptography.SHA256]::Create()
+try {
+    [Console]::WriteLine(([ordered]@{bytes=$b.Length;sha=([BitConverter]::ToString($sha.ComputeHash($b))).Replace('-','').ToLowerInvariant();preamble=($b.Length -ge 3 -and $b[0] -eq 239 -and $b[1] -eq 187 -and $b[2] -eq 191)}|ConvertTo-Json -Compress))
+} finally {$sha.Dispose();$m.Dispose()}
+'@,(New-Object Text.UTF8Encoding($false)))
+    $childExe=if ($PSVersionTable.PSVersion.Major -eq 5) {Join-Path $PSHOME 'powershell.exe'} else {Join-Path $PSHOME 'pwsh.exe'}
+    $sha=[Security.Cryptography.SHA256]::Create()
+    try {$want=([BitConverter]::ToString($sha.ComputeHash($raw))).Replace('-','').ToLowerInvariant()} finally {$sha.Dispose()}
+    [Console]::InputEncoding=(New-Object Text.UTF8Encoding($true))
+    foreach ($fixed in @($false,$true)) {
+        $pi=New-Object Diagnostics.ProcessStartInfo
+        $pi.FileName=$childExe;$pi.Arguments='-NoProfile -NonInteractive -File "'+$child+'"'
+        $pi.UseShellExecute=$false;$pi.RedirectStandardInput=$true;$pi.RedirectStandardOutput=$true
+        $proc=New-Object Diagnostics.Process;$proc.StartInfo=$pi
+        try {
+            if ($fixed) {Start-NoBomTicketChild $proc} else {Require ($proc.Start()) 'Synthetic original child failed'}
+            $ms=[IO.MemoryStream]::new($raw)
+            try {$ms.CopyTo($proc.StandardInput.BaseStream);$proc.StandardInput.Close()} finally {$ms.Dispose()}
+            Require ($proc.WaitForExit(10000) -and $proc.ExitCode -eq 0) 'Synthetic stdin child failed'
+            $obs=$proc.StandardOutput.ReadToEnd()|ConvertFrom-Json
+            if ($fixed) {
+                Require ($obs.bytes -eq $raw.Length -and $obs.sha -ceq $want -and -not $obs.preamble) 'Fixed child changed exact stdin bytes'
+                Require ([Console]::InputEncoding.GetPreamble().Length -eq 3) 'Parent encoding was not restored'
+                Write-Output 'Fixed child exact synthetic stdin bytes verified.'
+                $passed++
+            } elseif ($PSVersionTable.PSVersion.Major -eq 5) {
+                Require ($obs.bytes -eq ($raw.Length+3) -and $obs.preamble -and $obs.sha -cne $want) 'Expected .NET Framework BOM reproduction missing'
+                Write-Output 'Original Windows PowerShell 5.1 child injected UTF-8 BOM under BOM-emitting console encoding.'
+                $passed++
+            }
+        } finally {
+            try {if (-not $proc.HasExited) {$proc.Kill()}} catch {}
+            $proc.Dispose()
+        }
+    }
+} finally {
+    [Console]::InputEncoding=$oldEncoding
+    Remove-Item -LiteralPath $stdinDir -Recurse -Force
 }
 $pin='a'*64;$name='qwen3-4b-pilot:q4_k_m';$len=[long]1000
 $state=[pscustomobject]@{enabled=$true;receive_only=$true;relay=$false;relay_policy='disabled';source_file=$false;uploaded=0L;shares=@();peers=@()}
