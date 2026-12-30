@@ -111,11 +111,17 @@ Relay requires separate owner-approved receiver configuration. The actual
 seed's availability and network speed must be measured, not inferred.
 
 The receiver initially allows only one piece stream per seed, including
-unconfirmed or relay-selected paths. It expands only after a verified piece
-completes on a path sampled as direct and the current path still samples as
-direct. This is a conservative scheduling decision, not proof that every
-byte used that path. A route change prevents additional streams while
-existing requests drain. A piece body has a 180-second deadline after READY
+unconfirmed or relay-selected paths. It expands gradually, one additional
+slot at a time, only after a verified full 4 MiB piece completes within 20
+seconds on a path sampled as direct and the current path still samples as
+direct. The sample covers slot allocation through verified persistence,
+including local pacing and source admission; it is application goodput,
+not proof that every byte used that path. A slow verified piece taking
+60 seconds or more resets that source to one slot. Route changes also
+reset the limit; older in-flight completions cannot reopen a reset budget.
+Independent sources remain eligible. A small final tail cannot prove
+full-piece capacity. Existing requests drain without starting new surplus
+streams. A piece body has a 180-second deadline after READY
 in addition to the 30-second per-read inactivity timeout; valid sender
 PENDING admission heartbeats remain separate. Even a continuous trickle
 cannot keep an incomplete body alive forever. A timed-out piece is not

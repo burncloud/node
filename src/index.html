@@ -1225,6 +1225,29 @@ function peerPhaseText(p) {
   if(payload!==null&&verified===null) parts.push(t('等待完整校验分片|Waiting for a complete verified piece'));
   return parts.join(' · ');
 }
+// Raw application reads include rejected/retried bytes and are not progress.
+// Display only the typed aggregate diagnostics from the same phase sample.
+function peerRawText(p) {
+  const q=p.phases, r=q?.peer_payload_observation;
+  if(!r || !peerPhaseText(p)) return '';
+  const {raw_body_bytes:bytes,last_payload_ms:last,active_piece_requests:active,peak_piece_requests:peak,
+         peak_piece_requests_per_source:sourcePeak,body_deadlines:deadlines}=r;
+  if(![bytes,active,peak,sourcePeak,deadlines,p.peer_bytes].every(n=>Number.isSafeInteger(n)&&n>=0) ||
+     bytes<p.peer_bytes||active>peak||sourcePeak>peak||(peak>0)!==(sourcePeak>0) ||
+     (bytes>0)!==(last!==null)||(bytes>0)!==(q.first_peer_payload_ms!==null) ||
+     (deadlines>0&&peak===0)) return '';
+  if(last!==null&&(!Number.isSafeInteger(last)||last<q.first_peer_payload_ms||last>q.observed_elapsed_ms||peak===0)) return '';
+  const parts=[
+    t('应用层原始读取（非完成量）：|Raw body reads (not completion): ')+size(bytes),
+    last===null?t('尚未观察到数据读取|No body read observed'):
+      t('末次读取距采样 |Last read before sample: ')+Math.floor((q.observed_elapsed_ms-last)/1000)+t(' 秒| s'),
+    t('当前请求 |Active requests: ')+active,
+    t('总峰值 |Peak requests: ')+peak,
+    t('单源峰值 |Peak per source: ')+sourcePeak,
+    t('分片正文超时 |Body deadlines: ')+deadlines
+  ];
+  return parts.join(' · ');
+}
 function peerStats(p) {
   const estimate=peerRemaining(p);
   return [
@@ -1406,6 +1429,8 @@ function renderPeerStatus(state) {
     meter.append(top,bar,el('div','muted',peerStats(p)));
     const phase=peerPhaseText(p);
     if(phase) meter.append(el('div','muted',phase));
+    const raw=peerRawText(p);
+    if(raw) meter.append(el('div','muted',raw));
     const estimate=peerRemaining(p);
     if(estimate&&estimate.seconds>=3600)
       meter.append(el('div','warn',t('预计仍需一小时以上。可暂停并保留已校验缓存，换用其他获授权的可达来源。|Estimated time exceeds one hour. You can stop, retain verified cache, and try another authorized reachable source.')));
@@ -1574,7 +1599,7 @@ $('peerForm').onsubmit=async event=>{
       if(success && pin.expected_digest &&
         (p.independent_pin_verified!==true || p.digest!==pin.expected_digest || p.bytes!==pin.expected_bytes))
         throw new Error(t('未收到与独立校验值一致的完成证明；请勿将此次下载视为通过独立校验。|Completion proof did not match the independent pins. Do not treat this download as independently verified.'));
-      $('peerProgress').textContent=[transferLabel(p.status),progressText(p),peerRemaining(p)?.text,peerPhaseText(p)].filter(Boolean).join(' · ');
+      $('peerProgress').textContent=[transferLabel(p.status),progressText(p),peerRemaining(p)?.text,peerPhaseText(p),peerRawText(p)].filter(Boolean).join(' · ');
       showMeter($('peerBar'),p);
     },receiving.signal);
     if(!success) throw new Error(t('传输中断，请重试。|Transfer interrupted. Try again.'));

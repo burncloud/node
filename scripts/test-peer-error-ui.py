@@ -138,6 +138,37 @@ def run(browser_path):
         check_progress({**slow,'origin_bytes':1},True,True,['synthetic-4b'],['Estimated remaining'])
         check_progress({**slow,'phases':{**phase,'first_peer_payload_ms':400000}},True,True,['Estimated remaining'],['Handshake','First unverified payload'])
         check_progress({**slow,'speed_bps':0},True,True,['First verified piece'],['Estimated remaining'])
+        # New receiver observations are unverified diagnostics, never progress.
+        raw = {'raw_body_bytes': 2621440, 'last_payload_ms': 299000,
+               'active_piece_requests': 1, 'peak_piece_requests': 1,
+               'peak_piece_requests_per_source': 1, 'body_deadlines': 1,
+               'private_field': 'private-raw-sample'}
+        raw_only={**cache_only,'phases':{**cache_only['phases'],'peer_payload_observation':raw}}
+        check_progress(raw_only,True,True,
+                       ['Raw body reads (not completion): 2.6 MB','Last read before sample: 1 s',
+                        'Active requests: 1','Peak per source: 1','Body deadlines: 1'],
+                       ['Estimated remaining','First verified piece','private-raw-sample'])
+        check_progress(raw_only,False,True,
+                       ['应用层原始读取（非完成量）','末次读取距采样 1 秒','当前请求 1','单源峰值 1','分片正文超时 1'],
+                       ['按已验证平均速度估计剩余','首个已校验分片','private-raw-sample'])
+        no_read={**cache_only,'phases':{**cache_only['phases'],'first_peer_payload_ms':None,
+                  'peer_payload_observation':{**raw,'raw_body_bytes':0,'last_payload_ms':None}}}
+        check_progress(no_read,True,True,['Raw body reads (not completion): 0 B','No body read observed'],
+                       ['Estimated remaining','First unverified payload'])
+        check_progress({**slow,'phases':{**phase,'peer_payload_observation':raw}},True,True,
+                       ['Estimated remaining at verified average: 15 h'],['Raw body reads'])
+        check_progress({**raw_only,'phases':{**raw_only['phases'],
+                       'peer_payload_observation':{**raw,'last_payload_ms':400000}}},True,True,
+                       ['Waiting for a complete verified piece'],['Raw body reads'])
+        check_progress({**raw_only,'phases':{**raw_only['phases'],
+                       'peer_payload_observation':{**raw,'peak_piece_requests_per_source':2}}},True,True,
+                       ['Waiting for a complete verified piece'],['Raw body reads'])
+        check_progress({**raw_only,'phases':{**raw_only['phases'],
+                       'peer_payload_observation':{**raw,'raw_body_bytes':'2621440'}}},True,True,
+                       ['Waiting for a complete verified piece'],['Raw body reads'])
+        check_progress({**raw_only,'status':'interrupted'},True,False,
+                       ['Interrupted','Raw body reads (not completion): 2.6 MB','Last read before sample: 1 s'],
+                       ['Estimated remaining','First verified piece'])
         state['active']=[]; state.pop('last',None)
 
         en = attempt(False, True)
@@ -194,7 +225,7 @@ def run(browser_path):
         assert TICKET not in storage and pin not in storage
         context.close()
         browser.close()
-    print('PASS 22 controlled browser UI cases; relay policy, estimates, phases, errors and independent proof, no real network or transfer')
+    print('PASS 30 controlled browser UI cases; relay policy, estimates, phases, raw observations, errors and independent proof, no real network or transfer')
 
 
 if __name__ == '__main__':
