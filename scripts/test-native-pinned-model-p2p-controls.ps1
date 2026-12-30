@@ -110,6 +110,18 @@ $last=[pscustomobject]@{status='success';model=$name;digest=('sha256:'+$pin);tot
 $receipt=Transfer-Receipt $last $name $pin $len
 Require ($receipt.direct_bytes -eq 400 -and $receipt.relay_bytes -eq 100 -and $receipt.unknown_bytes -eq 100) 'Expected mixed sampled route'
 Require (($receipt | ConvertTo-Json -Compress) -notmatch 'private-node') 'Private node identity leaked'
+$sourceA.node_id='a'*64;$sourceB.node_id='b'*64
+$probeSlots=[System.Collections.Generic.Dictionary[string,long]]::new()
+$withSlots=Transfer-Totals $last $name $pin $len $probeSlots
+Require ($withSlots.source_progress_available -and $withSlots.source_progress.Count -eq 2 -and
+    $withSlots.source_progress[0].slot -eq 0L -and $withSlots.source_progress[0].verified_bytes -eq 400L -and
+    $withSlots.source_progress[1].slot -eq 1L -and
+    (($withSlots.source_progress | ConvertTo-Json -Compress -Depth 12) -notmatch ('a{64}|b{64}'))) 'Anonymous source slot mapping or redaction failed';$passed++
+$last.sources=@($sourceB,$sourceA)
+$reordered=Transfer-Totals $last $name $pin $len $probeSlots
+Require ($reordered.source_progress[0].verified_bytes -eq 400L -and $reordered.source_progress[1].verified_bytes -eq 200L) 'Source slot changed with receipt order';$passed++
+$last.sources=@($sourceA,$sourceB)
+$sourceA.node_id='private-node-id';$sourceB.node_id='second-private-node'
 Require ($receipt.contributing_sources -eq 2 -and $receipt.source_contributions.Count -eq 2 -and
     $receipt.source_contributions[0].verified_bytes -eq 400L -and $receipt.source_contributions[1].verified_bytes -eq 200L -and
     $receipt.source_contributions[0].relay_bytes -eq 100L -and $receipt.source_contributions[1].unknown_bytes -eq 100L) 'Redacted source distribution mismatch';$passed++
@@ -324,6 +336,37 @@ Require ($oneSource.result -ceq 'fail' -and $oneSource.network_result -ceq 'pass
 $probe[-1].contributing_sources=33L
 Expect-Failure {Probe-Receipt $probe 300 'Resume' $true} 'Invalid sampled contributor count'
 foreach ($row in $probe) {$row.Remove('contributing_sources')}
+$recentProbe=@()
+for ($i=0;$i -le 20;$i++) {
+    $v=[long]($i*8388608L)
+    $rows=@();$paths=@();$slots=@()
+    if ($i -gt 0) {
+        $half=[long]($v/2)
+        $rows=@([ordered]@{slot=0L;verified_bytes=$half},[ordered]@{slot=1L;verified_bytes=$half})
+        $paths=@('relay','relay');$slots=@(3L,7L)
+    }
+    $recentProbe+=,[ordered]@{elapsed_ms=[long]($i*15000);peer_bytes=$v;reused_bytes=67108864L;origin_bytes=0L;direct_bytes=0L;relay_bytes=$v;unknown_bytes=0L;selected_path_kinds=@($paths);selected_relay_endpoint_slots=@($slots);contributing_sources=$(if ($i -gt 0) {2L} else {0L});source_progress=@($rows)}
+}
+$recent=Probe-Receipt $recentProbe 300 'Resume' $true
+Require ($recent.result -ceq 'pass' -and $recent.recent_dual_progress_observation_result -ceq 'pass' -and
+    $recent.recent_source_progress.Count -eq 2 -and $recent.recent_first_window_max_endpoint_groups -eq 2L -and
+    $recent.recent_second_window_max_endpoint_groups -eq 2L) 'Sustained recent synthetic source observation failed';$passed++
+for ($i=1;$i -le 20;$i++) {
+    $r=$recentProbe[$i];$v=$r.peer_bytes
+    $r.source_progress=@([ordered]@{slot=0L;verified_bytes=($v-4194304L)},[ordered]@{slot=1L;verified_bytes=4194304L})
+    if ($i -gt 1) {$r.selected_path_kinds=@('relay');$r.selected_relay_endpoint_slots=@(3L)}
+}
+$early=Probe-Receipt $recentProbe 300 'Resume' $true
+Require ($early.result -ceq 'pass' -and $early.dual_relay_observation_result -ceq 'pass' -and
+    $early.recent_dual_progress_observation_result -ceq 'fail') 'Early-only contributor falsely proved recent dual progress';$passed++
+$recentProbe[-1].source_progress[1].verified_bytes=4194303L
+Expect-Failure {Probe-Receipt $recentProbe 300 'Resume' $true} 'Anonymous source progress regressed'
+$recentProbe[-1].source_progress[1].verified_bytes=4194304L
+$recentProbe[-1].source_progress[1].slot=0L
+Expect-Failure {Probe-Receipt $recentProbe 300 'Resume' $true} 'Invalid anonymous source progress row'
+$recentProbe[-1].source_progress[1].slot=1L
+$legacyRecent=Probe-Receipt $probe 300 'Resume'
+Require ($legacyRecent.recent_dual_progress_observation_result -ceq 'unavailable') 'Legacy sample invented recent dual progress';$passed++
 $slow=@()
 for ($i=0;$i -le 20;$i++) {
     $slow+= [ordered]@{elapsed_ms=[long]($i*15000);peer_bytes=[long]($i*700000);reused_bytes=67108864L;origin_bytes=0L;direct_bytes=0L;relay_bytes=0L;unknown_bytes=0L;selected_path_kinds=@("relay")}
