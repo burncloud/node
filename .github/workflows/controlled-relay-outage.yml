@@ -1,0 +1,102 @@
+name: Controlled authorized relay outage recovery (test-only)
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/controlled-relay-outage.yml'
+      - 'scripts/test-wan-relay-outage.py'
+permissions:
+  contents: read
+jobs:
+  controlled-relay-outage:
+    name: Owned relay blackout and restore
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    permissions:
+      contents: read
+      actions: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        case: [one, both]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Offline forced receiver fixture controls
+        run: python3 scripts/test-wan-multi-owned-relays.py --self-test
+      - name: Verify stored exact Linux owner-relay candidate, no Node rebuild
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib,io,os,pathlib,runpy,tarfile,zipfile
+          d=pathlib.Path(os.environ["RUNNER_TEMP"])/"force-relay-candidate"
+          d.mkdir(mode=0o700);artifact=d/"candidate.zip"
+          raw="b5dd25449c0309f6d244b9a211f1d1ff77dc3acc8a982cfc890ec3d6687f0264"
+          source="b78a9c8b6f74296ed61f94d91ed44a2446dc1e70"
+          archive="d9551d9bd618b8a68a538b5e9b01b35e84afd54a39be13b403d37d14b03fc445"
+          binary="05c423a61b79caf0c0060389499818307029414c8c75ac77bbb271af64570652"
+          fetch=runpy.run_path("scripts/verify-uploaded-candidate.py")["fetch_exact"]
+          fetch("https://api.github.com/repos/burncloud/node/actions/artifacts/18237078600",
+                os.environ["GH_TOKEN"],"18237078600","52744095250",raw,artifact,
+                artifact_name="burncloud-node-linux-x86_64")
+          verify=runpy.run_path("scripts/verify-release-candidate.py")["verify_artifact"]
+          m=verify(artifact,raw,source,"0.3.2",archive,"52744095250")
+          assert m["binary_sha256"]==binary
+          with zipfile.ZipFile(artifact) as z:
+              with tarfile.open(fileobj=io.BytesIO(z.read("burncloud-node-0.3.2-linux-x86_64.tar.gz"))) as t:
+                  exe=d/"target/release/burncloud";exe.parent.mkdir(parents=True)
+                  exe.write_bytes(t.extractfile("burncloud-node-0.3.2-linux-x86_64/burncloud").read())
+                  assert hashlib.sha256(exe.read_bytes()).hexdigest()==binary;exe.chmod(0o700)
+          print("Stored exact owner-relay candidate verified.")
+          PY
+      - name: Build only the official pinned Iroh relay test fixture
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/force-relay-candidate"
+          rustup toolchain install 1.92.0 --profile minimal
+          curl -fLsS --max-time 60 https://static.crates.io/crates/iroh-relay/iroh-relay-1.7.0.crate -o "$dir/iroh-relay.crate"
+          printf '%s  %s\n' 36c6094088fb626a7019c419a4fff6ee53d99aeab06146d3df173ec2c5e962aa "$dir/iroh-relay.crate" | sha256sum -c -
+          tar -xzf "$dir/iroh-relay.crate" -C "$dir"
+          cargo +1.92.0 install --locked --path "$dir/iroh-relay-1.7.0" --features server --no-default-features --root "$dir/relay-install"
+      - name: Actual 300s relay outage and recovery
+        timeout-minutes: 12
+        env:
+          OUTAGE_CASE: ${{ matrix.case }}
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/force-relay-candidate"
+          binary="$dir/target/release/burncloud"
+          relay="$dir/relay-install/bin/iroh-relay"
+          relaypin="$(sha256sum "$relay" | cut -d ' ' -f1)"
+          out="$RUNNER_TEMP/multi-relay-results"
+          mkdir -p "$out"
+          [[ "$OUTAGE_CASE" == one || "$OUTAGE_CASE" == both ]]
+          # Two distinct loopback relay endpoints inside a disposable namespace.
+          # UDP remains reachable; receiver policy itself disables direct.
+          sudo unshare --net -- bash -c '
+            set -euo pipefail
+            ip link set lo up
+            tc qdisc add dev lo root handle 1: prio bands 4
+            tc qdisc add dev lo parent 1:3 handle 30: netem limit 20000 delay 50ms loss 5%
+            tc qdisc add dev lo parent 1:4 handle 40: netem limit 20000 delay 50ms loss 5%
+            tc filter add dev lo parent 1: protocol ip prio 1 u32 match ip protocol 6 0xff match ip dport 39180 0xffff flowid 1:3
+            tc filter add dev lo parent 1: protocol ip prio 2 u32 match ip protocol 6 0xff match ip sport 39180 0xffff flowid 1:3
+            tc filter add dev lo parent 1: protocol ip prio 3 u32 match ip protocol 6 0xff match ip dport 39181 0xffff flowid 1:4
+            tc filter add dev lo parent 1: protocol ip prio 4 u32 match ip protocol 6 0xff match ip sport 39181 0xffff flowid 1:4
+            tc filter add dev lo parent 1: protocol ip prio 100 u32 match u32 0 0 flowid 1:1
+            python3 "$2" --case "$3" --user "$1" --binary "$4" --relay "$5" --relay-sha "$6" --output "$7" --marker "$7/ready.json"
+          ' _ "$(id -un)" "$PWD/scripts/test-wan-relay-outage.py" "$OUTAGE_CASE" "$binary" "$relay" "$relaypin" "$out"
+      - name: Upload redacted multi relay receipts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: burncloud-controlled-relay-outage-${{ matrix.case }}
+          path: |
+            ${{ runner.temp }}/multi-relay-results/transfer.json
+            ${{ runner.temp }}/multi-relay-results/summary.json
+            ${{ runner.temp }}/multi-relay-results/outage-qdisc.json
+          if-no-files-found: warn
+          retention-days: 7
