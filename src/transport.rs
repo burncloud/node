@@ -22,7 +22,7 @@ use std::{
 };
 use tempfile::NamedTempFile;
 use tokio::{
-    io::AsyncReadExt,
+    io::{AsyncRead, AsyncReadExt},
     sync::{Mutex, Semaphore},
     task::{JoinHandle, JoinSet},
     time::timeout,
@@ -34,6 +34,9 @@ const LEGACY_ALPN: &[u8] = b"olama/gguf/1";
 const HANDSHAKE: Duration = Duration::from_secs(8);
 const TRANSFER: Duration = Duration::from_secs(3600);
 const IDLE: Duration = Duration::from_secs(30);
+// A trickle can keep the idle timer alive indefinitely. Bound the body of a
+// 4 MiB piece independently, after READY (not intentional sender admission).
+const PIECE_BODY_DEADLINE: Duration = Duration::from_secs(180);
 const HEARTBEAT: Duration = Duration::from_secs(8);
 const PENDING: u8 = 2;
 const DENIED: u8 = 1;
@@ -499,7 +502,7 @@ impl Peer {
 async fn receive(
     mut recv: RecvStream,
     piece: Option<u32>,
-    mut first_payload: Option<&(dyn Fn() + Send + Sync)>,
+    first_payload: Option<&(dyn Fn() + Send + Sync)>,
 ) -> Result<Vec<u8>> {
     let mut remaining = TRANSFER.as_secs() / HEARTBEAT.as_secs();
     loop {
@@ -517,24 +520,52 @@ async fn receive(
         }
     }
     let limit = response_limit(piece);
-    // Read directly into the destination. One extra byte distinguishes a
-    // full-size object from an oversized one without waiting for its FIN.
-    let mut body = recv.take(limit as u64 + 1);
     let initial = if piece.is_some() { limit } else { 64 << 10 };
-    let mut data = Vec::with_capacity(initial + 1);
-    while timeout(IDLE, body.read_buf(&mut data))
-        .await
-        .context("peer stalled")
-        .context(RecoverablePeerStream)?
-        .context(RecoverablePeerStream)?
-        != 0
-    {
-        if let Some(observe) = first_payload.take() {
-            observe();
+    read_body(
+        recv,
+        limit,
+        initial,
+        first_payload,
+        piece.map(|_| PIECE_BODY_DEADLINE),
+    )
+    .await
+}
+
+// Keep length and checksum verification independent of transport deadlines.
+// Timeout drops the unfinished receive stream, cancelling that request.
+async fn read_body(
+    reader: impl AsyncRead + Unpin,
+    limit: usize,
+    initial: usize,
+    mut first_payload: Option<&(dyn Fn() + Send + Sync)>,
+    deadline: Option<Duration>,
+) -> Result<Vec<u8>> {
+    let body_read = async {
+        // One extra byte detects oversized responses without waiting for FIN.
+        let mut body = reader.take(limit as u64 + 1);
+        let mut data = Vec::with_capacity(initial + 1);
+        while timeout(IDLE, body.read_buf(&mut data))
+            .await
+            .context("peer stalled")
+            .context(RecoverablePeerStream)?
+            .context(RecoverablePeerStream)?
+            != 0
+        {
+            if let Some(observe) = first_payload.take() {
+                observe();
+            }
+            ensure!(data.len() <= limit, "oversized peer response");
         }
-        ensure!(data.len() <= limit, "oversized peer response");
+        Ok(data)
+    };
+    if let Some(duration) = deadline {
+        timeout(duration, body_read)
+            .await
+            .context("peer piece body deadline exceeded")
+            .context(RecoverablePeerStream)?
+    } else {
+        body_read.await
     }
-    Ok(data)
 }
 
 fn valid_cap(cap: &str) -> bool {
@@ -755,6 +786,59 @@ mod tests {
                 );
             } else {
                 assert_eq!(actual?, b"partial");
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn piece_body_deadline_bounds_continuous_slow_payload() -> Result<()> {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tokio::io::{AsyncWriteExt, duplex};
+        let (mut writer, reader) = duplex(64);
+        let observed = AtomicBool::new(false);
+        let observe = || {
+            observed.store(true, Ordering::Relaxed);
+        };
+        let producer = tokio::spawn(async move {
+            loop {
+                if writer.write_all(&[42]).await.is_err() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        });
+        // Every read has data well inside the idle budget, but the body
+        // never completes. Exercise the actual production body reader.
+        let result = timeout(
+            Duration::from_secs(3),
+            read_body(
+                reader,
+                4096,
+                4096,
+                Some(&observe),
+                Some(Duration::from_millis(300)),
+            ),
+        )
+        .await;
+        producer.abort();
+        let error = result?.expect_err("partial trickle must not be accepted");
+        assert!(observed.load(Ordering::Relaxed));
+        assert!(error.downcast_ref::<RecoverablePeerStream>().is_some());
+        assert!(format!("{error:#}").contains("peer piece body deadline exceeded"));
+
+        // Complete exact data still succeeds and oversized frames remain fatal.
+        for (bytes, limit) in [(b"abc".as_slice(), 3), (b"abcd".as_slice(), 3)] {
+            let (mut writer, reader) = duplex(64);
+            writer.write_all(bytes).await?;
+            writer.shutdown().await?;
+            let complete =
+                read_body(reader, limit, limit, None, Some(Duration::from_secs(1))).await;
+            if bytes.len() == limit {
+                assert_eq!(complete?, bytes);
+            } else {
+                let error = complete.expect_err("oversize must remain rejected");
+                assert!(error.downcast_ref::<RecoverablePeerStream>().is_none());
             }
         }
         Ok(())

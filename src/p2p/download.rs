@@ -229,6 +229,8 @@ struct SenderSlot {
     attempted: bool,
     bad: bool,
     serial: bool,
+    direct_now: bool,
+    verified_direct: bool,
     epoch: u32,
     consecutive_interruptions: u8,
     total_interruptions: u8,
@@ -245,6 +247,8 @@ impl SenderSlot {
             attempted: false,
             bad: false,
             serial: false,
+            direct_now: false,
+            verified_direct: false,
             epoch: 0,
             consecutive_interruptions: 0,
             total_interruptions: 0,
@@ -252,13 +256,26 @@ impl SenderSlot {
     }
 
     fn for_source(source: &Source) -> Self {
-        let mut slot = Self::new(matches!(source, Source::Seed { .. }));
-        // Do not fill the shared QUIC send window with six full pieces on a
-        // bandwidth-limited relay. Direct peers retain normal parallelism.
-        if let Source::Seed { peer, .. } = source {
-            slot.serial = peer.route() == "relay";
+        Self::new(matches!(source, Source::Seed { .. }))
+    }
+
+    // An address candidate or an initial path selection is not throughput
+    // evidence. Probe one piece per source until a verified piece completes
+    // on a direct path; reevaluate the current route before each extra stream.
+    fn observe_route(&mut self, route: &str) {
+        self.direct_now = route == "direct";
+        if !self.direct_now {
+            self.verified_direct = false;
         }
-        slot
+    }
+
+    fn observe_verified_route(&mut self, route: &str) {
+        self.observe_route(route);
+        self.verified_direct = self.direct_now;
+    }
+
+    fn can_expand(&self) -> bool {
+        self.seed && !self.bad && !self.serial && self.direct_now && self.verified_direct
     }
 
     fn start(&mut self) -> u32 {
@@ -309,7 +326,7 @@ fn next_source(slots: &[SenderSlot], cursor: usize, allow_extra: bool) -> Option
         .or_else(|| {
             if allow_extra {
                 ordered
-                    .filter(|&i| slots[i].seed && !slots[i].bad && !slots[i].serial)
+                    .filter(|&i| slots[i].can_expand())
                     .min_by_key(|&i| slots[i].active)
             } else {
                 None
@@ -377,6 +394,13 @@ impl PieceJob<'_> {
         loop {
             while inflight.len() < parallel && !tasks.is_empty() {
                 let allow_extra = !discovering || Instant::now() >= spare_grace;
+                if allow_extra {
+                    for (slot, source) in slots.iter_mut().zip(&sources) {
+                        if let Source::Seed { peer, .. } = source.as_ref() {
+                            slot.observe_route(&peer.route());
+                        }
+                    }
+                }
                 let Some(src) = next_source(&slots, cursor, allow_extra) else {
                     break;
                 };
@@ -475,7 +499,9 @@ impl PieceJob<'_> {
                     match sources[src].as_ref() {
                         Source::Seed { peer, id, .. } => {
                             self.shared.stats.downloaded.fetch_add(n, Ordering::Relaxed);
-                            p.record_peer(id.clone(), &peer.route(), n);
+                            let route = peer.route();
+                            slots[src].observe_verified_route(&route);
+                            p.record_peer(id.clone(), &route, n);
                         }
                         Source::Registry(_) => p.origin += n,
                     }
@@ -813,6 +839,7 @@ mod sender_slots_tests {
     #[test]
     fn newly_verified_peer_gets_next_free_slot_without_stale_spare() {
         let mut slots = vec![SenderSlot::new(true)];
+        slots[0].observe_verified_route("direct");
         slots[0].start();
         assert_eq!(next_source(&slots, 0, false), None);
         assert_eq!(next_source(&slots, 0, true), Some(0));
@@ -863,12 +890,39 @@ mod sender_slots_tests {
     }
 
     #[test]
+    fn cold_and_migrated_peers_are_serial_until_verified_direct_piece() {
+        let mut slots = vec![SenderSlot::new(true)];
+        slots[0].observe_route("unknown");
+        slots[0].start();
+        assert_eq!(next_source(&slots, 0, true), None);
+        // A provisional direct path cannot open five spare streams.
+        slots[0].observe_route("direct");
+        assert_eq!(next_source(&slots, 0, true), None);
+        // A completed RELAY piece is useful but not proof of direct capacity.
+        slots[0].observe_verified_route("relay");
+        slots[0].observe_route("direct");
+        assert_eq!(next_source(&slots, 0, true), None);
+        slots[0].observe_verified_route("direct");
+        assert_eq!(next_source(&slots, 0, true), Some(0));
+        slots[0].start();
+        // If the route migrates, drain old streams; do not open another one.
+        slots[0].observe_route("relay");
+        assert_eq!(next_source(&slots, 0, true), None);
+        slots[0].observe_route("direct");
+        assert_eq!(next_source(&slots, 0, true), None);
+        slots[0].active = 0;
+        assert_eq!(next_source(&slots, 0, true), Some(0));
+    }
+
+    #[test]
     fn spare_streams_balance_seeds_and_never_expand_origin_or_bad_peer() {
         let mut slots = vec![
             SenderSlot::new(true),
             SenderSlot::new(true),
             SenderSlot::new(false),
         ];
+        slots[0].observe_verified_route("direct");
+        slots[1].observe_verified_route("direct");
         assert_eq!(next_source(&slots, 0, false), Some(0));
         slots[0].start();
         assert_eq!(next_source(&slots, 1, false), Some(1));
