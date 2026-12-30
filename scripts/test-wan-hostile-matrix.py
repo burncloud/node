@@ -1,0 +1,223 @@
+#!/usr/bin/env python3
+"""Exact candidate 300-second hostile network matrix, owned localhost only.
+
+Runs ONE named synthetic scenario at a time. No public relay, external P2P
+ticket, actual WAN/GPU, or host firewall changes. Pending transport scenarios
+must be exercised separately using an authorized local fixture.
+"""
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import re
+import runpy
+import struct
+import tempfile
+import threading
+import time
+
+from hostile_network_profiles import DURATION,AGGREGATE_CAP,FIXTURE_PIECES,PIECE,SCENARIOS,PENDING,gate
+from hostile_network_proxy import HostileProxy
+
+M=runpy.run_path(str(Path(__file__).with_name("test-wan-congestion-ab.py")))
+Node,rewrite=M["Node"],M["rewrite"]
+
+
+def need(ok,reason):
+    if not ok:raise ValueError(reason)
+
+
+def digest(p):
+    with p.open("rb") as f:return hashlib.file_digest(f,"sha256").hexdigest()
+
+
+def fixture(d):
+    p=d/"synthetic-768m.gguf"
+    def txt(s):
+        b=s.encode();return struct.pack("<Q",len(b))+b
+    v=b"GGUF"+struct.pack("<IQQ",3,1,1)+txt("general.architecture")+struct.pack("<I",8)+txt("llama")
+    v+=txt("test.weight")+struct.pack("<IQIQ",1,FIXTURE_PIECES*PIECE//4,0,0)
+    v+=b"\0"*((-len(v))%32)
+    with p.open("xb") as f:
+        f.write(v)
+        for j in range(FIXTURE_PIECES):f.write(bytes([j+1])*PIECE)
+    return p,digest(p),p.stat().st_size
+
+
+def disk_check(root,p,pin,size,peer,complete):
+    base=root/"models"/"blobs"/("sha256-"+pin)
+    if complete:
+        need(base.is_file() and base.stat().st_size==size and digest(base)==pin,"whole-file hash failure")
+        return size
+    partial=base.with_suffix(".swarm.part");bitmap=base.with_suffix(".swarm.map")
+    if peer==0 and not bitmap.exists():return 0
+    need(partial.is_file() and bitmap.is_file(),"missing partial")
+    bits=bitmap.read_bytes();need(len(bits)==(size+PIECE-1)//PIECE and set(bits)<={0,1},"invalid piece bitmap")
+    checked=0
+    with p.open("rb") as original,partial.open("rb") as received:
+        for i,v in enumerate(bits):
+            if v:
+                off=i*PIECE;n=min(PIECE,size-off);original.seek(off);received.seek(off)
+                need(hashlib.sha256(original.read(n)).digest()==hashlib.sha256(received.read(n)).digest(),
+                     "persisted piece does not match exact original")
+                checked+=n
+    need(checked>=peer,"sample differs from independently checked disk")
+    return checked
+
+
+def candidate_counts(frame,ids):
+    counts=[0]*len(ids)
+    for src in frame.get("sources",[]):
+        need(src["node_id"] in ids,"unexpected source")
+        counts[ids.index(src["node_id"])]=src["bytes"]
+    return counts
+
+
+def run_case(binary,case,cc,seed):
+    nodes=[];proxies=[];tickets=[];ids=[];rx=None;worker=None
+    with tempfile.TemporaryDirectory(prefix="burncloud-hostile-owned-") as temp:
+        d=Path(temp);model,pin,size=fixture(d)
+        result={};done=threading.Event();phase="source-preparation"
+        try:
+            for i,profile in enumerate(case.paths):
+                src=Node(d/f"source-{i}",binary,"direct",cc);nodes.append(src)
+                mf=d/f"source-{i}.Modelfile";mf.write_text("FROM "+str(model)+"\n")
+                src.cli("create","seed","-f",str(mf))
+                proof=src.api("/api/verify",{"model":"seed"},timeout=60)
+                need(proof.get("verified") is True and proof.get("digest")=="sha256:"+pin and proof.get("size")==size,
+                     "source content pin failed")
+                own=src.cli("p2p","share","seed");st=src.status()
+                need(st.get("sender_congestion_control")==cc,"unexpected source algorithm")
+                ids.append(st["node_id"])
+                # Generated synthetic local capability only. No real/user ticket
+                # input. Preserve authentication and exact content when rewriting.
+                proxy=HostileProxy(rewrite(own,sha=pin,size=size,allow_loopback_ipv6=True),profile,seed+i)
+                proxies.append(proxy)
+                tickets.append(rewrite(own,proxy.address,sha=pin,size=size,allow_loopback_ipv6=True))
+            need(len(set(ids))==len(ids),"duplicate source")
+            phase="receiver-readiness"
+            rx=Node(d/"receiver",binary,"receive-direct",parallelism=max(1,len(ids)),download_cap=AGGREGATE_CAP)
+            M["BASE"]["B"]["verify_status"](rx.status())
+            name="hostile:latest"
+            def fetch():
+                try:result["response"]=rx.api("/api/p2p/fetch",
+                         {"model":name,"tickets":tickets,"stream":False},DURATION+15)
+                except Exception:result["failed"]=True
+                finally:done.set()
+            start=time.monotonic()
+            for proxy in proxies:proxy.arm(start)
+            worker=threading.Thread(target=fetch,daemon=True);worker.start()
+            phase="300-second-observation";samples=[];timelines=[];last={};next_sample=0
+            # Observe entire fixed budget even on early safe refusal.
+            while time.monotonic()-start<DURATION:
+                st=rx.status();f=(st.get("active")or[st.get("last")])[0]
+                now=int((time.monotonic()-start)*1000)
+                if f:last=f
+                raw=last.get("phases",{}).get("peer_payload_observation",{}).get("raw_body_bytes")
+                row={"elapsed_ms":now,"peer_bytes":int(last.get("peer_bytes",0)),
+                     "origin_bytes":int(last.get("origin_bytes",0)),"raw_peer_bytes":raw,
+                     "per_source_verified":candidate_counts(last,ids)}
+                samples.append(row)
+                if now>=next_sample:
+                    timelines.append({"elapsed_ms":now,"receiver":row,"sources":[M["sender_counts"](n.status()) for n in nodes]})
+                    next_sample=now+10000
+                time.sleep(min(1,max(0,DURATION-(time.monotonic()-start))))
+            elapsed=int((time.monotonic()-start)*1000)
+            st=rx.status();f=(st.get("active")or[st.get("last")])[0]
+            if f:last=f
+            peer=int(last.get("peer_bytes",0));origin=int(last.get("origin_bytes",0));reused=int(last.get("reused_bytes",0));per=candidate_counts(last,ids)
+            need(sum(per)==peer and origin==0 and reused==0,"unexpected source or reused data")
+            samples.append({"elapsed_ms":elapsed,"peer_bytes":peer,"origin_bytes":origin,
+                 "raw_peer_bytes":last.get("phases",{}).get("peer_payload_observation",{}).get("raw_body_bytes"),"per_source_verified":per})
+            full=result.get("response",{}).get("status")=="success" and peer==size
+            sender=[M["sender_counts"](n.status()) for n in nodes];timelines.append({"elapsed_ms":elapsed,"receiver":samples[-1],"sources":sender})
+            rx.stop();worker.join(5)
+            phase="disk-verification";checked=disk_check(rx.root,model,pin,size,peer,full)
+            phase="proxy-evidence"
+            rows=[]
+            for i,profile in enumerate(case.paths):
+                proxies[i].stop();r=proxies[i].receipt();out=r["directions"]["source_to_receiver"]
+                p=sender[i].get("path")or{}
+                # A healthy baseline may deliberately have zero drops. For an
+                # actual impaired path require observed drop/rate/outage proof.
+                drop_observed=out["loss_drops"]+out["outage_drops"]+out["queue_drops"]>0
+                expected_drops=profile.loss_percent>0 or profile.pauses or profile.rates
+                proof=(p.get("kind")=="direct_ipv4" and 150<=p.get("rtt_ms",0)<=1500
+                       and out["delivered_bytes"]>=per[i] and (not expected_drops or drop_observed))
+                if profile.blocked:
+                    proof=(peer==0 and r["directions"]["receiver_to_source"]["outage_drops"]>0)
+                nodes[i].api("/api/p2p/unshare",{"model":"seed"});need(nodes[i].status().get("shares")==[],"grant not revoked")
+                rows.append({"source":i,"profile":profile.__dict__,"verified_peer_bytes":per[i],
+                             "proxy_evidence":proof,"proxy":r,"sender":sender[i],"revoked":True})
+            first=last.get("phases",{}).get("first_verified_peer_piece_ms")
+            valid=all(row["proxy_evidence"] for row in rows)
+            outcome=gate(samples,peer,elapsed,first,origin,checked,valid,full)
+            if full:label="invalid-early-completion"
+            elif not valid:label="invalid-proxy-evidence"
+            elif outcome["pass"]:label="pass-throughput-gate"
+            elif not case.expect_progress and peer==0 and done.is_set():label="safe-blocked-not-throughput-pass"
+            else:label="fail-throughput-gate"
+            return {"scope":"controlled localhost synthetic only; not WAN/GPU/production",
+                    "case":case.name,"algorithm":cc,"seed":seed,"duration_target_seconds":DURATION,
+                    "binary_sha256":digest(binary),"fixture_bytes":size,"fixture_sha256":pin,
+                    "elapsed_ms":elapsed,"status":label,"peer_bytes":peer,"disk_verified_bytes":checked,
+                    "origin_bytes":origin,"reused_bytes":reused,"first_verified_ms":first,
+                    "full_hash_verified":full,"aggregate_receiver_cap_bps":AGGREGATE_CAP,
+                    "gate":outcome,"sources":rows,"samples":samples,"timeline":timelines}
+        except Exception as e:
+            # No runtime exception text or synthetic capability in report.
+            print(f"hostile matrix case failed at {phase} ({type(e).__name__})",flush=True)
+            raise
+        finally:
+            if rx:rx.stop()
+            if worker:worker.join(5)
+            for proxy in proxies:
+                if proxy.thread.is_alive():proxy.stop()
+            for n in nodes:
+                if n.proc.poll() is None:
+                    try:n.api("/api/p2p/unshare",{"model":"seed"})
+                    except Exception:pass
+                n.stop()
+
+
+def self_test():
+    from hostile_network_profiles import Profile
+    need(FIXTURE_PIECES*PIECE>AGGREGATE_CAP*DURATION,"fixture not long enough")
+    p=Profile(300,10,pauses=((55,130),),rates=((60,180,128*1024),),variable_delays=((60,180,400),))
+    need(p.pause(75) and not p.pause(131) and p.rate(70)==128*1024 and p.rtt(70)==400,"profile control")
+    good=[{"elapsed_ms":i*1000,"peer_bytes":i*600000} for i in range(301)]
+    need(gate(good,180000000,300000,1000,0,180000000,True,False)["pass"],"positive gate")
+    need(not gate(good,180000000,299999,1000,0,180000000,True,False)["pass"],"short test accepted")
+    need(not gate(good,180000000,300000,1000,1,180000000,True,False)["pass"],"origin accepted")
+    need(not gate(good,180000000,300000,1000,0,180000000,False,False)["pass"],"unproven proxy accepted")
+    need(not gate(good,180000000,300000,1000,0,179999999,True,False)["pass"],"disk mismatch accepted")
+    slow=[{"elapsed_ms":i*1000,"peer_bytes":min(i,180)*1000000+max(0,i-180)*30000} for i in range(301)]
+    need(not gate(slow,183600000,300000,1000,0,183600000,True,False)["pass"],"frontloaded stall accepted")
+    stalled=[{"elapsed_ms":i*1000,"peer_bytes":(i-min(max(i-100,0),75))*900000} for i in range(301)]
+    need(not gate(stalled,202500000,300000,1000,0,202500000,True,False)["pass"],"outage accepted")
+    print("9 offline hostile matrix budget/impairment/gate controls passed")
+
+
+def main():
+    p=argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--list",action="store_true");p.add_argument("--self-test",action="store_true")
+    p.add_argument("--case");p.add_argument("--binary",type=Path);p.add_argument("--binary-sha256")
+    p.add_argument("--report",type=Path);p.add_argument("--cc",choices=("cubic","bbr3"),default="bbr3")
+    p.add_argument("--seed",type=int,default=3060)
+    a=p.parse_args()
+    if a.list:
+        print(json.dumps({"direct_cases":{k:[p.__dict__ for p in v.paths] for k,v in SCENARIOS.items()},
+                          "requires_separate_fixture":PENDING,"duration_seconds":DURATION},indent=2));return
+    if a.self_test:self_test();return
+    need(a.case in SCENARIOS,"case not implemented; use --list for pending owned fixtures")
+    need(a.binary is not None and a.report is not None and a.binary_sha256 is not None,"explicit binary pin and output required")
+    binary=a.binary.resolve(strict=True)
+    need(re.fullmatch("[0-9a-f]{64}",a.binary_sha256) and digest(binary)==a.binary_sha256,"binary mismatch")
+    r=run_case(binary,SCENARIOS[a.case],a.cc,a.seed)
+    with a.report.open("x") as f:json.dump(r,f,indent=2)
+    print(json.dumps({k:v for k,v in r.items() if k not in ("samples","timeline","sources")},indent=2))
+    need(r["status"] not in ("invalid-early-completion","invalid-proxy-evidence"),"invalid experimental measurement")
+
+if __name__=="__main__":
+    try:main()
+    except Exception as e:raise SystemExit("hostile matrix failed: "+type(e).__name__) from None

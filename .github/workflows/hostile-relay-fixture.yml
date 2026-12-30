@@ -1,0 +1,82 @@
+name: Hostile network owned relay-only matrix (test fixture only)
+on:
+  pull_request:
+    paths:
+      - 'scripts/test-wan-relay-only-matrix.py'
+      - '.github/workflows/hostile-relay-fixture.yml'
+permissions:
+  contents: read
+  actions: read
+jobs:
+  owned-relay-300s:
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Exact already-tested Linux candidate, no duplicate Node build
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib,io,os,pathlib,runpy,tarfile,zipfile
+          d=pathlib.Path(os.environ["RUNNER_TEMP"])/"hostile-relay-owned"
+          d.mkdir(mode=0o700)
+          artifact=d/"candidate.zip"
+          fetch=runpy.run_path("scripts/verify-uploaded-candidate.py")["fetch_exact"]
+          fetch("https://api.github.com/repos/burncloud/node/actions/artifacts/18223984139",
+                os.environ["GH_TOKEN"],"18223984139","52712011995",
+                "8ed55aab3a3a036b65805c503b78a060993905413f0aadf5b263c80637987ff1",artifact,
+                artifact_name="burncloud-node-linux-x86_64")
+          verify=runpy.run_path("scripts/verify-release-candidate.py")["verify_artifact"]
+          m=verify(artifact,"8ed55aab3a3a036b65805c503b78a060993905413f0aadf5b263c80637987ff1",
+                   "4c7e913387b064625b5030603eea1fd2c6bd41fe","0.3.2",
+                   "1e991336543a00e9055ec6ca03c3f1d6e47c6ca41a70ff6fda2cffa97ace1756","52712011995")
+          expected="5468c7bda57917cb3599808ea148e371b902fbdaaef84f93c6e1ed902ffcf17b"
+          assert m["binary_sha256"]==expected
+          with zipfile.ZipFile(artifact) as z:
+              with tarfile.open(fileobj=io.BytesIO(z.read("burncloud-node-0.3.2-linux-x86_64.tar.gz"))) as t:
+                  exe=d/"burncloud";exe.write_bytes(t.extractfile("burncloud-node-0.3.2-linux-x86_64/burncloud").read())
+                  assert hashlib.sha256(exe.read_bytes()).hexdigest()==expected
+                  exe.chmod(0o700)
+          print("Exact original candidate verified; no Node rebuild.")
+          PY
+      - name: Build only pinned public Iroh relay fixture (not client)
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/hostile-relay-owned"
+          rustup toolchain install 1.92.0 --profile minimal
+          curl -fLsS --max-time 60 https://static.crates.io/crates/iroh-relay/iroh-relay-1.7.0.crate -o "$dir/iroh-relay.crate"
+          printf '%s  %s\n' 36c6094088fb626a7019c419a4fff6ee53d99aeab06146d3df173ec2c5e962aa "$dir/iroh-relay.crate" | sha256sum -c -
+          tar -xzf "$dir/iroh-relay.crate" -C "$dir"
+          cargo +1.92.0 install --locked --path "$dir/iroh-relay-1.7.0" --features server --no-default-features --root "$dir/relay-install"
+          sha256sum "$dir/relay-install/bin/iroh-relay"
+      - name: 300s relay-only with an isolated disposable namespace
+        timeout-minutes: 9
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/hostile-relay-owned"
+          relay="$dir/relay-install/bin/iroh-relay"
+          pin="$(sha256sum "$relay" | cut -d ' ' -f1)"
+          # Private test namespace only: no host/user firewall changes, no
+          # external/public relay. Full UDP block; TCP loopback remains.
+          sudo unshare --net -- bash -c '
+            set -euo pipefail
+            ip link set lo up
+            iptables -w -A OUTPUT -o lo -p udp -j DROP
+            ip6tables -w -A OUTPUT -o lo -p udp -j DROP
+            iptables -w -C OUTPUT -o lo -p udp -j DROP
+            ip6tables -w -C OUTPUT -o lo -p udp -j DROP
+            exec runuser -u "$1" -- python3 "$2" --binary "$3" --binary-sha256 5468c7bda57917cb3599808ea148e371b902fbdaaef84f93c6e1ed902ffcf17b --relay-binary "$4" --relay-binary-sha256 "$5" --report "$6"
+          ' _ "$(id -un)" "$PWD/scripts/test-wan-relay-only-matrix.py" "$dir/burncloud" "$relay" "$pin" "$RUNNER_TEMP/hostile-relay-only.json"
+      - name: Publish redacted relay-only test receipt
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: burncloud-hostile-relay-only-evidence
+          path: ${{ runner.temp }}/hostile-relay-only.json
+          if-no-files-found: warn
+          retention-days: 7
