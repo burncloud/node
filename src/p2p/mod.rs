@@ -151,6 +151,7 @@ struct Shared {
     enabled: bool,
     relay: bool,
     relay_mode: iroh::RelayMode,
+    relay_auth_configured: bool,
     relay_only: bool,
     receive_only: bool,
     isolated_engine: bool,
@@ -432,7 +433,28 @@ impl Network {
                 anyhow::bail!("BURNCLOUD_P2P_RELAY_URLS must be UTF-8")
             }
         };
-        let relay_mode = crate::transport::configured_relay_mode(relay, configured.as_deref())?;
+        // Auth file is explicit BurnCloud owner configuration only. Its
+        // path is not a ticket field or legacy alias, and secret bytes never
+        // enter the process environment. Unsupported builds fail closed.
+        let auth_path = std::env::var_os("BURNCLOUD_P2P_RELAY_AUTH_FILE");
+        ensure!(
+            auth_path.is_none() || (relay && configured.is_some()),
+            "private relay authorization requires explicit owner relay URLs"
+        );
+        let mut auth = auth_path
+            .as_ref()
+            .map(|p| crate::transport::read_owner_relay_auth(&PathBuf::from(p.as_os_str())))
+            .transpose()?;
+        let relay_mode = crate::transport::configured_relay_mode_with_auth(
+            relay,
+            configured.as_deref(),
+            auth.as_deref(),
+        );
+        if let Some(raw) = &mut auth {
+            raw.fill(0);
+        }
+        let relay_mode = relay_mode?;
+        let relay_auth_configured = auth_path.is_some();
         let explicit_relay_only = match crate::config::var("BURNCLOUD_P2P_RELAY_ONLY") {
             Ok(value) => Some(value),
             Err(std::env::VarError::NotPresent) => None,
@@ -475,6 +497,7 @@ impl Network {
             enabled: mode != "off",
             relay,
             relay_mode,
+            relay_auth_configured,
             relay_only,
             receive_only,
             isolated_engine,
@@ -533,7 +556,7 @@ impl Network {
             iroh::RelayMode::Custom(_) => "custom",
             _ => "public",
         };
-        json!({"enabled":s.enabled,"relay":s.relay,"relay_policy":relay_policy,"relay_only":s.relay_only,"receive_only":s.receive_only,"source_file":s.sources.is_some(),"node_id":self.node.get().map(|n|n.address().id.to_string()).unwrap_or_default(),
+        json!({"enabled":s.enabled,"relay":s.relay,"relay_policy":relay_policy,"relay_auth_configured":s.relay_auth_configured,"relay_only":s.relay_only,"receive_only":s.receive_only,"source_file":s.sources.is_some(),"node_id":self.node.get().map(|n|n.address().id.to_string()).unwrap_or_default(),
             "network_observation":self.node.get().map(Node::network_observation),
             "upload_observation":s.stats.upload_observation(),
             "sender_congestion_control":self.node.get().and_then(Node::sender_congestion_control),
