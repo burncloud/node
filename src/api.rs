@@ -27,10 +27,98 @@ pub struct App {
     pub worker: Option<crate::worker::Worker>,
 }
 
+// Windows ordinary model P2P defaults to off: no persistent model
+// identity or sharing. A separately confirmed official engine source uses
+// the already ACL-protected engine registry, not model P2P state. Respect
+// explicit off/receive-only/invalid settings on every platform.
+#[cfg(feature = "inference")]
+fn engine_source_mode_allows_registration(
+    windows: bool,
+    enabled: bool,
+    receive_only: bool,
+    configured: Option<&str>,
+) -> bool {
+    if receive_only {
+        return false;
+    }
+    match configured {
+        None => {
+            if windows {
+                !enabled
+            } else {
+                enabled
+            }
+        }
+        Some("direct" | "relay") => !windows && enabled,
+        Some(_) => false,
+    }
+}
+
 #[cfg(feature = "inference")]
 fn allow_engine_source_registration(store: &Store) -> bool {
     let state = store.network.status();
-    state["enabled"] == true && state["receive_only"] == false
+    let (Some(enabled), Some(receive_only)) =
+        (state["enabled"].as_bool(), state["receive_only"].as_bool())
+    else {
+        return false;
+    };
+    let configured = crate::config::var_os("BURNCLOUD_P2P");
+    // A non-Unicode explicit setting is not the absent default.
+    engine_source_mode_allows_registration(
+        cfg!(windows),
+        enabled,
+        receive_only,
+        configured
+            .as_deref()
+            .map(|value| value.to_str().unwrap_or("")),
+    )
+}
+
+#[cfg(all(test, feature = "inference"))]
+#[test]
+fn engine_source_registration_distinguishes_windows_default_from_explicit_off() {
+    assert!(engine_source_mode_allows_registration(
+        true, false, false, None
+    ));
+    assert!(engine_source_mode_allows_registration(
+        false, true, false, None
+    ));
+    assert!(engine_source_mode_allows_registration(
+        false,
+        true,
+        false,
+        Some("direct")
+    ));
+    assert!(engine_source_mode_allows_registration(
+        false,
+        true,
+        false,
+        Some("relay")
+    ));
+    for windows in [true, false] {
+        for mode in [
+            Some("off"),
+            Some("receive-direct"),
+            Some("receive-relay"),
+            Some(""),
+        ] {
+            assert!(!engine_source_mode_allows_registration(
+                windows, false, false, mode
+            ));
+            assert!(!engine_source_mode_allows_registration(
+                windows, true, true, mode
+            ));
+        }
+    }
+    assert!(!engine_source_mode_allows_registration(
+        true,
+        true,
+        false,
+        Some("direct")
+    ));
+    assert!(!engine_source_mode_allows_registration(
+        false, false, false, None
+    ));
 }
 
 #[cfg(feature = "inference")]

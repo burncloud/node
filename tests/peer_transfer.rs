@@ -1039,73 +1039,106 @@ async fn receive_native_engine_archive(relay: Option<iroh::RelayUrl>) -> Result<
         // A fresh ordinary native service has no installed engine yet.
         // The browser-equivalent same-origin request registers only local
         // private metadata, and the actual subsequent install uses it.
-        let mut process = home_command()
-            .env_remove("BURNCLOUD_LLAMA_ENGINE_DIR")
-            .env_remove("BURNCLOUD_LLAMA_BACKEND")
-            .env("BURNCLOUD_MODELS", profile.join("models"))
-            .env("BURNCLOUD_HOST", "127.0.0.1:0")
-            .env("BURNCLOUD_P2P", "direct")
-            .env("BURNCLOUD_REGISTRY", "off")
-            .arg("serve")
-            .stdin(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()?;
-        let mut logs = BufReader::new(process.stderr.take().context("missing daemon log")?).lines();
-        let url = timeout(TIMEOUT, async {
-            while let Some(line) = logs.next_line().await? {
-                if let Some((_, address)) = line.split_once(" · ") {
-                    return Ok::<_, anyhow::Error>(address.trim_end_matches("/ui").to_string());
+        for mode in [Some("off"), Some("receive-direct"), None] {
+            let mut command = home_command();
+            command
+                .env_remove("BURNCLOUD_LLAMA_ENGINE_DIR")
+                .env_remove("BURNCLOUD_LLAMA_BACKEND")
+                .env_remove("BURNCLOUD_P2P")
+                .env(
+                    "BURNCLOUD_MODELS",
+                    profile.join(mode.unwrap_or("default-models")),
+                )
+                .env("BURNCLOUD_HOST", "127.0.0.1:0")
+                .env("BURNCLOUD_REGISTRY", "off")
+                .arg("serve")
+                .stdin(Stdio::null())
+                .stderr(Stdio::piped());
+            if let Some(mode) = mode {
+                command.env("BURNCLOUD_P2P", mode);
+            }
+            let mut process = command.spawn()?;
+            let mut logs =
+                BufReader::new(process.stderr.take().context("missing daemon log")?).lines();
+            let url = timeout(TIMEOUT, async {
+                let mut last = String::new();
+                while let Some(line) = logs.next_line().await? {
+                    if let Some((_, address)) = line.split_once(" · ") {
+                        return Ok::<_, anyhow::Error>(address.trim_end_matches("/ui").to_string());
+                    }
+                    last = line;
                 }
+                let safe = last
+                    .replace(&ticket, "[ticket]")
+                    .replace(&cap, "[capability]")
+                    .replace(&profile.display().to_string(), "[isolated profile]");
+                anyhow::bail!(
+                    "registration daemon exited: {}",
+                    safe.chars().take(500).collect::<String>()
+                )
+            })
+            .await??;
+            tokio::spawn(async move { while let Ok(Some(_)) = logs.next_line().await {} });
+            let client = Client::builder().no_proxy().timeout(TIMEOUT).build()?;
+            let endpoint = format!("{url}/api/engine/source-register");
+            let request = |backend: &str, confirmed: bool| json!({"backend":backend,"tickets":ticket,"owner_confirmed":confirmed});
+            if mode.is_some() {
+                let denied = client
+                    .post(&endpoint)
+                    .header("Origin", url.as_str())
+                    .json(&request("vulkan", true))
+                    .send()
+                    .await?;
+                assert_eq!(denied.status(), StatusCode::BAD_REQUEST);
+                assert!(!profile.join(".burncloud").join("engine-sources").exists());
+                process.kill().await?;
+                continue;
             }
-            anyhow::bail!("registration daemon exited")
-        })
-        .await??;
-        tokio::spawn(async move { while let Ok(Some(_)) = logs.next_line().await {} });
-        let client = Client::builder().no_proxy().timeout(TIMEOUT).build()?;
-        let endpoint = format!("{url}/api/engine/source-register");
-        let request = |backend: &str, confirmed: bool| json!({"backend":backend,"tickets":ticket,"owner_confirmed":confirmed});
-        for (origin, body) in [
-            (None, request("vulkan", true)),
-            (Some("https://untrusted.invalid"), request("vulkan", true)),
-            (Some(url.as_str()), request("cpu", true)),
-            (Some(url.as_str()), request("vulkan", false)),
-        ] {
-            let mut req = client.post(&endpoint).json(&body);
-            if let Some(origin) = origin {
-                req = req.header("Origin", origin);
+            for (origin, body) in [
+                (None, request("vulkan", true)),
+                (Some("https://untrusted.invalid"), request("vulkan", true)),
+                (Some(url.as_str()), request("cpu", true)),
+                (Some(url.as_str()), request("vulkan", false)),
+            ] {
+                let mut req = client.post(&endpoint).json(&body);
+                if let Some(origin) = origin {
+                    req = req.header("Origin", origin);
+                }
+                let denied = req.send().await?;
+                assert!(!denied.status().is_success());
+                let denied = denied.text().await?;
+                assert!(!denied.contains(&ticket) && !denied.contains(&cap));
             }
-            let denied = req.send().await?;
-            assert!(!denied.status().is_success());
-            let denied = denied.text().await?;
-            assert!(!denied.contains(&ticket) && !denied.contains(&cap));
+            assert!(!profile.join(".burncloud").join("engine-sources").exists());
+            let registered = client
+                .post(&endpoint)
+                .header("Origin", url.as_str())
+                .json(&request("vulkan", true))
+                .send()
+                .await?;
+            assert!(registered.status().is_success());
+            let registered = registered.text().await?;
+            assert!(!registered.contains(&ticket) && !registered.contains(&cap));
+            let receipt: Value = serde_json::from_str(&registered)?;
+            assert_eq!(receipt["registered"], true);
+            assert_eq!(receipt["backend"], "vulkan");
+            assert_eq!(receipt["generation"], 1);
+            assert_eq!(receipt["ticket_count"], 1);
+            let state: Value = client
+                .get(format!("{url}/api/p2p"))
+                .send()
+                .await?
+                .json()
+                .await?;
+            assert_eq!(state["enabled"], false);
+            assert_eq!(state["receive_only"], false);
+            assert_eq!(state["node_id"], "");
+            assert_eq!(state["downloaded"], 0);
+            assert_eq!(state["uploaded"], 0);
+            process.kill().await?;
         }
-        assert!(!profile.join(".burncloud").join("engine-sources").exists());
-        let registered = client
-            .post(&endpoint)
-            .header("Origin", url.as_str())
-            .json(&request("vulkan", true))
-            .send()
-            .await?;
-        assert!(registered.status().is_success());
-        let registered = registered.text().await?;
-        assert!(!registered.contains(&ticket) && !registered.contains(&cap));
-        let receipt: Value = serde_json::from_str(&registered)?;
-        assert_eq!(receipt["registered"], true);
-        assert_eq!(receipt["backend"], "vulkan");
-        assert_eq!(receipt["generation"], 1);
-        assert_eq!(receipt["ticket_count"], 1);
-        let state: Value = client
-            .get(format!("{url}/api/p2p"))
-            .send()
-            .await?
-            .json()
-            .await?;
-        assert_eq!(state["node_id"], "");
-        assert_eq!(state["downloaded"], 0);
-        assert_eq!(state["uploaded"], 0);
-        process.kill().await?;
         eprintln!(
-            "Native same-origin official source registration: actual complete pin, wrong backend/origin/consent refused, no network endpoint"
+            "Native default Windows official source registration: exact pin, explicit off/receive-only/wrong backend/origin/consent refused, no model network endpoint"
         );
         let status = timeout(
             TIMEOUT,
