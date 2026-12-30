@@ -100,4 +100,14 @@ with TemporaryDirectory() as tmp:
     assert m["observed_start_phase"](root)=="unknown"
     passed+=1
     rejects(m["checkpoint"],root,"private-synthetic-not-allowed")
+sample["ack_wait_timeouts"]=1
+sample["peer_stopped_pieces"]=0
+sample["ack_wait_errors"]=0
+assert m["observation"](state)["sessions"][0]["ack_wait_timeouts"]==1
+passed+=1
+sample["ack_wait_timeouts"]=5
+rejects(m["observation"],state)
+sample["ack_wait_timeouts"]=0
+del sample["ack_wait_errors"]
+rejects(m["observation"],state)
 print(f"{passed} offline physical WAN seed controls passed; no live source or real credential.")

@@ -118,6 +118,12 @@ def observation(state):
             need(sample["transport_acked_body_bytes"] <= sample["quic_submitted_body_bytes"]
                  <= sample["prepared_bytes"] and sample["active_pieces"] <= sample["peak_active_pieces"],
                  "invalid sender accounting")
+            for field in ("ack_wait_timeouts", "peer_stopped_pieces", "ack_wait_errors"):
+                sample[field] = integer(value[field]) if field in value else None
+            typed=[sample[field] for field in ("ack_wait_timeouts","peer_stopped_pieces","ack_wait_errors")]
+            need(all(v is None for v in typed) or
+                 (all(v is not None for v in typed) and sum(typed) <= sample["interrupted_pieces"]+sample["active_pieces"]),
+                 "inconsistent sender interruption accounting")
             sample.update(state=expected, transport=transport(value["transport"]))
             sessions.append(sample)
     return {"network": network(state["network_observation"]),

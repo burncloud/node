@@ -140,6 +140,9 @@ struct UploadCounts {
     acked_bytes: u64,
     acked_pieces: u64,
     interrupted_pieces: u64,
+    ack_wait_timeouts: u64,
+    peer_stopped_pieces: u64,
+    ack_wait_errors: u64,
 }
 pub(crate) struct UploadSession {
     ordinal: u64,
@@ -188,6 +191,9 @@ impl UploadSession {
             "quic_submitted_body_bytes":counts.submitted_bytes,
             "transport_acked_body_bytes":counts.acked_bytes,"transport_acked_pieces":counts.acked_pieces,
             "interrupted_pieces":counts.interrupted_pieces,
+            "ack_wait_timeouts":counts.ack_wait_timeouts,
+            "peer_stopped_pieces":counts.peer_stopped_pieces,
+            "ack_wait_errors":counts.ack_wait_errors,
             "transport":connection_observation(&self.connection)})
     }
 }
@@ -218,6 +224,18 @@ impl UploadPiece {
             let mut counts = self.session.counts.lock().unwrap();
             counts.submitted_bytes = counts.submitted_bytes.saturating_add(self.bytes);
         }
+    }
+    pub(crate) fn ack_wait_timeout(&mut self) {
+        let mut counts = self.session.counts.lock().unwrap();
+        counts.ack_wait_timeouts = counts.ack_wait_timeouts.saturating_add(1);
+    }
+    pub(crate) fn peer_stopped(&mut self) {
+        let mut counts = self.session.counts.lock().unwrap();
+        counts.peer_stopped_pieces = counts.peer_stopped_pieces.saturating_add(1);
+    }
+    pub(crate) fn ack_wait_error(&mut self) {
+        let mut counts = self.session.counts.lock().unwrap();
+        counts.ack_wait_errors = counts.ack_wait_errors.saturating_add(1);
     }
     pub(crate) fn transport_acked(&mut self) {
         if self.submitted && !self.acked {

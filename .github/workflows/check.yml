@@ -539,6 +539,25 @@ jobs:
           package="$temporary/$(basename "$1" .tar.gz)"
           cmp "$package/burncloud" target/release/burncloud
           python3 scripts/test-benchmark-sender.py --binary "$package/burncloud" --sender "$package/scripts/benchmark-peer-sender.py" --receiver "$package/scripts/benchmark-peer-receiver.py" --fixture "$fixture" --sha256 "$pin"
+      - name: Controlled WAN congestion A/B (opt-in diagnostic branch, exact candidate)
+        if: matrix.group == 'peer-systemd' && startsWith(github.head_ref, 'perf/p2p-cc-')
+        timeout-minutes: 11
+        run: |
+          set -euo pipefail
+          bin="$PWD/target/release/burncloud"
+          pin="$(python3 -c 'import json; print(json.load(open("dist/release-candidate.json"))["binary_sha256"])')"
+          printf '%s  %s\n' "$pin" "$bin" | sha256sum -c -
+          # Isolated local namespace only; do not change the host firewall,
+          # host interfaces, routes, qdisc or contact public relays at all.
+          sudo unshare --net -- bash -c 'ip link set lo up; exec runuser -u "$1" -- python3 "$2" --binary "$3" --binary-sha256 "$4" --report "$5" --seconds 260' _ "$(id -un)" "$PWD/scripts/test-wan-congestion-ab.py" "$bin" "$pin" "$RUNNER_TEMP/burncloud-wan-congestion-ab.json"
+      - name: Publish controlled WAN congestion A/B evidence
+        if: matrix.group == 'peer-systemd' && startsWith(github.head_ref, 'perf/p2p-cc-')
+        uses: actions/upload-artifact@v4
+        with:
+          name: burncloud-wan-congestion-ab-evidence
+          path: ${{ runner.temp }}/burncloud-wan-congestion-ab.json
+          if-no-files-found: error
+          retention-days: 7
       - name: Publish exact UI evidence
         uses: actions/upload-artifact@v4
         if: matrix.group == 'browser'

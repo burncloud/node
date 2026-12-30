@@ -34,13 +34,14 @@ def need(condition, reason):
 
 
 class Proxy:
-    def __init__(self, source, *, delay=DELAY_SECONDS, drop_every=DROP_EVERY):
+    def __init__(self, source, *, delay=DELAY_SECONDS, drop_every=DROP_EVERY, forward_only_loss=False):
         need(source[0] == "127.0.0.1" and 1 <= source[1] <= 65535, "not a test loopback source")
-        need(0 <= delay <= .1 and 2 <= drop_every <= 1000, "invalid impairment")
+        need(0 <= delay <= .15 and 2 <= drop_every <= 1000 and type(forward_only_loss) is bool, "invalid impairment")
         self.source = source
         self.receiver = None
         self.delay = delay
         self.drop_every = drop_every
+        self.forward_only_loss = forward_only_loss
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4*1024*1024)
         self.sock.bind(("127.0.0.1", 0))
@@ -93,7 +94,7 @@ class Proxy:
                         direction, dst = DIRECTIONS[0], self.source
                     row = self.metrics[direction]
                     row["received_packets"] += 1
-                    if row["received_packets"] % self.drop_every == 0:
+                    if row["received_packets"] % self.drop_every == 0 and (not self.forward_only_loss or direction == DIRECTIONS[1]):
                         row["intentionally_dropped"] += 1
                         continue
                     serial += 1
@@ -119,7 +120,7 @@ class Proxy:
                 "unexpected_datagrams": self.unexpected, "proxy_failure": self.failure}
 
 
-def rewrite_owned_ticket(ticket, proxy_address=None):
+def rewrite_owned_ticket(ticket, proxy_address=None, *, sha=SHA, size=SIZE):
     # The test source is owned by this harness. Only the local IP address
     # changes. The authenticated identity, capability and weight/piece pin stay
     # byte-for-byte equal. Never modify any externally supplied capability.
@@ -134,7 +135,7 @@ def rewrite_owned_ticket(ticket, proxy_address=None):
          re.fullmatch(r"127\.0\.0\.1:[0-9]{1,5}", addrs[0]["Ip"]), "test source not exact loopback")
     source = ("127.0.0.1", int(addrs[0]["Ip"].split(":")[1]))
     need(1 <= source[1] <= 65535, "wrong source port")
-    need(obj["content"]["digest"] == "sha256:"+SHA and obj["content"]["size"] == SIZE, "wrong weight pin")
+    need(obj["content"]["digest"] == "sha256:"+sha and obj["content"]["size"] == size, "wrong weight pin")
     if proxy_address is None:
         return source
     need(proxy_address[0]=="127.0.0.1" and 1<=proxy_address[1]<=65535 and proxy_address != source,
