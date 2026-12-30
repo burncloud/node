@@ -179,3 +179,49 @@ not an independent geographical path proof or production release claim.
 After GPU unload, a separately approved reverse-direction source can use
 the native model source helper; do not serve during the timed GPU
 measurement. The reverse test remains a separate required observation.
+
+## Explicit Linux reverse receiver after successful GPU unload
+
+The reverse direction is an independent physical observation, not the
+original sender's receive-only embedding benchmark. On an already approved
+overseas Linux host, use a **new private non-root work root** separate from
+all existing source/model/legacy data. The Windows owner source must already
+be explicitly authorized and running with the independently verified Qwen
+model. Do not create a new public relay, change firewall rules, or buy
+resources. A private bind alone is not a claim of cross-border reachability;
+use owner-approved, independently pinned authenticated relay configuration
+only when that transport is authorized.
+
+The receiver helper does not install or run inference, create a new grant,
+read ticket contents in Python, or download from HTTP. It passes the private
+owner-only ticket file descriptor to native Node. Speak only through an
+approved recipient-encrypted ticket handoff; do not upload a raw ticket.
+Example for an authorized direct source:
+
+```sh
+python3 scripts/physical-wan-model-receiver.py --binary "$NODE" --binary-sha256 "$LINUX_BINARY_SHA" --source-sha "$SOURCE_COMMIT" --work-root "$NEW_PRIVATE_ROOT" --ticket-file "$LOCAL_PRIVATE_TICKET" --profile cold --source-lease-remaining-seconds "$REMAINING_LEASE" --max-transfer-seconds 3600
+```
+
+For an authenticated owner relay add the independently pinned
+`--owned-relay-config "$RELAY_MAP" --owned-relay-sha256 "$RELAY_PIN"
+--owned-relay-auth-file "$PROTECTED_AUTH"` and optionally `--relay-only`.
+The auth file stays local. The receiver requires the native receive-only
+policy and rejects unapproved relay routes. Its 300-second probe checks
+overall and recent verified application goodput >= 524,288 B/s, first piece
+and stagnation <= 60 s, and zero origin. Cold requires zero reuse. Resume
+requires an existing exact marked cache and at least 64 MiB verified reuse.
+A passing probe is not full verification. `--probe-only` stops after the
+probe. Otherwise the remaining source lease (actual shortest remaining at
+invocation, not original duration) must fit the measured ETA plus 120 s
+reserve. The full test restarts the isolated receiver, retains the verified
+probe pieces and requires fresh peer bytes, exact size and full SHA.
+
+On failure or interruption keep the dedicated marked cache. A later
+explicitly authorized retry uses the same root with `--profile resume`.
+No existing roots are adopted or deleted; a new attempt has a separate
+sanitized reverse-report.json. Return the report, not tickets, auth, raw
+status or model files. The observation proves application accounting and
+hash on the receiver only; both real host locations and source authorization
+remain operator facts, not independently attested by the script. A local
+synthetic test uses the same receiver to interrupt and resume a small model
+but is never accepted as WAN evidence.
