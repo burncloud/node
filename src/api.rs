@@ -27,6 +27,82 @@ pub struct App {
     pub worker: Option<crate::worker::Worker>,
 }
 
+#[cfg(feature = "inference")]
+fn allow_engine_source_registration(store: &Store) -> bool {
+    let state = store.network.status();
+    state["enabled"] == true && state["receive_only"] == false
+}
+
+#[cfg(feature = "inference")]
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EngineSourceRegistration {
+    backend: String,
+    tickets: String,
+    owner_confirmed: bool,
+}
+
+#[cfg(all(test, feature = "inference"))]
+#[test]
+fn engine_source_registration_requires_unambiguous_consent_json() {
+    let valid = r#"{"backend":"cpu","tickets":"synthetic","owner_confirmed":true}"#;
+    let request: EngineSourceRegistration = serde_json::from_str(valid).unwrap();
+    assert!(request.owner_confirmed);
+    for invalid in [
+        r#"{"backend":"cpu","tickets":"synthetic"}"#,
+        r#"{"backend":"cpu","tickets":"synthetic","owner_confirmed":"true"}"#,
+        r#"{"backend":"cpu","tickets":"synthetic","owner_confirmed":true,"owner_confirmed":false}"#,
+        r#"{"backend":"cpu","tickets":"synthetic","owner_confirmed":true,"path":"unknown"}"#,
+    ] {
+        assert!(serde_json::from_str::<EngineSourceRegistration>(invalid).is_err());
+    }
+}
+
+#[cfg(feature = "inference")]
+async fn engine_source_register(
+    State(app): State<App>,
+    headers: axum::http::HeaderMap,
+    raw: Bytes,
+) -> Response {
+    // The existing local_only middleware checks Host, same-origin and
+    // cross-site headers; this private persistence endpoint additionally
+    // requires an explicit single Origin and JSON content type.
+    let refused = || {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error":"official engine source registration refused"})),
+        )
+            .into_response()
+    };
+    if headers.get_all(header::ORIGIN).iter().count() != 1
+        || headers.get_all(header::CONTENT_TYPE).iter().count() != 1
+        || headers
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            != Some("application/json")
+        || raw.len() > 1024 * 1024 + 8192
+        || !allow_engine_source_registration(&app.store)
+    {
+        return refused();
+    }
+    let Ok(request) = serde_json::from_slice::<EngineSourceRegistration>(&raw) else {
+        return refused();
+    };
+    if !request.owner_confirmed || request.tickets.len() > 1024 * 1024 {
+        return refused();
+    }
+    // Never expose parser errors, home paths, capability strings, or
+    // raw request bodies. Registering source metadata opens no connection.
+    match tokio::task::spawn_blocking(move || {
+        crate::external_engine::install::register_browser_source(&request.backend, &request.tickets)
+    })
+    .await
+    {
+        Ok(Ok(receipt)) => json(receipt),
+        _ => refused(),
+    }
+}
+
 pub fn router(
     store: Store,
     #[cfg(feature = "inference")] engine: Engine,
@@ -46,6 +122,8 @@ pub fn router(
     let engine_descriptor = Value::Null;
     #[cfg(feature = "inference")]
     let running_backend = engine_descriptor["backend"].as_str().map(str::to_owned);
+    #[cfg(feature = "inference")]
+    let allow_persistent_sources = allow_engine_source_registration(&store);
     let mut app = Router::new()
         .route("/", get(|| async { "BurnCloud Node is running" }))
         .route("/ui", get(ui))
@@ -73,7 +151,7 @@ pub fn router(
                     ).await;
                     #[cfg(feature = "inference")]
                     let plan = crate::external_engine::install::ui_plan(
-                        &report.hardware, running_backend.as_deref()
+                        &report.hardware, running_backend.as_deref(), allow_persistent_sources
                     ).unwrap_or_else(|_| json!({"schema":1,"status":"unavailable"}));
                     #[cfg(not(feature = "inference"))]
                     let plan = json!({"schema":1,"status":"peer_only"});
@@ -120,7 +198,9 @@ pub fn router(
     }
     #[cfg(feature = "inference")]
     {
-        app = app.route("/api/admission", get(admission_status).post(admission_set));
+        app = app
+            .route("/api/admission", get(admission_status).post(admission_set))
+            .route("/api/engine/source-register", post(engine_source_register));
         if worker.is_some() {
             app = app.route("/api/worker/consent", get(worker_status).post(worker_set));
         }

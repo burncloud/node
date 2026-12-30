@@ -161,6 +161,35 @@ def test(args, base, runtime, capture_dir=None):
             page.locator('#smartRefresh').click()
             expect(page.locator('[data-engine-backend="cpu"]')).to_contain_text('Current verified external engine')
             passed('invalid engine plan fails closed and actual local plan recovers')
+            # Exercise explicit browser registration without real private
+            # tickets, source mutation or network: this isolated test service
+            # has P2P disabled. Plan presentation is synthetic, API denial real.
+            registration_plan = api(base, '/api/recommendations')
+            registration_plan['official_engine_plan']['running_backend'] = None
+            for choice in registration_plan['official_engine_plan']['choices']:
+                choice.update(source_registration_allowed=True, source_registered=False,
+                              source_registry_invalid=False)
+            page.route(plan_url, lambda route: route.fulfill(json=registration_plan))
+            page.locator('#smartRefresh').click()
+            row = page.locator('[data-engine-backend="cpu"]')
+            registration = row.locator('[data-engine-register="cpu"]')
+            row.locator('details').last.locator('summary').click()
+            expect(registration).to_be_visible()
+            dummy = 'synthetic-private-ticket-not-a-real-grant'
+            field = row.locator('[data-engine-ticket="cpu"]')
+            field.fill(dummy)
+            page.once('dialog', lambda dialog: dialog.accept())
+            with page.expect_response(lambda response: response.url == base + '/api/engine/source-register') as response:
+                registration.click()
+            assert response.value.status == 400, 'disabled P2P allowed source persistence'
+            expect(field).to_have_value('')
+            expect(row).to_contain_text('Registration refused or uncertain')
+            assert dummy not in page.evaluate('JSON.stringify(localStorage)')
+            page.unroute(plan_url)
+            page.locator('#smartRefresh').click()
+            expect(row).to_contain_text('Current verified external engine')
+            expect(row.locator('[data-engine-register]')).to_have_count(0)
+            passed('explicit private engine source UI, real disabled-mode refusal, cleared transient credential')
 
             choose_model(args.embed, 'ui-embed', EMBED_SHA)
             page.locator('#startImport').click()
