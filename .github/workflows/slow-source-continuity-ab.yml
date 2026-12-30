@@ -1,0 +1,139 @@
+name: Slow-source continuity regression A/B (test-only)
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/slow-source-continuity-ab.yml'
+permissions:
+  contents: read
+  actions: read
+jobs:
+  continuity-ab:
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        streams: [1, 2]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Offline relay and bounded stream fixture controls
+        run: python3 scripts/test-wan-multi-owned-relays.py --self-test
+      - name: Verify both original tested Linux candidates (no duplicate Node build)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib,io,os,pathlib,runpy,tarfile,zipfile
+          root=pathlib.Path(os.environ["RUNNER_TEMP"])/"preference-ab"
+          root.mkdir(mode=0o700)
+          cases=[
+             ("baseline","52735756812","18233204543","db67a76610b9aa18e52a3703b9bb325cd04076979df0b735d1fd1d88df2793e0","40c4e8a2824d8d7e451a99e6417dd1269499cedb","a9c940d31da3417a49fdd08b192a0d1e0f9e1518eb7ae754a3c82ffb0a48e224","5b3f1acb64540865b167ec77fef1a3963fbd266c186d69cb201f00d9f07b9f72"),
+             ("candidate","52744095250","18237078600","b5dd25449c0309f6d244b9a211f1d1ff77dc3acc8a982cfc890ec3d6687f0264","b78a9c8b6f74296ed61f94d91ed44a2446dc1e70","d9551d9bd618b8a68a538b5e9b01b35e84afd54a39be13b403d37d14b03fc445","05c423a61b79caf0c0060389499818307029414c8c75ac77bbb271af64570652")]
+          fetch=runpy.run_path("scripts/verify-uploaded-candidate.py")["fetch_exact"]
+          verify=runpy.run_path("scripts/verify-release-candidate.py")["verify_artifact"]
+          for label,run,arti,raw,source,archive,binary in cases:
+              d=root/label;d.mkdir(mode=0o700);artifact=d/"candidate.zip"
+              fetch("https://api.github.com/repos/burncloud/node/actions/artifacts/"+arti,
+                    os.environ["GH_TOKEN"],arti,run,raw,artifact,artifact_name="burncloud-node-linux-x86_64")
+              m=verify(artifact,raw,source,"0.3.2",archive,run)
+              assert m["binary_sha256"]==binary
+              with zipfile.ZipFile(artifact) as z:
+                  with tarfile.open(fileobj=io.BytesIO(z.read("burncloud-node-0.3.2-linux-x86_64.tar.gz"))) as t:
+                      exe=d/"burncloud";exe.write_bytes(t.extractfile("burncloud-node-0.3.2-linux-x86_64/burncloud").read())
+                      assert hashlib.sha256(exe.read_bytes()).hexdigest()==binary;exe.chmod(0o700)
+          print("Both exact original candidates verified.")
+          PY
+      - name: Build only pinned official Iroh local relay fixture
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/preference-ab"
+          rustup toolchain install 1.92.0 --profile minimal
+          curl -fLsS --max-time 60 https://static.crates.io/crates/iroh-relay/iroh-relay-1.7.0.crate -o "$dir/iroh-relay.crate"
+          printf '%s  %s\n' 36c6094088fb626a7019c419a4fff6ee53d99aeab06146d3df173ec2c5e962aa "$dir/iroh-relay.crate" | sha256sum -c -
+          tar -xzf "$dir/iroh-relay.crate" -C "$dir"
+          cargo +1.92.0 install --locked --path "$dir/iroh-relay-1.7.0" --features server --no-default-features --root "$dir/relay-install"
+      - name: Sequential 300s dual relay A/B in independent disposable namespaces
+        timeout-minutes: 20
+        env:
+          STREAMS: ${{ matrix.streams }}
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/preference-ab"
+          relay="$dir/relay-install/bin/iroh-relay"
+          relaypin="$(sha256sum "$relay" | cut -d ' ' -f1)"
+          out="$RUNNER_TEMP/preference-ab-results"
+          mkdir -p "$out"
+          [[ "$STREAMS" == 1 || "$STREAMS" == 2 ]]
+          run_case() {
+            local label="$1" binary="$dir/$1/burncloud" binpin
+            binpin="$(sha256sum "$binary" | cut -d ' ' -f1)"
+            # Only this disposable loopback namespace, never a host/device firewall.
+            sudo unshare --net -- bash -c '
+              set -euo pipefail
+              ip link set lo up
+              tc qdisc add dev lo root handle 1: prio bands 4
+              tc qdisc add dev lo parent 1:3 handle 30: netem limit 20000 delay 50ms loss 5%
+              tc qdisc add dev lo parent 1:4 handle 40: netem limit 20000 delay 50ms loss 5%
+              tc filter add dev lo parent 1: protocol ip prio 1 u32 match ip protocol 6 0xff match ip dport 39180 0xffff flowid 1:3
+              tc filter add dev lo parent 1: protocol ip prio 2 u32 match ip protocol 6 0xff match ip sport 39180 0xffff flowid 1:3
+              tc filter add dev lo parent 1: protocol ip prio 3 u32 match ip protocol 6 0xff match ip dport 39181 0xffff flowid 1:4
+              tc filter add dev lo parent 1: protocol ip prio 4 u32 match ip protocol 6 0xff match ip sport 39181 0xffff flowid 1:4
+              tc filter add dev lo parent 1: protocol ip prio 100 u32 match u32 0 0 flowid 1:1
+              rc=0
+              runuser -u "$1" -- python3 "$2" --binary "$3" --binary-sha256 "$4" --relay-binary "$5" --relay-binary-sha256 "$6" --parallelism "$9" --slow-upload-bps 262144 --report "$7" || rc=$?
+              tc -s -j qdisc show dev lo > "$8"
+              exit "$rc"
+            ' _ "$(id -un)" "$PWD/scripts/test-wan-multi-owned-relays.py" "$binary" "$binpin" "$relay" "$relaypin" "$out/$label.json" "$out/$label-qdisc.json" "$STREAMS"
+          }
+          rc=0
+          run_case baseline || rc=1
+          run_case candidate || rc=1
+          python3 - "$out" "$STREAMS" <<'PY'
+          import json,pathlib,statistics,sys
+          d=pathlib.Path(sys.argv[1]);streams=int(sys.argv[2]);rows=[]
+          assert streams in (1,2)
+          expected={"baseline":"5b3f1acb64540865b167ec77fef1a3963fbd266c186d69cb201f00d9f07b9f72",
+                    "candidate":"05c423a61b79caf0c0060389499818307029414c8c75ac77bbb271af64570652"}
+          for label in ("baseline","candidate"):
+              r=json.loads((d/(label+".json")).read_text());q=json.loads((d/(label+"-qdisc.json")).read_text())
+              routes=[]
+              for i,(handle,delay,loss) in enumerate([("30:",50,5),("40:",50,5)]):
+                  n=[v for v in q if v.get("kind")=="netem" and v.get("handle")==handle]
+                  ns=[x for x in r["relay_tcp_connect_ms"][i] if x is not None]
+                  med=statistics.median(ns) if ns else 0
+                  valid=(len(n)==1 and n[0].get("packets",0)>0 and n[0].get("drops",0)>0
+                         and len(ns)>=2 and med>=delay*1.2 and r["per_source_verified"][i]>0)
+                  routes.append({"proof":valid,"nominal_rtt_ms":4*delay,"loss_percent":loss,"tcp_connect_median_ms":med,
+                                 "verified_bytes":r["per_source_verified"][i],"qdisc":n})
+              valid=(r["binary_sha256"]==expected[label] and all(x["proof"] for x in routes) and r["relay_coverage"] and r["udp_reachable"]
+                     and r["elapsed_ms"]>=300000 and r["origin_bytes"]==r["reused_bytes"]==0
+                     and r["stream_ceiling"]==streams and r["source_upload_caps_bps"]==[262144,2097152] and r["receiver_no_ip_observations"]>0
+                     and r["disk_verified_bytes"]>=r["peer_bytes"] and r["revoked"] and not r["full_hash_verified"])
+              rows.append({"case":label,"proof":bool(valid),"fixture_sha256":r["fixture_sha256"],"binary_sha256":r["binary_sha256"],
+                           "gate":r["gate"],"first_verified_ms":r["first_verified_ms"],"choices":r["preferred_source_choices"],"routes":routes})
+          baseline,candidate=rows
+          proof=all(r["proof"] for r in rows) and baseline["fixture_sha256"]==candidate["fixture_sha256"]
+          exercised=baseline["choices"]>0 and candidate["choices"]>0
+          b,p=baseline["gate"],candidate["gate"]
+          no_regression=proof and p["pass"] and 10*p["overall_bps"]>=9*b["overall_bps"] and 10*p["recent_bps"]>=9*b["recent_bps"]
+          (d/"summary.json").write_text(json.dumps({"scope":"controlled two authorized local relay paths, not WAN",
+              "stream_ceiling":streams,"proof":proof,"both_candidates_exercised_preference":exercised,
+              "candidate_no_regression":no_regression,"cases":rows},indent=2))
+          print("Valid fixture:",proof,"both candidates exercised preference:",exercised,"candidate no regression:",no_regression)
+          # At the normal two-stream fixture there may be only one idle source.
+          # Zero preference decisions there are not an attribution of throughput.
+          if not proof or not no_regression or (streams==1 and not exercised):raise SystemExit(1)
+          PY
+          test "$rc" = 0
+      - name: Upload redacted receipts for both candidates
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: burncloud-slow-source-continuity-ab-${{ matrix.streams }}
+          path: ${{ runner.temp }}/preference-ab-results/
+          if-no-files-found: warn
+          retention-days: 7
