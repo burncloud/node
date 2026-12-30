@@ -46,7 +46,7 @@ def fixture(path):
 
 
 class Node:
-    def __init__(self, root, binary, mode, cc=None, parallelism=1, download_cap=0, local_relay=None):
+    def __init__(self, root, binary, mode, cc=None, parallelism=1, download_cap=0, local_relay=None, upload_cap=UPLOAD_CAP):
         root.mkdir(mode=0o700)
         self.root=root
         self.binary=binary
@@ -61,7 +61,8 @@ class Node:
                  "local test relay must be explicit numeric loopback")
             self.env["BURNCLOUD_P2P_RELAY_URLS"]=local_relay
         if cc:
-            self.env.update(BURNCLOUD_P2P_SENDER_CC=cc,BURNCLOUD_P2P_UPLOAD_BPS=str(UPLOAD_CAP))
+            need(1<=upload_cap<=8*1024*1024,"invalid isolated synthetic upload cap")
+            self.env.update(BURNCLOUD_P2P_SENDER_CC=cc,BURNCLOUD_P2P_UPLOAD_BPS=str(upload_cap))
         log=root/"node.log"
         with log.open("wb") as out:
             self.proc=subprocess.Popen([str(binary),"serve"],env=self.env,stdout=out,stderr=out)

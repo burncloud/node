@@ -95,7 +95,7 @@ def run_case(binary,case,cc,seed):
         try:
             if case.neighbor_seed:
                 phase="neighbor-upstream-preparation"
-                upstream=Node(d/"upstream",binary,"direct",cc)
+                upstream=Node(d/"upstream",binary,"direct",cc,upload_cap=8*1024*1024)
                 mf=d/"upstream.Modelfile";mf.write_text("FROM "+str(model)+"\n")
                 upstream.cli("create","seed","-f",str(mf))
                 proof=upstream.api("/api/verify",{"model":"seed"},timeout=60)
@@ -114,6 +114,7 @@ def run_case(binary,case,cc,seed):
                     warmup=verify_neighbor_warmup(src.status().get("last") or {},upstream_id,size)
                     need(disk_check(src.root,model,pin,size,size,True)==size,"neighbor disk rehash failed")
                     warmup["elapsed_ms"]=int((time.monotonic()-started)*1000)
+                    warmup["upstream_upload_cap_bps"]=8*1024*1024
                 else:
                     src.cli("create","seed","-f",str(mf))
                 proof=src.api("/api/verify",{"model":"seed"},timeout=60)
