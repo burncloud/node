@@ -40,7 +40,7 @@ impl Limits {
 
 #[derive(Default)]
 struct History {
-    active: BTreeMap<u64, (Value, Arc<TransferPhases>)>,
+    active: BTreeMap<u64, (Value, Arc<TransferPhases>, VerifiedRouteWindow)>,
     last: Option<Value>,
 }
 #[derive(Default)]
@@ -58,7 +58,7 @@ impl Stats {
         let active = s
             .active
             .values()
-            .map(|(v, phases)| {
+            .map(|(v, phases, verified)| {
                 let mut snapshot = v.clone();
                 let mut live = phases.snapshot();
                 // The verified piece event belongs to the exact stored byte frame.
@@ -67,6 +67,10 @@ impl Stats {
                 live["first_verified_peer_piece_ms"] =
                     v["phases"]["first_verified_peer_piece_ms"].clone();
                 snapshot["phases"] = live;
+                // Only the already-published verified frame may contribute.
+                // The elapsed tail advances while a transfer has no progress.
+                snapshot["verified_route_health"] =
+                    verified.snapshot(phases.start.elapsed().as_millis() as u64);
                 snapshot
             })
             .collect();
@@ -112,6 +116,7 @@ impl Stats {
             origin: 0,
             reused: 0,
             sources: BTreeMap::new(),
+            verified: VerifiedRouteWindow::default(),
             retries: 0,
             hedges: 0,
             finished: false,
@@ -267,6 +272,7 @@ pub(super) struct Progress {
     pub origin: u64,
     pub reused: u64,
     sources: BTreeMap<String, RouteSamples>,
+    verified: VerifiedRouteWindow,
     pub retries: u32,
     pub hedges: u32,
     pub finished: bool,
@@ -471,7 +477,7 @@ impl TransferPhases {
 /// Verified payload bytes classified by the route sampled when each piece
 /// completes. A sample is not packet-level accounting: the selected path can
 /// change while a piece is in flight, and the route reader can return unknown.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct RouteSamples {
     last: &'static str,
     direct: u64,
@@ -510,10 +516,100 @@ impl RouteSamples {
         }
     }
 }
+// Conservative 1s buckets: discard a partially overlapping oldest bucket
+// rather than overstate current goodput. At most 121 buckets; no peer IDs,
+// tickets, local paths or authority records. This is an observation for
+// owner-controlled route evaluation, not an automatic route change or release
+// acceptance. Cache reuse, raw reads, transport ACKs and origin bytes are
+// intentionally excluded.
+const VERIFIED_WINDOW_MS: u64 = 120_000;
+const ROUTE_MIN_BPS: u64 = 512 * 1024;
+const ROUTE_GAP_MS: u64 = 60_000;
+#[derive(Clone, Default)]
+struct VerifiedRouteWindow {
+    buckets: VecDeque<(u64, RouteSamples)>,
+    total: RouteSamples,
+    first_ms: Option<u64>,
+    last_ms: Option<u64>,
+    max_observed_gap_ms: u64,
+}
+impl VerifiedRouteWindow {
+    fn record(&mut self, elapsed: u64, route: &str, bytes: u64) {
+        if bytes == 0 {
+            return;
+        }
+        self.max_observed_gap_ms = self
+            .max_observed_gap_ms
+            .max(elapsed.saturating_sub(self.last_ms.unwrap_or(0)));
+        self.first_ms.get_or_insert(elapsed);
+        self.last_ms = Some(elapsed);
+        self.total.record(route, bytes);
+        let second = elapsed / 1000;
+        if self.buckets.back().is_none_or(|(old, _)| *old != second) {
+            self.buckets.push_back((second, RouteSamples::default()));
+        }
+        if let Some((_, bucket)) = self.buckets.back_mut() {
+            bucket.record(route, bytes);
+        }
+        let oldest = second.saturating_sub(VERIFIED_WINDOW_MS / 1000);
+        while self.buckets.front().is_some_and(|(t, _)| *t < oldest) {
+            self.buckets.pop_front();
+        }
+    }
+
+    fn rate(bytes: u64, elapsed: u64) -> u64 {
+        if elapsed == 0 {
+            return 0;
+        }
+        ((u128::from(bytes) * 1000) / u128::from(elapsed)).min(u128::from(u64::MAX)) as u64
+    }
+
+    fn snapshot(&self, elapsed: u64) -> Value {
+        let lower = elapsed.saturating_sub(VERIFIED_WINDOW_MS);
+        let recent_ms = elapsed.min(VERIFIED_WINDOW_MS);
+        let mut recent = RouteSamples::default();
+        for (second, sample) in &self.buckets {
+            if lower == 0 || second.saturating_mul(1000) > lower {
+                recent.direct = recent.direct.saturating_add(sample.direct);
+                recent.relay = recent.relay.saturating_add(sample.relay);
+                recent.unknown = recent.unknown.saturating_add(sample.unknown);
+            }
+        }
+        let total_bytes = self.total.total();
+        let overall = Self::rate(total_bytes, elapsed);
+        let recent_bps = Self::rate(recent.total(), recent_ms);
+        let current_gap = elapsed.saturating_sub(self.last_ms.unwrap_or(0));
+        let max_gap = self.max_observed_gap_ms.max(current_gap);
+        let assessment = if max_gap > ROUTE_GAP_MS {
+            "stalled"
+        } else if recent_ms == VERIFIED_WINDOW_MS
+            && (recent_bps < ROUTE_MIN_BPS || (elapsed >= 300_000 && overall < ROUTE_MIN_BPS))
+        {
+            "low-goodput"
+        } else if elapsed >= 300_000 && overall >= ROUTE_MIN_BPS && recent_bps >= ROUTE_MIN_BPS {
+            "healthy-observed"
+        } else {
+            "observing"
+        };
+        json!({
+            "scope":"conservative published verified peer bytes only; not release acceptance",
+            "observed_elapsed_ms":elapsed,"recent_window_ms":recent_ms,
+            "peer_bytes":total_bytes,"recent_peer_bytes":recent.total(),
+            "overall_bps":overall,"recent_bps":recent_bps,
+            "first_verified_ms":self.first_ms,"last_verified_ms":self.last_ms,
+            "current_gap_ms":current_gap,"max_gap_ms":max_gap,
+            "recent_sampled_route_bytes":{"direct":recent.direct,"relay":recent.relay,"unknown":recent.unknown},
+            "assessment":assessment
+        })
+    }
+}
+
 impl Progress {
     /// Record only a successfully verified, newly written piece.
     pub fn record_peer(&mut self, node: String, route: &str, bytes: u64) {
         self.sources.entry(node).or_default().record(route, bytes);
+        self.verified
+            .record(self.start.elapsed().as_millis() as u64, route, bytes);
         self.phases.verified_peer_piece();
     }
     pub fn update(&self, status: &str) -> Value {
@@ -530,15 +626,16 @@ impl Progress {
             .collect::<Vec<_>>();
         let transfer = peer_bytes + self.origin;
         let elapsed = self.start.elapsed().as_secs_f64().max(0.001);
+        let elapsed_ms = self.start.elapsed().as_millis() as u64;
         let v = json!({"model":self.model,"digest":self.digest,"total":self.size,"completed":transfer+self.reused,
             "peer_bytes":peer_bytes,"origin_bytes":self.origin,"reused_bytes":self.reused,
             "retries":self.retries,"hedges":self.hedges,"sources":sources,"peers":sources.len(),"speed_bps":(transfer as f64/elapsed) as u64,
-            "elapsed_ms":self.start.elapsed().as_millis() as u64,"status":status,"phases":self.phases.snapshot()});
-        self.history
-            .lock()
-            .unwrap()
-            .active
-            .insert(self.id, (v.clone(), self.phases.clone()));
+            "elapsed_ms":elapsed_ms,"status":status,"phases":self.phases.snapshot(),
+            "verified_route_health":self.verified.snapshot(elapsed_ms)});
+        self.history.lock().unwrap().active.insert(
+            self.id,
+            (v.clone(), self.phases.clone(), self.verified.clone()),
+        );
         v
     }
 }
@@ -550,7 +647,7 @@ impl Drop for Progress {
             "interrupted"
         });
         let mut s = self.history.lock().unwrap();
-        s.last = s.active.remove(&self.id).map(|(mut v, phases)| {
+        s.last = s.active.remove(&self.id).map(|(mut v, phases, _verified)| {
             v["phases"] = phases.snapshot();
             v
         });
@@ -560,6 +657,58 @@ impl Drop for Progress {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rolling_verified_goodput_is_bounded_and_detects_recent_collapse() {
+        let mut w = VerifiedRouteWindow::default();
+        for i in 1..=300 {
+            w.record(
+                i * 1000,
+                if i % 2 == 0 { "relay" } else { "direct" },
+                1024 * 1024,
+            );
+        }
+        let healthy = w.snapshot(300_000);
+        assert_eq!(healthy["assessment"], "healthy-observed");
+        assert!(healthy["recent_bps"].as_u64().unwrap() >= ROUTE_MIN_BPS);
+        assert!(w.buckets.len() <= 121);
+        let stale = w.snapshot(430_000);
+        assert_eq!(stale["assessment"], "stalled");
+        assert_eq!(stale["recent_bps"], 0);
+        assert_eq!(stale["current_gap_ms"], 130_000);
+        assert_eq!(stale["peer_bytes"], 300u64 * 1024 * 1024);
+    }
+
+    #[test]
+    fn rolling_window_is_conservative_and_route_bytes_never_relabel() {
+        let mut w = VerifiedRouteWindow::default();
+        w.record(500, "direct", 8);
+        w.record(1000, "relay", 9);
+        w.record(1001, "unknown", 6);
+        let r = w.snapshot(120_001);
+        // Drop the partly overlapping second zero, do not overstate bytes.
+        assert_eq!(r["recent_peer_bytes"], 15);
+        assert_eq!(
+            r["recent_sampled_route_bytes"],
+            json!({"direct":0,"relay":9,"unknown":6})
+        );
+        assert_eq!(r["peer_bytes"], 23);
+        assert_eq!(r["first_verified_ms"], 500);
+    }
+
+    #[test]
+    fn verified_window_does_not_publish_uncommitted_progress() {
+        let stats = Stats::default();
+        let mut p = stats.begin("model", "digest", 100);
+        p.record_peer("synthetic".into(), "direct", 10);
+        let (active, _) = stats.snapshots();
+        assert_eq!(active[0]["peer_bytes"], 0);
+        assert_eq!(active[0]["verified_route_health"]["peer_bytes"], 0);
+        p.update("downloading verified pieces");
+        let (active, _) = stats.snapshots();
+        assert_eq!(active[0]["peer_bytes"], 10);
+        assert_eq!(active[0]["verified_route_health"]["peer_bytes"], 10);
+    }
 
     #[test]
     fn live_phases_do_not_masquerade_as_verified_contributors() {
