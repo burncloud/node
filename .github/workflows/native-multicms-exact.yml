@@ -1,0 +1,75 @@
+name: Exact native combined CMS parser and local dial proof (synthetic)
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/native-multicms-exact.yml'
+      - 'scripts/test-native-multicms-exact.py'
+      - 'scripts/test-native-multicms-exact.ps1'
+permissions:
+  contents: read
+  actions: read
+jobs:
+  exact-native-combined:
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: windows-2025
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify exact existing Windows owner-relay endpoint candidate
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import hashlib,io,json,os,pathlib,runpy,zipfile
+          d=pathlib.Path(os.environ["RUNNER_TEMP"])/"exact-native-combined"
+          d.mkdir(); artifact=d/"candidate.zip"
+          raw="a4941702e2e304baee18f9792917657f1e125bd6d66c41fa01c51b0169b20e09"
+          archive="3354bc0da0d9d4ad3d99b4d1e4e144c92418302670d5f7658ceb4946fd528bef"
+          binary="701c0ac2da8c8e0e54511932ee315ec59cca1447a92d31147b8cc6768e2eab3a"
+          fetch=runpy.run_path("scripts/verify-uploaded-candidate.py")["fetch_exact"]
+          fetch("https://api.github.com/repos/burncloud/node/actions/artifacts/18242519311",
+                os.environ["GH_TOKEN"],"18242519311","52755651781",raw,artifact,
+                artifact_name="burncloud-node-native-windows-x86_64-runtime")
+          assert hashlib.sha256(artifact.read_bytes()).hexdigest()==raw
+          with zipfile.ZipFile(artifact) as z:
+              assert z.testzip() is None
+              receipt=json.loads(z.read("runtime-receipt.json"))
+              assert receipt["source_sha"]=="6af0634ac11682d6ab2b0c89e428d5a4453ae8b1"
+              assert receipt["ci_run_id"]=="52755651781" and receipt["result"]=="native-cpu-portable-candidate-pass"
+              assert receipt["archive_sha256"]==archive and receipt["binary_sha256"]==binary
+              b=z.read("burncloud-node-0.3.2-windows-x86_64-runtime.zip")
+              assert hashlib.sha256(b).hexdigest()==archive and len(b)==8389462
+              with zipfile.ZipFile(io.BytesIO(b)) as inner:
+                  assert inner.testzip() is None
+                  exe=inner.read("burncloud.exe")
+                  assert len(exe)==22352896 and hashlib.sha256(exe).hexdigest()==binary
+                  (d/"burncloud.exe").write_bytes(exe)
+          print("Existing exact native runtime verified, no rebuild.")
+          PY
+      - name: Actual PS5.1 combined CMS to exact Windows parser and two inert loopback dials
+        shell: powershell
+        run: |
+          $root=Join-Path $env:RUNNER_TEMP 'exact-native-combined'
+          $out=Join-Path $env:RUNNER_TEMP 'native-multicms-exact-evidence'
+          New-Item -ItemType Directory -Path $out -ErrorAction Stop | Out-Null
+          python scripts/test-native-multicms-exact.py --binary (Join-Path $root 'burncloud.exe') --powershell (Join-Path $PSHOME 'powershell.exe') --report (Join-Path $out 'ps51.json')
+          if ($LASTEXITCODE -ne 0) {throw 'Native 5.1 exact combined proof failed'}
+      - name: Actual PS7 combined CMS to exact Windows parser and two inert loopback dials
+        shell: pwsh
+        run: |
+          $root=Join-Path $env:RUNNER_TEMP 'exact-native-combined'
+          $out=Join-Path $env:RUNNER_TEMP 'native-multicms-exact-evidence'
+          python scripts/test-native-multicms-exact.py --binary (Join-Path $root 'burncloud.exe') --powershell (Join-Path $PSHOME 'pwsh.exe') --report (Join-Path $out 'ps7.json')
+          if ($LASTEXITCODE -ne 0) {throw 'Native 7 exact combined proof failed'}
+      - name: Upload redacted synthetic outcome only
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-exact-combined-cms-evidence
+          path: ${{ runner.temp }}/native-multicms-exact-evidence/*.json
+          if-no-files-found: warn
+          retention-days: 7
