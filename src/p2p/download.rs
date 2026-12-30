@@ -781,20 +781,41 @@ impl Network {
             // peers must not consume the eight large index-buffer slots.
             let table_slots = tokio::sync::Semaphore::new(8);
             let phases = p.phases.clone();
-            let mut connected = stream::iter(contacts)
-                .map(|ticket| {
+            let mut connected = stream::iter(contacts.enumerate())
+                .map(|(ordinal, ticket)| {
                     let content = &c;
                     let slots = &table_slots;
                     let phases = &phases;
                     async move {
-                        let peer = node.connect(ticket.addr.clone()).await?;
+                        phases.dial_attempt();
+                        let peer = match node.connect(ticket.addr.clone()).await {
+                            Ok(peer) => peer,
+                            Err(error) => {
+                                phases.dial_failed();
+                                return Err(error);
+                            }
+                        };
                         phases.handshake();
+                        phases.register_transport(ordinal, &peer);
                         let _permit = slots.acquire().await?;
-                        let buf =
-                            timeout(Duration::from_secs(15), peer.get(&ticket.cap, None)).await??;
-                        content.check_index(&buf)?;
-                        phases.verified_table();
-                        Ok::<_, anyhow::Error>((peer, ticket, buf))
+                        let table: Result<Vec<u8>> = async {
+                            let buf = timeout(Duration::from_secs(15), peer.get(&ticket.cap, None))
+                                .await??;
+                            content.check_index(&buf)?;
+                            Ok(buf)
+                        }
+                        .await;
+                        match table {
+                            Ok(buf) => {
+                                phases.verified_table();
+                                Ok((peer, ticket, buf))
+                            }
+                            Err(error) => {
+                                phases.table_failed();
+                                phases.register_transport(ordinal, &peer);
+                                Err(error)
+                            }
+                        }
                     }
                 })
                 .buffer_unordered(super::MAX_PEERS);

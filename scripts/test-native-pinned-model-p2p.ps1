@@ -10,6 +10,7 @@ param(
     [switch]$Relay,
     [string]$OwnedRelayConfig,
     [string]$OwnedRelaySha256,
+    [switch]$ProbeOnly,
     [ValidateRange(60,14400)][int]$MaxTransferSeconds=7200
 )
 Set-StrictMode -Version Latest
@@ -55,6 +56,67 @@ function Check-ReceiverStatus([object]$State,[bool]$AllowRelay,[string]$Expected
     Require ($State.relay_policy -is [string] -and $State.relay_policy -ceq $ExpectedPolicy) 'Actual receiver relay policy differs from requested policy'
     Require ($State.source_file -is [bool] -and -not $State.source_file) 'Unexpected persisted source configuration'
     Require ((Count-Exact $State.uploaded) -eq 0 -and @($State.shares).Count -eq 0 -and @($State.peers).Count -eq 0) 'Receiver shared data or saved peers'
+}
+# Only known booleans/enums/integers enter the report. No address, relay URL,
+# peer identity, path identifier, capabilities or raw transport error.
+function Network-Observation([object]$State) {
+    if ($null -eq $State.PSObject.Properties['network_observation'] -or $null -eq $State.network_observation) { return $null }
+    $n=$State.network_observation
+    Require ($n.report_status -is [string] -and $n.report_status -cin @('disabled','pending','available')) 'Invalid network report state'
+    Require ($n.bound_ipv4 -is [bool] -and $n.bound_ipv6 -is [bool]) 'Invalid bound-family observation'
+    $safe=[ordered]@{report_status=$n.report_status;bound_ipv4=$n.bound_ipv4;bound_ipv6=$n.bound_ipv6}
+    if ($n.report_status -ceq 'available') {
+        foreach ($k in @('udp_ipv4_roundtrip','udp_ipv6_roundtrip','global_ipv4_observed','global_ipv6_observed','preferred_relay_observed')) {
+            Require ($n.$k -is [bool]) 'Invalid network observation boolean'
+            $safe[$k]=$n.$k
+        }
+        foreach ($k in @('mapping_varies_ipv4','mapping_varies_ipv6')) {
+            Require ($null -ne $n.PSObject.Properties[$k]) 'Missing NAT mapping observation'
+            Require ($null -eq $n.$k -or $n.$k -is [bool]) 'Invalid NAT mapping observation'
+            $safe[$k]=$n.$k
+        }
+        foreach ($k in @('https_relay_min_ms','qad_ipv4_min_ms','qad_ipv6_min_ms')) {
+            Require ($null -ne $n.PSObject.Properties[$k]) 'Missing relay latency observation'
+            $safe[$k]=if ($null -eq $n.$k) {$null} else {Count-Exact $n.$k}
+        }
+    }
+    return $safe
+}
+function Transport-Observation([object]$Raw,[long]$Elapsed) {
+    Require ($null -ne $Raw) 'Missing transport observation'
+    $dial=Count-Exact $Raw.dial_attempts;$failed=Count-Exact $Raw.dial_failures;$table=Count-Exact $Raw.table_failures
+    Require ($dial -le 32 -and $failed+$table -le $dial) 'Invalid discovery accounting'
+    $seen=@{};$peers=@()
+    foreach ($p in @($Raw.peers)) {
+        $attempt=Count-Exact $p.attempt
+        Require ($attempt -lt $dial -and -not $seen.ContainsKey($attempt) -and $p.fresh -is [bool]) 'Invalid anonymous peer observation'
+        $seen[$attempt]=$true
+        $row=[ordered]@{attempt=$attempt;fresh=$p.fresh;sample_elapsed_ms=$null;observation=$null}
+        if ($null -ne $p.sample_elapsed_ms) {
+            $row.sample_elapsed_ms=Count-Exact $p.sample_elapsed_ms
+            Require ($row.sample_elapsed_ms -le $Elapsed -and $null -ne $p.observation) 'Invalid transport sample time'
+        } else {Require ($null -eq $p.observation -and -not $p.fresh) 'Observation without sample time'}
+        if ($null -ne $p.observation) {
+            $o=$p.observation;$safe=[ordered]@{}
+            foreach ($k in @('direct_ipv4_paths','direct_ipv6_paths','relay_paths','connection_quic_rx_bytes','connection_quic_tx_bytes','connection_sent_packets','connection_lost_packets')) {
+                $safe[$k]=Count-Exact $o.$k
+            }
+            $safe.selected=$null
+            if ($null -ne $o.selected) {
+                $x=$o.selected
+                Require ($x.kind -is [string] -and $x.kind -cin @('direct_ipv4','direct_ipv6','relay','unknown')) 'Invalid sampled path kind'
+                $v=[ordered]@{kind=$x.kind}
+                foreach ($k in @('rtt_ms','cwnd_bytes','mtu_bytes','congestion_events','sent_packets','lost_packets','quic_rx_bytes','quic_tx_bytes')) {$v[$k]=Count-Exact $x.$k}
+                Require ($null -ne $x.PSObject.Properties['bandwidth_estimate_bps']) 'Missing congestion estimate'
+                $v.bandwidth_estimate_bps=if ($null -eq $x.bandwidth_estimate_bps) {$null} else {Count-Exact $x.bandwidth_estimate_bps}
+                $safe.selected=$v
+            }
+            $row.observation=$safe
+        }
+        $peers+=,$row
+    }
+    Require ($peers.Count+$failed -le $dial) 'Invalid peer sample accounting'
+    return [ordered]@{dial_attempts=$dial;dial_failures=$failed;table_failures=$table;peers=$peers}
 }
 function Check-ModelProof([object]$Proof,[string]$Name,[string]$Hash,[long]$Length) {
     Require ($Proof.verified -is [bool] -and $Proof.verified -and $Proof.model -ceq $Name) 'Exact local model proof absent'
@@ -113,6 +175,9 @@ function Phase-Observation([object]$Last,[long]$PeerBytes,[long]$Contributors) {
         if ($deadlines -gt 0) { Require ($peak -gt 0) 'Invalid peer payload observation accounting' }
         $safe['peer_payload_observation']=[ordered]@{raw_body_bytes=$bytes;last_payload_ms=$last;active_piece_requests=$active;peak_piece_requests=$peak;peak_piece_requests_per_source=$sourcePeak;body_deadlines=$deadlines}
     }
+    if ($null -ne $phase.PSObject.Properties['transport_observation']) {
+        $safe['transport_observation']=Transport-Observation $phase.transport_observation $elapsed
+    }
     return $safe
 }
 function Transfer-Totals([object]$Last,[string]$Name,[string]$Hash,[long]$Length) {
@@ -169,6 +234,31 @@ function Partial-Observation([object]$State,[string]$Name,[string]$Hash,[long]$L
         direct_bytes=$totals.direct_bytes;relay_bytes=$totals.relay_bytes;unknown_bytes=$totals.unknown_bytes;
         peers=$totals.peers;sample_elapsed_ms=$totals.elapsed_ms;sample_speed_bps=$totals.speed_bps;
         retries=$totals.retries;hedges=$totals.hedges;phase_observation_status=$totals.phase_observation_status;phases=$totals.phases}
+}
+# Short diagnostic only: a pass is NOT a complete model or GPU proof.
+# Use monotonic wall time and newly verified peer bytes, never cached/raw bytes.
+function Probe-Receipt([object[]]$Samples,[int]$RequestedSeconds) {
+    Require ($RequestedSeconds -ge 300 -and $RequestedSeconds -le 600 -and $Samples.Count -ge 2) 'Invalid bounded probe'
+    $priorTime=-1L;$priorBytes=0L;$firstProgress=$null;$lastProgress=$null;$maxGap=0L;$reused=0L
+    foreach ($s in $Samples) {
+        $ms=Count-Exact $s.elapsed_ms;$bytes=Count-Exact $s.peer_bytes;$reuse=Count-Exact $s.reused_bytes
+        Require ((Count-Exact $s.origin_bytes) -eq 0 -and $ms -gt $priorTime -and $bytes -ge $priorBytes -and $reuse -ge $reused) 'Invalid monotonic probe accounting'
+        if ($bytes -gt $priorBytes) {
+            if ($null -eq $firstProgress) {$firstProgress=$ms}
+            if ($null -ne $lastProgress) {$maxGap=[Math]::Max($maxGap,$ms-$lastProgress)}
+            $lastProgress=$ms
+        }
+        $priorTime=$ms;$priorBytes=$bytes;$reused=$reuse
+    }
+    Require ($priorTime -ge $RequestedSeconds*1000L -and $priorTime -le ($RequestedSeconds+30)*1000L) 'Probe did not run requested duration'
+    if ($null -ne $lastProgress) {$maxGap=[Math]::Max($maxGap,$priorTime-$lastProgress)}
+    $rate=[long][Math]::Floor($priorBytes*1000.0/$priorTime)
+    $passes=$rate -ge 524288L -and $reused -ge 67108864L -and $maxGap -le 60000L -and $null -ne $firstProgress -and $firstProgress -le 60000L
+    return [ordered]@{scope='bounded verified-piece throughput only; NOT full-model verification';
+        result=$(if ($passes) {'pass'} else {'fail'});elapsed_ms=$priorTime;
+        peer_bytes=$priorBytes;reused_bytes=$reused;origin_bytes=0L;verified_goodput_bps=$rate;
+        minimum_goodput_bps=524288L;minimum_reused_bytes=67108864L;first_verified_progress_ms=$firstProgress;max_sampled_progress_gap_ms=$maxGap;
+        samples=$Samples}
 }
 function Local-Directory([string]$Path) {
     $item=Get-Item -LiteralPath $Path
@@ -241,6 +331,7 @@ function Local-Json([string]$Path,[object]$Body=$null,[int]$TimeoutMs=0) {
         if ($null -ne $cancel) { $cancel.Dispose() }
     }
 }
+Require (-not $ProbeOnly -or ($MaxTransferSeconds -ge 300 -and $MaxTransferSeconds -le 600)) 'ProbeOnly requires MaxTransferSeconds between 300 and 600'
 Require ($env:OS -eq 'Windows_NT' -and [Environment]::Is64BitOperatingSystem) 'Native x64 Windows required'
 $exe=(Local-File $Binary).FullName
 Require ((Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant() -ceq $BinarySha256) 'Binary SHA mismatch'
@@ -275,6 +366,7 @@ $reportPath=Join-Path $work 'p2p-model-report.json'
 $report=[ordered]@{result='fail';scope='native pinned Qwen3-4B model acquisition only; no GPU or production claim';binary_sha256=$BinarySha256;source_sha=$SourceSha;model=$model;sha256=$pin;bytes=$bytes;relay_allowed=[bool]$Relay;requested_relay_policy=$relayPolicy;start_utc=[DateTime]::UtcNow.ToString('o')}
 if ($relayPolicy -ceq 'custom') { $report.owned_relay_config_sha256=$OwnedRelaySha256 }
 $stage='isolated-receiver'
+$probeStopped=$false
 $node=$null;$fetch=$null;$http=$null
 $changed=@{}
 try {
@@ -331,26 +423,58 @@ try {
         # shell history, report, or any copy to the model cache.
         $reader=[IO.File]::Open($ticket.FullName,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read)
         try { $reader.CopyTo($fetch.StandardInput.BaseStream);$fetch.StandardInput.Close() } finally { $reader.Dispose() }
-        $exited=$fetch.WaitForExit($MaxTransferSeconds*1000)
-        if (-not $exited) { $report.transfer_timeout=$true }
-        Require $exited 'P2P transfer timed out; rerun the same dedicated cache to resume'
-        Require ($fetch.ExitCode -eq 0 -and -not $node.HasExited) 'P2P fetch failed; no origin fallback'
-        $state=Local-Json '/api/p2p'
-        Check-ReceiverStatus $state ([bool]$Relay) $relayPolicy
-        $report.transfer=Transfer-Receipt $state.last $model $pin $bytes
-        Require ($Relay -or $report.transfer.relay_bytes -eq 0L) 'Unexpected relay bytes'
-        $report.acquisition='p2p-transfer-or-verified-resume'
+        if ($ProbeOnly) {
+            $timer=[Diagnostics.Stopwatch]::StartNew()
+            $samples=New-Object 'System.Collections.Generic.List[object]'
+            $samples.Add([ordered]@{elapsed_ms=0L;peer_bytes=0L;reused_bytes=0L;origin_bytes=0L})
+            $exited=$false
+            while ($timer.ElapsedMilliseconds -lt $MaxTransferSeconds*1000L) {
+                $remaining=$MaxTransferSeconds*1000L-$timer.ElapsedMilliseconds
+                $exited=$fetch.WaitForExit([int][Math]::Max(1,[Math]::Min(15000,$remaining)))
+                if ($exited) {break}
+                $state=Local-Json '/api/p2p' $null 3000
+                Check-ReceiverStatus $state ([bool]$Relay) $relayPolicy
+                if (@($state.active).Count -gt 0 -or $null -ne $state.last) {
+                    $ob=Partial-Observation $state $model $pin $bytes ([bool]$Relay) $relayPolicy
+                    $samples.Add([ordered]@{elapsed_ms=[long]$timer.ElapsedMilliseconds;peer_bytes=$ob.peer_bytes;reused_bytes=$ob.reused_bytes;origin_bytes=$ob.origin_bytes})
+                    $report.partial_observation=$ob
+                    $report.network_observation=Network-Observation $state
+                } else {
+                    $samples.Add([ordered]@{elapsed_ms=[long]$timer.ElapsedMilliseconds;peer_bytes=0L;reused_bytes=0L;origin_bytes=0L})
+                }
+            }
+            if (-not $exited -and -not $fetch.HasExited) {
+                $report.probe=Probe-Receipt $samples.ToArray() $MaxTransferSeconds
+                $report.result=if ($report.probe.result -ceq 'pass') {'probe-pass'} else {'probe-fail'}
+                $report.verified=$false
+                $probeStopped=$true
+                Write-Output ("Bounded probe: "+$report.probe.verified_goodput_bps+" verified bytes/s; preserved cache.")
+            } else {$exited=$true}
+        } else { $exited=$fetch.WaitForExit($MaxTransferSeconds*1000) }
+        if (-not $probeStopped) {
+            if (-not $exited) { $report.transfer_timeout=$true }
+            Require $exited 'P2P transfer timed out; rerun the same dedicated cache to resume'
+            Require ($fetch.ExitCode -eq 0 -and -not $node.HasExited) 'P2P fetch failed; no origin fallback'
+            $state=Local-Json '/api/p2p'
+            Check-ReceiverStatus $state ([bool]$Relay) $relayPolicy
+            $report.network_observation=Network-Observation $state
+            $report.transfer=Transfer-Receipt $state.last $model $pin $bytes
+            Require ($Relay -or $report.transfer.relay_bytes -eq 0L) 'Unexpected relay bytes'
+            $report.acquisition='p2p-transfer-or-verified-resume'
+        }
     } else {
         Require ($existing[0].digest -ceq $pin -and (Count-Exact $existing[0].size) -eq $bytes) 'Existing model differs; never replace'
         $report.acquisition='verified-local-model'
     }
-    $stage='independent-verification'
-    Check-ModelProof (Local-Json '/api/verify' @{model=$model}) $model $pin $bytes
-    $blob=Local-File (Join-Path $modelRoot ('blobs\sha256-'+$pin))
-    Require ($blob.Length -eq $bytes -and (Get-FileHash -LiteralPath $blob.FullName -Algorithm SHA256).Hash.ToLowerInvariant() -ceq $pin) 'Independent disk readback mismatch'
-    $report.verified=$true
-    $report.result='pass'
-    Write-Output ("Verified GGUF path: "+$blob.FullName)
+    if (-not $probeStopped) {
+        $stage='independent-verification'
+        Check-ModelProof (Local-Json '/api/verify' @{model=$model}) $model $pin $bytes
+        $blob=Local-File (Join-Path $modelRoot ('blobs\sha256-'+$pin))
+        Require ($blob.Length -eq $bytes -and (Get-FileHash -LiteralPath $blob.FullName -Algorithm SHA256).Hash.ToLowerInvariant() -ceq $pin) 'Independent disk readback mismatch'
+        $report.verified=$true
+        $report.result='pass'
+        Write-Output ("Verified GGUF path: "+$blob.FullName)
+    }
 } catch {
     $report.failure_stage=$stage
     $report.failure_type=$_.Exception.GetType().Name
@@ -359,6 +483,7 @@ try {
         # probe may still be active; this is read-only and time-bounded.
         try {
             $state=Local-Json '/api/p2p' $null 3000
+            $report.network_observation=Network-Observation $state
             $report.partial_observation=Partial-Observation $state $model $pin $bytes ([bool]$Relay) $relayPolicy
             $report.partial_observation_status='available'
         } catch {
@@ -385,4 +510,4 @@ try {
     [IO.File]::WriteAllText($reportPath,($report | ConvertTo-Json -Depth 8),(New-Object Text.UTF8Encoding($false)))
     Write-Output "Pinned model report: $reportPath"
 }
-Require ($report.result -eq 'pass') 'Pinned model acquisition did not pass'
+Require ($report.result -ceq 'pass' -or ($ProbeOnly -and $report.result -ceq 'probe-pass')) 'Pinned model acquisition or bounded probe did not pass'

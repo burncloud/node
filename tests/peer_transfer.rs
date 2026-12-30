@@ -601,6 +601,21 @@ async fn cold_single_seed_verifies_one_piece_before_opening_extra_streams() -> R
     assert_eq!(raw["raw_body_bytes"], data.len());
     assert_eq!(raw["active_piece_requests"], 0);
     assert_eq!(raw["body_deadlines"], 0);
+    assert_eq!(status["network_observation"]["report_status"], "disabled");
+    assert!(
+        status["network_observation"]
+            .get("udp_ipv4_roundtrip")
+            .is_none()
+    );
+    let transport = &status["last"]["phases"]["transport_observation"];
+    assert_eq!(transport["dial_attempts"], 1);
+    assert_eq!(transport["dial_failures"], 0);
+    assert_eq!(transport["table_failures"], 0);
+    assert_eq!(transport["peers"].as_array().unwrap().len(), 1);
+    let sampled = &transport["peers"][0]["observation"];
+    assert_eq!(sampled["selected"]["kind"], "direct_ipv4");
+    assert!(sampled["connection_quic_rx_bytes"].as_u64().unwrap() >= data.len() as u64);
+    assert!(sampled.get("remote_addr").is_none());
     assert!(matches!(
         raw["peak_piece_requests_per_source"].as_u64(),
         Some(1..=2)

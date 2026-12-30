@@ -141,6 +141,16 @@ HTTPS 直连和常规仓库下载共用有序写入逻辑。剩余文件至少 1
 
 `relay_policy` 为 `disabled`、`public` 或 `custom`，仅标识所有者的配置方式，不暴露中继地址或代表当前连接路由。
 
+跨网诊断中，`network_observation` 只读取已有 Iroh 端点运行的网络报告：端点未启动时为 null；直连模式报告为 disabled（不是 UDP 不通的证明）；中继授权后报告未就绪为 pending。available 时记录 IPv4/IPv6 UDP 往返是否完成、映射随目标变化的可选布尔值、是否观察到全局地址、HTTPS/QAD 最小延迟；不输出实际地址、端口或中继 URL，也不启动新的诊断流量。一次未成功的 QAD 或映射变化不是某台 NAT 的最终定性。
+
+`phases.transport_observation` 区分拨号尝试/失败和已握手后的分片表失败。每个匿名尝试序号附带最新可用 QUIC 统计，包括 IPv4/IPv6/中继路径数、选中路径类别、RTT、拥塞窗口、带宽估计（可能为空）、MTU、拥塞事件、已发送和丢失包数，以及连接/路径 QUIC datagram 字节。fresh=true 表示本次快照读取，false 表示保留此前样本；sample_elapsed_ms 是样本相对任务起点的时间。没有可用样本为 null。计数可能在重连或路径切换时重置；它们包含协议开销，绝不充当有效分片、物理线路字节或远端确认收到的模型字节。仅用已校验的 peer_bytes 计算下载有效吞吐。
+
+国内↔海外验收先短测 5–10 分钟同一固定模型、同一缓存和授权端点，记录本地两端网络报告与 QUIC 观察、raw body 和 verified bytes，区分直连不可达、RTT/丢包、滴流和发送端瓶颈。目标有效吞吐至少 0.5 MiB/s、理想 2 MiB/s；不足先保留缓存和证据，再换经授权的可达近端自有中继或真实独立来源，公共开发中继不用于绕过服务限速。完整权重哈希、origin_bytes=0、断点复用和反向实机测试仍须分别通过。
+
+Windows 固定 4B 验收脚本 `scripts/test-native-pinned-model-p2p.ps1` 支持 `-ProbeOnly -MaxTransferSeconds 300`（范围 300–600 秒），仍用同一个 WorkParent 和私有 TicketFile，不清缓存，不退回源站。短测使用单调时钟和新已校验字节，最低 524,288 bytes/s、复用至少 67,108,864 bytes，60 秒内观察到首次有效进度，此后采样间隔内无超过 60 秒的长停顿；probe-pass 仅表示此段测速合格，verified=false，绝不是整模型完成或 GPU 验收。通过后去掉 ProbeOnly 参数再完整下载，若全文件提前完成则仍执行独立 SHA-256 复核。
+
+
+
 `last` 只记录最近一次分片任务，不包括随后可能发生的普通仓库回退和模型清单写入。请以命令退出码或 API 最终响应判断安装是否成功。
 
 本版用于授权 GGUF 分发。它没有接入公网资源索引、迅雷私有网络、磁力链、BT 或电驴。只分享安装完成的完整权重。不会在下载途中向第三方转发分片。

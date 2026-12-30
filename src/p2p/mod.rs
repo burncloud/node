@@ -492,6 +492,7 @@ impl Network {
             _ => "public",
         };
         json!({"enabled":s.enabled,"relay":s.relay,"relay_policy":relay_policy,"receive_only":s.receive_only,"source_file":s.sources.is_some(),"node_id":self.node.get().map(|n|n.address().id.to_string()).unwrap_or_default(),
+            "network_observation":self.node.get().map(Node::network_observation),
             "parallelism":s.parallelism,"upload_limit_bps":s.up.rate,"download_limit_bps":s.down.rate,
             "uploaded":s.stats.uploaded.load(Ordering::Relaxed),"downloaded":s.stats.downloaded.load(Ordering::Relaxed),
             "peers":peers,"shares":shares,"active":active,"last":last})

@@ -1,3 +1,4 @@
+use crate::transport::{Peer, PeerObservation};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
@@ -110,6 +111,9 @@ pub(super) struct Progress {
 /// contain no peer identities, ticket, addresses, or raw transport errors.
 #[derive(Default)]
 struct PhaseTimes {
+    dial_attempts: u64,
+    dial_failures: u64,
+    table_failures: u64,
     first_handshake_ms: Option<u64>,
     first_verified_table_ms: Option<u64>,
     verified_table_sources: u64,
@@ -124,9 +128,17 @@ struct PhaseTimes {
     active_by_source: BTreeMap<usize, u64>,
     peer_piece_body_deadlines: u64,
 }
+struct PeerDiagnostic {
+    observer: PeerObservation,
+    last: Option<Value>,
+    last_sample_ms: Option<u64>,
+}
 pub(super) struct TransferPhases {
     start: Instant,
     times: Mutex<PhaseTimes>,
+    // Anonymous attempt ordinals, not node identities or ticket material.
+    // Weak observers do not keep rejected or disconnected sessions alive.
+    transport_peers: Mutex<BTreeMap<usize, PeerDiagnostic>>,
 }
 
 /// Count outstanding requests, including sender admission and body reads,
@@ -154,6 +166,7 @@ impl TransferPhases {
         Self {
             start,
             times: Mutex::new(PhaseTimes::default()),
+            transport_peers: Mutex::new(BTreeMap::new()),
         }
     }
     fn mark(&self, field: impl FnOnce(&mut PhaseTimes) -> &mut Option<u64>) {
@@ -161,6 +174,47 @@ impl TransferPhases {
         let mut times = self.times.lock().unwrap();
         let slot = field(&mut times);
         *slot = Some(slot.map_or(elapsed, |old| old.min(elapsed)));
+    }
+    pub fn dial_attempt(&self) {
+        self.times.lock().unwrap().dial_attempts += 1;
+    }
+    pub fn dial_failed(&self) {
+        self.times.lock().unwrap().dial_failures += 1;
+    }
+    pub fn table_failed(&self) {
+        self.times.lock().unwrap().table_failures += 1;
+    }
+    pub fn register_transport(&self, ordinal: usize, peer: &Peer) {
+        let observer = peer.observation();
+        let last = observer.sample();
+        let last_sample_ms = last
+            .as_ref()
+            .map(|_| self.start.elapsed().as_millis() as u64);
+        self.transport_peers.lock().unwrap().insert(
+            ordinal,
+            PeerDiagnostic {
+                observer,
+                last,
+                last_sample_ms,
+            },
+        );
+    }
+    fn transport_snapshot(&self, elapsed: u64) -> Vec<Value> {
+        self.transport_peers
+            .lock()
+            .unwrap()
+            .iter_mut()
+            .map(|(&ordinal, entry)| {
+                let sample = entry.observer.sample();
+                let fresh = sample.is_some();
+                if let Some(value) = sample {
+                    entry.last = Some(value);
+                    entry.last_sample_ms = Some(elapsed);
+                }
+                json!({"attempt":ordinal,"fresh":fresh,"sample_elapsed_ms":entry.last_sample_ms,
+                "observation":entry.last})
+            })
+            .collect()
     }
     pub fn handshake(&self) {
         self.mark(|t| &mut t.first_handshake_ms);
@@ -221,8 +275,16 @@ impl TransferPhases {
     }
     fn snapshot(&self) -> Value {
         let t = self.times.lock().unwrap();
+        let elapsed = self.start.elapsed().as_millis() as u64;
+        let samples = self.transport_snapshot(elapsed);
         json!({
             "observed_elapsed_ms": self.start.elapsed().as_millis() as u64,
+            "transport_observation": {
+                "dial_attempts": t.dial_attempts,
+                "dial_failures": t.dial_failures,
+                "table_failures": t.table_failures,
+                "peers": samples,
+            },
             "first_handshake_ms": t.first_handshake_ms,
             "first_verified_table_ms": t.first_verified_table_ms,
             "verified_table_sources": t.verified_table_sources,
