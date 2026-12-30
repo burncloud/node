@@ -52,6 +52,26 @@ def public_certificate(path,pin):
                        stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,check=True,timeout=20)
     return pem
 
+def owner_auth_path(path):
+    # Metadata only. The exact Rust Node validates its protected file handle.
+    # Never open, hash, parse, copy, or print the owner credential here.
+    if path is None:
+        return None
+    path=Path(path)
+    need(path.is_absolute() and not any(c in str(path) for c in ("\n","\r","\0")),
+         "absolute local relay authorization file required")
+    try:m=path.lstat()
+    except OSError:raise ValueError("owner relay authorization file unavailable") from None
+    need(stat.S_ISREG(m.st_mode) and m.st_nlink==1 and m.st_uid==os.getuid()
+         and m.st_mode & 0o077==0 and 0<m.st_size<=16384,"owner-private authorization file metadata required")
+    return path
+
+def check_auth_status(state,expected):
+    # Older binaries remain compatible only in explicit no-auth mode.
+    value=state.get("relay_auth_configured")
+    need((value is expected) or (not expected and "relay_auth_configured" not in state),
+         "actual owner relay authorization configuration differs from request")
+
 def preflight(a,model_pin=PIN,model_size=SIZE,allow_loopback=False):
     need(os.name=="posix" and Path("/proc/self").is_dir(),"Linux owner source required")
     binary,model=regular(a.binary),regular(a.model)
@@ -60,6 +80,7 @@ def preflight(a,model_pin=PIN,model_size=SIZE,allow_loopback=False):
     pem=public_certificate(a.recipient,a.recipient_sha256)
     cfg=M["read_owned_relay_config"](str(regular(a.owned_relay_config)),pin_string(a.owned_relay_sha256))
     count=verify_owner_urls(cfg,allow_loopback)
+    owner_auth_path(getattr(a,"owned_relay_auth_file",None))
     pin_string(a.source_sha,40)
     out=Path(a.output_dir)
     need(out.is_absolute() and not out.exists() and not out.is_symlink() and out.parent.is_dir(),"new absolute output directory required")
@@ -104,10 +125,11 @@ def stop_process(p):
 def run(a,model_pin=PIN,model_size=SIZE,model_name=MODEL,allow_loopback=False,
         ready_seconds=IDLE_READY_SECONDS,hard_seconds=HARD_PROCESS_SECONDS,first_window=FIRST_WINDOW_MS,min_ready=3600):
     binary,model,pem,cfg,count=preflight(a,model_pin,model_size,allow_loopback)
+    auth=owner_auth_path(getattr(a,"owned_relay_auth_file",None))
     info={"scope":"local offline preflight; does not prove network readiness", "binary_sha256":a.binary_sha256,
           "source_sha":a.source_sha,"model_sha256":model_pin,"model_bytes":model_size,
           "recipient_public_sha256":a.recipient_sha256,"owned_relay_config_sha256":a.owned_relay_sha256,
-          "owner_relay_count":count,"upload_limit_bps":CAP,"result":"preflight-pass"}
+          "owner_relay_count":count,"requested_relay_auth_configured":auth is not None,"upload_limit_bps":CAP,"result":"preflight-pass"}
     if not a.serve_probe:
         print(json.dumps(info));return info
     out=Path(a.output_dir)
@@ -124,6 +146,7 @@ def run(a,model_pin=PIN,model_size=SIZE,model_name=MODEL,allow_loopback=False,
              "BURNCLOUD_REGISTRY":"off","BURNCLOUD_LLAMA_ENGINE_DIR":"off",
              "BURNCLOUD_P2P":"relay","BURNCLOUD_P2P_RELAY_URLS":cfg.decode("ascii"),
              "BURNCLOUD_P2P_UPLOAD_BPS":str(CAP),"BURNCLOUD_P2P_PARALLELISM":"2"}
+        if auth is not None:env["BURNCLOUD_P2P_RELAY_AUTH_FILE"]=str(auth)
         private=root/"ticket.private"
         start=time.monotonic()
         try:
@@ -142,6 +165,7 @@ def run(a,model_pin=PIN,model_size=SIZE,model_name=MODEL,allow_loopback=False,
                     except (OSError,ValueError):pass
                 time.sleep(.2)
             else:raise ValueError("owner source readiness timeout")
+            check_auth_status(api(port,"p2p"),auth is not None)
             mf=root/"Modelfile";mf.write_text("FROM "+str(model)+"\n")
             subprocess.run([str(binary),"create",model_name,"-f",str(mf)],env=env,cwd=root,stdin=subprocess.DEVNULL,
                            stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,check=True,timeout=180)
@@ -152,6 +176,7 @@ def run(a,model_pin=PIN,model_size=SIZE,model_name=MODEL,allow_loopback=False,
             state=api(port,"p2p")
             need(len(state["shares"])==1 and state["shares"][0]["digest"]=="sha256:"+model_pin
                  and state["shares"][0]["size"]==model_size,"unexpected source share scope")
+            check_auth_status(state,auth is not None)
             snapshot=observation(state,"custom",CAP)
             # Never open, read, decode, or log the actual source grant.
             cipher_tmp=root/"sealed.cms";seal(private,cert,cipher_tmp);private.unlink()
@@ -165,11 +190,14 @@ def run(a,model_pin=PIN,model_size=SIZE,model_name=MODEL,allow_loopback=False,
                       "seed_binary_sha256":a.binary_sha256,"first_probe_stop_ms":first_window}
             write_status(out/"status.json",status_value(identity,expires,0,None,0,"awaiting-first-payload",0))
             write_json(out/"receipt.json",{**info,**identity,"scope":"owner one-shot probe seed only; no WAN/data proof",
-                       "result":"ready","expires_at_utc":expires,"initial_observation":snapshot})
+                       "result":"ready","expires_at_utc":expires,"initial_observation":snapshot,
+                       "confirmed_relay_auth_configured":state.get("relay_auth_configured")})
             armed=True;reason="hard-deadline";first=None
             print("Owner probe ready; encrypted ticket and redacted receipt only.",flush=True)
             while p.poll() is None and time.monotonic()-ready_at<remaining:
-                snap=observation(api(port,"p2p"),"custom",CAP)
+                state=api(port,"p2p")
+                check_auth_status(state,auth is not None)
+                snap=observation(state,"custom",CAP)
                 ms=int((time.monotonic()-ready_at)*1000)
                 samples.append({"elapsed_ms":ms,**snap})
                 need(len(samples)<=800,"bounded source observations")
@@ -212,6 +240,7 @@ if __name__=="__main__":
     p=argparse.ArgumentParser(description=__doc__)
     for key in ("binary","model","recipient","owned-relay-config","output-dir"):p.add_argument("--"+key,type=Path,required=True)
     for key in ("binary-sha256","source-sha","recipient-sha256","owned-relay-sha256"):p.add_argument("--"+key,required=True)
+    p.add_argument("--owned-relay-auth-file",type=Path,help="owner-private local file path; never send or print its contents")
     p.add_argument("--serve-probe",action="store_true",help="explicitly start one owner-approved bounded private probe")
     a=p.parse_args()
     os.umask(0o077)

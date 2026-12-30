@@ -5,7 +5,7 @@ $source=Join-Path $PSScriptRoot 'test-native-pinned-model-p2p.ps1'
 $tokens=$null;$errors=$null
 $ast=[Management.Automation.Language.Parser]::ParseFile($source,[ref]$tokens,[ref]$errors)
 if ($errors.Count -gt 0) { throw ($errors | Out-String) }
-$wanted=@('Require','Check-TicketEnvelope','Start-NoBomTicketChild','Count-Exact','Expected-RelayPolicy','Decode-OwnedRelayConfig','Check-ReceiverStatus','Local-Directory','Local-File','Read-OwnedRelayConfig','Check-ModelProof','Phase-Observation','Network-Observation','Transport-Observation','Probe-Receipt','Transfer-Totals','Transfer-Receipt','Partial-Observation','Check-ForcedRoute')
+$wanted=@('Require','Check-TicketEnvelope','Start-NoBomTicketChild','Count-Exact','Expected-RelayPolicy','Decode-OwnedRelayConfig','Check-ReceiverStatus','Local-Directory','Local-File','Resolve-OwnerRelayAuthPath','Read-OwnedRelayConfig','Check-ModelProof','Phase-Observation','Network-Observation','Transport-Observation','Probe-Receipt','Transfer-Totals','Transfer-Receipt','Partial-Observation','Check-ForcedRoute')
 $defs=@($ast.EndBlock.Statements | Where-Object {$_ -is [Management.Automation.Language.FunctionDefinitionAst] -and $_.Name -in $wanted})
 if ($defs.Count -ne $wanted.Count) { throw 'Missing receipt functions' }
 . ([ScriptBlock]::Create(($defs | ForEach-Object {$_.Extent.Text}) -join "`n"))
@@ -411,6 +411,18 @@ Check-ReceiverStatus $forced $true 'custom' $true;$passed++
 $forced.parallelism=2L;$forced.download_limit_bps=0L
 Expect-Failure {Check-ReceiverStatus $forced $true 'custom' $true $true} 'Actual dual-stream limits differ'
 $forced.download_limit_bps=2097152L
+Expect-Failure {Check-ReceiverStatus $forced $true 'custom' $true $true $true} 'authorization is not confirmed'
+$forced|Add-Member -NotePropertyName relay_auth_configured -NotePropertyValue $false
+Check-ReceiverStatus $forced $true 'custom' $true $true $false;$passed++
+Expect-Failure {Check-ReceiverStatus $forced $true 'custom' $true $true $true} 'authorization is not confirmed'
+$forced.relay_auth_configured=$true
+Check-ReceiverStatus $forced $true 'custom' $true $true $true;$passed++
+Expect-Failure {Check-ReceiverStatus $forced $true 'custom' $true $true $false} 'Unexpected owner relay authorization'
+$forced.relay_auth_configured='true'
+Expect-Failure {Check-ReceiverStatus $forced $true 'custom' $true $true $true} 'authorization is not confirmed'
+$forced.relay_auth_configured=$false
+Expect-Failure {Resolve-OwnerRelayAuthPath 'relative.json' 'custom'} 'absolute local file'
+Expect-Failure {Resolve-OwnerRelayAuthPath 'C:\synthetic.json' 'public'} 'explicit custom policy'
 
 Expect-Failure {Check-ReceiverStatus $forced $true 'custom' $false} 'Unexpected relay-only mode'
 $goodRoute=[ordered]@{peer_bytes=600L;origin_bytes=0L;direct_bytes=0L;relay_bytes=600L;unknown_bytes=0L}

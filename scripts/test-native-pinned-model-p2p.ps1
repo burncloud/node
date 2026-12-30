@@ -11,6 +11,7 @@ param(
     [switch]$RelayOnly,
     [string]$OwnedRelayConfig,
     [string]$OwnedRelaySha256,
+    [string]$OwnedRelayAuthFile,
     [switch]$ProbeOnly,
     [ValidateSet('Resume','Cold')][string]$ProbeProfile='Resume',
     [switch]$RequireTwoRelayEndpoints,
@@ -98,10 +99,16 @@ function Decode-OwnedRelayConfig([byte[]]$Raw,[string]$Pin) {
     # port, duplicates, allowlist size and transport policy.
     return [Text.Encoding]::ASCII.GetString($Raw)
 }
-function Check-ReceiverStatus([object]$State,[bool]$AllowRelay,[string]$ExpectedPolicy,[bool]$ForceRelay=$false,[bool]$DualLimits=$false) {
+function Check-ReceiverStatus([object]$State,[bool]$AllowRelay,[string]$ExpectedPolicy,[bool]$ForceRelay=$false,[bool]$DualLimits=$false,[bool]$ExpectAuth=$false) {
     Require ($State.enabled -is [bool] -and $State.enabled -and $State.receive_only -is [bool] -and $State.receive_only) 'Not receiver-only'
     Require ($State.relay -is [bool] -and $State.relay -eq $AllowRelay) 'Unexpected relay policy'
     Require ($State.relay_policy -is [string] -and $State.relay_policy -ceq $ExpectedPolicy) 'Actual receiver relay policy differs from requested policy'
+    $auth=$State.PSObject.Properties['relay_auth_configured']
+    if ($ExpectAuth) {
+        Require ($ExpectedPolicy -ceq 'custom' -and $null -ne $auth -and $auth.Value -is [bool] -and $auth.Value) 'Explicit owner relay authorization is not confirmed'
+    } elseif ($null -ne $auth) {
+        Require ($auth.Value -is [bool] -and -not $auth.Value) 'Unexpected owner relay authorization configuration'
+    }
     $flag=$State.PSObject.Properties['relay_only']
     if ($ForceRelay) {
         Require ($null -ne $flag -and $flag.Value -is [bool] -and $flag.Value) 'Explicit relay-only mode is not confirmed'
@@ -252,7 +259,7 @@ function Phase-Observation([object]$Last,[long]$PeerBytes,[long]$Contributors) {
     }
     return $safe
 }
-function Transfer-Totals([object]$Last,[string]$Name,[string]$Hash,[long]$Length,[System.Collections.Generic.Dictionary[string,long]]$SourceSlots=$null) {
+function Transfer-Totals([object]$Last,[string]$Name,[string]$Hash,[long]$Length,[System.Collections.Generic.Dictionary[string,long]]$SourceSlots=$null,[bool]$ExpectAuth=$false) {
     Require ($Last.model -ceq $Name -and $Last.digest -ceq ('sha256:'+$Hash)) 'Transfer model identity mismatch'
     $completed=Count-Exact $Last.completed
     Require ((Count-Exact $Last.total) -eq $Length -and $completed -le $Length) 'Transfer length mismatch'
@@ -309,8 +316,8 @@ function Check-ForcedRoute([object]$Totals,[object]$State,[bool]$ForceRelay=$fal
         Require ($null -ne $obs -and -not $obs.bound_ipv4 -and -not $obs.bound_ipv6) 'Successful forced relay bytes require no direct IP socket observation'
     }
 }
-function Partial-Observation([object]$State,[string]$Name,[string]$Hash,[long]$Length,[bool]$AllowRelay,[string]$ExpectedPolicy,[bool]$ForceRelay=$false,[System.Collections.Generic.Dictionary[string,long]]$SourceSlots=$null) {
-    Check-ReceiverStatus $State $AllowRelay $ExpectedPolicy $ForceRelay
+function Partial-Observation([object]$State,[string]$Name,[string]$Hash,[long]$Length,[bool]$AllowRelay,[string]$ExpectedPolicy,[bool]$ForceRelay=$false,[System.Collections.Generic.Dictionary[string,long]]$SourceSlots=$null,[bool]$ExpectAuth=$false) {
+    Check-ReceiverStatus $State $AllowRelay $ExpectedPolicy $ForceRelay $false $ExpectAuth
     $active=@($State.active)
     Require ($active.Count -le 1) 'Ambiguous isolated receiver transfer'
     if ($active.Count -eq 1) {
@@ -489,6 +496,14 @@ function Local-File([string]$Path) {
     $null=Local-Directory $item.DirectoryName
     return $item
 }
+function Resolve-OwnerRelayAuthPath([string]$Path,[string]$Policy) {
+    Require ($Policy -ceq 'custom' -and $Path -cmatch '^[A-Za-z]:\\') 'Owner relay authorization requires explicit custom policy and absolute local file'
+    # Metadata only: never open, read, hash, copy, or print this private file.
+    # Native Node validates the owner-only directory and file handle.
+    try { $file=Local-File $Path } catch {throw 'Owner relay authorization local file unavailable or unsafe'}
+    Require ($file.Length -gt 0 -and $file.Length -le 16384) 'Invalid relay authorization file size'
+    return $file.FullName
+}
 function Read-OwnedRelayConfig([string]$Path,[string]$Pin) {
     $file=Local-File $Path
     $stream=[IO.File]::Open($file.FullName,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read)
@@ -556,6 +571,9 @@ Require ((Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvarian
 $parent=Local-Directory $WorkParent
 $relayPolicy=Expected-RelayPolicy ([bool]$Relay) ($PSBoundParameters.ContainsKey('OwnedRelayConfig')) ($PSBoundParameters.ContainsKey('OwnedRelaySha256')) ([bool]$RelayOnly)
 $relayConfig=$null
+$relayAuthPath=$null
+$expectAuth=$PSBoundParameters.ContainsKey('OwnedRelayAuthFile')
+if ($expectAuth) { $relayAuthPath=Resolve-OwnerRelayAuthPath $OwnedRelayAuthFile $relayPolicy }
 if ($relayPolicy -ceq 'custom') {
     Require (-not [string]::IsNullOrWhiteSpace($OwnedRelayConfig)) 'Owned relay configuration file required'
     $relayConfig=Read-OwnedRelayConfig $OwnedRelayConfig $OwnedRelaySha256
@@ -584,7 +602,7 @@ if (Test-Path -LiteralPath $modelRoot) { $null=Local-Directory $modelRoot }
 $work=Join-Path $cache ('attempt-'+[Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $work | Out-Null
 $reportPath=Join-Path $work 'p2p-model-report.json'
-$report=[ordered]@{result='fail';probe_profile=$ProbeProfile;require_two_relay_endpoints=[bool]$RequireTwoRelayEndpoints;scope='native pinned Qwen3-4B model acquisition only; no GPU or production claim';binary_sha256=$BinarySha256;source_sha=$SourceSha;model=$model;sha256=$pin;bytes=$bytes;relay_allowed=[bool]$Relay;requested_relay_policy=$relayPolicy;requested_relay_only=[bool]$RelayOnly;relay_only_route_proven=$false;start_utc=[DateTime]::UtcNow.ToString('o')}
+$report=[ordered]@{result='fail';probe_profile=$ProbeProfile;require_two_relay_endpoints=[bool]$RequireTwoRelayEndpoints;scope='native pinned Qwen3-4B model acquisition only; no GPU or production claim';binary_sha256=$BinarySha256;source_sha=$SourceSha;model=$model;sha256=$pin;bytes=$bytes;relay_allowed=[bool]$Relay;requested_relay_policy=$relayPolicy;requested_relay_only=[bool]$RelayOnly;requested_relay_auth_configured=[bool]$expectAuth;relay_only_route_proven=$false;start_utc=[DateTime]::UtcNow.ToString('o')}
 if ($relayPolicy -ceq 'custom') { $report.owned_relay_config_sha256=$OwnedRelaySha256 }
 $stage='isolated-receiver'
 $probeStopped=$false
@@ -600,6 +618,7 @@ try {
     }
     $settings=@{BURNCLOUD_HOST='127.0.0.1:0';BURNCLOUD_MODELS=$modelRoot;BURNCLOUD_REGISTRY='off';BURNCLOUD_P2P=$(if ($Relay) {'receive-relay'} else {'receive-direct'});BURNCLOUD_LLAMA_ENGINE_DIR='off'}
     if ($relayPolicy -ceq 'custom') { $settings['BURNCLOUD_P2P_RELAY_URLS']=$relayConfig }
+    if ($expectAuth) { $settings['BURNCLOUD_P2P_RELAY_AUTH_FILE']=$relayAuthPath }
     if ($RelayOnly) { $settings['BURNCLOUD_P2P_RELAY_ONLY']='1' }
     if ($RequireTwoRelayEndpoints) {
         $settings['BURNCLOUD_P2P_PARALLELISM']='2'
@@ -631,13 +650,14 @@ try {
     $runtime=Local-Json '/api/runtime'
     Require ($runtime.runtime -ceq 'burncloud-node' -and -not $runtime.inference) 'Expected Node without inference engine'
     $initialReceiver=Local-Json '/api/p2p'
-    Check-ReceiverStatus $initialReceiver ([bool]$Relay) $relayPolicy ([bool]$RelayOnly) ([bool]$RequireTwoRelayEndpoints)
+    Check-ReceiverStatus $initialReceiver ([bool]$Relay) $relayPolicy ([bool]$RelayOnly) ([bool]$RequireTwoRelayEndpoints) ([bool]$expectAuth)
     if ($RequireTwoRelayEndpoints) {
         $report.confirmed_parallelism=Count-Exact $initialReceiver.parallelism
         $report.confirmed_download_limit_bps=Count-Exact $initialReceiver.download_limit_bps
     }
     $report.confirmed_relay_policy=$relayPolicy
     $report.confirmed_relay_only=[bool]$RelayOnly
+    $report.confirmed_relay_auth_configured=if ($null -ne $initialReceiver.PSObject.Properties['relay_auth_configured']) { [bool]$initialReceiver.relay_auth_configured } else { $null }
     $stage='model-acquisition'
     $tags=Local-Json '/api/tags'
     $existing=@($tags.models | Where-Object {$_.name -ceq $model})
@@ -676,9 +696,9 @@ try {
                 $exited=$fetch.WaitForExit([int][Math]::Max(1,[Math]::Min(15000,$remaining)))
                 if ($exited) {break}
                 $state=Local-Json '/api/p2p' $null 3000
-                Check-ReceiverStatus $state ([bool]$Relay) $relayPolicy ([bool]$RelayOnly) ([bool]$RequireTwoRelayEndpoints)
+                Check-ReceiverStatus $state ([bool]$Relay) $relayPolicy ([bool]$RelayOnly) ([bool]$RequireTwoRelayEndpoints) ([bool]$expectAuth)
                 if (@($state.active).Count -gt 0 -or $null -ne $state.last) {
-                    $ob=Partial-Observation $state $model $pin $bytes ([bool]$Relay) $relayPolicy ([bool]$RelayOnly) $sourceSlots
+                    $ob=Partial-Observation $state $model $pin $bytes ([bool]$Relay) $relayPolicy ([bool]$RelayOnly) $sourceSlots ([bool]$expectAuth)
                     $paths=@();$slots=@()
                     if ($null -ne $ob.phases -and $ob.phases.Contains('transport_observation')) {
                         $selected=@($ob.phases.transport_observation.peers | Where-Object {$_.fresh -and $null -ne $_.observation -and $null -ne $_.observation.selected} | ForEach-Object {$_.observation.selected})
@@ -707,7 +727,7 @@ try {
             Require $exited 'P2P transfer timed out; rerun the same dedicated cache to resume'
             Require ($fetch.ExitCode -eq 0 -and -not $node.HasExited) 'P2P fetch failed; no origin fallback'
             $state=Local-Json '/api/p2p'
-            Check-ReceiverStatus $state ([bool]$Relay) $relayPolicy ([bool]$RelayOnly) ([bool]$RequireTwoRelayEndpoints)
+            Check-ReceiverStatus $state ([bool]$Relay) $relayPolicy ([bool]$RelayOnly) ([bool]$RequireTwoRelayEndpoints) ([bool]$expectAuth)
             $report.network_observation=Network-Observation $state
             $report.transfer=Transfer-Receipt $state.last $model $pin $bytes
             Require ($Relay -or $report.transfer.relay_bytes -eq 0L) 'Unexpected relay bytes'
@@ -737,8 +757,9 @@ try {
         # probe may still be active; this is read-only and time-bounded.
         try {
             $state=Local-Json '/api/p2p' $null 3000
+            Check-ReceiverStatus $state ([bool]$Relay) $relayPolicy ([bool]$RelayOnly) ([bool]$RequireTwoRelayEndpoints) ([bool]$expectAuth)
             $report.network_observation=Network-Observation $state
-            $report.partial_observation=Partial-Observation $state $model $pin $bytes ([bool]$Relay) $relayPolicy ([bool]$RelayOnly)
+            $report.partial_observation=Partial-Observation $state $model $pin $bytes ([bool]$Relay) $relayPolicy ([bool]$RelayOnly) $null ([bool]$expectAuth)
             $report.partial_observation_status='available'
         } catch {
             # Never save raw exceptions, local paths, identities or tickets.

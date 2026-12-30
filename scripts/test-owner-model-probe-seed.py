@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Owner source local preflight controls and isolated synthetic lifecycle only."""
-import argparse, hashlib, json, os, runpy, struct, subprocess, tempfile, threading, time
+import argparse, hashlib, json, os, runpy, secrets, struct, subprocess, tempfile, threading, time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -47,17 +47,50 @@ def controls():
         except ValueError:pass
         else:raise ValueError("public relay configuration accepted")
         need(not a.output_dir.exists(),"negative preflight side effect")
-        print("Nine offline owner readiness/refusal controls passed")
+        a.owned_relay_config.chmod(0o600)
+        auth=root/"synthetic-auth.json";auth.write_bytes(b"not parsed by offline preflight");auth.chmod(0o600)
+        a.owned_relay_auth_file=auth
+        r=S["run"](a,pin,size)
+        need(r["requested_relay_auth_configured"] is True and "confirmed_relay_auth_configured" not in r
+             and str(auth) not in json.dumps(r),"offline auth must not read or expose the file")
+        auth.chmod(0o644)
+        try:S["preflight"](a,pin,size)
+        except ValueError:pass
+        else:raise ValueError("broad auth file accepted")
+        auth.chmod(0o600)
+        alias=root/"alias-auth";alias.symlink_to(auth)
+        for bad in (alias,Path("relative"),root/"missing"):
+            try:S["owner_auth_path"](bad)
+            except ValueError:pass
+            else:raise ValueError("invalid auth path accepted")
+        hard=root/"hard-link";os.link(auth,hard)
+        try:S["owner_auth_path"](auth)
+        except ValueError:pass
+        else:raise ValueError("hard-linked auth file accepted")
+        hard.unlink()
+        for state,expected in (({},False),({"relay_auth_configured":False},False),({"relay_auth_configured":True},True)):
+            S["check_auth_status"](state,expected)
+        for state,expected in (({},True),({"relay_auth_configured":False},True),({"relay_auth_configured":"true"},True),({"relay_auth_configured":True},False)):
+            try:S["check_auth_status"](state,expected)
+            except ValueError:pass
+            else:raise ValueError("auth status mismatch accepted")
+        print("Offline owner readiness/refusal and auth metadata/status controls passed")
 
-def actual(binary,relay,report):
+def actual(binary,relay,report,authenticated=False):
     G=runpy.run_path(str(Path(__file__).with_name("test-relay-endpoint-groups.py")))
     F=G["F"];Receiver=G["Receiver"]
     with tempfile.TemporaryDirectory(prefix="bc-owner-source-life-") as tmp:
         root=Path(tmp);relaydir=root/"relay";relaydir.mkdir()
-        proc,url=F["fixture_relay"](relaydir,relay,39193)
+        if authenticated:
+            A=runpy.run_path(str(Path(__file__).with_name("test-owner-relay-auth.py")))
+            token=secrets.token_urlsafe(40)
+            proc,url=A["protected_relay"](relaydir,relay,token)
+        else:
+            proc,url=F["fixture_relay"](relaydir,relay,39193)
         rx=None;worker=None;result={}
         try:
             a,key,pin,size=make(root,binary,url);a.serve_probe=True
+            if authenticated:a.owned_relay_auth_file=A['private_auth'](root,url,token)
             def serve():
                 try:result["source"]=S["run"](a,pin,size,"synthetic-owner-probe:latest",True,
                               ready_seconds=45,hard_seconds=180,first_window=12000,min_ready=10)
@@ -75,6 +108,7 @@ def actual(binary,relay,report):
                  initial["cipher_sha256"]==r["cipher_sha256"],"initial clean source status")
             need(r["result"]=="ready" and r["model_sha256"]==pin and r["model_bytes"]==size
                  and r["first_probe_stop_ms"]==12000 and r["owner_relay_count"]==1,"fixture source receipt")
+            need(r.get("confirmed_relay_auth_configured") is authenticated and r.get("requested_relay_auth_configured") is authenticated,"actual source auth confirmation")
             # CI-owned synthetic grant only. Never inspect any real user ticket.
             cipher=a.output_dir/"ticket.cms";need(sha(cipher)==r["cipher_sha256"],"fixture ciphertext pin")
             plain=root/"synthetic.private"
@@ -82,7 +116,8 @@ def actual(binary,relay,report):
                             "-recip",str(a.recipient),"-inkey",str(key),"-out",str(plain)],
                             stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,check=True,timeout=20)
             ticket=plain.read_text().strip();plain.unlink()
-            rx=Receiver(root/"receiver",binary,[url])
+            rx=A["AuthNode"](root/"receiver",binary,url,token,True) if authenticated else Receiver(root/"receiver",binary,[url])
+            if authenticated:need(rx.status().get("relay_auth_configured") is True,"actual receiver auth confirmation")
             name="synthetic-owner-probe:latest"
             result_rx=rx.api("/api/p2p/fetch",{"model":name,"tickets":[ticket],"stream":False},60)
             final=rx.status()["last"]
@@ -111,6 +146,12 @@ def actual(binary,relay,report):
                   "owner_source_stop_reason":stop["reason"],"grant_revoked":True,
                   "owned_process_stopped":True,"private_scratch_removed":True,"only_cipher_and_redacted_receipts":True,
                   "sender_sample_count":stop["sample_count"],"initial_zero_prepared_proven":True,"final_status_stopped":True}
+            data["authenticated_relay_fixture"]=authenticated
+            data["source_auth_configuration_confirmed"]=authenticated
+            if authenticated:
+                for item in (r,initial,stop,status,data):A["no_secret"](item,(token,))
+                A["no_secret"]((rx.root/"node.log").read_bytes(),(token,))
+                A["no_secret"]((relaydir/"relay.log").read_bytes(),(token,))
             report.write_text(json.dumps(data,indent=2))
             print("Actual isolated owner one-shot synthetic CMS -> verified relay transfer -> revoke/stop: PASS")
         finally:
@@ -125,11 +166,12 @@ if __name__=="__main__":
     os.umask(0o077)
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("--self-test",action="store_true")
+    p.add_argument("--authenticated",action="store_true")
     for name in ("binary","relay","report"):p.add_argument("--"+name,type=Path)
     a=p.parse_args()
     try:
         if a.self_test:controls()
         else:
             need(all((a.binary,a.relay,a.report)),"fixture arguments")
-            actual(a.binary.resolve(strict=True),a.relay.resolve(strict=True),a.report)
+            actual(a.binary.resolve(strict=True),a.relay.resolve(strict=True),a.report,a.authenticated)
     except Exception as e:raise SystemExit("Owner source fixture failed: "+type(e).__name__) from None
