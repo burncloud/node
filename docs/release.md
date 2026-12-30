@@ -109,3 +109,37 @@ Windows 便携 CPU 候选与正式安装包分开验收。正式 EXE 及 MSI（�
 NSIS 参考：[!uninstfinalize / !finalize](https://nsis.sourceforge.io/Docs/Chapter5.html#uninstfinalize)，短期认证证书参考：[Microsoft certificate management](https://learn.microsoft.com/en-us/azure/artifact-signing/concept-certificate-management#short-lived-certificates)。
 
 参考：[Microsoft SignTool](https://learn.microsoft.com/en-us/windows/win32/seccrypto/signtool) 与 [Get-AuthenticodeSignature](https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.security/get-authenticodesignature)。
+
+#### 独立三件签名校验入口（只读、不执行安装）
+
+从获授权签名服务的独立记录取得三个角色各自的签后 SHA-256、精确字节数、
+发布者证书 DER SHA-256，以及固定源码、CI run 和版本。不得从待验证安装包
+自身提取预期 pin。新脚本 `scripts/verify-windows-release-set.ps1` 集中复用上述
+原生 Authenticode 验证器，支持 Windows PowerShell 5.1 与 7；三个角色的证书
+可以不同。示意（变量均来自独立已认证记录，路径为本机所有者隔离目录）：
+
+```powershell
+$pins = @{
+    Version = $version; SourceSha = $frozenMainSha; CiRunId = $nativeCiRun
+    Setup = $setup; SetupSha256 = $setupSha; SetupBytes = $setupBytes
+    SetupSignerSha256 = $setupPublisherCertSha
+    RuntimeSha256 = $runtimeSha; RuntimeBytes = $runtimeBytes
+    RuntimeSignerSha256 = $runtimePublisherCertSha
+    UninstallerSha256 = $uninstallerSha; UninstallerBytes = $uninstallerBytes
+    UninstallerSignerSha256 = $uninstallerPublisherCertSha
+    SdkSignTool = $sdkSignTool; SdkSignToolSha256 = $sdkSha
+}
+# 安装之前只验证 Setup；成功不能当成内层已验签。
+& ./scripts/verify-windows-release-set.ps1 -Mode SetupOnly @pins
+# 由获授权的普通用户在干净验收机执行已验证 Setup 后、运行内层 EXE 前：
+& ./scripts/verify-windows-release-set.ps1 -Mode AllThree @pins `
+    -Runtime $installedBurncloudExe -Uninstaller $installedUninstallExe
+```
+
+后阶段再次检查原 Setup、已安装 burncloud.exe 与 Uninstall.exe，保持三个独立
+只读文件句柄直至结束，任何长度、摘要、角色、签名、证书、时间戳或 SDK 异常
+均不输出通过收据；三者不能使用相同的文件摘要或路径。收据明确区分
+`setup-signature-preflight-pass`（只实际检查一件）与
+`three-exact-signatures-pass`（实际检查三件），不记录本机路径或密钥。
+版本、源提交与 CI run 是外部声明身份，须另外核对原始构建制品；
+收据本身不证明安装先后、正式发行授权、自动更新、GPU 或生产验收。
