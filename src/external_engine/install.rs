@@ -162,6 +162,66 @@ fn plan_owner() -> Result<PlanOwner> {
     Ok(PlanOwner::Auto)
 }
 
+fn startup_selection_root(home: &Path) -> PathBuf {
+    home.join(".burncloud").join("engine-startup")
+}
+
+/// Persisted preferences only govern ordinary local startup. Explicit owner
+/// engine settings and Worker configurations always retain precedence.
+pub(super) fn startup_preference_allowed() -> bool {
+    crate::config::var_os("BURNCLOUD_LLAMA_ENGINE_DIR").is_none()
+        && crate::config::var_os("BURNCLOUD_LLAMA_BACKEND").is_none()
+        && [
+            "PORT",
+            "MODEL",
+            "SHA256",
+            "KEY_FILE",
+            "MAX_TOKENS",
+            "MODE",
+            "EMBED_DIMENSIONS",
+            "EMBED_PROFILE_SHA256",
+            "EMBED_RECOVERY",
+        ]
+        .iter()
+        .all(|suffix| crate::config::var_os(&format!("BURNCLOUD_WORKER_{suffix}")).is_none())
+}
+
+fn startup_choice(label: &str) -> Result<Option<Backend>> {
+    match label {
+        "default" => Ok(None),
+        "cpu" => Ok(Some(Backend::Cpu)),
+        "cuda13" => Ok(Some(Backend::Cuda13)),
+        "vulkan" => Ok(Some(Backend::Vulkan)),
+        _ => anyhow::bail!("unknown engine startup backend"),
+    }
+}
+
+pub(super) fn preferred_backend(home: &Path) -> Result<Option<Backend>> {
+    if !startup_preference_allowed() {
+        return Ok(None);
+    }
+    match peer::startup_selection(&startup_selection_root(home))? {
+        Some((_, label)) => startup_choice(&label),
+        None => Ok(None),
+    }
+}
+
+pub(crate) fn save_preferred_backend(label: &str) -> Result<serde_json::Value> {
+    ensure!(
+        startup_preference_allowed(),
+        "explicit owner or Worker configuration prevents local startup selection"
+    );
+    let home = std::env::home_dir().context("owner home directory unavailable")?;
+    if let Some(backend) = startup_choice(label)? {
+        let record = Selection::current(backend)?.record;
+        VerifiedBundle::verify(&default_directory(&home, backend), record, backend)?;
+    }
+    let generation = peer::save_startup_selection(&startup_selection_root(&home), label)?;
+    Ok(
+        json!({"saved":true,"backend":label,"generation":generation,"scope":"next ordinary local start only; no launch, network or GPU proof"}),
+    )
+}
+
 fn archive_rows(selection: &Selection) -> Vec<serde_json::Value> {
     selection
         .assets
@@ -421,6 +481,19 @@ pub(crate) fn ui_plan(
     plan["peer_source_configured"] =
         json!(explicit || registered.as_ref().is_ok_and(Option::is_some));
     plan["peer_source_registry_invalid"] = json!(registered.is_err());
+    let local_platform =
+        hardware.os == std::env::consts::OS && hardware.architecture == std::env::consts::ARCH;
+    let selection_allowed = local_platform && startup_preference_allowed();
+    let preference = if selection_allowed {
+        std::env::home_dir()
+            .context("owner home directory unavailable")
+            .and_then(|home| peer::startup_selection(&startup_selection_root(&home)))
+    } else {
+        Ok(None)
+    };
+    plan["startup_selection_allowed"] = json!(selection_allowed && preference.is_ok());
+    plan["startup_selection_invalid"] = json!(preference.is_err());
+    plan["startup_backend"] = json!(preference.ok().flatten().map(|(_, label)| label));
     if let Some(choices) = plan["choices"].as_array_mut() {
         for choice in choices {
             let backend = match choice["backend"].as_str() {
@@ -454,6 +527,13 @@ pub(crate) fn ui_plan(
                         _ => None,
                     }
                 );
+            choice["startup_installed_candidate"] = json!(
+                selection_allowed
+                    && std::env::home_dir().is_some_and(|home| fs::symlink_metadata(
+                        default_directory(&home, backend)
+                    )
+                    .is_ok())
+            );
             choice["source_registration_allowed"] = json!(
                 allow_persistent_sources
                     && local_platform
@@ -786,6 +866,11 @@ pub(crate) enum EngineCommand {
         #[arg(long, value_enum)]
         backend: Backend,
     },
+    /// Choose verified installed backend for the next ordinary local start; use default to reset.
+    Select {
+        #[arg(long, value_parser=["default","cpu","cuda13","vulkan"])]
+        backend: String,
+    },
     /// Inspect the current local registered source generation without network access.
     PeerSourceStatus {
         #[arg(long, value_enum)]
@@ -937,6 +1022,9 @@ impl EngineCommand {
                     json!({"registered":true,"generation":generation,"ticket_count":count,
                         "backend":backend.label(),"scope":"approved private source, no network"})
                 );
+            }
+            Self::Select { backend } => {
+                println!("{}", save_preferred_backend(&backend)?);
             }
             Self::PeerSourceStatus { backend } => {
                 let source = registered_for(backend)?;
