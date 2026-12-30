@@ -4,12 +4,16 @@ on:
     paths:
       - 'scripts/verify-windows-release-signature.ps1'
       - 'scripts/test-windows-release-signature.ps1'
+      - 'scripts/verify-windows-release-set.ps1'
+      - 'scripts/test-windows-release-set.ps1'
       - '.github/workflows/windows-release-signature-controls.yml'
   push:
     branches: [main]
     paths:
       - 'scripts/verify-windows-release-signature.ps1'
       - 'scripts/test-windows-release-signature.ps1'
+      - 'scripts/verify-windows-release-set.ps1'
+      - 'scripts/test-windows-release-set.ps1'
       - '.github/workflows/windows-release-signature-controls.yml'
 permissions:
   contents: read
@@ -26,3 +30,9 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           & ./scripts/test-windows-release-signature.ps1
+          & ./scripts/test-windows-release-set.ps1
+      - name: Native Windows PowerShell 5.1 release-set controls
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & ./scripts/test-windows-release-set.ps1

@@ -72,6 +72,12 @@ if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) {
             Copy-Item -LiteralPath $fixture.file -Destination $clone
             $receipt = Invoke-ReleaseSignatureVerification $clone $fixtureSha $fixturePin $sdk $sdkSha
             Need ($receipt.result -ceq 'native-windows-authenticode-verification-pass' -and $receipt.artifact_sha256 -ceq $fixtureSha) 'Actual vendor fixture verification failed'
+            # Actual wrapper entry point, setup-only, on the same trusted vendor
+            # fixture copy. Other role pins are synthetic and must NOT be marked observed.
+            $setJson = & (Join-Path $PSScriptRoot 'verify-windows-release-set.ps1') -Mode SetupOnly -Version '0.3.2' -SourceSha ('1'*40) -CiRunId '1' -Setup $clone -SetupSha256 $fixtureSha -SetupBytes (Get-Item -LiteralPath $clone).Length -SetupSignerSha256 $fixturePin -RuntimeSha256 ('a'*64) -RuntimeBytes 1 -RuntimeSignerSha256 ('b'*64) -UninstallerSha256 ('c'*64) -UninstallerBytes 1 -UninstallerSignerSha256 ('d'*64) -SdkSignTool $sdk -SdkSignToolSha256 $sdkSha
+            $setReceipt = $setJson | ConvertFrom-Json
+            Need ($setReceipt.result -ceq 'setup-signature-preflight-pass' -and $setReceipt.verified_roles.setup.sha256 -ceq $fixtureSha -and @($setReceipt.verified_roles.PSObject.Properties).Count -eq 1) 'Actual vendor setup-only release-set entry point failed'
+
             Reject { Invoke-ReleaseSignatureVerification $clone ('0'*64) $fixturePin $sdk $sdkSha }
             Reject { Invoke-ReleaseSignatureVerification $clone $fixtureSha ('0'*64) $sdk $sdkSha }
             Reject { Invoke-ReleaseSignatureVerification $clone $fixtureSha $fixturePin $sdk ('0'*64) }
