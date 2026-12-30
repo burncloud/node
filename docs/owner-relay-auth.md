@@ -41,3 +41,48 @@ unauthenticated relay configurations remain unchanged if no auth file is
 specified; specifying a credential with public/default or direct mode is
 rejected. Only the boolean relay_auth_configured is reported, which means
 configuration was supplied, not successful relay admission.
+
+## Optional sealed owner authorization delivery to Windows
+
+Use only after the owner approves the specific existing private relay and
+recipient. The relay owner creates the complete local JSON mapping in a
+protected regular file and chooses the recipient's verified public PEM.
+On the authorized relay host, an opaque local file can be sealed without
+displaying its contents (the output must be a new file):
+
+```sh
+umask 077
+test ! -e "$NEW_AUTH_CMS" &&
+openssl cms -encrypt -binary -aes-256-gcm -outform DER \
+  -recip "$VERIFIED_RECIPIENT_PUBLIC_PEM" \
+  -keyopt rsa_padding_mode:oaep -keyopt rsa_oaep_md:sha256 \
+  -keyopt rsa_mgf1_md:sha256 -in "$OWNER_PRIVATE_AUTH_JSON" \
+  -out "$NEW_AUTH_CMS"
+sha256sum "$NEW_AUTH_CMS"
+```
+
+Only the ciphertext and its SHA-256 may be delivered to the intended
+recipient over the approved channel; the private JSON and token or token
+hash never leave their authorized local locations. Verify ownership and
+public certificate pin separately. Never embed the authorization in a
+ticket or publish it. This is explicit owner authorization, not permission
+to create an open or paid relay.
+
+On native Windows, using a previously prepared local recipient directory:
+
+```powershell
+.\scripts\prepare-native-owner-relay-auth.ps1 -RecipientDirectory $recipientDir -CipherFile $authCms -CipherSha256 $authCmsSha
+```
+
+The helper verifies the sealed input digest, creates a new exact
+sole-owner protected NTFS directory and file before decrypting through
+the existing bounded native OpenSSL invocation, checks the same ACL after
+writing, removes the ciphertext scratch copy, and prints only the local
+file path. It never displays, reads into the wrapper, or hashes the
+decrypted bytes. Failed operations clean only newly created scratch.
+The Rust Node remains responsible for validating the actual protected
+file handle, complete URL mapping and token format. The returned path
+is used locally with the explicit owner authentication option; keep it
+on that Windows machine only. The existing recipient private key and
+other files are not modified. Do not run this against actual credentials
+until the owner-approved route is ready.
