@@ -1,0 +1,70 @@
+#!/usr/bin/env python3
+"""Offline redaction and exact one-shot validation. No actual ticket or network."""
+from pathlib import Path
+import json
+import os
+import runpy
+from unittest.mock import patch
+
+m = runpy.run_path(str(Path(__file__).with_name("physical-wan-model-seed.py")))
+passed = 0
+
+
+def rejects(fn, *args):
+    global passed
+    try:
+        fn(*args)
+    except ValueError:
+        passed += 1
+        return
+    raise AssertionError("unexpected acceptance")
+
+
+net = {"report_status":"available","bound_ipv4":True,"bound_ipv6":True,
+       "udp_ipv4_roundtrip":False,"udp_ipv6_roundtrip":True,"global_ipv4_observed":False,
+       "global_ipv6_observed":True,"preferred_relay_observed":True,"mapping_varies_ipv4":None,
+       "mapping_varies_ipv6":False,"https_relay_min_ms":180,"qad_ipv4_min_ms":None,"qad_ipv6_min_ms":200,
+       "global_address":"private-example"}
+path = {"kind":"relay","rtt_ms":200,"cwnd_bytes":4096,"mtu_bytes":1200,"congestion_events":5,
+        "sent_packets":100,"lost_packets":10,"quic_rx_bytes":200,"quic_tx_bytes":10000,
+        "bandwidth_estimate_bps":None,"remote_address":"private-example"}
+transport={"direct_ipv4_paths":0,"direct_ipv6_paths":0,"relay_paths":1,"connection_quic_rx_bytes":200,
+           "connection_quic_tx_bytes":10000,"connection_sent_packets":100,"connection_lost_packets":10,
+           "selected":path}
+sample={"attempt":0,"elapsed_ms":30000,"authorized_tables":1,"prepared_pieces":2,"prepared_bytes":8388608,
+        "active_pieces":1,"peak_active_pieces":1,"quic_submitted_body_bytes":4194304,
+        "transport_acked_body_bytes":0,"transport_acked_pieces":0,"interrupted_pieces":1,
+        "state":"active","transport":transport,"node_id":"private-synthetic"}
+state={"enabled":True,"relay_policy":"public","receive_only":False,"source_file":False,
+       "upload_limit_bps":8388608,"uploaded":8388608,"network_observation":net,
+       "upload_observation":{"active":[sample],"recent_closed":[]},"node_id":"private-synthetic"}
+row=m["observation"](state)
+assert row["prepared_total_bytes"]==8388608 and row["transport_acked_observed_bytes"]==0
+assert "private" not in json.dumps(row)
+passed += 1
+sample["transport_acked_body_bytes"]=4194305
+rejects(m["observation"],state)
+sample["transport_acked_body_bytes"]=4194304
+assert m["observation"](state)["transport_acked_observed_bytes"]==4194304
+passed+=1
+path["kind"]="private-example"
+rejects(m["observation"],state)
+path["kind"]="relay"
+state["relay_policy"]="custom"
+rejects(m["observation"],state)
+state["relay_policy"]="public"
+state["upload_observation"]["active"]=[sample,sample]
+rejects(m["observation"],state)
+state["upload_observation"]["active"]=[sample]
+net["udp_ipv4_roundtrip"]=1
+rejects(m["observation"],state)
+net["udp_ipv4_roundtrip"]=False
+req={"WAN_REQUEST_ID":"wan-3060-20261230-010000","WAN_RUN_ID":"1","WAN_ARTIFACT_ID":"2",
+     "WAN_ZIP_SHA":"a"*64,"WAN_SOURCE_SHA":"b"*40,"WAN_ARCHIVE_SHA":"c"*64,
+     "WAN_BINARY_SHA":"d"*64,"WAN_CERTIFICATE_SHA":"e"*64}
+with patch.dict(os.environ,req,clear=True):
+    assert m["request"]()["run_id"]=="1"
+    passed+=1
+with patch.dict(os.environ,{**req,"WAN_REQUEST_ID":"arbitrary"},clear=True):
+    rejects(m["request"])
+print(f"{passed} offline physical WAN seed controls passed; no live source or real credential.")

@@ -195,20 +195,31 @@ Write-Output "Redacted WAN telemetry synthetic controls including legacy cases: 
 
 $probe=@()
 for ($i=0;$i -le 20;$i++) {
-    $probe+= [ordered]@{elapsed_ms=[long]($i*15000);peer_bytes=[long]($i*8388608);reused_bytes=67108864L;origin_bytes=0L}
+    $probe+= [ordered]@{elapsed_ms=[long]($i*15000);peer_bytes=[long]($i*8388608);reused_bytes=67108864L;origin_bytes=0L;direct_bytes=0L;relay_bytes=0L;unknown_bytes=0L;selected_path_kinds=@("relay")}
+    $probe[-1].relay_bytes=$probe[-1].peer_bytes
 }
 $good=Probe-Receipt $probe 300
 Require ($good.result -ceq 'pass' -and $good.verified_goodput_bps -ge 524288L) 'Useful verified speed must pass';$passed++
 $slow=@()
 for ($i=0;$i -le 20;$i++) {
-    $slow+= [ordered]@{elapsed_ms=[long]($i*15000);peer_bytes=[long]($i*700000);reused_bytes=67108864L;origin_bytes=0L}
+    $slow+= [ordered]@{elapsed_ms=[long]($i*15000);peer_bytes=[long]($i*700000);reused_bytes=67108864L;origin_bytes=0L;direct_bytes=0L;relay_bytes=0L;unknown_bytes=0L;selected_path_kinds=@("relay")}
+    $slow[-1].relay_bytes=$slow[-1].peer_bytes
 }
 Require ((Probe-Receipt $slow 300).result -ceq 'fail') 'Old 46 KB/s route must not pass';$passed++
 $stalled=@()
 for ($i=0;$i -le 20;$i++) {
-    $stalled+= [ordered]@{elapsed_ms=[long]($i*15000);peer_bytes=[long]($(if ($i -lt 6) {0} else {$i*8388608}));reused_bytes=67108864L;origin_bytes=0L}
+    $stalled+= [ordered]@{elapsed_ms=[long]($i*15000);peer_bytes=[long]($(if ($i -lt 6) {0} else {$i*8388608}));reused_bytes=67108864L;origin_bytes=0L;direct_bytes=0L;relay_bytes=0L;unknown_bytes=0L;selected_path_kinds=@("relay")}
+    $stalled[-1].relay_bytes=$stalled[-1].peer_bytes
 }
 Require ((Probe-Receipt $stalled 300).result -ceq 'fail') 'Long initial stall must not pass even with average speed';$passed++
+$front=@()
+$pieceCounts=@(0,9,17,25,33,33,34,34,35,35,35,36,36,36,37,37,37,38,38,38,39)
+for ($i=0;$i -le 20;$i++) {
+    $v=[long]($pieceCounts[$i]*4194304L)
+    $front+=[ordered]@{elapsed_ms=[long]($i*15000);peer_bytes=$v;reused_bytes=67108864L;origin_bytes=0L;direct_bytes=0L;relay_bytes=$v;unknown_bytes=0L;selected_path_kinds=@("relay")}
+}
+$burst=Probe-Receipt $front 300
+Require ($burst.verified_goodput_bps -ge 524288L -and $burst.recent_verified_goodput_bps -lt 524288L -and $burst.result -ceq 'fail') 'Front loaded speed must not pass after sustained slowdown';$passed++
 $probe[-1].origin_bytes=1L
 Expect-Failure {Probe-Receipt $probe 300} 'Invalid monotonic probe accounting'
 Write-Output "Bounded cross-border probe controls: $passed PASS total"

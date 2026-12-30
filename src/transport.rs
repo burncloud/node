@@ -1,7 +1,7 @@
 //! Authenticated QUIC between model peers. A ticket carries the expected public
 //! key and a random per-share capability. Neither registry nor API credentials
 //! are sent on this protocol. Each stream transfers exactly one object.
-use crate::p2p::Service;
+use crate::p2p::{Service, UploadSession};
 use anyhow::{Context, Result, bail, ensure};
 use iroh::{
     Endpoint, EndpointAddr, NetReportConfig, RelayMap, RelayMode, RelayUrl, SecretKey,
@@ -489,44 +489,47 @@ impl PeerObservation {
     pub(crate) fn sample(&self) -> Option<Value> {
         let session = self.0.upgrade()?;
         let connection = session.connection.try_lock().ok()?;
-        let stats = connection.stats();
-        let paths = connection.paths();
-        let mut counts = [0u64; 3];
-        let mut selected = None;
-        for path in paths.iter() {
-            let kind = match path.remote_addr() {
-                TransportAddr::Ip(a) if a.is_ipv4() => {
-                    counts[0] += 1;
-                    "direct_ipv4"
-                }
-                TransportAddr::Ip(_) => {
-                    counts[1] += 1;
-                    "direct_ipv6"
-                }
-                TransportAddr::Relay(_) => {
-                    counts[2] += 1;
-                    "relay"
-                }
-                _ => "unknown",
-            };
-            if path.is_selected() {
-                let sample = path.stats();
-                selected = Some(json!({"kind":kind,"rtt_ms":sample.rtt.as_millis() as u64,
+        Some(connection_observation(&connection))
+    }
+}
+
+/// Snapshot only anonymized QUIC counters, never the remote address or identity.
+pub(crate) fn connection_observation(connection: &Connection) -> Value {
+    let stats = connection.stats();
+    let paths = connection.paths();
+    let mut counts = [0u64; 3];
+    let mut selected = None;
+    for path in paths.iter() {
+        let kind = match path.remote_addr() {
+            TransportAddr::Ip(a) if a.is_ipv4() => {
+                counts[0] += 1;
+                "direct_ipv4"
+            }
+            TransportAddr::Ip(_) => {
+                counts[1] += 1;
+                "direct_ipv6"
+            }
+            TransportAddr::Relay(_) => {
+                counts[2] += 1;
+                "relay"
+            }
+            _ => "unknown",
+        };
+        if path.is_selected() {
+            let sample = path.stats();
+            selected = Some(json!({"kind":kind,"rtt_ms":sample.rtt.as_millis() as u64,
                     "cwnd_bytes":sample.cwnd,"bandwidth_estimate_bps":sample.bandwidth_estimate,
                     "mtu_bytes":sample.current_mtu,"congestion_events":sample.congestion_events,
                     "sent_packets":sample.sent_packets,"lost_packets":sample.lost_packets,
                     "quic_rx_bytes":sample.udp_rx.bytes,"quic_tx_bytes":sample.udp_tx.bytes}));
-            }
         }
-        // Counts and QUIC datagram statistics are not verified payload bytes
-        // or physical wire bytes; the selected path may change or disappear.
-        Some(
-            json!({"direct_ipv4_paths":counts[0],"direct_ipv6_paths":counts[1],
+    }
+    // Counts and QUIC datagram statistics are not verified payload bytes
+    // or physical wire bytes; the selected path may change or disappear.
+    json!({"direct_ipv4_paths":counts[0],"direct_ipv6_paths":counts[1],
             "relay_paths":counts[2],"selected":selected,
             "connection_quic_rx_bytes":stats.udp_rx.bytes,"connection_quic_tx_bytes":stats.udp_tx.bytes,
-            "connection_sent_packets":stats.sent_packets,"connection_lost_packets":stats.lost_packets}),
-        )
-    }
+            "connection_sent_packets":stats.sent_packets,"connection_lost_packets":stats.lost_packets})
 }
 
 impl Peer {
@@ -694,6 +697,7 @@ fn decode(request: &[u8]) -> Result<(&str, Option<u32>)> {
 
 async fn answer(
     service: Service,
+    observation: Arc<UploadSession>,
     slots: Arc<Semaphore>,
     send: SendStream,
     mut recv: RecvStream,
@@ -727,6 +731,14 @@ async fn answer(
         response.finish()?;
         return Ok(());
     };
+    // Register anonymous observations only after an authorized request has
+    // actually produced the authenticated table or piece, not on handshake.
+    let mut piece_observation = if piece.is_some() {
+        Some(observation.begin_piece(data.len() as u64))
+    } else {
+        observation.authorized_table();
+        None
+    };
     timeout(IDLE, response.stream.write_all(&[READY])).await??;
     // Ownership of the object moves to QUIC without copying the whole piece.
     let mut chunks = &mut [data.into()][..];
@@ -734,19 +746,30 @@ async fn answer(
         timeout(IDLE, response.stream.write_many_chunks(&mut chunks)).await??;
     }
     response.finish()?;
+    if let Some(piece) = &mut piece_observation {
+        piece.submitted();
+    }
     // Keep the upload slot until the receiver acknowledges or cancels.
-    timeout(IDLE, stopped).await??;
+    // NOQ returns None only after all stream bytes were transport-ACKed;
+    // Some(code) is STOP_SENDING. Neither proves application checksum/commit.
+    let stopped = timeout(IDLE, stopped).await??;
+    if stopped.is_none()
+        && let Some(piece) = &mut piece_observation
+    {
+        piece.transport_acked();
+    }
     Ok(())
 }
 
 async fn serve_connection(conn: Connection, service: Service, slots: Arc<Semaphore>) {
+    let observation = service.upload_session(conn.clone());
     let mut streams = JoinSet::new();
     loop {
         tokio::select! {
             _ = streams.join_next(), if !streams.is_empty() => {}
             incoming = conn.accept_bi(), if streams.len() < PER_CONNECTION => {
                 let Ok((send, recv)) = incoming else { break };
-                let request = answer(service.clone(), slots.clone(), send, recv);
+                let request = answer(service.clone(), observation.clone(), slots.clone(), send, recv);
                 streams.spawn(timeout(TRANSFER, request));
             }
             _ = tokio::time::sleep(Duration::from_secs(90)), if streams.is_empty() => break,
