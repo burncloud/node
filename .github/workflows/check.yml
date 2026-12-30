@@ -668,6 +668,77 @@ jobs:
 
   # Preserve the previous required check name; do not replace it with a
   # build-only green check. Main/tags keep the original sequential acceptance.
+  linux-one-shot-owner-relay:
+    name: Actual one-shot authenticated owner relay (only changed source paths)
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+    needs: linux-cpu-candidate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Check if one-shot source or relay code changed
+        id: changed
+        run: |
+          set -euo pipefail
+          git diff --name-only HEAD^1 HEAD > "$RUNNER_TEMP/one-shot-changes.txt"
+          if grep -Eq '^(src/p2p/(once|mod)\.rs$|src/transport\.rs$|scripts/test-one-shot-owner-relay\.py$|scripts/test-owner-relay-auth\.py$)' "$RUNNER_TEMP/one-shot-changes.txt"; then
+            echo 'yes=true' >> "$GITHUB_OUTPUT"
+          else
+            echo 'yes=false' >> "$GITHUB_OUTPUT"
+          fi
+      - name: Verify exact same-run candidate without rebuilding Node
+        if: steps.changed.outputs.yes == 'true'
+        timeout-minutes: 5
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          FULL_ARTIFACT_ID: ${{ needs.linux-cpu-candidate.outputs.full_id }}
+          FULL_ARTIFACT_DIGEST: ${{ needs.linux-cpu-candidate.outputs.full_digest }}
+          RUNTIME_ARTIFACT_ID: ${{ needs.linux-cpu-candidate.outputs.runtime_id }}
+          RUNTIME_ARTIFACT_DIGEST: ${{ needs.linux-cpu-candidate.outputs.runtime_digest }}
+        run: |
+          set -euo pipefail
+          handoff="$RUNNER_TEMP/verified-one-shot"
+          python3 scripts/ci-acceptance-candidate.py --out "$handoff"
+          test ! -e dist && test ! -e dist-runtime && test ! -e target
+          mv "$handoff/dist" "$handoff/dist-runtime" "$handoff/target" .
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test -z "$(git status --porcelain --untracked-files=all)"
+      - name: Build only official pinned Iroh relay synthetic fixture
+        if: steps.changed.outputs.yes == 'true'
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/one-shot-relay"; mkdir -p "$dir"
+          rustup toolchain install 1.92.0 --profile minimal
+          curl -fLsS --max-time 60 https://static.crates.io/crates/iroh-relay/iroh-relay-1.7.0.crate -o "$dir/iroh-relay.crate"
+          printf '%s  %s\n' 36c6094088fb626a7019c419a4fff6ee53d99aeab06146d3df173ec2c5e962aa "$dir/iroh-relay.crate" | sha256sum -c -
+          tar -xzf "$dir/iroh-relay.crate" -C "$dir"
+          cargo +1.92.0 install --locked --path "$dir/iroh-relay-1.7.0" --features server --no-default-features --root "$dir/relay-install"
+      - name: Actual isolated authorized one-shot relay and minimum ready window
+        if: steps.changed.outputs.yes == 'true'
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          sudo unshare --net -- bash -c '
+            set -euo pipefail
+            ip link set lo up
+            [[ $(ip -o link show | wc -l) == 1 ]]
+            runuser -u "$1" -- python3 "$2" --binary "$3" --relay "$4" --manifest "$5" --report "$6"
+          ' _ "$(id -un)" "$PWD/scripts/test-one-shot-owner-relay.py" "$PWD/target/release/burncloud" "$RUNNER_TEMP/one-shot-relay/relay-install/bin/iroh-relay" "$PWD/dist/release-candidate.json" "$RUNNER_TEMP/one-shot-auth-relay.json"
+      - name: Publish actual one-shot owner relay receipt
+        if: steps.changed.outputs.yes == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: burncloud-node-one-shot-owner-relay-evidence
+          path: ${{ runner.temp }}/one-shot-auth-relay.json
+          if-no-files-found: error
+          retention-days: 7
+
   linux-cpu:
     if: always()
     needs: [linux-cpu-candidate, linux-pr-acceptance]

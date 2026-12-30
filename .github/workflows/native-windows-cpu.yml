@@ -171,6 +171,22 @@ jobs:
           # P2P integration test; the native unit, CPU/GUI/Worker gates continue.
           $gpuCatalog = (& $runtimeBinary engine catalog --backend cuda13 | ConvertFrom-Json)
           if ($LASTEXITCODE -ne 0 -or $gpuCatalog.archives.Count -ne 2 -or $gpuCatalog.tag -ne 'b13799') { throw 'native CUDA external archive plan failed' }
+      - name: Verify exact native short-lived private P2P source
+        shell: pwsh
+        timeout-minutes: 4
+        run: |
+          $binary = Join-Path $env:RUNNER_TEMP 'BurnCloud Native 模型 Runtime\burncloud.exe'
+          $receipt = Join-Path $env:RUNNER_TEMP 'native-windows-runtime\runtime-verification.json'
+          $report = Join-Path $env:RUNNER_TEMP 'native-one-shot-seed.json'
+          python scripts/test-native-one-shot-seed.py --binary $binary --receipt $receipt --report $report
+          if ($LASTEXITCODE -ne 0) { throw 'native bounded one-shot seed validation failed' }
+      - name: Publish redacted native one-shot sender evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: burncloud-node-native-one-shot-seed-evidence
+          path: ${{ runner.temp }}/native-one-shot-seed.json
+          if-no-files-found: error
+          retention-days: 7
       - name: Regress the physical Windows archive sharing violation before delivery
         shell: pwsh
         run: |
@@ -412,3 +428,4 @@ jobs:
           path: ${{ runner.temp }}/native-windows-ui/*
           if-no-files-found: error
           retention-days: 7
+

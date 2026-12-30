@@ -53,6 +53,9 @@ enum Command {
     #[cfg(feature = "inference")]
     #[command(subcommand)]
     Engine(crate::external_engine::install::EngineCommand),
+    /// Serve one independently verified local GGUF with a bounded private seed.
+    #[cfg(feature = "inference")]
+    SeedOnce(crate::p2p::once::SeedOnce),
     /// Install, verify, preload and run a real smoke inference with a pinned starter
     QuickDeploy(deploy::QuickDeploy),
     /// Run or verify an explicitly authorized local, non-monetary sharing pilot
@@ -243,6 +246,10 @@ pub async fn run() -> Result<()> {
     if let Command::Engine(args) = command {
         return args.run().await;
     }
+    #[cfg(feature = "inference")]
+    if let Command::SeedOnce(args) = command {
+        return args.run().await;
+    }
     #[cfg(all(windows, feature = "inference"))]
     if let Command::WorkerKeyInit { directory } = command {
         crate::worker_key_windows::provision(&directory)?;
@@ -358,7 +365,7 @@ async fn dispatch(client: &Client, command: Command) -> Result<()> {
     );
     match command {
         #[cfg(feature = "inference")]
-        Command::Infer(_) | Command::Engine(_) => unreachable!(),
+        Command::Infer(_) | Command::Engine(_) | Command::SeedOnce(_) => unreachable!(),
         #[cfg(all(windows, feature = "inference"))]
         Command::WorkerKeyInit { .. } => unreachable!(),
         Command::Serve

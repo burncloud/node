@@ -2,6 +2,8 @@
 //! A ticket pins both the final SHA-256 and the fixed-size piece hash table.
 //! Model settings and conversations are never part of the peer protocol.
 mod download;
+#[cfg(feature = "inference")]
+pub(crate) mod once;
 mod stats;
 use crate::{
     store::{Model, Store, normalize},
@@ -161,6 +163,8 @@ struct Shared {
     relay_only: bool,
     receive_only: bool,
     isolated_engine: bool,
+    #[cfg(feature = "inference")]
+    ephemeral_seed: Option<crate::transport::SeedTransport>,
     sources: Option<PathBuf>,
     parallelism: usize,
     stats: Stats,
@@ -571,6 +575,8 @@ impl Network {
             relay_only,
             receive_only,
             isolated_engine,
+            #[cfg(feature = "inference")]
+            ephemeral_seed: None,
             sources,
             parallelism: number("BURNCLOUD_P2P_PARALLELISM", 6, 1, 16)? as usize,
             stats: Stats::default(),
@@ -584,11 +590,77 @@ impl Network {
             node: Arc::default(),
         })
     }
+    /// Dedicated standalone seed constructor; never reachable through the
+    /// ordinary server mode or legacy Windows sender configuration.
+    #[cfg(feature = "inference")]
+    pub(crate) fn new_ephemeral_seed(
+        root: PathBuf,
+        transport: crate::transport::SeedTransport,
+    ) -> Result<Self> {
+        use crate::transport::SeedTransport;
+        let rate = std::env::var("BURNCLOUD_P2P_UPLOAD_BPS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|n| (16384..=(1 << 40)).contains(n))
+            .context("one-shot seed requires explicit capped upload rate")?;
+        let relay = matches!(transport, SeedTransport::AuthenticatedRelay);
+        let mode = if relay {
+            let configured = std::env::var("BURNCLOUD_P2P_RELAY_URLS")
+                .context("one-shot relay requires explicit owner HTTPS relay URLs")?;
+            let auth_path = std::env::var_os("BURNCLOUD_P2P_RELAY_AUTH_FILE")
+                .context("one-shot relay requires protected owner authorization file")?;
+            let mut auth = crate::transport::read_owner_relay_auth(&PathBuf::from(auth_path))?;
+            let mode = crate::transport::configured_relay_mode_with_auth(
+                true,
+                Some(&configured),
+                Some(&auth),
+            );
+            auth.fill(0);
+            mode?
+        } else {
+            iroh::RelayMode::Disabled
+        };
+        let shared = Shared {
+            root,
+            config: RwLock::new(Config::default()),
+            edit: Mutex::new(()),
+            enabled: true,
+            relay,
+            relay_mode: mode,
+            relay_auth_configured: relay,
+            auto_seed: BTreeSet::new(),
+            relay_only: relay,
+            receive_only: false,
+            isolated_engine: true,
+            ephemeral_seed: Some(transport),
+            sources: None,
+            parallelism: 1,
+            stats: Stats::default(),
+            up: Limits::new(rate),
+            down: Limits::new(0),
+            slots: Semaphore::new(1),
+            indexing: Semaphore::new(1),
+        };
+        Ok(Self {
+            service: Service(Arc::new(shared)),
+            node: Arc::default(),
+        })
+    }
+
     async fn node(&self) -> Result<&Node> {
         let s = &self.service.0;
         s.require()?;
         self.node
             .get_or_try_init(|| async {
+                #[cfg(feature = "inference")]
+                if let Some(transport) = s.ephemeral_seed {
+                    return Node::bind_ephemeral_seed(
+                        s.relay_mode.clone(),
+                        self.service.clone(),
+                        transport,
+                    )
+                    .await;
+                }
                 if s.receive_only {
                     return if s.relay_only {
                         Node::bind_receive_only_with_policy(s.relay_mode.clone(), true).await
@@ -695,11 +767,32 @@ impl Network {
         let s = &self.service.0;
         s.require()?;
         ensure!(!s.receive_only, "engine receiver cannot seed");
+        self.share_verified_blob(store.path(digest)?, digest, size)
+            .await
+    }
+
+    #[cfg(feature = "inference")]
+    pub(crate) async fn share_ephemeral_blob(&self, digest: &str, size: u64) -> Result<String> {
+        let s = &self.service.0;
+        ensure!(
+            s.ephemeral_seed.is_some(),
+            "not a standalone ephemeral seed"
+        );
+        let path = s
+            .root
+            .join("blobs")
+            .join(format!("sha256-{}", raw(digest)?));
+        self.share_verified_blob(path, digest, size).await
+    }
+
+    #[cfg(feature = "inference")]
+    async fn share_verified_blob(&self, path: PathBuf, digest: &str, size: u64) -> Result<String> {
+        let s = &self.service.0;
         let _permit = s
             .indexing
             .try_acquire()
             .context("another archive is being indexed")?;
-        let mut file = File::open(store.path(digest)?).await?;
+        let mut file = File::open(path).await?;
         ensure!(
             file.metadata().await?.len() == size,
             "archive size mismatch"

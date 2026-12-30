@@ -410,6 +410,7 @@ struct State {
     listener: Option<JoinHandle<()>>,
     sender_cc: Option<SenderCc>,
     relay_only: bool,
+    seed_bind_ip: Option<Ipv4Addr>,
 }
 
 impl Drop for State {
@@ -419,6 +420,18 @@ impl Drop for State {
             listener.abort();
         }
     }
+}
+
+#[derive(Clone, Copy, Debug)]
+#[cfg(feature = "inference")]
+pub(crate) enum SeedTransport {
+    PrivateIpv4(Ipv4Addr),
+    AuthenticatedRelay,
+}
+
+#[cfg(feature = "inference")]
+fn private_seed_ip(ip: Ipv4Addr) -> bool {
+    ip.is_loopback() || ip.is_private()
 }
 
 #[derive(Clone)]
@@ -515,6 +528,96 @@ impl Node {
             listener: Some(listener),
             sender_cc: Some(sender_cc),
             relay_only: false,
+            seed_bind_ip: None,
+        })))
+    }
+
+    /// Standalone one-shot sender: new random in-memory identity, no saved
+    /// ports or state, no public/direct transports in forced relay mode.
+    /// Direct sharing binds one explicitly chosen RFC1918/loopback address.
+    #[cfg(feature = "inference")]
+    pub(crate) async fn bind_ephemeral_seed(
+        relay_mode: RelayMode,
+        service: Service,
+        transport: SeedTransport,
+    ) -> Result<Self> {
+        let relay = matches!(transport, SeedTransport::AuthenticatedRelay);
+        let bind_ip = match transport {
+            SeedTransport::PrivateIpv4(ip) => {
+                ensure!(
+                    private_seed_ip(ip),
+                    "one-shot sender binds only explicit private IPv4"
+                );
+                Some(ip)
+            }
+            SeedTransport::AuthenticatedRelay => None,
+        };
+        ensure!(
+            if relay {
+                matches!(&relay_mode, RelayMode::Custom(_))
+            } else {
+                matches!(&relay_mode, RelayMode::Disabled)
+            },
+            "one-shot seed transport policy mismatch"
+        );
+        let allowed_relays = relay_mode.relay_map();
+        let sender_cc = SenderCc::selected(relay)?;
+        let config = QuicTransportConfig::builder()
+            .max_concurrent_bidi_streams((PER_CONNECTION as u32).into())
+            .max_concurrent_uni_streams(0u32.into())
+            .datagram_receive_buffer_size(None)
+            .receive_window((16u32 << 20).into())
+            .send_window(16 << 20);
+        let config = match sender_cc {
+            SenderCc::Cubic => config.build(),
+            SenderCc::Bbr3 => config
+                .congestion_controller_factory(Arc::new(
+                    noq_proto::congestion::Bbr3Config::default(),
+                ))
+                .build(),
+        };
+        let builder = Endpoint::builder(presets::Minimal)
+            .secret_key(SecretKey::generate())
+            .alpns(vec![ALPN.to_vec(), LEGACY_ALPN.to_vec()])
+            .transport_config(config)
+            .portmapper_config(PortmapperConfig::Disabled)
+            .clear_ip_transports();
+        let builder = if let Some(ip) = bind_ip {
+            builder
+                .bind_addr((ip, 0))?
+                .relay_mode(RelayMode::Disabled)
+                .net_report_config(NetReportConfig::minimal())
+        } else {
+            builder.relay_mode(relay_mode)
+        };
+        let endpoint = builder
+            .bind()
+            .await
+            .context("one-shot source bind failed")?;
+        if relay {
+            ensure!(
+                endpoint.bound_sockets().is_empty(),
+                "relay-only source bound IP socket"
+            );
+            timeout(Duration::from_secs(15), endpoint.online())
+                .await
+                .context("one-shot owner relay did not become available")?;
+        } else {
+            let expected_ip = bind_ip.context("one-shot bind IP absent")?;
+            let sockets = endpoint.bound_sockets();
+            ensure!(
+                !sockets.is_empty() && sockets.iter().all(|a| a.ip() == IpAddr::V4(expected_ip)),
+                "one-shot source bound unexpected IP socket"
+            );
+        }
+        let listener = tokio::spawn(accept(endpoint.clone(), service));
+        Ok(Self(Arc::new(State {
+            endpoint,
+            allowed_relays,
+            listener: Some(listener),
+            sender_cc: Some(sender_cc),
+            relay_only: relay,
+            seed_bind_ip: bind_ip,
         })))
     }
 
@@ -582,6 +685,7 @@ impl Node {
             listener: None,
             sender_cc: None,
             relay_only,
+            seed_bind_ip: None,
         })))
     }
 
@@ -628,19 +732,29 @@ impl Node {
 
     pub fn address(&self) -> EndpointAddr {
         let ep = &self.0.endpoint;
+        if let Some(ip) = self.0.seed_bind_ip {
+            let mut result = EndpointAddr::new(ep.id());
+            for socket in ep.bound_sockets() {
+                if socket.ip() == IpAddr::V4(ip) {
+                    result = result.with_ip_addr(socket);
+                }
+            }
+            return result;
+        }
         let addr = ep.addr();
         let mut result = EndpointAddr::from_parts(
             ep.id(),
             addr.addrs
                 .into_iter()
                 .filter(|a| match a {
-                    TransportAddr::Ip(ip) => valid_ip(ip),
+                    TransportAddr::Ip(ip) => !self.0.relay_only && valid_ip(ip),
                     TransportAddr::Relay(url) => self.0.allowed_relays.contains(url),
                     _ => false,
                 })
                 .take(MAX_ADDRS - 1),
         );
-        if !result.ip_addrs().any(|ip| ip.is_ipv4())
+        if !self.0.relay_only
+            && !result.ip_addrs().any(|ip| ip.is_ipv4())
             && let Some(socket) = ep.bound_sockets().into_iter().find(SocketAddr::is_ipv4)
         {
             result =
