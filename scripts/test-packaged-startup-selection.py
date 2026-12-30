@@ -19,6 +19,15 @@ import time
 import urllib.error
 import urllib.request
 
+# The copied Python can discover registry/global site-packages from the runner.
+# Only load browser dependencies installed into the fresh, hash-pinned fixture.
+WHEELS = Path(__file__).resolve().parents[1] / "wheels"
+if not WHEELS.is_dir() or not sys.flags.isolated or not sys.flags.no_site:
+    raise RuntimeError("isolated interpreter and dedicated fixture wheels required")
+sys.path.insert(0, str(WHEELS))
+from playwright import sync_api as pinned_sync_api
+if not Path(pinned_sync_api.__file__).resolve().is_relative_to(WHEELS.resolve()):
+    raise RuntimeError("Playwright did not load from pinned fixture wheels")
 from playwright.sync_api import expect, sync_playwright
 
 ARCHIVE = "llama-b13799-bin-win-cpu-x64.zip"

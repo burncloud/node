@@ -63,10 +63,17 @@ try {
     if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath (Join-Path $basePython 'python.exe'))) {throw 'Pinned native Python unavailable'}
     Copy-Item -LiteralPath $basePython -Destination (Join-Path $root 'python') -Recurse
     $py=Join-Path $root 'python/python.exe'
-    & $py -m pip install --target (Join-Path $root 'python/Lib/site-packages') --disable-pip-version-check --only-binary=:all: --require-hashes -r (Join-Path $scriptRoot 'requirements-ui-windows-x86_64-py312.txt')
+    $wheelRoot=Join-Path $root 'wheels'
+    New-Item -ItemType Directory -Path $wheelRoot | Out-Null
+    & $py -m pip install --target $wheelRoot --disable-pip-version-check --only-binary=:all: --require-hashes -r (Join-Path $scriptRoot 'requirements-ui-windows-x86_64-py312.txt')
     if ($LASTEXITCODE -ne 0) {throw 'Pinned browser test wheels failed'}
+    # pip can move files from its private temporary directory on the same NTFS volume.
+    # Inherit only the already-protected disposable fixture ACL, not the runner's temp ACL.
+    & icacls.exe $wheelRoot /reset /T /Q
+    if ($LASTEXITCODE -ne 0) {throw 'Could not inherit protected fixture ACL for pinned wheels'}
+    if (-not (Test-Path -LiteralPath (Join-Path $wheelRoot 'playwright/sync_api/__init__.py') -PathType Leaf)) {throw 'Pinned Playwright module missing from dedicated wheel directory'}
     $child=Join-Path $root 'work/report.json'
-    $argv=@((Join-Path $root 'scripts/test-packaged-startup-selection.py'),'--binary',(Join-Path $root 'runtime/burncloud.exe'),
+    $argv=@('-I','-S',(Join-Path $root 'scripts/test-packaged-startup-selection.py'),'--binary',(Join-Path $root 'runtime/burncloud.exe'),
         '--runtime-manifest',(Join-Path $root 'runtime/runtime-manifest.json'),'--archive-dir',(Join-Path $root 'inputs'),
         '--chat',(Join-Path $root 'inputs/chat.gguf'),'--browser',$browser,'--work',(Join-Path $root 'work'),
         '--report',$child,'--source-sha',$SourceSha,'--run-id',$RunId,'--binary-sha',$BinarySha,'--expected-sid',$sid.Value)
