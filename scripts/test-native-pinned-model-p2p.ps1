@@ -12,6 +12,7 @@ param(
     [string]$OwnedRelayConfig,
     [string]$OwnedRelaySha256,
     [switch]$ProbeOnly,
+    [ValidateSet('Resume','Cold')][string]$ProbeProfile='Resume',
     [ValidateRange(60,14400)][int]$MaxTransferSeconds=7200
 )
 Set-StrictMode -Version Latest
@@ -309,7 +310,8 @@ function Partial-Observation([object]$State,[string]$Name,[string]$Hash,[long]$L
 }
 # Short diagnostic only: a pass is NOT a complete model or GPU proof.
 # Use monotonic wall time and newly verified peer bytes, never cached/raw bytes.
-function Probe-Receipt([object[]]$Samples,[int]$RequestedSeconds) {
+function Probe-Receipt([object[]]$Samples,[int]$RequestedSeconds,[string]$Profile='Resume') {
+    Require ($Profile -cin @('Resume','Cold')) 'Invalid probe profile' 
     Require ($RequestedSeconds -ge 300 -and $RequestedSeconds -le 600 -and $Samples.Count -ge 2) 'Invalid bounded probe'
     $priorTime=-1L;$priorBytes=0L;$firstProgress=$null;$lastProgress=$null;$maxGap=0L;$reused=0L
     $safeSamples=@();$maxRelayEndpoints=$null;$priorRoute=@{direct_bytes=0L;relay_bytes=0L;unknown_bytes=0L}
@@ -363,12 +365,20 @@ function Probe-Receipt([object[]]$Samples,[int]$RequestedSeconds) {
     Require ($priorBytes+$reused -le 2497280256L) 'Probe progress exceeds pinned model length'
     $remaining=2497280256L-$priorBytes-$reused
     $eta=if ($recentRate -gt 0) {[long][Math]::Ceiling($remaining/[double]$recentRate)} else {$null}
-    $passes=$rate -ge 524288L -and $recentRate -ge 524288L -and $reused -ge 67108864L -and $maxGap -le 60000L -and $null -ne $firstProgress -and $firstProgress -le 60000L
+    $networkPass=$rate -ge 524288L -and $recentRate -ge 524288L -and $maxGap -le 60000L -and $null -ne $firstProgress -and $firstProgress -le 60000L
+    # Keep the existing warm resume criterion exactly. A cold run must
+    # start in a new cache and have zero reuse, not bypass this criterion.
+    $resumePass=$reused -ge 67108864L
+    $profilePass=if ($Profile -ceq 'Resume') {$resumePass} else {$reused -eq 0L}
+    $passes=$networkPass -and $profilePass
     return [ordered]@{scope='bounded verified-piece throughput only; NOT full-model verification';
+        profile=$Profile;network_result=$(if ($networkPass) {'pass'} else {'fail'});
+        resume_result=$(if ($Profile -ceq 'Cold') {'not-applicable'} elseif ($resumePass) {'pass'} else {'fail'});
+        cache_profile_result=$(if ($profilePass) {'pass'} else {'fail'});
         result=$(if ($passes) {'pass'} else {'fail'});elapsed_ms=$priorTime;
         peer_bytes=$priorBytes;reused_bytes=$reused;origin_bytes=0L;verified_goodput_bps=$rate;
         recent_window_ms=$recentElapsed;recent_verified_goodput_bps=$recentRate;remaining_bytes=$remaining;recent_rate_eta_seconds=$eta;
-        minimum_goodput_bps=524288L;minimum_reused_bytes=67108864L;first_verified_progress_ms=$firstProgress;max_sampled_progress_gap_ms=$maxGap;
+        minimum_goodput_bps=524288L;minimum_reused_bytes=$(if ($Profile -ceq 'Resume') {67108864L} else {$null});required_cold_reused_bytes=$(if ($Profile -ceq 'Cold') {0L} else {$null});first_verified_progress_ms=$firstProgress;max_sampled_progress_gap_ms=$maxGap;
         path_scope='sampled routes at piece completion, not actual wire bytes';relay_endpoint_scope='process-local selected endpoint grouping, not physical path or ISP diversity';max_sampled_distinct_relay_endpoints=$maxRelayEndpoints;samples=$safeSamples}
 }
 function Local-Directory([string]$Path) {
@@ -443,6 +453,8 @@ function Local-Json([string]$Path,[object]$Body=$null,[int]$TimeoutMs=0) {
     }
 }
 Require (-not $ProbeOnly -or ($MaxTransferSeconds -ge 300 -and $MaxTransferSeconds -le 600)) 'ProbeOnly requires MaxTransferSeconds between 300 and 600'
+$ProbeProfile=if ($ProbeProfile -ieq 'Cold') {'Cold'} else {'Resume'}
+Require ($ProbeProfile -ceq 'Resume' -or $ProbeOnly) 'Cold profile is for bounded probes only'
 Require ($env:OS -eq 'Windows_NT' -and [Environment]::Is64BitOperatingSystem) 'Native x64 Windows required'
 $exe=(Local-File $Binary).FullName
 Require ((Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant() -ceq $BinarySha256) 'Binary SHA mismatch'
@@ -453,9 +465,12 @@ if ($relayPolicy -ceq 'custom') {
     Require (-not [string]::IsNullOrWhiteSpace($OwnedRelayConfig)) 'Owned relay configuration file required'
     $relayConfig=Read-OwnedRelayConfig $OwnedRelayConfig $OwnedRelaySha256
 }
-$cache=Join-Path $parent 'qwen3-4b-p2p-pilot-cache'
+$cache=if ($ProbeProfile -ceq 'Cold') {
+    Join-Path $parent ('qwen3-4b-p2p-pilot-cold-'+[Guid]::NewGuid().ToString('N'))
+} else {Join-Path $parent 'qwen3-4b-p2p-pilot-cache'}
+if ($ProbeProfile -ceq 'Cold') {Require (-not (Test-Path -LiteralPath $cache)) 'Cold probe cache already exists'}
 $marker=Join-Path $cache 'pilot-model.json'
-if (-not (Test-Path -LiteralPath $cache)) {
+if ($ProbeProfile -ceq 'Cold' -or -not (Test-Path -LiteralPath $cache)) {
     New-Item -ItemType Directory -Path $cache | Out-Null
     $record=[ordered]@{schema=1;model=$model;sha256=$pin;bytes=$bytes}
     $fs=[IO.File]::Open($marker,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
@@ -474,7 +489,7 @@ if (Test-Path -LiteralPath $modelRoot) { $null=Local-Directory $modelRoot }
 $work=Join-Path $cache ('attempt-'+[Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $work | Out-Null
 $reportPath=Join-Path $work 'p2p-model-report.json'
-$report=[ordered]@{result='fail';scope='native pinned Qwen3-4B model acquisition only; no GPU or production claim';binary_sha256=$BinarySha256;source_sha=$SourceSha;model=$model;sha256=$pin;bytes=$bytes;relay_allowed=[bool]$Relay;requested_relay_policy=$relayPolicy;requested_relay_only=[bool]$RelayOnly;relay_only_route_proven=$false;start_utc=[DateTime]::UtcNow.ToString('o')}
+$report=[ordered]@{result='fail';probe_profile=$ProbeProfile;scope='native pinned Qwen3-4B model acquisition only; no GPU or production claim';binary_sha256=$BinarySha256;source_sha=$SourceSha;model=$model;sha256=$pin;bytes=$bytes;relay_allowed=[bool]$Relay;requested_relay_policy=$relayPolicy;requested_relay_only=[bool]$RelayOnly;relay_only_route_proven=$false;start_utc=[DateTime]::UtcNow.ToString('o')}
 if ($relayPolicy -ceq 'custom') { $report.owned_relay_config_sha256=$OwnedRelaySha256 }
 $stage='isolated-receiver'
 $probeStopped=$false
@@ -572,7 +587,7 @@ try {
                 }
             }
             if (-not $exited -and -not $fetch.HasExited) {
-                $report.probe=Probe-Receipt $samples.ToArray() $MaxTransferSeconds
+                $report.probe=Probe-Receipt $samples.ToArray() $MaxTransferSeconds $ProbeProfile
                 if ($RelayOnly -and $report.probe.result -ceq 'pass') { Require $report.relay_only_route_proven 'Forced relay proof absent' }
                 $report.result=if ($report.probe.result -ceq 'pass') {'probe-pass'} else {'probe-fail'}
                 $report.verified=$false
@@ -647,3 +662,4 @@ try {
     Write-Output "Pinned model report: $reportPath"
 }
 Require ($report.result -ceq 'pass' -or ($ProbeOnly -and $report.result -ceq 'probe-pass')) 'Pinned model acquisition or bounded probe did not pass'
+
