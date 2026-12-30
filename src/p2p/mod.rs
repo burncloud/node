@@ -151,6 +151,7 @@ struct Shared {
     enabled: bool,
     relay: bool,
     relay_mode: iroh::RelayMode,
+    relay_only: bool,
     receive_only: bool,
     isolated_engine: bool,
     sources: Option<PathBuf>,
@@ -372,6 +373,26 @@ fn initial_config(root: &Path, windows_local_only: bool) -> Result<Config> {
     Ok(cfg)
 }
 
+// Explicit owner-only force-relay policy. A ticket cannot set this option.
+// No public relay discovery is enabled by it: the owner must supply a custom
+// relay allowlist and choose an already receiver-only mode.
+fn receiver_relay_only(
+    value: Option<&str>,
+    receive_only: bool,
+    relay_mode: &iroh::RelayMode,
+) -> Result<bool> {
+    let enabled = match value {
+        None | Some("0") => false,
+        Some("1") => true,
+        _ => anyhow::bail!("BURNCLOUD_P2P_RELAY_ONLY must be 0 or 1"),
+    };
+    ensure!(
+        !enabled || (receive_only && matches!(relay_mode, iroh::RelayMode::Custom(_))),
+        "BURNCLOUD_P2P_RELAY_ONLY=1 requires receive-relay and explicit owner relay URLs"
+    );
+    Ok(enabled)
+}
+
 impl Network {
     pub fn new(root: PathBuf) -> Result<Self> {
         let mode = crate::config::var("BURNCLOUD_P2P")
@@ -412,6 +433,15 @@ impl Network {
             }
         };
         let relay_mode = crate::transport::configured_relay_mode(relay, configured.as_deref())?;
+        let explicit_relay_only = match crate::config::var("BURNCLOUD_P2P_RELAY_ONLY") {
+            Ok(value) => Some(value),
+            Err(std::env::VarError::NotPresent) => None,
+            Err(std::env::VarError::NotUnicode(_)) => {
+                anyhow::bail!("BURNCLOUD_P2P_RELAY_ONLY must be UTF-8")
+            }
+        };
+        let relay_only =
+            receiver_relay_only(explicit_relay_only.as_deref(), receive_only, &relay_mode)?;
         let sources = if isolated_engine {
             None
         } else {
@@ -445,6 +475,7 @@ impl Network {
             enabled: mode != "off",
             relay,
             relay_mode,
+            relay_only,
             receive_only,
             isolated_engine,
             sources,
@@ -466,7 +497,11 @@ impl Network {
         self.node
             .get_or_try_init(|| async {
                 if s.receive_only {
-                    return Node::bind_receive_only(s.relay_mode.clone()).await;
+                    return if s.relay_only {
+                        Node::bind_receive_only_with_policy(s.relay_mode.clone(), true).await
+                    } else {
+                        Node::bind_receive_only(s.relay_mode.clone()).await
+                    };
                 }
                 let root = s.root.join("p2p");
                 tokio::fs::create_dir_all(&root).await?;
@@ -498,7 +533,7 @@ impl Network {
             iroh::RelayMode::Custom(_) => "custom",
             _ => "public",
         };
-        json!({"enabled":s.enabled,"relay":s.relay,"relay_policy":relay_policy,"receive_only":s.receive_only,"source_file":s.sources.is_some(),"node_id":self.node.get().map(|n|n.address().id.to_string()).unwrap_or_default(),
+        json!({"enabled":s.enabled,"relay":s.relay,"relay_policy":relay_policy,"relay_only":s.relay_only,"receive_only":s.receive_only,"source_file":s.sources.is_some(),"node_id":self.node.get().map(|n|n.address().id.to_string()).unwrap_or_default(),
             "network_observation":self.node.get().map(Node::network_observation),
             "upload_observation":s.stats.upload_observation(),
             "sender_congestion_control":self.node.get().and_then(Node::sender_congestion_control),
@@ -770,6 +805,23 @@ mod engine_ticket_tests {
 #[cfg(test)]
 mod local_only_state_tests {
     use super::*;
+
+    #[test]
+    fn forced_relay_requires_explicit_receiver_policy() -> Result<()> {
+        let custom = crate::transport::configured_relay_mode(true, Some("https://relay.example/"))?;
+        assert!(!receiver_relay_only(
+            None,
+            false,
+            &iroh::RelayMode::Disabled
+        )?);
+        assert!(!receiver_relay_only(Some("0"), true, &custom)?);
+        assert!(receiver_relay_only(Some("1"), true, &custom)?);
+        assert!(receiver_relay_only(Some("1"), false, &custom).is_err());
+        assert!(receiver_relay_only(Some("1"), true, &iroh::RelayMode::Default).is_err());
+        assert!(receiver_relay_only(Some("1"), true, &iroh::RelayMode::Disabled).is_err());
+        assert!(receiver_relay_only(Some("true"), true, &custom).is_err());
+        Ok(())
+    }
 
     #[test]
     fn windows_local_only_does_not_parse_or_modify_existing_peer_state() -> Result<()> {
