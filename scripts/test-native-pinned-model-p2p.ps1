@@ -15,7 +15,14 @@ param(
     [switch]$ProbeOnly,
     [ValidateSet('Resume','Cold')][string]$ProbeProfile='Resume',
     [switch]$RequireTwoRelayEndpoints,
-    [ValidateRange(60,14400)][int]$MaxTransferSeconds=7200
+    [ValidateRange(60,14400)][int]$MaxTransferSeconds=7200,
+    [switch]$SeedOnceAfterVerified,
+    [string]$SeedWorkDirectory,
+    [string]$SeedBindIp,
+    [switch]$SeedViaRelay,
+    [ValidateRange(16384,1099511627776)][long]$SeedUploadBps=2097152,
+    [ValidateRange(60,3600)][int]$SeedSeconds=900,
+    [ValidateRange(1,3599)][int]$SeedMinReadySeconds=420
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference='Stop'
@@ -24,6 +31,22 @@ $pin='7485fe6f11af29433bc51cab58009521f205840f5b4ae3a32fa7f92e8534fdf5'
 $bytes=[long]2497280256
 function Require([bool]$Condition,[string]$Message) {
     if (-not $Condition) { throw $Message }
+}
+# A WAN probe never publishes a source. Follow-on sharing is a separate
+# explicitly requested lease, only after independent model verification and
+# the receiver's acquisition receipt has been written.
+function Check-FollowOnOptIn([bool]$Enabled,[bool]$OnlyProbe,[bool]$AnyOption,[string]$Work,[string]$Bind,[bool]$ViaRelay,[int]$Seconds,[int]$Min,[bool]$HaveRelayAuth) {
+    if (-not $Enabled) {Require (-not $AnyOption) 'Seed options require explicit SeedOnceAfterVerified';return}
+    Require (-not $OnlyProbe) 'Bounded probe cannot start a source'
+    Require (-not [string]::IsNullOrWhiteSpace($Work) -and $Work -cmatch '^[A-Za-z]:\\') 'Seed work directory must be explicit and local'
+    Require ($ViaRelay -ne (-not [string]::IsNullOrWhiteSpace($Bind))) 'Choose one explicit private bind or owned relay'
+    Require (-not $ViaRelay -or $HaveRelayAuth) 'Follow-on relay requires an explicit owner relay and protected authorization'
+    Require ($Seconds -ge 60 -and $Seconds -le 3600 -and $Min -gt 0 -and $Min -lt $Seconds) 'Invalid seed lease'
+    if (-not $ViaRelay) {
+        Require ($Bind -cmatch '^[0-9]{1,3}(\.[0-9]{1,3}){3}$') 'Seed source requires private IPv4'
+        $p=$null;Require ([Net.IPAddress]::TryParse($Bind,[ref]$p) -and $p.AddressFamily -eq [Net.Sockets.AddressFamily]::InterNetwork) 'Invalid seed IPv4'
+        $b=$p.GetAddressBytes();Require ($b[0] -eq 10 -or $b[0] -eq 127 -or ($b[0] -eq 172 -and $b[1] -ge 16 -and $b[1] -le 31) -or ($b[0] -eq 192 -and $b[1] -eq 168)) 'Public seed bind refused'
+    }
 }
 # Local private envelope only. Never print, return, or persist contents.
 function Check-TicketEnvelope([IO.Stream]$Reader) {
@@ -561,6 +584,9 @@ function Local-Json([string]$Path,[object]$Body=$null,[int]$TimeoutMs=0) {
         if ($null -ne $cancel) { $cancel.Dispose() }
     }
 }
+$anySeedOption=$false
+foreach ($option in @('SeedWorkDirectory','SeedBindIp','SeedViaRelay','SeedUploadBps','SeedSeconds','SeedMinReadySeconds')) {if ($PSBoundParameters.ContainsKey($option)) {$anySeedOption=$true}}
+Check-FollowOnOptIn ([bool]$SeedOnceAfterVerified) ([bool]$ProbeOnly) $anySeedOption $SeedWorkDirectory $SeedBindIp ([bool]$SeedViaRelay) $SeedSeconds $SeedMinReadySeconds ($Relay -and $PSBoundParameters.ContainsKey('OwnedRelayConfig') -and $PSBoundParameters.ContainsKey('OwnedRelaySha256') -and $PSBoundParameters.ContainsKey('OwnedRelayAuthFile'))
 Require (-not $ProbeOnly -or ($MaxTransferSeconds -ge 300 -and $MaxTransferSeconds -le 600)) 'ProbeOnly requires MaxTransferSeconds between 300 and 600'
 $ProbeProfile=if ($ProbeProfile -ieq 'Cold') {'Cold'} else {'Resume'}
 Require ($ProbeProfile -ceq 'Resume' -or $ProbeOnly) 'Cold profile is for bounded probes only'
@@ -582,6 +608,12 @@ $cache=if ($ProbeProfile -ceq 'Cold') {
     Join-Path $parent ('qwen3-4b-p2p-pilot-cold-'+[Guid]::NewGuid().ToString('N'))
 } else {Join-Path $parent 'qwen3-4b-p2p-pilot-cache'}
 if ($ProbeProfile -ceq 'Cold') {Require (-not (Test-Path -LiteralPath $cache)) 'Cold probe cache already exists'}
+if ($SeedOnceAfterVerified) {
+    Require (-not (Test-Path -LiteralPath $SeedWorkDirectory)) 'Seed work directory already exists'
+    $seedWork=[IO.Path]::GetFullPath($SeedWorkDirectory);$null=Local-Directory ([IO.Path]::GetDirectoryName($seedWork))
+    Require (-not $seedWork.StartsWith($cache+'\',[StringComparison]::OrdinalIgnoreCase) -and -not [String]::Equals($seedWork,$cache,[StringComparison]::OrdinalIgnoreCase)) 'Seed work must be outside the receiver cache'
+    Require (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'start-native-pinned-model-seed.ps1') -PathType Leaf) 'Missing separate verified model source helper'
+}
 $marker=Join-Path $cache 'pilot-model.json'
 if ($ProbeProfile -ceq 'Cold' -or -not (Test-Path -LiteralPath $cache)) {
     New-Item -ItemType Directory -Path $cache | Out-Null
@@ -790,4 +822,12 @@ try {
     Write-Output "Pinned model report: $reportPath"
 }
 Require ($report.result -ceq 'pass' -or ($ProbeOnly -and $report.result -ceq 'probe-pass')) 'Pinned model acquisition or bounded probe did not pass'
+# The receiving daemon is now stopped and its verified acquisition report is
+# already durable. Optional lease failure cannot rewrite that successful
+# report or lead to another download. This helper never receives the source ticket.
+if ($SeedOnceAfterVerified) {
+    $lease=@{Binary=$exe;BinarySha256=$BinarySha256;SourceSha=$SourceSha;ModelReport=$reportPath;WorkDirectory=$SeedWorkDirectory;UploadBps=$SeedUploadBps;Seconds=$SeedSeconds;MinReadySeconds=$SeedMinReadySeconds}
+    if ($SeedViaRelay) {$lease.Relay=$true;$lease.OwnedRelayConfig=$OwnedRelayConfig;$lease.OwnedRelaySha256=$OwnedRelaySha256;$lease.OwnedRelayAuthFile=$OwnedRelayAuthFile} else {$lease.BindIp=$SeedBindIp}
+    & (Join-Path $PSScriptRoot 'start-native-pinned-model-seed.ps1') @lease
+}
 
