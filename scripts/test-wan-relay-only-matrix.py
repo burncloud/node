@@ -36,8 +36,8 @@ def prove_udp_blocked():
     return True
 
 
-def fixture_relay(root,exe):
-    with socket.socket() as s:s.bind(("127.0.0.1",0));port=s.getsockname()[1]
+def fixture_relay(root,exe,requested_port=0):
+    with socket.socket() as s:s.bind(("127.0.0.1",requested_port));port=s.getsockname()[1]
     p=root/"relay.toml";p.write_text(f'http_bind_addr = "127.0.0.1:{port}"\nenable_relay = true\nenable_quic_addr_discovery = false\nenable_metrics = false\naccess = "everyone"\n')
     with (root/"relay.log").open("wb") as log:
         proc=subprocess.Popen([str(exe),"--dev","--config-path",str(p)],cwd=root,stdout=log,stderr=log,stdin=subprocess.DEVNULL,
@@ -45,19 +45,28 @@ def fixture_relay(root,exe):
     for _ in range(100):
         need(proc.poll() is None,"explicit relay fixture exited")
         try:
-            with socket.create_connection(("127.0.0.1",port),timeout=.2):return proc,f"http://127.0.0.1:{port}/"
+            with socket.create_connection(("127.0.0.1",port),timeout=.8):return proc,f"http://127.0.0.1:{port}/"
         except OSError:time.sleep(.1)
     proc.terminate();proc.wait(timeout=10)
     raise ValueError("relay readiness timeout")
 
 
-def run(binary,relay_binary,report):
+def run(binary,relay_binary,report,relay_port=0):
     need(prove_udp_blocked(),"UDP policy not proven")
     with tempfile.TemporaryDirectory(prefix="bc-relay-owned-") as td:
         root=Path(td);relay=None;source=None;receiver=None;worker=None;done=threading.Event();result={}
         try:
             model,pin,size=M["fixture"](root)
-            relay,url=fixture_relay(root,relay_binary)
+            relay,url=fixture_relay(root,relay_binary,relay_port)
+            # Independent real TCP handshake RTT samples to the owned relay.
+            # These do not count toward the 300s application payload window.
+            port=int(url.rsplit(":",1)[1].rstrip("/"));connect_ms=[]
+            for _ in range(5):
+                started=time.monotonic()
+                try:
+                    with socket.create_connection(("127.0.0.1",port),timeout=4):
+                        connect_ms.append(round((time.monotonic()-started)*1000,2))
+                except OSError:connect_ms.append(None)
             source=Node(root/"source",binary,"relay","cubic",local_relay=url)
             mf=root/"Modelfile";mf.write_text("FROM "+str(model)+"\n")
             source.cli("create","seed","-f",str(mf))
@@ -87,7 +96,7 @@ def run(binary,relay_binary,report):
             if f:last=f
             peer=int(last.get("peer_bytes",0));origin=int(last.get("origin_bytes",0));reuse=int(last.get("reused_bytes",0))
             need(origin==0 and reuse==0,"unexpected origin/cache")
-            samples.append({"elapsed_ms":elapsed,"peer_bytes":peer,"origin_bytes":origin})
+            samples.append({"relay_tcp_connect_ms":connect_ms,"elapsed_ms":elapsed,"peer_bytes":peer,"origin_bytes":origin})
             relay_bytes=sum(r.get("sampled_route_bytes",{}).get("relay",0) for r in last.get("sources",[]))
             direct_bytes=sum(r.get("sampled_route_bytes",{}).get("direct",0) for r in last.get("sources",[]))
             full=result.get("response",{}).get("status")=="success" and peer==size
@@ -100,7 +109,7 @@ def run(binary,relay_binary,report):
             payload={"scope":"owned loopback relay-only test over HTTP transport; encrypted peer data; not public WAN or TLS deployment acceptance",
                      "binary_sha256":M["digest"](binary),"relay_binary_sha256":M["digest"](relay_binary),
                      "fixture_bytes":size,"fixture_sha256":pin,"direct_udp_blocked":True,"relay_policy":"custom",
-                     "elapsed_ms":elapsed,"peer_bytes":peer,"origin_bytes":origin,"reused_bytes":reuse,
+                     "relay_tcp_connect_ms":connect_ms,"elapsed_ms":elapsed,"peer_bytes":peer,"origin_bytes":origin,"reused_bytes":reuse,
                      "relay_sampled_bytes":relay_bytes,"direct_sampled_bytes":direct_bytes,
                      "relay_coverage":coverage,"disk_verified_bytes":checked,"first_verified_ms":first,
                      "full_hash_verified":full,"gate":metrics,"sender":snd,"revoked":True,"samples":samples,"timeline":timeline}
@@ -125,10 +134,11 @@ def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("--binary",type=Path,required=True);p.add_argument("--binary-sha256",required=True)
     p.add_argument("--relay-binary",type=Path,required=True);p.add_argument("--relay-binary-sha256",required=True);p.add_argument("--report",type=Path,required=True)
-    a=p.parse_args();binary=a.binary.resolve(strict=True);relay=a.relay_binary.resolve(strict=True)
+    p.add_argument("--relay-port",type=int,default=0)
+    a=p.parse_args();need(a.relay_port==0 or 1024<=a.relay_port<=65535,"invalid owned fixture port");binary=a.binary.resolve(strict=True);relay=a.relay_binary.resolve(strict=True)
     for f,pin in ((binary,a.binary_sha256),(relay,a.relay_binary_sha256)):
         need(re.fullmatch("[0-9a-f]{64}",pin) and M["digest"](f)==pin,"fixture executable hash mismatch")
-    run(binary,relay,a.report)
+    run(binary,relay,a.report,a.relay_port)
 
 if __name__=="__main__":
     try:main()
