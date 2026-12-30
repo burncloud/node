@@ -251,6 +251,19 @@ $sample=[pscustomobject]@{direct_ipv4_paths=0L;direct_ipv6_paths=0L;relay_paths=
 $transport=[pscustomobject]@{dial_attempts=2L;dial_failures=1L;table_failures=0L;peers=@([pscustomobject]@{attempt=0L;fresh=$true;sample_elapsed_ms=500L;observation=$sample;secret='private-example'})}
 $t=Transport-Observation $transport 1000L
 Require ($t.peers[0].observation.selected.kind -ceq 'relay' -and -not $t.peers[0].Contains('secret') -and -not $t.peers[0].observation.selected.Contains('address')) 'Transport observation redaction failed';$passed++
+Require (-not $t.peers[0].observation.selected.Contains('relay_endpoint_slot')) 'Legacy observation invented a slot';$passed++
+$selected | Add-Member -NotePropertyName relay_endpoint_slot -NotePropertyValue 3L
+$t=Transport-Observation $transport 1000L
+Require ($t.peers[0].observation.selected.relay_endpoint_slot -eq 3L -and -not $t.peers[0].observation.selected.Contains('address')) 'Anonymous relay slot mismatch';$passed++
+$selected.relay_endpoint_slot=64L
+Expect-Failure {Transport-Observation $transport 1000L} 'Invalid anonymous relay endpoint slot'
+$selected.relay_endpoint_slot='private-example'
+Expect-Failure {Transport-Observation $transport 1000L} 'Expected integer metric'
+$selected.relay_endpoint_slot=3L;$selected.kind='direct_ipv4'
+Expect-Failure {Transport-Observation $transport 1000L} 'Invalid anonymous relay endpoint slot'
+$selected.kind='relay';$selected.relay_endpoint_slot=$null
+$t=Transport-Observation $transport 1000L
+Require (-not $t.peers[0].observation.selected.Contains('relay_endpoint_slot')) 'Unknown slot was invented';$passed++
 $selected.kind='private-example'
 Expect-Failure {Transport-Observation $transport 1000L} 'Invalid sampled path kind'
 $selected.kind='relay'
@@ -265,6 +278,21 @@ for ($i=0;$i -le 20;$i++) {
 }
 $good=Probe-Receipt $probe 300
 Require ($good.result -ceq 'pass' -and $good.verified_goodput_bps -ge 524288L) 'Useful verified speed must pass';$passed++
+Require ($null -eq $good.max_sampled_distinct_relay_endpoints) 'Legacy probe invented endpoint diversity';$passed++
+foreach ($sampleRow in $probe) {
+    $sampleRow.selected_path_kinds=@('relay','relay')
+    $sampleRow['selected_relay_endpoint_slots']=@(3L,3L)
+}
+$shared=Probe-Receipt $probe 300
+Require ($shared.max_sampled_distinct_relay_endpoints -eq 1 -and $shared.result -ceq 'pass') 'Two peers on one observed relay must not count as two endpoints';$passed++
+$probe[-1].selected_relay_endpoint_slots=@(3L,7L)
+$distinct=Probe-Receipt $probe 300
+Require ($distinct.max_sampled_distinct_relay_endpoints -eq 2 -and $distinct.result -ceq 'pass') 'Distinct selected relay endpoint groups not recorded';$passed++
+$probe[-1].selected_relay_endpoint_slots=@(3L,64L)
+Expect-Failure {Probe-Receipt $probe 300} 'Invalid anonymous relay endpoint slot'
+$probe[-1].selected_relay_endpoint_slots=@(3L,7L,8L)
+Expect-Failure {Probe-Receipt $probe 300} 'Invalid relay endpoint sample count'
+$probe[-1].selected_relay_endpoint_slots=@(3L,7L)
 $slow=@()
 for ($i=0;$i -le 20;$i++) {
     $slow+= [ordered]@{elapsed_ms=[long]($i*15000);peer_bytes=[long]($i*700000);reused_bytes=67108864L;origin_bytes=0L;direct_bytes=0L;relay_bytes=0L;unknown_bytes=0L;selected_path_kinds=@("relay")}
