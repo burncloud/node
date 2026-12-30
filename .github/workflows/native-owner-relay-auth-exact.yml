@@ -1,0 +1,73 @@
+name: Exact native owner relay private file proof (synthetic)
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/native-owner-relay-auth-exact.yml'
+      - 'scripts/test-native-owner-relay-auth-exact.py'
+      - 'scripts/test-native-owner-relay-auth-exact.ps1'
+permissions:
+  contents: read
+  actions: read
+jobs:
+  exact-native-relay-auth:
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: windows-2025
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify exact existing Windows owner-relay endpoint candidate
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import hashlib,io,json,os,pathlib,runpy,zipfile
+          d=pathlib.Path(os.environ["RUNNER_TEMP"])/"exact-native-relay-auth"
+          d.mkdir(); artifact=d/"candidate.zip"
+          raw="24623e5d08123c6eb4b052746bcb9b9bbe559addd831fdd88c0bc2de35d45a02"
+          archive="0374b93c5ca2588f3cc57fb7da24cb6a6ab9b17667d7bed105ae52bcab85a81b"
+          binary="aa97bdffc3e3853d9b2a023be2f93b89296b10b75a84ea6477ec1841fe35c282"
+          fetch=runpy.run_path("scripts/verify-uploaded-candidate.py")["fetch_exact"]
+          fetch("https://api.github.com/repos/burncloud/node/actions/artifacts/18250074273",
+                os.environ["GH_TOKEN"],"18250074273","52774055372",raw,artifact,
+                artifact_name="burncloud-node-native-windows-x86_64-runtime")
+          assert hashlib.sha256(artifact.read_bytes()).hexdigest()==raw
+          with zipfile.ZipFile(artifact) as z:
+              assert z.testzip() is None
+              receipt=json.loads(z.read("runtime-receipt.json"))
+              assert receipt["source_sha"]=="683e9cd97099dac858efed4362c9fc3849e60b2e"
+              assert receipt["ci_run_id"]=="52774055372" and receipt["result"]=="native-cpu-portable-candidate-pass"
+              assert receipt["archive_sha256"]==archive and receipt["binary_sha256"]==binary
+              b=z.read("burncloud-node-0.3.2-windows-x86_64-runtime.zip")
+              assert hashlib.sha256(b).hexdigest()==archive and len(b)==8391545
+              with zipfile.ZipFile(io.BytesIO(b)) as inner:
+                  assert inner.testzip() is None
+                  exe=inner.read("burncloud.exe")
+                  assert len(exe)==22372352 and hashlib.sha256(exe).hexdigest()==binary
+                  (d/"burncloud.exe").write_bytes(exe)
+          print("Existing exact native runtime verified, no rebuild.")
+          PY
+      - name: Actual PS5.1 fixture and exact Windows private config
+        shell: powershell
+        run: |
+          $root=Join-Path $env:RUNNER_TEMP 'exact-native-relay-auth'
+          $out=Join-Path $env:RUNNER_TEMP 'native-relay-auth-evidence'
+          New-Item -ItemType Directory -Path $out -ErrorAction Stop | Out-Null
+          & scripts/test-native-owner-relay-auth-exact.ps1 -Binary (Join-Path $root 'burncloud.exe') -Report (Join-Path $out 'ps51.json')
+      - name: Actual PS7 fixture and exact Windows private config
+        shell: pwsh
+        run: |
+          $root=Join-Path $env:RUNNER_TEMP 'exact-native-relay-auth'
+          $out=Join-Path $env:RUNNER_TEMP 'native-relay-auth-evidence'
+          & scripts/test-native-owner-relay-auth-exact.ps1 -Binary (Join-Path $root 'burncloud.exe') -Report (Join-Path $out 'ps7.json')
+      - name: Upload only redacted synthetic outcomes
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-exact-owner-relay-auth-evidence
+          path: ${{ runner.temp }}/native-relay-auth-evidence/*.json
+          if-no-files-found: warn
+          retention-days: 7
