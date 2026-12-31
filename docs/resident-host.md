@@ -77,6 +77,32 @@ external message, automatic renewal or unlimited grant is implied. The
 recipient can decrypt with the existing CMS-compatible native PowerShell
 path; successful transport and real GPU acceptance are separate.
 
+For an explicit recipient handoff, write the local owner result with
+`umask 077` to a new owner-private file (do not upload that file). Then
+generate a separate allow-listed metadata record without any grant IDs:
+
+```sh
+python3 scripts/resident-cms-handoff.py \
+  --owner-receipt "$OWNER_PRIVATE_OUTPUT/owner-private.json" \
+  --cipher "$OWNER_PRIVATE_OUTPUT/fresh-model.ticket.cms" \
+  --expected-recipient-sha256 "$RECIPIENT_PUBLIC_SHA256" \
+  --expected-digest "$MODEL_SHA256" \
+  --minimum-remaining-seconds 120 \
+  --output "$OWNER_PRIVATE_OUTPUT/ready.json"
+```
+
+The helper verifies the existing **encrypted** bytes (not decrypted ticket
+contents), independent recipient/resource pins, private-file permissions,
+expiry and remaining time. The minimum receive reserve is 120 seconds;
+use a longer minimum if the transfer size and measured speed require it.
+For an archive pair repeat both expected digest flags. The new `ready.json`
+contains only cipher SHA/length, recipient/resource SHA pins and bounded
+expiry/check time. The recipient must re-evaluate remaining time immediately
+before downloading. The helper never starts, renews, revokes, sends or
+decrypts a grant and never modifies the ciphertext or existing receipt. A
+rejected export means no handoff. Only the approved encrypted CMS and
+redacted metadata may be shared.
+
 ## Changing the resident sender policy on an existing approved bind
 
 Keep these two operations separate. The #201 one-shot source and original
