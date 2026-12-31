@@ -519,6 +519,20 @@ function Local-File([string]$Path) {
     $null=Local-Directory $item.DirectoryName
     return $item
 }
+# Only the private file's local path and metadata are validated here. A quoted
+# absolute path pasted into a shell is accepted after removing one matching
+# pair of double quotes. Never expose the file path, text, or grant in a report.
+function Resolve-PrivateTicketFile([string]$Path) {
+    Require (-not [string]::IsNullOrWhiteSpace($Path)) 'Private ticket file requires a local absolute path'
+    $candidate=$Path.Trim()
+    if ($candidate.Length -gt 2 -and $candidate.StartsWith('"') -and $candidate.EndsWith('"')) {
+        $candidate=$candidate.Substring(1,$candidate.Length-2)
+    }
+    Require ($candidate -cmatch '^[A-Za-z]:\\' -and -not $candidate.Contains('"')) 'Private ticket file requires a local absolute path'
+    try { $file=Local-File $candidate } catch { throw 'Private ticket local file unavailable or unsafe' }
+    Require ($file.Length -gt 0 -and $file.Length -le 1048576) 'Invalid ticket file length'
+    return $file
+}
 function Resolve-OwnerRelayAuthPath([string]$Path,[string]$Policy) {
     Require ($Policy -ceq 'custom' -and $Path -cmatch '^[A-Za-z]:\\') 'Owner relay authorization requires explicit custom policy and absolute local file'
     # Metadata only: never open, read, hash, copy, or print this private file.
@@ -695,9 +709,9 @@ try {
     $existing=@($tags.models | Where-Object {$_.name -ceq $model})
     Require ($existing.Count -le 1) 'Ambiguous model name'
     if ($existing.Count -eq 0) {
-        Require (-not [string]::IsNullOrWhiteSpace($TicketFile)) 'Approved small private ticket file is required for missing model'
-        $ticket=Local-File $TicketFile
-        Require ($ticket.Length -gt 0 -and $ticket.Length -le 1048576) 'Invalid ticket file length'
+        $stage='ticket-path-preflight'
+        $ticket=Resolve-PrivateTicketFile $TicketFile
+        $report.ticket_path_validated=$true
         $info=New-Object System.Diagnostics.ProcessStartInfo
         $info.FileName=$exe;$info.WorkingDirectory=$work
         $info.Arguments="p2p fetch $model --sha256 $pin --bytes $bytes -"
@@ -798,7 +812,11 @@ try {
             $report.partial_observation_status='unavailable-or-rejected'
         }
     }
-    [Console]::Error.WriteLine("Pinned model acquisition failed at $stage. Preserve the cache and check the approved seed.")
+    if ($stage -ceq 'ticket-path-preflight') {
+        [Console]::Error.WriteLine('Private ticket path preflight failed. Supply an existing local Windows file; preserve the cache. No P2P ticket was sent.')
+    } else {
+        [Console]::Error.WriteLine("Pinned model acquisition failed at $stage. Preserve the cache and check the approved seed.")
+    }
 } finally {
     if ($null -ne $fetch) {
         $fetchWasStarted=$false
