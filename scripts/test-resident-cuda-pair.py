@@ -69,7 +69,7 @@ def main():
                 assert reply["result"] == "ok" and "ticket" not in reply
                 return reply
             assert result.returncode != 0
-            return None
+            return result
 
         def observe(pid, expected, expect_empty=True):
             deadline = time.monotonic() + 8
@@ -132,6 +132,45 @@ def main():
             secrets.extend(tickets)
             return path, ids
 
+        def make_recipient(name, ec=False):
+            cert, key = root / (name + ".pem"), root / (name + ".key")
+            command = ["openssl","req","-x509","-nodes","-days","1",
+                       "-subj","/CN=BurnCloud synthetic archive test"]
+            command += (["-newkey","ec","-pkeyopt","ec_paramgen_curve:P-256"] if ec else
+                        ["-newkey","rsa:2048"])
+            subprocess.run(command + ["-keyout",str(key),"-out",str(cert)], check=True,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20)
+            return cert, key
+
+        def cms_issue(name, cert, success=True, pins=None):
+            path = root / (name + ".cms")
+            words = ["issue-cms","--seconds","300","--recipient-public",str(cert),
+                     "--recipient-sha256",sha(cert),"--cms-file",str(path)]
+            for digest in pins or [pin for _,pin in PINS.values()]:
+                words += ["--expected-digest",digest]
+            result = control(*words,expected=success)
+            if success:
+                assert stat.S_IMODE(path.stat().st_mode) == 0o600
+                assert result["cipher_bytes"] == path.stat().st_size and result["cipher_sha256"] == sha(path)
+                assert result["recipient_sha256"] == sha(cert)
+                assert set(result["resource_digests"]) == {"sha256:"+pin for _,pin in PINS.values()}
+                assert len(result["grant_ids"]) == len(set(result["grant_ids"])) == 2
+            return path,result
+
+        def decrypt_synthetic(cipher, cert, key):
+            destination = root / "synthetic-decrypted-a.ticket"
+            result = subprocess.run(["openssl","cms","-decrypt","-inform","DER","-in",str(cipher),
+                                     "-recip",str(cert),"-inkey",str(key)], check=True, capture_output=True, timeout=20)
+            values = result.stdout.decode().splitlines()
+            assert len(values) == len(set(values)) == 2
+            assert all(v.startswith("burncloud1_") and v not in secrets and
+                       v.encode() not in cipher.read_bytes() for v in values)
+            secrets.extend(values)
+            with destination.open("xb") as out:
+                destination.chmod(0o600)
+                out.write(result.stdout)
+            return destination
+
         def fetch(label, ticket, cache, expected=True, reused=False):
             result = subprocess.run(
                 [str(binary), "engine", "peer-fetch", "--target-os", "windows", "--backend", "cuda13",
@@ -168,7 +207,18 @@ def main():
             assert fail.returncode != 0 and not state.exists()
             proc, first = start("first")
             observe(proc.pid, 0)
-            ticket_a, ids_a = issue("a")
+            cert, key = make_recipient("rsa")
+            ec, _ = make_recipient("ec", ec=True)
+            cipher, cms = cms_issue("a", cert)
+            ids_a = cms["grant_ids"]
+            ticket_a = decrypt_synthetic(cipher, cert, key)
+            assert not (root / "a.ticket").exists()
+            assert {g["grant_id"] for g in control("status")["grants"]} == set(ids_a)
+            missing, _ = cms_issue("partial-catalog", cert, False, pins=[next(iter(PINS.values()))[1]])
+            assert not missing.exists()
+            failed_path, failed = cms_issue("failed-encryption", ec, False)
+            assert not failed_path.exists() and "newly issued grants revoked" in failed.stderr
+            assert {g["grant_id"] for g in control("status")["grants"]} == set(ids_a)
             cache = root / "cache"
             fetch("whole-pair", ticket_a, cache)
             first_observation = observe(proc.pid, sum(s for s, _ in PINS.values()))
@@ -206,6 +256,8 @@ def main():
                 "stable_identity": True, "verified_cache_reuse": True, "no_extra_source_copy": True,
                 "explicit_stop": True, "private_outputs_and_redacted_logs": True, "no_persisted_grants": True,
                 "sender_observe_matches_receiver": True, "observe_reset_and_offline_reuse_zero": True,
+                "cms_sealed_pair_full_sha": True, "cms_no_plaintext_file": True,
+                "cms_partial_catalog_refused": True, "cms_failed_bundle_revoked_only_new_grants": True,
                 "first_observation": first_observation,
             }
             with args.report.open("x") as out:

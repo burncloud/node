@@ -38,6 +38,45 @@ and remain readable without modification. Use a fresh isolated state root for
 a different policy; do not delete or edit an existing root or revive grants.
 The current BBR3 candidate is not a new default or a WAN performance claim.
 
+## Issue a recipient-sealed short grant without a plaintext file
+
+The Linux resident control command accepts only a pinned recipient **public**
+X.509 certificate. The private key stays on the recipient device. Use the
+owner's dedicated private output folder (0700), exact already verified local
+binary, owner-scoped source root, and independently known resource SHA-256.
+The system `/usr/bin/openssl` must provide CMS AES-256-GCM and RSA-OAEP SHA-256.
+The command never writes the plaintext generated grant to a file: it is
+passed through an in-memory pipe to OpenSSL. No ticket is printed.
+
+Example model grant for an already authorized resident source (fill the
+actual independently approved absolute paths and public hashes):
+
+```sh
+burncloud seed-control --root "$APPROVED_MODEL_ROOT" issue-cms \
+  --seconds 7200 --recipient-public "$RECIPIENT_PUBLIC_PEM" \
+  --recipient-sha256 "$RECIPIENT_PUBLIC_SHA256" \
+  --expected-digest "$MODEL_SHA256" \
+  --cms-file "$OWNER_PRIVATE_OUTPUT/fresh-model.ticket.cms"
+```
+
+For the official archive resident source, repeat `--expected-digest` once
+per catalog archive; both digests must match the pinned resident selection.
+Do not reuse an existing output path. A changed or missing recipient pin,
+wrong resource set, expired public certificate, pre-existing destination,
+or encryption failure fails closed. If encryption or publication fails
+after issuance, the command revokes only the newly issued grant IDs; if
+revocation cannot be confirmed, it reports failure and the original bounded
+expiry remains. No other grants are revoked, and the resident source is not
+started or stopped by this command.
+
+The local owner receipt lists grant IDs for explicit revocation, cipher
+SHA/size, recipient pin, resource pins, expiry and lease duration. Keep IDs
+private; send the encrypted CMS and only the necessary redacted fields to
+the authorized recipient, never plaintext tickets or private keys. No
+external message, automatic renewal or unlimited grant is implied. The
+recipient can decrypt with the existing CMS-compatible native PowerShell
+path; successful transport and real GPU acceptance are separate.
+
 ## Changing the resident sender policy on an existing approved bind
 
 Keep these two operations separate. The #201 one-shot source and original
