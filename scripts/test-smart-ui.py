@@ -101,6 +101,11 @@ def main():
                     page.locator('[data-starter="embedding-small"]').click()
                     expect(page.locator('#smartStatus')).to_contain_text('Real inference passed',timeout=90000)
                     expect(page.locator('#smartPeerTickets')).to_have_value('')
+                    expect(page.locator('#smartStatus')).to_contain_text('Verified P2P received')
+                    expect(page.locator('#smartStatus')).to_contain_text('Origin 0 B')
+                    expect(page.locator('#smartStatus')).to_contain_text('This deployment elapsed')
+                    cold_capture=Path(root)/'smart-p2p-first-answer.png'
+                    page.screenshot(path=str(cold_capture),animations='disabled')
                     final=server.checked('/api/p2p')['last']
                     size=args.embed.stat().st_size
                     assert final['status']=='success' and final['model']=='burncloud-minilm:latest'
@@ -122,6 +127,7 @@ def main():
                         expect(page.locator(f'[data-starter="{kind}"]')).to_be_enabled(timeout=15000)
                         page.locator(f'[data-starter="{kind}"]').click()
                         expect(page.locator('#smartStatus')).to_contain_text('Real inference passed',timeout=90000)
+                        expect(page.locator('#smartStatus')).to_contain_text('Verified local weights · no download')
                         expect(page.locator('#model')).to_have_value(model,timeout=15000)
                         assert any(m['name']==model and m['digest']==digest
                                    for m in server.checked('/api/ps')['models'])
@@ -133,8 +139,11 @@ def main():
                         out=Path(tmp)/'evidence';out.mkdir()
                         png=out/'smart-deploy.png'
                         page.screenshot(path=str(png),animations='disabled')
+                        p2p_png=out/'smart-p2p-first-answer.png'
+                        p2p_png.write_bytes(cold_capture.read_bytes())
                         report={'result':'pass','candidate':{k:identity[k] for k in ('source_sha','ci_run_id','version','archive_sha256','binary_sha256')},
                                 'screenshot_sha256':hashlib.sha256(png.read_bytes()).hexdigest(),
+                                'p2p_entry_screenshot_sha256':hashlib.sha256(p2p_png.read_bytes()).hexdigest(),
                                 'browser_version':browser.version,'viewport':page.viewport_size,
                                 'checks':['wrong alias refused, not loaded or overwritten','missing source refused before endpoint or pull','wrong independent model pin refused before dial','cold exact peer-only embedding followed by real smoke, grant revoked','pinned text and embedding local reuse','no external browser request or registry pull'],
                                 'peer_acquisition':{'verified_bytes':size,'origin_bytes':0,'reused_bytes':0,'source_revoked':True,'exact_sha256':base['EMBED_SHA']},
