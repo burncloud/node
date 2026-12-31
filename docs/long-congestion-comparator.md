@@ -90,3 +90,20 @@ performance threshold changes. Repeat only the best #210 BBR3/1 candidate
 with the same exact #209 ELF, 957s profile and cap to establish live-path
 evidence and see whether the 64.193s stall recurs; do not repeat the two
 weaker cases or claim measured WAN/release approval.
+
+
+## Two independently authenticated sources, one shared impaired path
+
+The next controlled comparison uses two isolated Node source identities and
+separate QUIC connections, each capped at 1 MiB/s, receiver aggregate cap
+2 MiB/s and ceiling 2. The same #209 binary and 957-second kernel-netem profile
+are retained. This is **not** two physical WAN paths or two ISPs. Per-source
+verified totals must add to the receiver's validated total, each source must
+contribute in both degraded and recovery phases and expose active payload
+path telemetry, and both grants must be revoked. Inactive/closed history
+and counter resets cannot be credited as current path or ACK progress.
+Capture raw body deltas inside the longest verified gap (diagnostic only,
+including rejected/retried bytes) without weakening verified goodput, hash,
+duration, route or gap acceptance. Compare against #212's actual one-source
+result; if both sources collapse together, do not infer that further streams
+on the same bottleneck resolve the measured loss.
