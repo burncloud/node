@@ -70,7 +70,7 @@ def main():
                 assert reply["result"] == "ok" and "ticket" not in reply
                 return reply
             assert result.returncode != 0
-            return None
+            return result
 
         def observe(pid, expected):
             deadline = time.monotonic() + 8
@@ -135,6 +135,42 @@ def main():
             secrets.append(ticket)
             return state["grant_id"], ticket
 
+        def make_recipient(name, ec=False):
+            # Synthetic fixture keys only; never use an operator private key.
+            cert, key = parent / (name + ".pem"), parent / (name + ".key")
+            args = ["openssl", "req", "-x509", "-nodes", "-days", "1",
+                    "-subj", "/CN=BurnCloud synthetic resident test"]
+            args += (["-newkey","ec","-pkeyopt","ec_paramgen_curve:P-256"] if ec else
+                     ["-newkey","rsa:2048"])
+            subprocess.run(args + ["-keyout",str(key),"-out",str(cert)], check=True,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20)
+            return cert, key
+
+        def cms_issue(name, cert, seconds, success=True, pin=None, digest=None):
+            dest = parent / (name + ".cms")
+            reply = control("issue-cms", "--seconds", str(seconds), "--recipient-public", str(cert),
+                            "--recipient-sha256", pin or sha(cert),
+                            "--expected-digest", digest or args.sha256,
+                            "--cms-file", str(dest), success=success)
+            if not success:
+                return dest, reply
+            assert stat.S_IMODE(dest.stat().st_mode) == 0o600
+            assert reply["cipher_sha256"] == sha(dest) and reply["cipher_bytes"] == dest.stat().st_size
+            assert reply["recipient_sha256"] == sha(cert)
+            assert reply["resource_digests"] == ["sha256:" + args.sha256]
+            assert len(reply["grant_ids"]) == 1
+            return dest, reply
+
+        def decrypt_synthetic(cipher, cert, key):
+            # Test-generated CMS only, no live or user-owned ticket contents.
+            result = subprocess.run(["openssl","cms","-decrypt","-inform","DER","-in",str(cipher),
+                                     "-recip",str(cert),"-inkey",str(key)], capture_output=True, check=True, timeout=20)
+            value = result.stdout.decode().strip()
+            assert value.startswith("burncloud1_") and value not in secrets
+            assert value.encode() not in cipher.read_bytes()
+            secrets.append(value)
+            return value
+
         def fetch(name, ticket, success):
             report = parent / (name + ".json")
             result = subprocess.run(
@@ -170,8 +206,25 @@ def main():
             control("issue", "--seconds", "60", "--ticket-file", str(existing), success=False)
             assert existing.read_text() == "preserve existing file"
             a, ticket_a = issue("a", 60)
-            b, ticket_b = issue("b", 120)
+            cert, key = make_recipient("rsa")
+            ec, _ = make_recipient("ec", ec=True)
+            def grant_ids():
+                return {g["grant_id"] for g in control("status")["grants"]}
+            dest, _ = cms_issue("bad-pin", cert, 120, False, pin="0"*64)
+            assert not dest.exists() and grant_ids() == {a}
+            dest, _ = cms_issue("bad-resource", cert, 120, False, digest="0"*64)
+            assert not dest.exists() and grant_ids() == {a}
+            dest, failed = cms_issue("failed-encryption", ec, 120, False)
+            assert not dest.exists() and grant_ids() == {a}
+            assert "newly issued grants revoked" in failed.stderr
+            cipher, cms = cms_issue("b", cert, 120)
+            b = cms["grant_ids"][0]
+            ticket_b = decrypt_synthetic(cipher, cert, key)
             assert a != b
+            original_cipher = sha(cipher)
+            cms_issue("b", cert, 120, False)
+            assert sha(cipher) == original_cipher and grant_ids() == {a,b}
+            assert not (parent / "b.ticket").exists()
             assert {g["grant_id"] for g in control("status")["grants"]} == {a, b}
             assert control("revoke", a)["revoked"] is True
             fetch("revoked-a", ticket_a, False)
@@ -215,6 +268,10 @@ def main():
                 "crash_restart_same_identity": True, "old_grant_denied_after_restart": True,
                 "explicit_stop": True, "original_file_unchanged": True, "no_persisted_grant_state": True,
                 "private_ticket_output_and_redacted_logs": True, "origin_bytes": 0,
+                "cms_recipient_pin_and_resource_pin_refused": True,
+                "cms_encryption_failure_revoked_only_new_grant": True,
+                "cms_no_clobber": True, "cms_sealed_grant_full_sha": True,
+                "cms_no_plaintext_file": True,
                 "sender_observe_matches_receiver": True, "observe_reset_after_restart": True,
                 "first_observation": first_observation, "second_observation": second_observation,
             }

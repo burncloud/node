@@ -16,6 +16,7 @@ use std::{
         DirBuilderExt, FileExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt,
     },
     path::{Path, PathBuf},
+    process::Stdio,
     sync::{Arc, Mutex, RwLock, atomic::Ordering},
     time::{Duration, Instant},
 };
@@ -23,6 +24,7 @@ use subtle::ConstantTimeEq;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{UnixListener, UnixStream},
+    process::Command,
     sync::{Mutex as AsyncMutex, Semaphore},
     time::timeout,
 };
@@ -657,6 +659,20 @@ enum Control {
         #[arg(long)]
         ticket_file: PathBuf,
     },
+    /// Seal a bounded recipient grant using the trusted public certificate.
+    /// The plaintext ticket never leaves memory and the OpenSSL input pipe.
+    IssueCms {
+        #[arg(long, value_parser = clap::value_parser!(u64).range(60..=7200))]
+        seconds: u64,
+        #[arg(long)]
+        recipient_public: PathBuf,
+        #[arg(long)]
+        recipient_sha256: String,
+        #[arg(long, required = true)]
+        expected_digest: Vec<String>,
+        #[arg(long)]
+        cms_file: PathBuf,
+    },
     Revoke {
         grant_id: String,
     },
@@ -1049,10 +1065,309 @@ async fn transact(root: &Path, request: &Request) -> Result<Value> {
     Ok(response)
 }
 
+fn issued_ids(response: &Value) -> Result<Vec<String>> {
+    // Older single-model seed processes return grant_id only.
+    let ids: Vec<String> = if let Some(rows) = response["grant_ids"].as_array() {
+        rows.iter()
+            .map(|id| {
+                id.as_str()
+                    .filter(|id| valid_id(id))
+                    .map(str::to_owned)
+                    .context("invalid grant ID")
+            })
+            .collect::<Result<_>>()?
+    } else {
+        vec![
+            response["grant_id"]
+                .as_str()
+                .filter(|id| valid_id(id))
+                .context("missing grant ID")?
+                .to_owned(),
+        ]
+    };
+    ensure!(
+        !ids.is_empty() && ids.len() <= 2 && ids.iter().collect::<BTreeSet<_>>().len() == ids.len(),
+        "invalid grant bundle"
+    );
+    Ok(ids)
+}
+
+fn canonical_digest(value: &str) -> Result<String> {
+    let digest = format!("sha256:{}", value.strip_prefix("sha256:").unwrap_or(value));
+    raw(&digest)?;
+    Ok(digest)
+}
+
+fn status_digests(status: &Value) -> Result<BTreeSet<String>> {
+    let values = if let Some(rows) = status["archives"].as_array() {
+        rows.iter()
+            .map(|row| row["digest"].as_str().context("missing archive digest"))
+            .collect::<Result<Vec<_>>>()?
+    } else {
+        vec![
+            status["digest"]
+                .as_str()
+                .context("missing resident model digest")?,
+        ]
+    };
+    let count = values.len();
+    let digests = values
+        .into_iter()
+        .map(canonical_digest)
+        .collect::<Result<BTreeSet<_>>>()?;
+    ensure!(
+        !digests.is_empty() && digests.len() <= 2 && digests.len() == count,
+        "invalid resident resource selection"
+    );
+    Ok(digests)
+}
+
+fn public_certificate(path: &Path, digest: &str) -> Result<Vec<u8>> {
+    let bytes = fs::symlink_metadata(path)?.len();
+    ensure!(
+        (1..=8192).contains(&bytes),
+        "recipient public certificate size"
+    );
+    let mut file = super::once::open_source(path, bytes)?;
+    let mut pem = Vec::new();
+    Read::by_ref(&mut file).take(8193).read_to_end(&mut pem)?;
+    ensure!(
+        pem.len() as u64 == bytes && hash(&pem) == digest,
+        "recipient public certificate pin mismatch"
+    );
+    let text = std::str::from_utf8(&pem)?;
+    ensure!(
+        !text.contains('\r'),
+        "recipient public certificate must use pinned LF PEM"
+    );
+    let body = text
+        .strip_prefix("-----BEGIN CERTIFICATE-----\n")
+        .and_then(|text| text.strip_suffix("-----END CERTIFICATE-----\n"))
+        .context("invalid recipient public certificate PEM")?;
+    ensure!(
+        !body.is_empty()
+            && body.ends_with('\n')
+            && body.lines().all(|line| {
+                !line.is_empty()
+                    && line
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"+/=".contains(&b))
+            }),
+        "invalid recipient public certificate PEM"
+    );
+    Ok(pem)
+}
+
+async fn check_recipient(cert: &Path, seconds: u64) -> Result<()> {
+    // Fixed system executable; never run a PATH-supplied alternate program.
+    let status = timeout(
+        Duration::from_secs(20),
+        Command::new("/usr/bin/openssl")
+            .env_clear()
+            .arg("x509")
+            .arg("-in")
+            .arg(cert)
+            .arg("-checkend")
+            .arg((seconds + 60).to_string())
+            .arg("-noout")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .status(),
+    )
+    .await??;
+    ensure!(
+        status.success(),
+        "recipient public certificate rejected by OpenSSL"
+    );
+    Ok(())
+}
+
+async fn seal_cms(cert: &Path, plaintext: &[u8]) -> Result<Vec<u8>> {
+    ensure!(
+        !plaintext.is_empty() && plaintext.len() <= CONTROL_LIMIT as usize,
+        "invalid resident grant length"
+    );
+    timeout(Duration::from_secs(30), async {
+        let mut child = Command::new("/usr/bin/openssl")
+            .env_clear()
+            .args([
+                "cms",
+                "-encrypt",
+                "-binary",
+                "-aes-256-gcm",
+                "-outform",
+                "DER",
+                "-recip",
+            ])
+            .arg(cert)
+            .args([
+                "-keyopt",
+                "rsa_padding_mode:oaep",
+                "-keyopt",
+                "rsa_oaep_md:sha256",
+                "-keyopt",
+                "rsa_mgf1_md:sha256",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()?;
+        let mut input = child.stdin.take().context("OpenSSL input unavailable")?;
+        let write = async move {
+            input.write_all(plaintext).await?;
+            input.write_all(b"\n").await?;
+            input.shutdown().await?;
+            drop(input);
+            Ok::<(), std::io::Error>(())
+        };
+        let ((), output) = tokio::try_join!(write, child.wait_with_output())?;
+        ensure!(
+            output.status.success()
+                && !output.stdout.is_empty()
+                && output.stdout.len() <= 64 * 1024,
+            "resident CMS encryption failed"
+        );
+        Ok(output.stdout)
+    })
+    .await?
+}
+
+async fn revoke_bundle(root: &Path, ids: &[String]) -> bool {
+    let mut confirmed = true;
+    for id in ids {
+        let result = timeout(
+            CONTROL_TIMEOUT,
+            transact(
+                root,
+                &Request::Revoke {
+                    grant_id: id.to_owned(),
+                },
+            ),
+        )
+        .await;
+        if !matches!(result, Ok(Ok(_))) {
+            confirmed = false;
+        }
+    }
+    confirmed
+}
+
+async fn issue_cms(
+    root: &Path,
+    seconds: u64,
+    recipient: &Path,
+    recipient_sha256: &str,
+    expected: &[String],
+    cms: &Path,
+) -> Result<()> {
+    super::once::local_absolute(cms)?;
+    let parent = cms.parent().context("CMS parent missing")?;
+    private_dir(parent)?;
+    ensure!(!cms.try_exists()?, "resident CMS output already exists");
+    let recipient_digest = canonical_digest(recipient_sha256)?;
+    let pem = public_certificate(recipient, &recipient_digest)?;
+    let digests = expected
+        .iter()
+        .map(|value| canonical_digest(value))
+        .collect::<Result<BTreeSet<_>>>()?;
+    ensure!(
+        !digests.is_empty() && digests.len() <= 2 && digests.len() == expected.len(),
+        "explicit unique expected resource pins required"
+    );
+    let status = timeout(CONTROL_TIMEOUT, transact(root, &Request::Status)).await??;
+    ensure!(
+        status_digests(&status)? == digests,
+        "resident resource pins differ"
+    );
+    // Only the independently pinned *public certificate* is temporarily
+    // written. The generated grant itself never gets a plaintext path.
+    let mut cert = tempfile::NamedTempFile::new_in(parent)?;
+    cert.write_all(&pem)?;
+    cert.as_file().sync_all()?;
+    check_recipient(cert.path(), seconds).await?;
+    let response = timeout(CONTROL_TIMEOUT, transact(root, &Request::Issue { seconds })).await??;
+    let ids = issued_ids(&response)?;
+    let result = async {
+        ensure!(
+            ids.len() == digests.len(),
+            "resident bundle changed before issuance"
+        );
+        let ticket = response["ticket"]
+            .as_str()
+            .context("missing resident grant")?;
+        let cipher = seal_cms(cert.path(), ticket.as_bytes()).await?;
+        let after = timeout(CONTROL_TIMEOUT, transact(root, &Request::Status)).await??;
+        ensure!(
+            status_digests(&after)? == digests
+                && after["grants"]
+                    .as_array()
+                    .is_some_and(|rows| ids.iter().all(|id| rows
+                        .iter()
+                        .any(|row| row["grant_id"].as_str() == Some(id.as_str())))),
+            "resident grant expired or changed before CMS publication"
+        );
+        let expires = response["expires_at_utc"]
+            .as_i64()
+            .context("invalid resident grant expiry")?;
+        ensure!(
+            expires > time::OffsetDateTime::now_utc().unix_timestamp(),
+            "resident grant expired"
+        );
+        let mut output = tempfile::NamedTempFile::new_in(parent)?;
+        output.write_all(&cipher)?;
+        output.as_file().sync_all()?;
+        output.persist_noclobber(cms)?;
+        fs::File::open(parent)?.sync_all()?;
+        let cipher_digest = hash(&cipher);
+        Ok::<_, anyhow::Error>(json!({
+            "result":"ok","grant_ids":&ids,"lease_seconds":seconds,"expires_at_utc":expires,
+            "recipient_sha256":raw(&recipient_digest)?,
+            "cipher_sha256":raw(&cipher_digest)?,"cipher_bytes":cipher.len(),
+            "resource_digests":digests,
+            "scope":"private owner receipt; share only the sealed CMS and redacted metadata"
+        }))
+    }
+    .await;
+    match result {
+        Ok(receipt) => {
+            println!("{receipt}");
+            Ok(())
+        }
+        Err(error) => {
+            ensure!(
+                revoke_bundle(root, &ids).await,
+                "CMS issue failed and grant revocation not confirmed; bounded expiry remains"
+            );
+            Err(error.context("CMS issue failed; newly issued grants revoked"))
+        }
+    }
+}
+
 impl SeedControl {
     pub(crate) async fn run(self) -> Result<()> {
         owner()?;
         private_dir(&self.root)?;
+        if let Control::IssueCms {
+            seconds,
+            recipient_public,
+            recipient_sha256,
+            expected_digest,
+            cms_file,
+        } = &self.action
+        {
+            return issue_cms(
+                &self.root,
+                *seconds,
+                recipient_public,
+                recipient_sha256,
+                expected_digest,
+                cms_file,
+            )
+            .await;
+        }
         if let Control::Issue {
             seconds,
             ticket_file,
@@ -1069,31 +1384,7 @@ impl SeedControl {
                 transact(&self.root, &Request::Issue { seconds }),
             )
             .await??;
-            // Older single-model seed processes return grant_id only.
-            let ids: Vec<String> = if let Some(rows) = response["grant_ids"].as_array() {
-                rows.iter()
-                    .map(|id| {
-                        id.as_str()
-                            .filter(|id| valid_id(id))
-                            .map(str::to_owned)
-                            .context("invalid grant ID")
-                    })
-                    .collect::<Result<_>>()?
-            } else {
-                vec![
-                    response["grant_id"]
-                        .as_str()
-                        .filter(|id| valid_id(id))
-                        .context("missing grant ID")?
-                        .to_owned(),
-                ]
-            };
-            ensure!(
-                !ids.is_empty()
-                    && ids.len() <= 2
-                    && ids.iter().collect::<BTreeSet<_>>().len() == ids.len(),
-                "invalid grant bundle"
-            );
+            let ids = issued_ids(&response)?;
             let ticket = response["ticket"]
                 .as_str()
                 .context("missing resident ticket")?;
@@ -1136,7 +1427,7 @@ impl SeedControl {
             Control::Status => Request::Status,
             Control::Observe => Request::Observe,
             Control::Revoke { grant_id } => Request::Revoke { grant_id },
-            Control::Issue { .. } => unreachable!(),
+            Control::Issue { .. } | Control::IssueCms { .. } => unreachable!(),
         };
         let mut response = timeout(CONTROL_TIMEOUT, transact(&self.root, &request)).await??;
         if let Some(object) = response.as_object_mut() {
