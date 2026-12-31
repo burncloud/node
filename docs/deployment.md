@@ -190,3 +190,33 @@ The shared embedding Worker remains closed by default. An operator can explicitl
 A same-host authorized Router can check GET `/v1/embeddings/recovery/capabilities` with both exact pins and the current credential; this endpoint is not registered when the operator has not selected recovery. It does not restore admission or process data. The Router can fetch the exact prior response using GET `/v1/embeddings/recovery` with the same attempt, recovery flag and both pins. This is a fetch-only interface: it never runs inference. Active/pending, missing, expired, denied or corrupt results never establish nonadmission and must not authorize automatic retry/another charge. Cached results expire after 60 seconds; process restart, invalidated credential and bounded cache state remove access. Duplicate attempt IDs are refused while their pending/ready/short tombstone records exist. A Worker restart is not durable idempotency. No prompt or response is written to disk by this cache; authenticated in-memory response retention requires explicit opt-in. This recovery protocol is not hardware attestation, a signed receipt, physical GPU acceptance, or production settlement; a Router must independently verify exact usage and enforce durable non-retry/billing and appropriate customer and owner consent.
 
 Linux candidate acceptance runs the actual CPU shared embedding and volatile recovery contract on the verified ELF and fixed public GGUF; separate native Windows CPU acceptance must run the same contract on its separately verified EXE, initialize a private Windows key, prove the resident weight rejects a write handle, revoke the synthetic key ACL, and prove the handle is released when the process stops. It checks schema 2, all six exact pin error codes before admission, input-only 384-dimensional batches, aggregate input cap rejection without vectors/usage, explicit recovery opt-in, byte-identical fetch, actual admitted batch whose caller closed its socket without reading, duplicate attempt refusal without a new admission, owner pause, credential revocation, and process restart. The separate report shares the Worker evidence artifact; it contains no key, attempt ID or vector data. It remains same-host native CPU acceptance (Linux and separately verified Windows), not durable billing, physical GPU or WAN.
+
+### Owner-local completed shared token observation (non-monetary)
+
+The explicitly configured native Worker exposes `shared_usage_observation`
+in the existing same-host owner `GET /api/worker/consent` response. The
+observation is separate from local admission/queue counters, remote API
+usage responses, and any Router wallet or customer bill. Schema 1 reports
+`chat.completed_jobs`, `chat.input_tokens`, `chat.output_tokens`, and
+`embedding.completed_jobs`, `embedding.input_tokens`. Only successful
+engine terminal metrics for owner-shared (ready) jobs are counted: ordinary
+local work, activation/warmup, rejected or failed requests are excluded.
+An embedding recovery result is counted once when the underlying engine
+job completes; reading a retained response never submits or counts a new
+job. Chat input/output counts are based on the verified official engine
+terminal token metrics, not response character length; malformed metrics or
+counter overflow fail closed, without fabricated zero usage.
+
+These counters describe successful **engine completion**, not proof of
+network delivery or billable usage (a caller may disconnect). They remain
+cumulative through owner pause/reactivation, and reset on Node process
+restart. They contain no prompts, outputs, identities, prices or credentials
+and are not persisted or a signed receipt. The Worker listener remains
+loopback-only; this does not change its owner consent or authorization.
+The future commercial Router and owner settlement system must independently
+reconcile unique task receipts, actual delivery, exact rates and charges;
+never convert this process-local observation into withdrawable earnings.
+Native CPU contract tests compare real JSON/SSE and embedding response token
+counts with the owner observation, prove no warmup/refusal/replay charge
+and a restart reset. Physical GPU, cross-host requests, actual billing and
+customer payment are not established by these local tests.
