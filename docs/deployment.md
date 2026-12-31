@@ -269,3 +269,38 @@ fabricated balance. No model alias, authentication material, amount or
 customer identifier is displayed or persisted. This UI is read-only and
 does not replace the explicit Worker activation/revocation procedure, durable
 receipt reconciliation, settlement or physical GPU acceptance.
+
+
+### Stale owner activation snapshot guard
+
+For a graphical owner client, read the same-host `GET /api/worker/consent`
+before seeking explicit confirmation. The response includes
+`owner_activation_guard` schema 1, with a random process-scoped public
+`instance_id` (32 lowercase hexadecimal characters), a canonical decimal
+`revision` string, and the exact configured `model_sha256`. This is a
+freshness guard, not a key, capability, stable node identity, or signed
+receipt. Do not send it to a remote Worker or persist it. During an
+in-flight activation, `owner_activation_in_progress` is true and no new
+activation guard is issued.
+
+The owner may explicitly activate with
+`POST /api/worker/consent` containing
+`{"accepting_shared_work":true,"expected_owner_guard":<the exact preceding guard object>}`.
+Malformed guards are rejected. A mismatch in instance, model or consent
+revision returns HTTP 409, code `owner_activation_snapshot_stale`: read
+the current local state and obtain fresh explicit confirmation; never
+automatically retry. The admission lock compares and consumes the revision
+before verified loading/warm-up. A prior pause, another activation, or
+a process restart cannot be silently overridden by that stale snapshot.
+An already-open Worker also rejects a guarded enable instead of warming it
+again; use explicit pause and a fresh snapshot if reactivation is intended.
+This guards the operation; the existing independently verified weight,
+credential, consent and queue checks remain mandatory.
+
+Pause remains unconditional with `{"accepting_shared_work":false}`, so
+an outdated view cannot prevent the owner closing intake. Local pause
+also closes shared intake. Local resume does not reauthorize sharing.
+The existing explicit owner API without a guard remains supported for
+existing operator scripts. Remote Worker clients still have no access to
+this management endpoint. No Router routing, GPU attestation, billing,
+settlement or earnings follow from the guard.

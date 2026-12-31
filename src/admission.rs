@@ -55,6 +55,14 @@ pub struct Ticket {
     stage: Stage,
 }
 
+impl State {
+    /// Process-local owner consent revision; never part of the ordinary
+    /// admission JSON or a remote Worker credential.
+    pub(crate) fn shared_revision(&self) -> u64 {
+        self.shared_epoch
+    }
+}
+
 impl Admission {
     pub fn new(queue_capacity: usize) -> Self {
         Self(Arc::new(Mutex::new(State {
@@ -117,11 +125,29 @@ impl Admission {
     /// Explicit owner activation begins closed. A pause/revocation occurring
     /// while verification or warm-up is running invalidates this epoch.
     pub fn begin_shared_activation(&self) -> Result<u64, Draining> {
+        Self::begin_activation_locked(&mut self.lock())
+    }
+
+    /// Optional owner UI compare-and-begin: a pause or another activation
+    /// invalidates an earlier displayed consent snapshot. Compare and advance
+    /// in the same lock, before warm-up or reservation. No counters change on
+    /// a stale request.
+    pub(crate) fn begin_guarded_shared_activation(
+        &self,
+        expected_revision: u64,
+    ) -> Result<Option<u64>, Draining> {
         let mut state = self.lock();
+        if state.shared_epoch != expected_revision || state.accepting_shared_work {
+            return Ok(None);
+        }
+        Self::begin_activation_locked(&mut state).map(Some)
+    }
+
+    fn begin_activation_locked(state: &mut State) -> Result<u64, Draining> {
         if !state.accepting_new_work {
             return Err(Draining);
         }
-        Self::revoke_locked(&mut state);
+        Self::revoke_locked(state);
         Ok(state.shared_epoch)
     }
 
@@ -307,6 +333,50 @@ mod tests {
         ticket.finish(true);
         assert_eq!(gate.snapshot().completed, 1);
         assert!(!Admission::new(2).snapshot().accepting_shared_work);
+    }
+
+    #[test]
+    fn guarded_activation_rejects_stale_snapshot_before_any_reservation() {
+        let gate = Admission::new(2);
+        let stale = gate.snapshot().shared_revision();
+        gate.set_accepting(false);
+        assert!(
+            gate.begin_guarded_shared_activation(gate.snapshot().shared_revision())
+                .is_err()
+        );
+        gate.set_accepting(true);
+        let before = gate.snapshot();
+        assert_eq!(gate.begin_guarded_shared_activation(stale).unwrap(), None);
+        let after = gate.snapshot();
+        assert_eq!(after.shared_revision(), before.shared_revision());
+        assert_eq!(after.accepted, before.accepted);
+        assert_eq!(after.rejected_draining, before.rejected_draining);
+        assert!(!after.accepting_shared_work);
+
+        let epoch = gate
+            .begin_guarded_shared_activation(after.shared_revision())
+            .unwrap()
+            .unwrap();
+        // A repeated request carrying the exact previous snapshot has no
+        // effect, even when verification/activation is in flight.
+        assert_eq!(
+            gate.begin_guarded_shared_activation(after.shared_revision())
+                .unwrap(),
+            None
+        );
+        assert!(gate.finish_shared_activation(epoch));
+        assert!(gate.shared_available(epoch));
+        assert_eq!(
+            gate.begin_guarded_shared_activation(after.shared_revision())
+                .unwrap(),
+            None
+        );
+        assert!(gate.shared_available(epoch));
+        assert_eq!(gate.begin_guarded_shared_activation(epoch).unwrap(), None);
+        assert!(gate.shared_available(epoch));
+        gate.revoke_shared();
+        assert_eq!(gate.begin_guarded_shared_activation(epoch).unwrap(), None);
+        assert!(!gate.shared_available(epoch));
     }
 
     #[test]
