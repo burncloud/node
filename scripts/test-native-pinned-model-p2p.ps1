@@ -477,7 +477,7 @@ function Full-Transfer-Sample([object]$State,[string]$Name,[string]$Hash,[long]$
         retries=$ob.retries;hedges=$ob.hedges;contributing_sources=$ob.contributing_sources;
         interval_elapsed_ms=$null;interval_peer_bytes=$null;interval_goodput_bps=$null;
         raw_body_bytes=$null;last_payload_ms=$null;active_piece_requests=$null;peak_piece_requests=$null;body_deadlines=$null;
-        receiver_transport=@();receiver_reconnect=@();source_attempts_available=$ob.source_attempts_available;source_attempts=$ob.source_attempts}
+        receiver_transport=@();receiver_reconnect=@();receiver_recovery=$null;source_attempts_available=$ob.source_attempts_available;source_attempts=$ob.source_attempts}
     if ($null -ne $Prior) {
         Require ($Elapsed -gt $Prior.wall_elapsed_ms) 'Non-monotonic full-transfer wall time'
         foreach ($key in @('peer_bytes','reused_bytes','direct_bytes','relay_bytes','unknown_bytes')) {
@@ -499,6 +499,9 @@ function Full-Transfer-Sample([object]$State,[string]$Name,[string]$Hash,[long]$
         }
     }
     if ($null -ne $ob.phases) {
+        if ($ob.phases.Contains('peer_recovery_observation')) {
+            $row.receiver_recovery=$ob.phases.peer_recovery_observation
+        }
         if ($ob.phases.Contains('peer_payload_observation')) {
             $raw=$ob.phases.peer_payload_observation
             foreach ($k in @('raw_body_bytes','last_payload_ms','active_piece_requests','peak_piece_requests','body_deadlines')) { $row[$k]=$raw[$k] }
@@ -518,6 +521,82 @@ function Full-Transfer-Sample([object]$State,[string]$Name,[string]$Hash,[long]$
         }
     }
     return $row
+}
+# Reuse the already-read final local state. Never fabricate a final frame
+# when its monotonic timestamp, accounting or exact receipt cannot be proven.
+function Finish-Full-Transfer-Trace([object]$Trace,[System.Collections.Generic.List[object]]$Samples,[object]$State,[string]$Name,[string]$Hash,[long]$Length,[bool]$AllowRelay,[string]$ExpectedPolicy,[bool]$ForceRelay,[bool]$ExpectAuth,[long]$Elapsed,[object]$Prior,[object]$Receipt) {
+    $Trace.final_sample_proven=$false
+    $lastWall=if ($Samples.Count -gt 0) {$Samples[$Samples.Count-1].wall_elapsed_ms} else {-1L}
+    try {
+        Require ($Elapsed -gt $lastWall) 'Final full observation timestamp not distinct'
+        $row=Full-Transfer-Sample $State $Name $Hash $Length $AllowRelay $ExpectedPolicy $ForceRelay $ExpectAuth $Elapsed $Prior
+        Require ($row.status -ceq 'success' -and $row.completed_bytes -eq $Length -and $row.peer_bytes -eq $Receipt.peer_bytes -and $row.reused_bytes -eq $Receipt.reused_bytes) 'Final full observation does not match completed receipt'
+        $Samples.Add($row);$Trace.available_samples++;$Trace.final_sample_proven=$true
+    } catch {
+        if ($Elapsed -gt $lastWall) {
+            $Samples.Add([ordered]@{wall_elapsed_ms=$Elapsed;observation='unavailable-or-rejected'})
+            $Trace.unavailable_or_rejected_samples++
+        }
+    }
+    $Trace.elapsed_ms=[long][Math]::Max($Trace.elapsed_ms,$Elapsed)
+    $Trace.samples=$Samples.ToArray()
+}
+# Do not reuse a previous short probe as evidence of sustained acquisition.
+# This assessment is separate from the independent model SHA result; even a
+# failed performance observation never deletes a verified or partial model.
+function Full-Trace-Performance([object[]]$Samples,[long]$Elapsed,[long]$Length,[bool]$AllowRelay,[bool]$ForceRelay,[bool]$Complete,[bool]$FinalSampleProven) {
+    Require ($Elapsed -ge 0L -and $Elapsed -le 14415000L -and $Length -gt 0L -and $Samples.Count -le 1000) 'Invalid full performance observation bounds'
+    $available=New-Object 'System.Collections.Generic.List[object]'
+    $lastWall=-1L;$lastAvailable=0L;$maxObservationGap=0L;$maxProgressGap=0L
+    $firstProgress=$null;$lastProgress=$null;$previousPeer=0L;$missing=0L;$previous=$null
+    $routeProven=(-not $ForceRelay -or $AllowRelay)
+    $keys=@('peer_bytes','reused_bytes','direct_bytes','relay_bytes','unknown_bytes')
+    foreach ($row in $Samples) {
+        $wall=Count-Exact $row.wall_elapsed_ms
+        Require ($wall -gt $lastWall -and $wall -le $Elapsed) 'Full observation wall time regressed or exceeded elapsed'
+        $lastWall=$wall
+        if ($row.observation -ceq 'unavailable-or-rejected') { $missing++;continue }
+        Require ($row.observation -ceq 'available') 'Unknown full observation status'
+        foreach ($key in $keys) {
+            $n=Count-Exact $row.$key
+            Require ($n -le $Length -and ($null -eq $previous -or $n -ge (Count-Exact $previous.$key))) 'Invalid or regressed full performance bytes'
+        }
+        $peer=Count-Exact $row.peer_bytes;$reuse=Count-Exact $row.reused_bytes
+        $direct=Count-Exact $row.direct_bytes;$relayed=Count-Exact $row.relay_bytes;$unknown=Count-Exact $row.unknown_bytes
+        Require ((Count-Exact $row.origin_bytes) -eq 0L -and $peer+$reuse -le $Length -and $direct+$relayed+$unknown -eq $peer -and (Count-Exact $row.completed_bytes) -eq $peer+$reuse) 'Invalid full performance byte accounting'
+        $routeProven=$routeProven -and $unknown -eq 0L -and (-not $ForceRelay -or ($direct -eq 0L -and $relayed -eq $peer)) -and ($AllowRelay -or ($relayed -eq 0L -and $direct -eq $peer))
+        $maxObservationGap=[Math]::Max($maxObservationGap,$wall-$lastAvailable)
+        $lastAvailable=$wall
+        if ($peer -gt $previousPeer) {
+            if ($null -eq $firstProgress) { $firstProgress=$wall }
+            if ($null -ne $lastProgress) { $maxProgressGap=[Math]::Max($maxProgressGap,$wall-$lastProgress) }
+            $lastProgress=$wall
+        }
+        $previousPeer=$peer;$previous=$row;$available.Add($row)
+    }
+    $maxObservationGap=[Math]::Max($maxObservationGap,$Elapsed-$lastAvailable)
+    if ($null -ne $lastProgress) { $maxProgressGap=[Math]::Max($maxProgressGap,$Elapsed-$lastProgress) }
+    $overall=if ($Elapsed -gt 0L) {[long][Math]::Floor(1000.0*$previousPeer/$Elapsed)} else {0L}
+    $windowCount=0L;$minRolling=$null;$baseline=-1
+    for ($i=0;$i -lt $available.Count;$i++) {
+        $current=$available[$i];$now=Count-Exact $current.wall_elapsed_ms
+        while ($baseline+1 -lt $i -and $available[$baseline+1].wall_elapsed_ms -le $now-120000L) { $baseline++ }
+        if ($baseline -lt 0) { continue }
+        $base=$available[$baseline];$span=$now-$base.wall_elapsed_ms
+        $rate=if ($span -le 150000L) {[long][Math]::Floor(1000.0*($current.peer_bytes-$base.peer_bytes)/$span)} else {0L}
+        if ($null -eq $minRolling -or $rate -lt $minRolling) { $minRolling=$rate }
+        $windowCount++
+    }
+    $timing=($available.Count -gt 0 -and $maxObservationGap -le 30000L -and $null -ne $firstProgress -and $firstProgress -le 60000L -and $maxProgressGap -le 60000L -and $overall -ge 524288L)
+    $longProven=($windowCount -gt 0L -and $minRolling -ge 524288L -and $timing -and $routeProven)
+    $finalProof=($Complete -and $FinalSampleProven -and $null -ne $previous -and $previous.wall_elapsed_ms -eq $Elapsed -and $previous.status -ceq 'success' -and $previous.completed_bytes -eq $Length)
+    $passed=($timing -and $routeProven -and ($windowCount -eq 0L -or $longProven) -and ($Elapsed -lt 150000L -or $windowCount -gt 0L) -and $finalProof)
+    $result=if (-not $Complete) {'incomplete'} elseif ($passed) {'pass'} else {'fail'}
+    return [ordered]@{scope='sampled full acquisition only; independent model SHA, geographic route and production acceptance are separate';result=$result;complete_verified_model=$Complete;
+        final_sample_proven=$finalProof;route_proven=($routeProven -and $previousPeer -gt 0L);timing_gate_passed=$timing;elapsed_ms=$Elapsed;
+        verified_peer_bytes=$previousPeer;verified_goodput_bps=$overall;available_samples=[long]$available.Count;unavailable_samples=$missing;
+        first_verified_progress_ms=$firstProgress;max_observation_gap_ms=$maxObservationGap;max_sampled_progress_gap_ms=$maxProgressGap;
+        rolling_windows=$windowCount;minimum_rolling_verified_goodput_bps=$minRolling;long_window_proven=$longProven}
 }
 # Short diagnostic only: a pass is NOT a complete model or GPU proof.
 # Use monotonic wall time and newly verified peer bytes, never cached/raw bytes.
@@ -990,12 +1069,12 @@ try {
             $timer=[Diagnostics.Stopwatch]::StartNew()
             $fullSamples=New-Object 'System.Collections.Generic.List[object]'
             $prior=$null;$exited=$false
-            $report.full_transfer_trace=[ordered]@{scope='sampled receiver diagnostics only; not a speed, final SHA or GPU acceptance';
-                transfer_started_utc=$fullTransferStartedUtc;interval_target_ms=30000L;elapsed_ms=0L;available_samples=0L;unavailable_or_rejected_samples=0L;samples=@()}
+            $report.full_transfer_trace=[ordered]@{scope='sampled receiver diagnostics; full-speed assessment and final SHA are separate';
+                transfer_started_utc=$fullTransferStartedUtc;interval_target_ms=15000L;elapsed_ms=0L;available_samples=0L;unavailable_or_rejected_samples=0L;final_sample_proven=$false;samples=@()}
             try {
                 while ($timer.ElapsedMilliseconds -lt $MaxTransferSeconds*1000L) {
                     $remaining=$MaxTransferSeconds*1000L-$timer.ElapsedMilliseconds
-                    $exited=$fetch.WaitForExit([int][Math]::Max(1,[Math]::Min(30000,$remaining)))
+                    $exited=$fetch.WaitForExit([int][Math]::Max(1,[Math]::Min(15000,$remaining)))
                     if ($exited) {break}
                     # Do not issue even a local request in the last 3.1 seconds.
                     if ($MaxTransferSeconds*1000L-$timer.ElapsedMilliseconds -lt 3100L) {continue}
@@ -1030,6 +1109,12 @@ try {
             Require ($Relay -or $report.transfer.relay_bytes -eq 0L) 'Unexpected relay bytes'
             Check-ForcedRoute $report.transfer $state ([bool]$RelayOnly)
             if ($RelayOnly -and $report.transfer.peer_bytes -gt 0L) { $report.relay_only_route_proven=$true }
+            # Reuse the existing final local status read; no additional
+            # network request and no change to the authorized wait.
+            if ($report.Contains('full_transfer_trace')) {
+                $finalElapsed=[long][Math]::Max(1,$timer.ElapsedMilliseconds)
+                Finish-Full-Transfer-Trace $report.full_transfer_trace $fullSamples $state $model $pin $bytes ([bool]$Relay) $relayPolicy ([bool]$RelayOnly) ([bool]$expectAuth) $finalElapsed $prior $report.transfer
+            }
             $report.acquisition='p2p-transfer-or-verified-resume'
         }
     } else {
@@ -1090,6 +1175,15 @@ try {
     }
     foreach ($key in $changed.Keys) {
         Set-PilotProcessEnvironment ([string]$key) $changed[$key]
+    }
+    if ($report.Contains('full_transfer_trace')) {
+        $trace=$report.full_transfer_trace
+        try {
+            $complete=($report.Contains('verified') -and $report.verified -eq $true)
+            $report.full_transfer_performance=Full-Trace-Performance $trace.samples (Count-Exact $trace.elapsed_ms) $bytes ([bool]$Relay) ([bool]$RelayOnly) $complete ([bool]$trace.final_sample_proven)
+        } catch {
+            $report.full_transfer_performance=[ordered]@{scope='full transfer evidence unavailable or rejected; no speed claim';result='unavailable-or-rejected';long_window_proven=$false}
+        }
     }
     $report.end_utc=[DateTime]::UtcNow.ToString('o')
     [IO.File]::WriteAllText($reportPath,($report | ConvertTo-Json -Depth 8),(New-Object Text.UTF8Encoding($false)))
