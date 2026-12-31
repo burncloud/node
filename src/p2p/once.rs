@@ -211,7 +211,7 @@ impl ModelSeedLease {
     }
 }
 
-fn local_absolute(path: &Path) -> Result<()> {
+pub(super) fn local_absolute(path: &Path) -> Result<()> {
     ensure!(
         path.is_absolute()
             && path.file_name().is_some()
@@ -252,14 +252,14 @@ fn ordinary(meta: &fs::Metadata, directory: bool) -> Result<()> {
     Ok(())
 }
 
-fn ancestors(path: &Path) -> Result<()> {
+pub(super) fn ancestors(path: &Path) -> Result<()> {
     for dir in path.ancestors() {
         ordinary(&fs::symlink_metadata(dir)?, true)?;
     }
     Ok(())
 }
 
-fn open_source(path: &Path, expected: u64) -> Result<fs::File> {
+pub(super) fn open_source(path: &Path, expected: u64) -> Result<fs::File> {
     local_absolute(path)?;
     ancestors(path.parent().context("source parent missing")?)?;
     ordinary(&fs::symlink_metadata(path)?, false)?;

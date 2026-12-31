@@ -427,6 +427,8 @@ impl Drop for State {
 pub(crate) enum SeedTransport {
     PrivateIpv4(Ipv4Addr),
     AuthenticatedRelay,
+    #[cfg(target_os = "linux")]
+    ResidentIpv4(Ipv4Addr, u16),
 }
 
 #[cfg(feature = "inference")]
@@ -532,25 +534,38 @@ impl Node {
         })))
     }
 
-    /// Standalone one-shot sender: new random in-memory identity, no saved
-    /// ports or state, no public/direct transports in forced relay mode.
-    /// Direct sharing binds one explicitly chosen RFC1918/loopback address.
+    /// Owner-operated standalone source. One-shot modes retain fresh
+    /// in-memory identity and their original private/relay bind restrictions.
+    /// Linux resident mode uses its dedicated owner state and exact IPv4 port.
     #[cfg(feature = "inference")]
     pub(crate) async fn bind_ephemeral_seed(
         relay_mode: RelayMode,
         service: Service,
         transport: SeedTransport,
+        identity_root: &Path,
     ) -> Result<Self> {
         let relay = matches!(transport, SeedTransport::AuthenticatedRelay);
-        let bind_ip = match transport {
+        #[cfg(target_os = "linux")]
+        let stable_identity = matches!(transport, SeedTransport::ResidentIpv4(..));
+        #[cfg(not(target_os = "linux"))]
+        let stable_identity = false;
+        let (bind_ip, bind_port) = match transport {
             SeedTransport::PrivateIpv4(ip) => {
                 ensure!(
                     private_seed_ip(ip),
                     "one-shot sender binds only explicit private IPv4"
                 );
-                Some(ip)
+                (Some(ip), 0)
             }
-            SeedTransport::AuthenticatedRelay => None,
+            SeedTransport::AuthenticatedRelay => (None, 0),
+            #[cfg(target_os = "linux")]
+            SeedTransport::ResidentIpv4(ip, port) => {
+                ensure!(
+                    port >= 1024 && valid_ip(&SocketAddr::from((ip, port))),
+                    "resident sender requires an explicit unicast IPv4 and nonprivileged port"
+                );
+                (Some(ip), port)
+            }
         };
         ensure!(
             if relay {
@@ -576,15 +591,20 @@ impl Node {
                 ))
                 .build(),
         };
+        let key = if stable_identity {
+            identity(identity_root)?
+        } else {
+            SecretKey::generate()
+        };
         let builder = Endpoint::builder(presets::Minimal)
-            .secret_key(SecretKey::generate())
+            .secret_key(key)
             .alpns(vec![ALPN.to_vec(), LEGACY_ALPN.to_vec()])
             .transport_config(config)
             .portmapper_config(PortmapperConfig::Disabled)
             .clear_ip_transports();
         let builder = if let Some(ip) = bind_ip {
             builder
-                .bind_addr((ip, 0))?
+                .bind_addr((ip, bind_port))?
                 .relay_mode(RelayMode::Disabled)
                 .net_report_config(NetReportConfig::minimal())
         } else {
@@ -606,8 +626,12 @@ impl Node {
             let expected_ip = bind_ip.context("one-shot bind IP absent")?;
             let sockets = endpoint.bound_sockets();
             ensure!(
-                !sockets.is_empty() && sockets.iter().all(|a| a.ip() == IpAddr::V4(expected_ip)),
-                "one-shot source bound unexpected IP socket"
+                !sockets.is_empty()
+                    && sockets.iter().all(|a| {
+                        a.ip() == IpAddr::V4(expected_ip)
+                            && (bind_port == 0 || a.port() == bind_port)
+                    }),
+                "owned source bound unexpected IP socket"
             );
         }
         let listener = tokio::spawn(accept(endpoint.clone(), service));

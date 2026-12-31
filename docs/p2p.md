@@ -300,3 +300,40 @@ relay 的仅接收模式，不允许公默认中继或 direct 模式。所有原
 门禁、授权、速度上限保持不变。状态 API `relay_only` 与 `network_observation`
 展示实际策略及已绑定的 IP socket，路径仍需要以已校验贡献采样证明。正式 3060
 候选前必须以实际新二进制做 300 秒路由/吞吐验证；不承诺恶劣链路一定达标。
+
+
+## Linux 常驻直连种子（独立授权）
+
+该模式只面向明确授权的 Linux 非 root 源端，首版仅 GGUF、指定可绑定的单个
+IPv4 地址及非特权 UDP 端口；不配置公网中继、自动端口映射、外部防火墙或普通 HTTP 管理接口。
+新建本项目专用 0700 状态目录（不能采用现有模型库或其他业务目录），并指定已经独立
+确认的本地模型文件、SHA-256、长度和上传限速。下例仅为独立测试地址/示例参数，
+实际网络地址、资源、端口及上限须由节点所有者明确批准：
+
+```sh
+burncloud seed-resident --root /absolute/private/resident-state \
+  --file /absolute/private/model.gguf --sha256 "$PIN_SHA256" --bytes "$PIN_BYTES" \
+  --bind-ip 127.0.0.1 --port 45831 --upload-bps 2097152
+burncloud seed-control --root /absolute/private/resident-state status
+burncloud seed-control --root /absolute/private/resident-state issue \
+  --seconds 120 --ticket-file /absolute/private/new-recipient.ticket
+burncloud seed-control --root /absolute/private/resident-state revoke GRANT_ID
+```
+
+每次 issue 都产生独立的随机 bearer capability 和可公开记录的 grant ID，支持同时最多
+64 个有效授权，每个授权仅 60–7200 秒，按单调时钟失效。授予 A 或撤销 A 不改变 B 的
+授权、源内容和已校验分片；授权是 bearer access，不是绑定到某设备的证明。ticket
+仅安全写入调用者指定的新 0600 文件，不覆盖已有文件、不打印原文，应由所有者安全
+交付给预期接收者。索引和新分片均在准备完成后再次检查授权；已送入传输层的字节
+无法撤回。旧票据在停止或崩溃重启后全失效，不恢复授权；重新 issue 使用同一稳定节点
+身份/已校验权重（不要求重新下载原有分片）。模型文件启动时严格读完整 SHA，保持
+已验证只读文件句柄，不新增大文件副本；每个分片再次检查 SHA，若原文件被改写则拒绝
+错误分片。状态仅有匿名 grant ID、剩余时间和统计，不含 ticket 或 capability。
+
+控制采用所有者私有 Unix socket（根目录 0700、socket 0600，校验本机对端 UID）；独立
+进程锁拒绝同目录的第二个源。socket 崩溃残留仅在确认原进程已退出且该私有 socket
+不可连接后清理。正常停止仅停止本项目进程，撤销所有授权，不删除模型或状态身份。
+常驻进程可由独立 systemd 单元以专用非 root 用户运行；实际服务安装、自动启动、崩溃
+恢复和停止策略必须在隔离环境验证后由运维执行，禁止修改现有业务容器或共享防火墙。
+本模式不代表 WAN 速度、真实外网/反向验证或正式发行；官方引擎归档仍走原有验证分发，
+后续会接入同一租约机制。

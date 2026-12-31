@@ -4,6 +4,8 @@
 mod download;
 #[cfg(feature = "inference")]
 pub(crate) mod once;
+#[cfg(all(target_os = "linux", feature = "inference"))]
+pub(crate) mod resident;
 mod stats;
 use crate::{
     store::{Model, Store, normalize},
@@ -165,6 +167,8 @@ struct Shared {
     isolated_engine: bool,
     #[cfg(feature = "inference")]
     ephemeral_seed: Option<crate::transport::SeedTransport>,
+    #[cfg(all(target_os = "linux", feature = "inference"))]
+    resident: Option<Arc<resident::ResidentState>>,
     sources: Option<PathBuf>,
     parallelism: usize,
     stats: Stats,
@@ -365,6 +369,10 @@ impl Service {
     }
     pub async fn serve(&self, cap: &str, piece: Option<u32>) -> Result<Vec<u8>> {
         let s = &self.0;
+        #[cfg(all(target_os = "linux", feature = "inference"))]
+        if let Some(resident) = &s.resident {
+            return resident.serve(cap, piece, &s.up, &s.stats).await;
+        }
         let grant = s.grant(cap)?;
         let c = &grant.content;
         let path = s.blob(c)?;
@@ -381,6 +389,7 @@ impl Service {
                 .read_to_end(&mut buf)
                 .await?;
             c.check_index(&buf)?;
+            s.grant(cap)?;
             return Ok(buf);
         };
         let n = piece_len(c.size, i)?;
@@ -577,6 +586,8 @@ impl Network {
             isolated_engine,
             #[cfg(feature = "inference")]
             ephemeral_seed: None,
+            #[cfg(all(target_os = "linux", feature = "inference"))]
+            resident: None,
             sources,
             parallelism: number("BURNCLOUD_P2P_PARALLELISM", 6, 1, 16)? as usize,
             stats: Stats::default(),
@@ -598,6 +609,11 @@ impl Network {
         transport: crate::transport::SeedTransport,
     ) -> Result<Self> {
         use crate::transport::SeedTransport;
+        #[cfg(target_os = "linux")]
+        ensure!(
+            !matches!(transport, SeedTransport::ResidentIpv4(..)),
+            "resident source requires dedicated owner-state construction"
+        );
         let rate = std::env::var("BURNCLOUD_P2P_UPLOAD_BPS")
             .ok()
             .and_then(|v| v.parse::<u64>().ok())
@@ -633,6 +649,8 @@ impl Network {
             receive_only: false,
             isolated_engine: true,
             ephemeral_seed: Some(transport),
+            #[cfg(all(target_os = "linux", feature = "inference"))]
+            resident: None,
             sources: None,
             parallelism: 1,
             stats: Stats::default(),
@@ -658,6 +676,7 @@ impl Network {
                         s.relay_mode.clone(),
                         self.service.clone(),
                         transport,
+                        &s.root.join("p2p"),
                     )
                     .await;
                 }

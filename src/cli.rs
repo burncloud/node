@@ -56,6 +56,12 @@ enum Command {
     /// Serve one independently verified local GGUF with a bounded private seed.
     #[cfg(feature = "inference")]
     SeedOnce(crate::p2p::once::SeedOnce),
+    /// Keep an independently pinned Linux source online without permanent grants.
+    #[cfg(all(target_os = "linux", feature = "inference"))]
+    SeedResident(crate::p2p::resident::SeedResident),
+    /// Owner-only local control of a resident source.
+    #[cfg(all(target_os = "linux", feature = "inference"))]
+    SeedControl(crate::p2p::resident::SeedControl),
     /// Install, verify, preload and run a real smoke inference with a pinned starter
     QuickDeploy(deploy::QuickDeploy),
     /// Run or verify an explicitly authorized local, non-monetary sharing pilot
@@ -300,6 +306,14 @@ pub async fn run() -> Result<()> {
     if let Command::SeedOnce(args) = command {
         return args.run().await;
     }
+    #[cfg(all(target_os = "linux", feature = "inference"))]
+    if let Command::SeedResident(args) = command {
+        return args.run().await;
+    }
+    #[cfg(all(target_os = "linux", feature = "inference"))]
+    if let Command::SeedControl(args) = command {
+        return args.run().await;
+    }
     #[cfg(all(windows, feature = "inference"))]
     if let Command::WorkerKeyInit { directory } = command {
         crate::worker_key_windows::provision(&directory)?;
@@ -416,6 +430,8 @@ async fn dispatch(client: &Client, command: Command) -> Result<()> {
     match command {
         #[cfg(feature = "inference")]
         Command::Infer(_) | Command::Engine(_) | Command::SeedOnce(_) => unreachable!(),
+        #[cfg(all(target_os = "linux", feature = "inference"))]
+        Command::SeedResident(_) | Command::SeedControl(_) => unreachable!(),
         #[cfg(all(windows, feature = "inference"))]
         Command::WorkerKeyInit { .. } => unreachable!(),
         Command::Serve
