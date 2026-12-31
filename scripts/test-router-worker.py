@@ -153,6 +153,31 @@ def assert_meter(usage):
             "missing or unsupported shared completion accounting")
 
 
+def shared_usage(server):
+    observation=server.checked('/api/worker/consent')['shared_usage_observation']
+    require(observation['schema']==1 and observation['available'] is True and observation['reset_on_restart'] is True
+            and observation['scope']=='process-local completed owner-shared engine jobs; not proof of delivery, billing, or payment',
+            'missing or invalid owner shared usage observation')
+    chat, embedding=observation['chat'],observation['embedding']
+    require(set(chat)=={'completed_jobs','input_tokens','output_tokens'} and set(embedding)=={'completed_jobs','input_tokens'}
+            and all(type(n) is int and n>=0 for n in [*chat.values(),*embedding.values()]),'invalid shared usage counters')
+    return {'chat':chat,'embedding':embedding}
+
+
+def require_zero_shared_usage(server):
+    counts=shared_usage(server)
+    require(all(n==0 for mode in counts.values() for n in mode.values()),'warmup, local work, refusal or restart counted shared usage')
+    return counts
+
+
+def assert_shared_chat_delta(before, after, observed):
+    a,b=before['chat'],after['chat']
+    require(b['completed_jobs']==a['completed_jobs']+1 and
+            b['input_tokens']==a['input_tokens']+observed['prompt_tokens'] and
+            b['output_tokens']==a['output_tokens']+observed['completion_tokens'] and
+            before['embedding']==after['embedding'], 'owner engine counters differ from actual chat terminal usage')
+
+
 def assert_real(response):
     code, data = response
     require(code == 200 and data["model"] == ALIAS, "inference or alias mismatch")
@@ -560,6 +585,8 @@ def main():
                         "foreign Origin accepted")
                 require(send(worker,"/api/admission",{"accepting_new_work":False},key=key)[0] == 404,
                         "owner control exposed on Worker")
+                require(send(worker,"/api/worker/consent",key=key)[0] == 404,
+                        "owner shared usage exposed on Worker listener")
                 require(send(worker,"/api/tags",key=key)[0] == 404,"model catalog exposed")
                 require(send(worker,PATH,{**payload(),"model":"other:latest"},key=key)[0] == 400,
                         "unconfigured model accepted")
@@ -583,8 +610,14 @@ def main():
                 require(server.checked("/api/admission")["state"]["accepted"] == before,
                         "rejected artifact pin changed admitted count")
                 ready(worker,key)
-                tokens=assert_real(send(worker,PATH,{**payload(),"service_tier":"default"},key=key,
-                                        headers={"X-BurnCloud-Model-SHA256":"sha256:"+CHAT_SHA}))
+                usage_before=require_zero_shared_usage(server)
+                first=send(worker,PATH,{**payload(),"service_tier":"default"},key=key,
+                           headers={"X-BurnCloud-Model-SHA256":"sha256:"+CHAT_SHA})
+                tokens=assert_real(first)
+                usage_after=shared_usage(server)
+                assert_shared_chat_delta(usage_before,usage_after,first[1]['usage'])
+                report['shared_usage_observation']={'warmup_local_and_refused_excluded':True,
+                    'actual_json_terminal':usage_after['chat']}
                 report["artifact_pin"]={"schema":1,"verified_ready_digest":"sha256:"+CHAT_SHA,
                                         "mismatch_http":409,"mismatch_code":"worker_artifact_pin_mismatch",
                                         "invalid_and_duplicate_http":400,"invalid_code":"worker_artifact_pin_invalid",
@@ -662,6 +695,7 @@ def main():
                 sse=payload(16,True)
                 sse["service_tier"]="default"
                 sse["stream_options"]={"include_usage":True}
+                usage_before=shared_usage(server)
                 status,raw=send(worker,PATH,sse,key=key,stream=True)
                 require(status==200 and "data: [DONE]" in raw,"invalid real SSE")
                 frames=[json.loads(line[6:]) for line in raw.splitlines()
@@ -670,6 +704,9 @@ def main():
                 require(len(usage_frames)==1 and usage_frames[0].get("total_tokens",0)>0,
                         "missing or duplicate SSE usage")
                 assert_meter(usage_frames[0])
+                usage_after=shared_usage(server)
+                assert_shared_chat_delta(usage_before,usage_after,usage_frames[0])
+                report['shared_usage_observation']['actual_sse_terminal_delta']={k:usage_after['chat'][k]-usage_before['chat'][k] for k in usage_after['chat']}
                 tokens+=queue_drain_probe(server,worker,key,report)
                 server.checked("/api/admission",{"accepting_new_work":True})
                 ready(worker,key,False)
@@ -682,6 +719,12 @@ def main():
                 # documented, but separate shared eligibility must fail closed.
                 server.checked("/api/worker/consent",{"accepting_shared_work":False})
                 ready(worker,key,False)
+                before_local=shared_usage(server)
+                local=server.checked('/api/generate',{'model':ALIAS,'prompt':'hello','options':{'num_predict':2},'stream':False})
+                require(local.get('done') is True and local.get('prompt_eval_count',0)>0,
+                        'ordinary local generation did not exercise actual input tokens')
+                require(shared_usage(server)==before_local,'ordinary local inference counted as shared work')
+                report['shared_usage_observation']['ordinary_local_excluded']=True
                 server.stop()
                 server.start()
                 worker=locate_worker(server)
@@ -692,6 +735,8 @@ def main():
                         "restarted paused Worker silently accepted shared work")
                 require(server.checked("/api/worker/consent")["accepting_shared_work"] is False,
                         "shared consent did not fail closed on reboot")
+                require_zero_shared_usage(server)
+                report['shared_usage_observation']['restart_reset']=True
                 server.checked("/api/worker/consent",{"accepting_shared_work":True})
                 ready(worker,key)
                 tokens+=assert_real(send(worker,PATH,payload(),key=key))
@@ -761,6 +806,7 @@ def main():
                 report.update(passed=True,actual_completed_tokens_subset=tokens,
                               checks=["partial/non-private key config and wrong weight pin refused","separate opt-in listener","exact alias","auth incl duplicate","local-only",
                                       "no management routes","bounded input","Router default tier real JSON/SSE with exact meter details; non-default rejected",
+                                      "actual owner-local completed shared terminal token counters agree with JSON and SSE; exclude warmup and refusals; reset after restart",
                                       "actual active+queued owner pause/drain/resume","explicit shared consent",
                                       "paused restart stays unavailable","explicit unload revokes, local preload cannot reopen",
                                       "manifest drift revokes consent; exact byte restoration requires explicit reactivation",
