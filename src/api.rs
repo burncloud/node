@@ -550,7 +550,7 @@ async fn worker_status(State(app): State<App>) -> Response {
 #[cfg(feature = "inference")]
 async fn worker_set(State(app): State<App>, Json(body): Json<crate::worker::Consent>) -> Response {
     match app.worker {
-        Some(w) => w.owner_set(body.accepting_shared_work).await,
+        Some(w) => w.owner_set(body).await,
         None => StatusCode::NOT_FOUND.into_response(),
     }
 }
