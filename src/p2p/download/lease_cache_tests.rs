@@ -6,8 +6,8 @@ use super::*;
 #[cfg(not(windows))]
 use crate::p2p::Grant;
 use crate::p2p::lease::{
-    Binding, Issued, Provider, ProviderStatus, Resource, Session, StatusPublisher, VerifiedGrant,
-    VerifiedStatus, status_channel,
+    AssignmentScope, Binding, Issued, Provider, ProviderStatus, Resource, Session, StatusPublisher,
+    VerifiedGrant, VerifiedStatus, status_channel,
 };
 use crate::p2p::{hash, stats::Stats};
 use std::sync::atomic::AtomicUsize;
@@ -251,7 +251,18 @@ async fn three_resources_reuse_verified_cache_after_natural_lease_expiry() -> Re
     let count2 = count.clone();
     let source2 = source.clone();
     let store2 = store.clone();
-    let session = Session::new([1; 32], [2; 32], [3; 32], source.resources())?;
+    let session = Session::new(
+        AssignmentScope {
+            account: [1; 32],
+            device: [2; 32],
+            intent: [3; 32],
+            workload: [4; 32],
+            assignment_epoch: 5,
+            deployment_generation: 6,
+            artifact_manifest: [7; 32],
+        },
+        source.resources(),
+    )?;
     let got = session
         .acquire(&mut provider, move |groups| {
             let generation = count2.fetch_add(1, Ordering::SeqCst) as u64 + 1;

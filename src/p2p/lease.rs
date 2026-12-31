@@ -13,14 +13,28 @@ use std::{
 const MAX_LEASE: Duration = Duration::from_secs(7200);
 const MAX_GENERATIONS: usize = 32;
 
+/// Semantic identity from the trusted owner assignment and pinned artifact,
+/// kept apart from the independently increasing transport lease generation.
+/// This is not the wire format of burncloud/next, nor an authorization by
+/// construction: the real provider adapter must authenticate all fields.
+#[derive(Clone, Eq, PartialEq)]
+pub(super) struct AssignmentScope {
+    pub(super) account: [u8; 32],
+    pub(super) workload: [u8; 32],
+    pub(super) device: [u8; 32],
+    pub(super) assignment_epoch: u64,
+    pub(super) deployment_generation: u64,
+    pub(super) intent: [u8; 32],
+    pub(super) artifact_manifest: [u8; 32],
+}
+
 #[derive(Clone, Eq, PartialEq)]
 pub(super) struct Binding {
-    // Opaque stable account/device/intent identifiers plus a fresh process-
-    // local challenge. The adapter must verify the signed binding, including
-    // this exact challenge, against the authenticated owner request.
-    pub(super) account: [u8; 32],
-    pub(super) device: [u8; 32],
-    pub(super) intent: [u8; 32],
+    // A fresh process-local challenge prevents replay after restart. The
+    // provider must verify the signed scope and challenge against the
+    // authenticated owner request. A resource digest or bearer ticket alone
+    // is not evidence of assignment, manifest or account authority.
+    pub(super) scope: AssignmentScope,
     pub(super) challenge: [u8; 32],
 }
 
@@ -123,21 +137,11 @@ pub(super) struct Session {
 }
 
 impl Session {
-    pub(super) fn new(
-        account: [u8; 32],
-        device: [u8; 32],
-        intent: [u8; 32],
-        resources: Vec<Resource>,
-    ) -> Result<Self> {
+    pub(super) fn new(scope: AssignmentScope, resources: Vec<Resource>) -> Result<Self> {
         let mut challenge = [0u8; 32];
         getrandom::fill(&mut challenge)
             .map_err(|_| anyhow::anyhow!("lease challenge unavailable"))?;
-        let binding = Binding {
-            account,
-            device,
-            intent,
-            challenge,
-        };
+        let binding = Binding { scope, challenge };
         ensure!(
             !resources.is_empty() && resources.len() <= 3,
             "invalid resource set"
@@ -451,7 +455,18 @@ mod tests {
     }
 
     fn session() -> Result<Session> {
-        Session::new([1; 32], [2; 32], [3; 32], required())
+        Session::new(
+            AssignmentScope {
+                account: [1; 32],
+                device: [2; 32],
+                intent: [3; 32],
+                workload: [4; 32],
+                assignment_epoch: 5,
+                deployment_generation: 6,
+                artifact_manifest: [7; 32],
+            },
+            required(),
+        )
     }
 
     // Pure synthetic capabilities; no external access or real credentials.
@@ -543,7 +558,7 @@ mod tests {
 
     #[test]
     fn missing_runtime_or_changed_binding_or_scope_refuses_every_resource() -> Result<()> {
-        for mutation in 0..6 {
+        for mutation in 0..11 {
             let now = Instant::now();
             let mut s = session()?;
             let mut g = grant(&s, now, 1, None)?;
@@ -551,11 +566,16 @@ mod tests {
                 0 => {
                     g.links.remove(1);
                 }
-                1 => g.binding.account = [9; 32],
-                2 => g.binding.device = [9; 32],
-                3 => g.binding.intent = [9; 32],
+                1 => g.binding.scope.account = [9; 32],
+                2 => g.binding.scope.device = [9; 32],
+                3 => g.binding.scope.intent = [9; 32],
                 4 => g.receive_only = false,
                 5 => g.expires = now,
+                6 => g.binding.scope.workload = [9; 32],
+                7 => g.binding.scope.assignment_epoch += 1,
+                8 => g.binding.scope.deployment_generation += 1,
+                9 => g.binding.scope.artifact_manifest = [9; 32],
+                10 => g.binding.challenge = [9; 32],
                 _ => unreachable!(),
             }
             assert!(s.start(now, g).is_err());
@@ -568,7 +588,7 @@ mod tests {
 
     #[test]
     fn no_renewal_early_wrong_generation_or_replayed_capability() -> Result<()> {
-        for mutation in 0..4 {
+        for mutation in 0..8 {
             let now = Instant::now();
             let expiry = now + Duration::from_secs(60);
             let mut s = session()?;
@@ -582,6 +602,10 @@ mod tests {
                 1 => next.previous = Some(0),
                 2 => next.links = old,
                 3 => expired.generation = 9,
+                4 => expired.binding.scope.assignment_epoch += 1,
+                5 => next.binding.scope.deployment_generation += 1,
+                6 => next.binding.scope.artifact_manifest = [9; 32],
+                7 => next.binding.scope.workload = [9; 32],
                 _ => {}
             }
             assert!(s.renew(when, expired, next).is_err());

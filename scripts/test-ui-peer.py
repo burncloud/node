@@ -124,7 +124,8 @@ def test(args, manifest, root, out):
         # no source is imported, no engine launched, no payload requested.
         phase = 'actual no-source preflight diagnostic'
         request = urllib.request.Request(base + '/api/engine/install',
-            data=json.dumps({'backend':'cpu','generation':1,'owner_confirmed':True}).encode(),
+            data=json.dumps({'backend':'cpu','generation':1,'owner_confirmed':True,
+                             'owner_intent_guard':api(base,'/api/engine/install')['owner_intent_guard']}).encode(),
             headers={'Content-Type':'application/json','Origin':base})
         try:
             urllib.request.build_opener(urllib.request.ProxyHandler({})).open(request, timeout=15)

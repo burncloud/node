@@ -70,6 +70,11 @@ impl Server {
         if !combined {
             cmd.arg("serve");
         }
+        // Test-owned HOME protects the browser engine source registry:
+        // never read the developer's existing private tickets or config.
+        cmd.env("HOME", root.path());
+        #[cfg(windows)]
+        cmd.env("USERPROFILE", root.path());
         let mut child = cmd
             .env("BURNCLOUD_HOST", "127.0.0.1:0")
             .env("BURNCLOUD_MODELS", root.path().join("models"))
@@ -345,6 +350,130 @@ async fn http_boundaries_and_cli() -> Result<()> {
             .status(),
         400
     );
+    Ok(())
+}
+
+// Real local HTTP endpoints, no registered archives, no engine launch or
+// network acquisition. This checks process-local idempotency, not remote
+// account authentication. Native Windows guarded archive path is separate.
+#[cfg(all(feature = "inference", target_os = "linux"))]
+#[tokio::test]
+async fn local_engine_install_intent_replay_returns_original_terminal_job() -> Result<()> {
+    let s = Server::start_configured(None, None).await?;
+    let other = Server::start_configured(None, None).await?;
+    let ep = format!("{}/api/engine/install", s.url);
+    let other_ep = format!("{}/api/engine/install", other.url);
+    let status = || async {
+        Ok::<Value, anyhow::Error>(
+            s.client
+                .get(&ep)
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?,
+        )
+    };
+    let send = |body: Value| {
+        s.client
+            .post(&ep)
+            .header("Origin", &s.url)
+            .json(&body)
+            .send()
+    };
+    let body = |backend: &str, generation: u64, guard: &Value| json!({"backend":backend,"generation":generation,"owner_confirmed":true,"owner_intent_guard":guard});
+    let initial = status().await?;
+    assert_eq!(initial["phase"], "idle");
+    let guard = initial["owner_intent_guard"].clone();
+    assert_eq!(guard["previous_job_id"], 0);
+    let foreign: Value = other
+        .client
+        .get(&other_ep)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_ne!(
+        foreign["owner_intent_guard"]["instance_id"],
+        guard["instance_id"]
+    );
+    for (request, expected) in [
+        (
+            json!({"backend":"cpu","generation":1,"owner_confirmed":true}),
+            400,
+        ),
+        (body("cpu", 1, &foreign["owner_intent_guard"]), 409),
+        (
+            json!({"backend":"cpu","generation":1,"owner_confirmed":false,"owner_intent_guard":guard}),
+            400,
+        ),
+    ] {
+        assert_eq!(send(request).await?.status(), expected);
+        assert_eq!(status().await?, initial);
+    }
+    let first = body("cpu", 1, &guard);
+    let resp = send(first.clone()).await?;
+    assert_eq!(resp.status(), 400);
+    let failed: Value = resp.json().await?;
+    assert_eq!(failed["job_id"], 1);
+    assert_eq!(failed["phase"], "failed");
+    // This test explicitly disables the external engine, so it must fail
+    // at local setup before touching the absent source registry.
+    assert_eq!(failed["failure"]["stage"], "preflight");
+    assert_eq!(failed["failure"]["code"], "local-setup-refused");
+    let replay = send(first.clone()).await?;
+    assert_eq!(replay.status(), 200);
+    let replay: Value = replay.json().await?;
+    assert_eq!(replay["existing_job"], true);
+    assert_eq!(replay["job_id"], 1);
+    assert_eq!(replay["failure"], failed["failure"]);
+    assert_eq!(status().await?, failed);
+    assert_eq!(send(body("vulkan", 1, &guard)).await?.status(), 409);
+    assert_eq!(send(body("cpu", 2, &guard)).await?.status(), 409);
+    assert_eq!(status().await?, failed);
+    // A new explicit owner decision, using the newly displayed guard, may
+    // retry. An original intent is never a new job or a new authority.
+    let fresh = body("cpu", 1, &failed["owner_intent_guard"]);
+    let resp = send(fresh).await?;
+    assert_eq!(resp.status(), 400);
+    let retry: Value = resp.json().await?;
+    assert_eq!(retry["job_id"], 2);
+    assert_eq!(send(first.clone()).await?.status(), 409);
+    assert_eq!(status().await?, retry);
+    let replay_other = other
+        .client
+        .post(&other_ep)
+        .header("Origin", &other.url)
+        .json(&first)
+        .send()
+        .await?;
+    assert_eq!(replay_other.status(), 409);
+    assert_eq!(
+        other
+            .client
+            .get(&other_ep)
+            .send()
+            .await?
+            .error_for_status()?
+            .json::<Value>()
+            .await?,
+        foreign
+    );
+    for server in [&s, &other] {
+        let state: Value = server
+            .client
+            .get(format!("{}/api/p2p", server.url))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        assert_eq!(state["node_id"], "");
+        assert_eq!(state["downloaded"], 0);
+        assert_eq!(state["uploaded"], 0);
+        assert_eq!(state["shares"], json!([]));
+    }
     Ok(())
 }
 
