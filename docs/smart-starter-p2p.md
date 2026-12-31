@@ -25,7 +25,7 @@ peer/reuse accounting before local weight verification and the real text or
 384-dimensional embedding smoke. A successful cache hit requires the usual
 full local verified alias. Cancellation preserves verified cache; no automatic
 retry, origin fallback, owner configuration change or unapproved sharing.
-Smoke results do not prove physical GPU or WAN performance.
+The final status distinguishes verified local reuse (no download) from newly verified P2P bytes, cache reuse, zero origin and an observed average when available. It includes elapsed time for this deployment/smoke only, not the installer download-to-first-answer or a production timing promise. The UI never displays private source tickets or endpoint identities. Smoke results do not prove physical GPU or WAN performance.
 
 For a first domestic source, an explicit independently pinned owner mirror
 import is a separate operation; see [native one-shot source](native-one-shot-seed.md).
