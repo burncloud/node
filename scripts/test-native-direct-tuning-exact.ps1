@@ -61,6 +61,8 @@ try {
     [IO.File]::WriteAllText($Report,([ordered]@{result='pass';scope='actual exact native Windows receiver startup and missing-ticket preflight only; no peer/model/GPU/WAN';binary_sha256=$sha;source_sha=$source;powershell=$PSVersionTable.PSVersion.ToString();cases=$cases}|ConvertTo-Json -Depth 6),(New-Object Text.UTF8Encoding($false)))
     Write-Output ('Actual exact native direct receiver ceiling controls passed: '+$cases.Count)
 } finally {
-    [Environment]::SetEnvironmentVariable('BURNCLOUD_P2P_PARALLELISM',$prior,'Process')
+    if ($null -eq $prior) {
+        if (Test-Path -LiteralPath 'Env:BURNCLOUD_P2P_PARALLELISM') {Remove-Item -LiteralPath 'Env:BURNCLOUD_P2P_PARALLELISM'}
+    } else {[Environment]::SetEnvironmentVariable('BURNCLOUD_P2P_PARALLELISM',$prior,'Process')}
     Remove-Item -LiteralPath $root -Recurse -Force
 }

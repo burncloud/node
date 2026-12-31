@@ -33,6 +33,19 @@ $bytes=[long]2497280256
 function Require([bool]$Condition,[string]$Message) {
     if (-not $Condition) { throw $Message }
 }
+# PowerShell 7/.NET 9+ can bind a null string as an empty environment
+# value. An empty BURNCLOUD_P2P_PARALLELISM is not the same as absence.
+# Remove via the Env provider; preserve actual previous empty values on a
+# runtime where they are supported. Never print environment contents.
+function Set-PilotProcessEnvironment([string]$Name,[AllowNull()][object]$Value) {
+    if ($null -eq $Value) {
+        $entry='Env:'+$Name
+        if (Test-Path -LiteralPath $entry) {Remove-Item -LiteralPath $entry -ErrorAction Stop}
+        Require (-not [Environment]::GetEnvironmentVariables('Process').Contains($Name)) 'Pilot environment entry was not removed'
+    } else {
+        [Environment]::SetEnvironmentVariable($Name,[string]$Value,'Process')
+    }
+}
 # A WAN probe never publishes a source. Follow-on sharing is a separate
 # explicitly requested lease, only after independent model verification and
 # the receiver's acquisition receipt has been written.
@@ -733,7 +746,7 @@ try {
     foreach ($key in [Environment]::GetEnvironmentVariables('Process').Keys) {
         if ([string]$key -match '^(BURNCLOUD|OLAMA|OLLAMA)_') {
             $changed[[string]$key]=[Environment]::GetEnvironmentVariable([string]$key,'Process')
-            [Environment]::SetEnvironmentVariable([string]$key,$null,'Process')
+            Set-PilotProcessEnvironment ([string]$key) $null
         }
     }
     $settings=@{BURNCLOUD_HOST='127.0.0.1:0';BURNCLOUD_MODELS=$modelRoot;BURNCLOUD_REGISTRY='off';BURNCLOUD_P2P=$(if ($Relay) {'receive-relay'} else {'receive-direct'});BURNCLOUD_LLAMA_ENGINE_DIR='off'}
@@ -749,7 +762,7 @@ try {
     }
     foreach ($key in $settings.Keys) {
         if (-not $changed.ContainsKey($key)) { $changed[$key]=$null }
-        [Environment]::SetEnvironmentVariable($key,$settings[$key],'Process')
+        Set-PilotProcessEnvironment ([string]$key) $settings[$key]
     }
     $stdout=Join-Path $work 'node-stdout.log';$stderr=Join-Path $work 'node-stderr.log'
     $report.receiver_startup_step='process-launch'
@@ -967,7 +980,7 @@ try {
         try { $node.Kill();Require ($node.WaitForExit(10000)) 'Owned receiver cleanup timed out' } catch { $report.result='fail';$report.failure_stage='owned-receiver-cleanup' }
     }
     foreach ($key in $changed.Keys) {
-        [Environment]::SetEnvironmentVariable($key,$changed[$key],'Process')
+        Set-PilotProcessEnvironment ([string]$key) $changed[$key]
     }
     $report.end_utc=[DateTime]::UtcNow.ToString('o')
     [IO.File]::WriteAllText($reportPath,($report | ConvertTo-Json -Depth 8),(New-Object Text.UTF8Encoding($false)))
