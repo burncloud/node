@@ -1,0 +1,71 @@
+#!/usr/bin/env node
+// Exercise the exact shipped owner consent controls in an isolated synthetic
+// DOM/HTTP harness, not a network request or physical GPU acceptance.
+const fs = require('node:fs');
+const path = require('node:path');
+const html = fs.readFileSync(path.join(__dirname, '../src/index.html'), 'utf8');
+const start = html.indexOf('let ownerSnapshot=null');
+const end = html.indexOf('function validOwnerReport(', start);
+if (start < 0 || end <= start) throw new Error('exact shared owner controls not found');
+const controls = html.slice(start, end);
+const before = String.raw`
+const nodes=Object.create(null); const $=id=>nodes[id]??=( {hidden:false,disabled:false,textContent:'',open:true} );
+const t=s=>s.split('|').at(-1);
+let acceptPrompt=true,prompts=[],calls=[],handler;
+const confirm=s=>(prompts.push(s),acceptPrompt);
+const fetch=async (u,o)=>{calls.push({u,method:o.method,body:o.body?JSON.parse(o.body):null,signal:o.signal});return handler(u,o)};
+
+`;
+const after = String.raw`
+const pin='sha256:'+'b'.repeat(64),instance='a'.repeat(32);
+const report=(revision='0',accepting=false,busy=false)=>({
+ scope:'authenticated loopback Worker only; closed on restart or local owner pause',
+ accepting_shared_work:accepting,ready:accepting&&!busy,model:'resilience-chat:latest',modality:'chat',
+ owner_activation_in_progress:busy,owner_activation_guard:busy?null:{schema:1,instance_id:instance,revision,model_sha256:pin},
+ shared_usage_observation:{schema:1,available:true,reset_on_restart:true,scope:'process-local completed owner-shared engine jobs; not proof of delivery, billing, or payment',chat:{completed_jobs:0,input_tokens:0,output_tokens:0},embedding:{completed_jobs:0,input_tokens:0}}
+});
+const response=(status,body)=>({status,ok:status>=200&&status<300,json:async()=>body});
+let passed=0;function bad(f){const x=report();f(x);assert.equal(validSharedConsent(x),null);passed++}
+function good(f){const x=report();f(x);assert.ok(validSharedConsent(x));passed++}
+(async()=>{
+ good(()=>{});good(x=>x.owner_activation_guard.revision='18446744073709551615');
+ good(x=>{x.owner_activation_in_progress=true;x.owner_activation_guard=null});
+ bad(x=>x.scope='other');bad(x=>x.ready=true);bad(x=>x.model='bad\nname');bad(x=>x.modality='other');
+ bad(x=>x.owner_activation_in_progress='false');bad(x=>x.owner_activation_in_progress=true);
+ bad(x=>x.owner_activation_guard.schema=2);bad(x=>x.owner_activation_guard.instance_id='A'.repeat(32));
+ bad(x=>x.owner_activation_guard.model_sha256='sha256:'+'B'.repeat(64));bad(x=>x.owner_activation_guard.revision=0);
+ bad(x=>x.owner_activation_guard.revision='00');bad(x=>x.owner_activation_guard.revision='18446744073709551616');
+ bad(x=>x.owner_activation_guard.extra='raw');bad(x=>x.owner_activation_guard=null);
+ bad(x=>x.model='Library/thing:latest');bad(x=>x.model='model');bad(x=>x.model='registry.ollama.ai/thing:latest');
+ const embed=x=>Object.assign(x,{modality:'embedding',embedding_dimensions:384,embedding_input_token_cap:512,serving_profile_sha256:pin,embedding_recovery_enabled:false});
+ good(embed);bad(x=>{embed(x);x.embedding_dimensions=0});bad(x=>{embed(x);x.embedding_input_token_cap=15});
+ bad(x=>{embed(x);x.serving_profile_sha256='bad'});bad(x=>{embed(x);x.embedding_recovery_enabled='false'});
+ ownerSnapshot={state:{accepting_new_work:true}}; $('manager').open=true;renderSharedUsage();
+ assert.equal(calls.length,0);assert.equal($('sharedConsentControls').hidden,true);passed++;
+ handler=()=>response(200,report());await readSharedUsage();
+ assert.equal(calls.length,1);assert.equal(calls[0].method,'GET');assert.equal(mayEnableShared(),true);passed++;
+ assert.ok(!$('sharedConsentTarget').textContent.includes(instance));assert.ok($('sharedConsentTarget').textContent.includes(pin));passed++;
+ acceptPrompt=false;await setSharedConsent(true);assert.equal(calls.length,1);assert.ok(prompts.at(-1).includes(pin));passed++;
+ acceptPrompt=true;handler=()=>response(409,{});await setSharedConsent(true);
+ assert.equal(calls.length,2);assert.deepEqual(calls.at(-1).body,{accepting_shared_work:true,expected_owner_guard:report().owner_activation_guard});
+ assert.equal(sharedConsentState,'conflict');assert.equal(sharedUsageSnapshot,null);assert.equal(mayPauseShared(),true);passed++;
+ handler=()=>response(200,report('1'));await readSharedUsage();assert.equal(calls.length,3);assert.equal(mayEnableShared(),true);
+ ownerSnapshot.state.accepting_new_work=false;assert.equal(mayEnableShared(),false);ownerSnapshot.state.accepting_new_work=true;passed++;
+ let lateResolve;handler=(u,o)=>JSON.parse(o.body).accepting_shared_work?new Promise(r=>lateResolve=r):response(200,report('3'));
+ const enable=setSharedConsent(true);assert.equal(sharedConsentAction.kind,'enable');assert.equal(mayPauseShared(),true);
+ const pause=setSharedConsent(false);await pause;assert.equal(calls.at(-2).signal.aborted,true);
+ assert.deepEqual(calls.at(-1).body,{accepting_shared_work:false});assert.equal(sharedConsentState,'paused');assert.equal(sharedConsentSnapshot.accepting,false);
+ lateResolve(response(200,report('2',true)));await enable;assert.equal(sharedConsentSnapshot.accepting,false);assert.equal(sharedConsentState,'paused');passed++;
+ handler=()=>response(200,report('4',false,true));await readSharedUsage();assert.equal(mayEnableShared(),false);assert.equal(mayPauseShared(),true);passed++;
+ handler=()=>response(200,report('5'));await readSharedUsage();let finish;
+ handler=()=>new Promise(r=>finish=r);const closing=setSharedConsent(true);ownerEpoch++;$('manager').open=false;resetSharedUsage();
+ finish(response(200,report('6',true)));await closing;assert.equal(sharedConsentSnapshot,null);assert.equal(sharedConsentState,'unknown');assert.equal(sharedConsentMayBeOpen,true);
+ $('manager').open=true;assert.equal(mayPauseShared(),true);passed++;
+ handler=()=>response(200,report('7'));await setSharedConsent(false);assert.equal(sharedConsentMayBeOpen,false);assert.equal(sharedConsentState,'paused');passed++;
+ handler=()=>response(200,{shared_usage_observation:{schema:1,available:true,chat:{completed_jobs:'sensitive-text'}}});await readSharedUsage();
+ assert.equal(sharedUsageSnapshot,null);assert.equal(sharedConsentSnapshot,null);assert.ok(!$('sharedUsageState').textContent.includes('sensitive-text'));passed++;
+ assert.ok(calls.every(c=>c.u==='/api/worker/consent'));console.log('PASS',passed,'exact guard and explicit browser-control state/race tests (synthetic DOM/HTTP)');
+})().catch(e=>{console.error(e);process.exitCode=1});
+
+`;
+new Function('assert', before + controls + after)(require('node:assert/strict'));
