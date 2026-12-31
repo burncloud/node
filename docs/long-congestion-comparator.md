@@ -107,3 +107,22 @@ including rejected/retried bytes) without weakening verified goodput, hash,
 duration, route or gap acceptance. Compare against #212's actual one-source
 result; if both sources collapse together, do not infer that further streams
 on the same bottleneck resolve the measured loss.
+
+
+## Fixed geometry causal comparison (only after exact candidate attestation)
+
+Run two parallel 957-second controlled measurements from the same newly
+verified #214 build: legacy 4 MiB and explicit experimental 1 MiB manual
+direct source. Two independently authenticated sources share the same
+impaired path, each 1 MiB/s, receiver 2 MiB/s / ceiling 2; independent pin and
+piece table for each geometry verified from the identical synthetic source
+file. The v2 bitmap is independently rehashed against exact source bytes
+and checked with the correct shorter final piece; old v1 disk check retained.
+Do not reuse #209 as a v2 binary; this run pins the exact #214 candidate.
+
+In addition to original total/recent/first/max sampled gap, both arms must
+meet every observed 120–150s rolling window >=524288 B/s with <=30s sample
+gaps. Report the minimum window and coverage even when strict gates fail.
+Test-only measured evidence, not a physical WAN or GPU acceptance, nor a
+reason to deploy an experimental source. Raw-body gaps are diagnostics;
+no raw unverified data enters the acceptance calculation.
