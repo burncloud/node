@@ -46,7 +46,7 @@ def fixture(path):
 
 
 class Node:
-    def __init__(self, root, binary, mode, cc=None, parallelism=1, download_cap=0, local_relay=None, upload_cap=UPLOAD_CAP):
+    def __init__(self, root, binary, mode, cc=None, parallelism=1, download_cap=0, local_relay=None, upload_cap=UPLOAD_CAP, small_pieces=False):
         root.mkdir(mode=0o700)
         self.root=root
         self.binary=binary
@@ -55,6 +55,10 @@ class Node:
                   "BURNCLOUD_P2P":mode,"BURNCLOUD_P2P_PARALLELISM":str(parallelism),"BURNCLOUD_HOST":"127.0.0.1:0",
                   "TOKIO_WORKER_THREADS":"2"}
         if download_cap:self.env["BURNCLOUD_P2P_DOWNLOAD_BPS"]=str(download_cap)
+        if small_pieces:
+            need(small_pieces is True and mode=="direct" and cc is not None and upload_cap>=16384,
+                 "small-piece comparison requires explicit capped direct owner")
+            self.env["BURNCLOUD_P2P_EXPERIMENTAL_LAYOUT"]="1m"
         if local_relay is not None:
             match=re.fullmatch(r"http://127\.0\.0\.1:([0-9]{1,5})/",local_relay)
             need(mode in ("relay","receive-relay") and match is not None and 1<=int(match.group(1))<=65535,
