@@ -1,4 +1,4 @@
-name: Long sender live-path telemetry repeat (test-only)
+name: Long dual-source shared-path comparison (test-only)
 on:
   pull_request:
     paths:
@@ -9,7 +9,7 @@ permissions:
   contents: read
   actions: read
 jobs:
-  live-path-outage-957s:
+  dual-source-outage-957s:
     if: github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-24.04
     timeout-minutes: 28
@@ -18,7 +18,7 @@ jobs:
       matrix:
         include:
           - cc: bbr3
-            parallel: 1
+            parallel: 2
     steps:
       - uses: actions/checkout@v4
         with:
@@ -74,13 +74,13 @@ jobs:
             tc filter add dev lo parent 1: protocol all prio 100 matchall classid 1:1
             tc -j filter show dev lo parent 1: > "$6/filters.json"
             python3 "$2" --owner "$1" --cc "$3" --parallel "$4" --binary "$5" \
-              --binary-sha256 e9ab8c21a4c306a9fdc825f89e32c91e4b1ef9f34c9a31ea1d37c171bbbe702e --profile outage --output "$6"
+              --binary-sha256 e9ab8c21a4c306a9fdc825f89e32c91e4b1ef9f34c9a31ea1d37c171bbbe702e --sources 2 --profile outage --output "$6"
           ' _ "$(id -un)" "$PWD/scripts/test-wan-long-congestion.py" "$CC" "$PARALLEL" "$RUNNER_TEMP/long-cc-candidate/burncloud" "$out"
       - name: Publish redacted exact measurement
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: burncloud-long-live-path-${{ matrix.cc }}-streams-${{ matrix.parallel }}
+          name: burncloud-long-dual-source-${{ matrix.cc }}-streams-${{ matrix.parallel }}
           path: |
             ${{ runner.temp }}/long-cc-results/result.json
             ${{ runner.temp }}/long-cc-results/receiver.json
