@@ -893,6 +893,37 @@ pub(super) async fn seed_once_archives(
     .await
 }
 
+/// Long-running direct source accepts only this internal catalog selection.
+/// The original archive directory is read-only and independent of owner state.
+#[cfg(target_os = "linux")]
+pub(super) async fn seed_resident_archives(
+    selection: Selection,
+    archive_dir: PathBuf,
+    root: PathBuf,
+    bind_ip: std::net::Ipv4Addr,
+    port: u16,
+    upload_bps: u64,
+) -> Result<()> {
+    absolute(&archive_dir)?;
+    check_directory(&fs::symlink_metadata(&archive_dir)?)?;
+    absolute(&root)?;
+    let root_parent = fs::canonicalize(root.parent().context("resident root parent missing")?)?;
+    ensure!(
+        !root_parent.starts_with(fs::canonicalize(&archive_dir)?),
+        "resident source root must not be inside original archive directory"
+    );
+    let pins = selection
+        .assets
+        .iter()
+        .map(|a| crate::p2p::once::SourcePin {
+            file: archive_dir.join(&a.name),
+            digest: format!("sha256:{}", a.sha256),
+            bytes: a.bytes,
+        })
+        .collect();
+    crate::p2p::resident::run_archive_bundle(pins, root, bind_ip, port, upload_bps).await
+}
+
 /// Auto-seeding is explicit and capped; no default public relay or Windows sender.
 pub(super) fn check_auto_seed_output(output: &Path, relay: bool) -> Result<()> {
     ensure!(

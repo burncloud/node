@@ -126,6 +126,10 @@ pub(super) struct ResidentState {
 
 impl ResidentState {
     fn open(file: &Path, digest: &str, bytes: u64) -> Result<Self> {
+        Self::open_kind(file, digest, bytes, true)
+    }
+
+    fn open_kind(file: &Path, digest: &str, bytes: u64, gguf: bool) -> Result<Self> {
         raw(digest)?;
         ensure!((24..=1 << 40).contains(&bytes), "invalid resident pin size");
         let mut file = super::once::open_source(file, bytes)?;
@@ -135,7 +139,7 @@ impl ResidentState {
         for i in 0..bytes.div_ceil(PIECE) {
             let n = (bytes - i * PIECE).min(PIECE) as usize;
             file.read_exact(&mut buf[..n])?;
-            if i == 0 {
+            if i == 0 && gguf {
                 ensure!(&buf[..4] == b"GGUF", "resident model must be GGUF");
             }
             sha.update(&buf[..n]);
@@ -176,7 +180,7 @@ impl ResidentState {
             file.read_exact_at(&mut data, u64::from(i) * PIECE)?;
             ensure!(
                 Sha256::digest(&data)[..] == expected,
-                "resident model piece changed"
+                "resident source piece changed"
             );
             Ok(data)
         })
@@ -235,9 +239,173 @@ impl ResidentState {
     }
 }
 
+/// A stable endpoint may publish a catalog-pinned archive pair. Each
+/// capability still authorizes exactly one immutable payload, even if the
+/// owner issues a bundle of tickets through one control request.
+pub(super) struct ResidentPool {
+    resources: Vec<(String, Arc<ResidentState>)>,
+    archives: bool,
+}
+
+impl ResidentPool {
+    fn single(state: Arc<ResidentState>) -> Self {
+        Self {
+            resources: vec![("model".into(), state)],
+            archives: false,
+        }
+    }
+
+    fn archive_bundle(resources: Vec<(String, Arc<ResidentState>)>) -> Result<Self> {
+        ensure!(
+            !resources.is_empty() && resources.len() <= 2,
+            "invalid resident archive bundle"
+        );
+        let mut names = BTreeSet::new();
+        let mut digests = BTreeSet::new();
+        ensure!(
+            resources.iter().all(|(name, state)| {
+                names.insert(name.clone()) && digests.insert(state.content.digest.clone())
+            }),
+            "duplicate resident archive pin"
+        );
+        Ok(Self {
+            resources,
+            archives: true,
+        })
+    }
+
+    fn purge(&self, now: Instant) {
+        for (_, state) in &self.resources {
+            state.book.lock().unwrap().purge(now);
+        }
+    }
+
+    fn clear(&self) {
+        for (_, state) in &self.resources {
+            state.book.lock().unwrap().grants.clear();
+        }
+    }
+
+    fn revoke(&self, id: &str) -> Result<bool> {
+        ensure!(valid_id(id), "invalid resident grant ID");
+        let mut revoked = false;
+        for (_, state) in &self.resources {
+            revoked |= state.book.lock().unwrap().revoke(id)?;
+        }
+        Ok(revoked)
+    }
+
+    fn describe(&self) -> Value {
+        if !self.archives {
+            let model = &self.resources[0].1.content;
+            return json!({"digest":model.digest,"bytes":model.size});
+        }
+        json!({
+            "archives":self.resources.iter().map(|(name, state)|json!({
+                "name":name,"digest":state.content.digest,"bytes":state.content.size
+            })).collect::<Vec<_>>(),
+            "bytes":self.resources.iter().map(|(_, state)|state.content.size).sum::<u64>()
+        })
+    }
+
+    fn grants(&self) -> Vec<Value> {
+        let now = Instant::now();
+        let mut result = Vec::new();
+        for (name, state) in &self.resources {
+            let rows = state.book.lock().unwrap().status(now);
+            for row in rows.as_array().into_iter().flatten() {
+                let mut row = row.clone();
+                if self.archives {
+                    row["resource"] = json!(name);
+                }
+                result.push(row);
+            }
+        }
+        result
+    }
+
+    fn state_for(&self, cap: &str) -> Result<&ResidentState> {
+        let mut authorized = self
+            .resources
+            .iter()
+            .filter(|(_, state)| state.authorize(cap).is_ok());
+        let state = authorized.next().context("resident grant unavailable")?;
+        ensure!(authorized.next().is_none(), "ambiguous resident grant");
+        Ok(&state.1)
+    }
+
+    pub(super) async fn serve(
+        &self,
+        cap: &str,
+        piece: Option<u32>,
+        limit: &super::Limits,
+        stats: &super::Stats,
+    ) -> Result<Vec<u8>> {
+        self.state_for(cap)?.serve(cap, piece, limit, stats).await
+    }
+
+    fn issue(&self, seconds: u64, address: iroh::EndpointAddr) -> Result<Value> {
+        self.purge(Instant::now());
+        let count: usize = self
+            .resources
+            .iter()
+            .map(|(_, state)| state.book.lock().unwrap().grants.len())
+            .sum();
+        ensure!(
+            count + self.resources.len() <= MAX_LEASES,
+            "too many resident grants"
+        );
+        let mut issued: Vec<(&ResidentState, String, String)> = Vec::new();
+        let result = (|| -> Result<()> {
+            for (_, state) in &self.resources {
+                let (id, ticket) = state.issue(seconds, address.clone())?;
+                issued.push((state, id, ticket));
+                let (_, id, ticket) = issued.last().context("missing resident grant")?;
+                let decoded = Ticket::decode(ticket)?;
+                self.state_for(&decoded.cap)?;
+                ensure!(
+                    self.resources
+                        .iter()
+                        .filter(|(_, candidate)| {
+                            candidate.book.lock().unwrap().grants.contains_key(id)
+                        })
+                        .count()
+                        == 1,
+                    "resident grant ID collision"
+                );
+            }
+            Ok(())
+        })();
+        if let Err(error) = result {
+            // No ticket leaves the owner socket until the whole bundle
+            // has been authorized. Roll back only grants just created.
+            for (state, id, _) in issued {
+                state.book.lock().unwrap().revoke(&id)?;
+            }
+            return Err(error);
+        }
+        let ids: Vec<_> = issued.iter().map(|(_, id, _)| id).collect();
+        let tickets = issued
+            .iter()
+            .map(|(_, _, ticket)| ticket.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut reply = json!({
+            "result":"ok","grant_ids":ids,"ticket":tickets,"lease_seconds":seconds,
+            "expires_at_utc":time::OffsetDateTime::now_utc().unix_timestamp() + seconds as i64
+        });
+        if !self.archives {
+            reply["grant_id"] = json!(ids[0]);
+        } else {
+            reply["archives"] = self.describe()["archives"].clone();
+        }
+        Ok(reply)
+    }
+}
+
 fn network(
     root: PathBuf,
-    state: Arc<ResidentState>,
+    state: Arc<ResidentPool>,
     ip: Ipv4Addr,
     port: u16,
     rate: u64,
@@ -322,13 +490,20 @@ fn ensure_subdir(path: &Path) -> Result<()> {
 }
 
 fn prepare_root(root: &Path, marker: &Marker) -> Result<fs::File> {
+    prepare_root_marker(root, marker, "resident-v1.json")
+}
+
+fn prepare_root_marker<T>(root: &Path, marker: &T, marker_name: &str) -> Result<fs::File>
+where
+    T: Serialize + serde::de::DeserializeOwned + PartialEq,
+{
     super::once::local_absolute(root)?;
     super::once::ancestors(root.parent().context("resident root parent missing")?)?;
     if !root.try_exists()? {
         fs::DirBuilder::new().mode(0o700).create(root)?;
     }
     private_dir(root)?;
-    let path = root.join("resident-v1.json");
+    let path = root.join(marker_name);
     if !path.try_exists()? {
         ensure!(
             fs::read_dir(root)?.next().is_none(),
@@ -345,7 +520,7 @@ fn prepare_root(root: &Path, marker: &Marker) -> Result<fs::File> {
         fs::metadata(&path)?.len() <= 4096,
         "invalid resident marker"
     );
-    let existing: Marker = serde_json::from_slice(&fs::read(path)?)?;
+    let existing: T = serde_json::from_slice(&fs::read(path)?)?;
     ensure!(existing == *marker, "resident source configuration differs");
     let lock = fs::OpenOptions::new()
         .write(true)
@@ -509,29 +684,27 @@ fn check_peer(stream: &UnixStream) -> Result<()> {
     Ok(())
 }
 
-async fn handle(mut stream: UnixStream, network: &Network, state: &ResidentState) -> Result<()> {
+async fn handle(mut stream: UnixStream, network: &Network, state: &ResidentPool) -> Result<()> {
     check_peer(&stream)?;
     let body = read_control(&mut stream).await?;
     let result = async {
         let request: Request = serde_json::from_slice(&body)?;
         let address = network.node().await?.address();
         match request {
-            Request::Issue { seconds } => {
-                let (id, ticket) = state.issue(seconds, address)?;
-                Ok::<_, anyhow::Error>(json!({"result":"ok","grant_id":id,"ticket":ticket,
-                    "lease_seconds":seconds,"expires_at_utc":time::OffsetDateTime::now_utc().unix_timestamp() + seconds as i64}))
-            }
+            Request::Issue { seconds } => state.issue(seconds, address),
             Request::Revoke { grant_id } => {
-                let revoked = state.book.lock().unwrap().revoke(&grant_id)?;
+                let revoked = state.revoke(&grant_id)?;
                 Ok(json!({"result":"ok","revoked":revoked,"grant_id":grant_id}))
             }
             Request::Status => {
-                let active = state.book.lock().unwrap().status(Instant::now());
-                Ok(json!({"result":"ok","node_id":address.id.to_string(),
-                    "digest":state.content.digest,"bytes":state.content.size,"grants":active,
-                    "uploaded":network.service.0.stats.uploaded.load(Ordering::Relaxed),
-                    "upload_limit_bps":network.service.0.up.rate,
-                    "scope":"owner resident direct GGUF source; expiring bearer grants"}))
+                let mut reply = state.describe();
+                reply["result"] = json!("ok");
+                reply["node_id"] = json!(address.id.to_string());
+                reply["grants"] = json!(state.grants());
+                reply["uploaded"] = json!(network.service.0.stats.uploaded.load(Ordering::Relaxed));
+                reply["upload_limit_bps"] = json!(network.service.0.up.rate);
+                reply["scope"] = json!("owner resident direct source; expiring bearer grants");
+                Ok(reply)
             }
         }
     }
@@ -573,39 +746,130 @@ impl SeedResident {
                 .await??,
         );
         let _lock = prepare_root(&self.root, &marker)?;
-        let network = network(
-            self.root.clone(),
-            payload.clone(),
+        run_pool(
+            self.root,
+            Arc::new(ResidentPool::single(payload)),
             self.bind_ip,
             self.port,
             self.upload_bps,
-        )?;
-        let address = network.node().await?.address();
-        let (listener, _socket) = control_socket(&self.root).await?;
-        println!(
-            "{}",
-            json!({"seed_ready":true,"node_id":address.id.to_string(),
-            "digest":payload.content.digest,"bytes":payload.content.size,"live_grants":0,
-            "upload_limit_bps":self.upload_bps,"scope":"resident direct source; no grants restored"})
-        );
-        std::io::stdout().flush()?;
-        let stop = crate::shutdown_signal();
-        tokio::pin!(stop);
-        let mut tick = tokio::time::interval(Duration::from_secs(5));
-        loop {
-            tokio::select! {
-                _ = &mut stop => break,
-                _ = tick.tick() => payload.book.lock().unwrap().purge(Instant::now()),
-                result = listener.accept() => {
-                    let (stream, _) = result?;
-                    let _ = timeout(CONTROL_TIMEOUT, handle(stream, &network, &payload)).await;
-                }
+        )
+        .await
+    }
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct ArchivePin {
+    name: String,
+    digest: String,
+    bytes: u64,
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct ArchiveMarker {
+    schema: u32,
+    archives: Vec<ArchivePin>,
+    ip: Ipv4Addr,
+    port: u16,
+    upload_bps: u64,
+}
+
+/// Caller is the official catalog selector, not an arbitrary archive hash
+/// interface. Open and verify every selected original before binding.
+pub(crate) async fn run_archive_bundle(
+    pins: Vec<super::once::SourcePin>,
+    root: PathBuf,
+    ip: Ipv4Addr,
+    port: u16,
+    upload_bps: u64,
+) -> Result<()> {
+    owner()?;
+    ensure!(
+        port >= 1024
+            && !ip.is_unspecified()
+            && !ip.is_multicast()
+            && !ip.is_broadcast()
+            && !ip.is_link_local(),
+        "resident source requires an explicit unicast IPv4 and nonprivileged port"
+    );
+    ensure!(
+        !pins.is_empty() && pins.len() <= 2,
+        "invalid official archive bundle"
+    );
+    let (resources, marker) = tokio::task::spawn_blocking(move || {
+        let mut resources = Vec::new();
+        let mut archives = Vec::new();
+        for pin in pins {
+            let name = pin
+                .file
+                .file_name()
+                .and_then(|n| n.to_str())
+                .context("missing official archive name")?
+                .to_owned();
+            let state = Arc::new(ResidentState::open_kind(
+                &pin.file,
+                &pin.digest,
+                pin.bytes,
+                false,
+            )?);
+            archives.push(ArchivePin {
+                name: name.clone(),
+                digest: pin.digest,
+                bytes: pin.bytes,
+            });
+            resources.push((name, state));
+        }
+        Ok::<_, anyhow::Error>((
+            ResidentPool::archive_bundle(resources)?,
+            ArchiveMarker {
+                schema: 1,
+                archives,
+                ip,
+                port,
+                upload_bps,
+            },
+        ))
+    })
+    .await??;
+    let _lock = prepare_root_marker(&root, &marker, "resident-archives-v1.json")?;
+    run_pool(root, Arc::new(resources), ip, port, upload_bps).await
+}
+
+async fn run_pool(
+    root: PathBuf,
+    payload: Arc<ResidentPool>,
+    ip: Ipv4Addr,
+    port: u16,
+    rate: u64,
+) -> Result<()> {
+    let network = network(root.clone(), payload.clone(), ip, port, rate)?;
+    let address = network.node().await?.address();
+    let (listener, _socket) = control_socket(&root).await?;
+    let mut receipt = payload.describe();
+    receipt["seed_ready"] = json!(true);
+    receipt["node_id"] = json!(address.id.to_string());
+    receipt["live_grants"] = json!(0);
+    receipt["upload_limit_bps"] = json!(rate);
+    receipt["scope"] = json!("resident direct source; no grants restored");
+    println!("{receipt}");
+    std::io::stdout().flush()?;
+    let stop = crate::shutdown_signal();
+    tokio::pin!(stop);
+    let mut tick = tokio::time::interval(Duration::from_secs(5));
+    loop {
+        tokio::select! {
+            _ = &mut stop => break,
+            _ = tick.tick() => payload.purge(Instant::now()),
+            result = listener.accept() => {
+                let (stream, _) = result?;
+                let _ = timeout(CONTROL_TIMEOUT, handle(stream, &network, &payload)).await;
             }
         }
-        payload.book.lock().unwrap().grants.clear();
-        println!("{}", json!({"seed_stopped":true,"grants_revoked":true}));
-        Ok(())
     }
+    payload.clear();
+    println!("{}", json!({"seed_stopped":true,"grants_revoked":true}));
+    Ok(())
 }
 
 async fn transact(root: &Path, request: &Request) -> Result<Value> {
@@ -642,10 +906,31 @@ impl SeedControl {
                 transact(&self.root, &Request::Issue { seconds }),
             )
             .await??;
-            let id = response["grant_id"]
-                .as_str()
-                .filter(|id| valid_id(id))
-                .context("missing grant ID")?;
+            // Older single-model seed processes return grant_id only.
+            let ids: Vec<String> = if let Some(rows) = response["grant_ids"].as_array() {
+                rows.iter()
+                    .map(|id| {
+                        id.as_str()
+                            .filter(|id| valid_id(id))
+                            .map(str::to_owned)
+                            .context("invalid grant ID")
+                    })
+                    .collect::<Result<_>>()?
+            } else {
+                vec![
+                    response["grant_id"]
+                        .as_str()
+                        .filter(|id| valid_id(id))
+                        .context("missing grant ID")?
+                        .to_owned(),
+                ]
+            };
+            ensure!(
+                !ids.is_empty()
+                    && ids.len() <= 2
+                    && ids.iter().collect::<BTreeSet<_>>().len() == ids.len(),
+                "invalid grant bundle"
+            );
             let ticket = response["ticket"]
                 .as_str()
                 .context("missing resident ticket")?;
@@ -659,23 +944,29 @@ impl SeedControl {
                 Ok(())
             })();
             if let Err(error) = result {
-                let _ = timeout(
-                    CONTROL_TIMEOUT,
-                    transact(
-                        &self.root,
-                        &Request::Revoke {
-                            grant_id: id.to_owned(),
-                        },
-                    ),
-                )
-                .await;
+                for id in &ids {
+                    let _ = timeout(
+                        CONTROL_TIMEOUT,
+                        transact(
+                            &self.root,
+                            &Request::Revoke {
+                                grant_id: id.to_owned(),
+                            },
+                        ),
+                    )
+                    .await;
+                }
                 return Err(error);
             }
-            println!(
-                "{}",
-                json!({"result":"ok","grant_id":id,"lease_seconds":seconds,
-                "ticket_file":ticket_file,"expires_at_utc":response["expires_at_utc"]})
-            );
+            let mut public = json!({"result":"ok","grant_ids":ids,"lease_seconds":seconds,
+                "ticket_file":ticket_file,"expires_at_utc":response["expires_at_utc"]});
+            if let Some(id) = response["grant_id"].as_str() {
+                public["grant_id"] = json!(id);
+            }
+            if let Some(archives) = response["archives"].as_array() {
+                public["archives"] = json!(archives);
+            }
+            println!("{public}");
             return Ok(());
         }
         let request = match self.action {
@@ -825,7 +1116,7 @@ mod tests {
         drop(temporary);
         let source = network(
             root.path().to_path_buf(),
-            state.clone(),
+            Arc::new(ResidentPool::single(state.clone())),
             Ipv4Addr::LOCALHOST,
             port,
             2 * 1024 * 1024,
@@ -852,7 +1143,7 @@ mod tests {
         let fresh = Arc::new(ResidentState::open(&file, &digest, data.len() as u64)?);
         let source = network(
             root.path().to_path_buf(),
-            fresh.clone(),
+            Arc::new(ResidentPool::single(fresh.clone())),
             Ipv4Addr::LOCALHOST,
             port,
             2 * 1024 * 1024,
@@ -874,6 +1165,92 @@ mod tests {
         let c = Ticket::decode(&c)?;
         c.content.check_index(&peer.get(&c.cap, None).await?)?;
         assert_eq!(hash(&peer.get(&c.cap, Some(0)).await?), digest);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn resident_archive_pair_scoped_grants_and_atomic_issue() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        ensure_subdir(&root.path().join("p2p"))?;
+        let file_a = root.path().join("first.zip");
+        let file_b = root.path().join("second.zip");
+        let bytes_a = vec![42u8; 4096];
+        let bytes_b = vec![73u8; 8192];
+        fs::write(&file_a, &bytes_a)?;
+        fs::write(&file_b, &bytes_b)?;
+        assert!(ResidentState::open(&file_a, &hash(&bytes_a), bytes_a.len() as u64).is_err());
+        assert!(
+            ResidentState::open_kind(&file_a, &hash(&bytes_b), bytes_a.len() as u64, false)
+                .is_err()
+        );
+        let a = Arc::new(ResidentState::open_kind(
+            &file_a,
+            &hash(&bytes_a),
+            bytes_a.len() as u64,
+            false,
+        )?);
+        let b = Arc::new(ResidentState::open_kind(
+            &file_b,
+            &hash(&bytes_b),
+            bytes_b.len() as u64,
+            false,
+        )?);
+        assert!(
+            ResidentPool::archive_bundle(vec![
+                ("a.zip".into(), a.clone()),
+                ("b.zip".into(), a.clone()),
+            ])
+            .is_err()
+        );
+        let pool = Arc::new(ResidentPool::archive_bundle(vec![
+            ("first.zip".into(), a.clone()),
+            ("second.zip".into(), b.clone()),
+        ])?);
+        // An encoding/validation failure must leave no authorized ticket
+        // from a partially issued bundle.
+        let empty = iroh::EndpointAddr::new(iroh::SecretKey::generate().public());
+        assert!(pool.issue(60, empty).is_err());
+        assert!(pool.grants().is_empty());
+
+        let socket = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let port = socket.local_addr()?.port();
+        drop(socket);
+        let source = network(
+            root.path().to_path_buf(),
+            pool.clone(),
+            Ipv4Addr::LOCALHOST,
+            port,
+            2 * 1024 * 1024,
+        )?;
+        let address = source.node().await?.address();
+        let reply = pool.issue(120, address.clone())?;
+        let ids = reply["grant_ids"].as_array().context("bundle IDs")?;
+        assert_eq!(ids.len(), 2);
+        let tickets = reply["ticket"]
+            .as_str()
+            .context("bundle tickets")?
+            .lines()
+            .map(Ticket::decode)
+            .collect::<Result<Vec<_>>>()?;
+        assert_eq!(tickets.len(), 2);
+        let receiver = crate::transport::Node::bind_receive_only(iroh::RelayMode::Disabled).await?;
+        let peer = receiver.connect(address).await?;
+        for (ticket, expected) in tickets.iter().zip([&bytes_a, &bytes_b]) {
+            ticket
+                .content
+                .check_index(&peer.get(&ticket.cap, None).await?)?;
+            assert_eq!(hash(&peer.get(&ticket.cap, Some(0)).await?), hash(expected));
+        }
+        assert!(pool.revoke(ids[0].as_str().context("first grant ID")?)?);
+        assert!(peer.get(&tickets[0].cap, None).await.is_err());
+        assert!(peer.get(&tickets[0].cap, Some(0)).await.is_err());
+        assert_eq!(
+            hash(&peer.get(&tickets[1].cap, Some(0)).await?),
+            hash(&bytes_b)
+        );
+        assert_eq!(pool.grants().len(), 1);
+        pool.clear();
+        assert!(peer.get(&tickets[1].cap, None).await.is_err());
         Ok(())
     }
 }

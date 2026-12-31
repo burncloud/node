@@ -168,7 +168,7 @@ struct Shared {
     #[cfg(feature = "inference")]
     ephemeral_seed: Option<crate::transport::SeedTransport>,
     #[cfg(all(target_os = "linux", feature = "inference"))]
-    resident: Option<Arc<resident::ResidentState>>,
+    resident: Option<Arc<resident::ResidentPool>>,
     sources: Option<PathBuf>,
     parallelism: usize,
     stats: Stats,

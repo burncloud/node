@@ -1029,6 +1029,24 @@ pub(crate) enum EngineCommand {
         #[arg(long, default_value_t=15, value_parser=clap::value_parser!(u64).range(1..=3599))]
         min_ready_seconds: u64,
     },
+    /// Keep the exact embedded official archive bundle available from a Linux owner source.
+    #[cfg(target_os = "linux")]
+    SeedResident {
+        #[arg(long, value_enum)]
+        backend: Backend,
+        #[arg(long, value_enum)]
+        target_os: Option<peer::TargetOs>,
+        #[arg(long)]
+        archive_dir: PathBuf,
+        #[arg(long)]
+        root: PathBuf,
+        #[arg(long)]
+        bind_ip: std::net::Ipv4Addr,
+        #[arg(long)]
+        port: u16,
+        #[arg(long, value_parser=clap::value_parser!(u64).range(16384..=1099511627776))]
+        upload_bps: u64,
+    },
     /// Receive exact pinned original official archives by P2P; never execute them.
     PeerFetch {
         #[arg(long, value_enum)]
@@ -1256,6 +1274,28 @@ impl EngineCommand {
                     relay,
                     seconds,
                     min_ready_seconds,
+                )
+                .await?;
+            }
+            #[cfg(target_os = "linux")]
+            Self::SeedResident {
+                backend,
+                target_os,
+                archive_dir,
+                root,
+                bind_ip,
+                port,
+                upload_bps,
+            } => {
+                let os = target_os.map_or(std::env::consts::OS, peer::TargetOs::label);
+                let selection = Selection::for_platform(os, "x86_64", backend)?;
+                peer::seed_resident_archives(
+                    selection,
+                    archive_dir,
+                    root,
+                    bind_ip,
+                    port,
+                    upload_bps,
                 )
                 .await?;
             }
