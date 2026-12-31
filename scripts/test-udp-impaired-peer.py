@@ -121,11 +121,13 @@ class Proxy:
                 "unexpected_datagrams": self.unexpected, "proxy_failure": self.failure}
 
 
-def rewrite_owned_ticket(ticket, proxy_address=None, *, sha=SHA, size=SIZE, allow_loopback_ipv6=False):
+def rewrite_owned_ticket(ticket, proxy_address=None, *, sha=SHA, size=SIZE, allow_loopback_ipv6=False, small_pieces=False, expected_index=None):
     # The test source is owned by this harness. Only the local IP address
     # changes. The authenticated identity, capability and weight/piece pin stay
     # byte-for-byte equal. Never modify any externally supplied capability.
-    need(ticket.startswith("burncloud1_") and len(ticket) <= 8192, "unexpected owned ticket format")
+    prefix = "burncloud2_" if small_pieces else "burncloud1_"
+    need(type(small_pieces) is bool and ticket.startswith(prefix) and len(ticket) <= 8192, "unexpected owned ticket format")
+    need(not small_pieces or proxy_address is None, "small-piece comparison must use direct loopback identity")
     raw = ticket.split("_", 1)[1]
     obj = json.loads(base64.urlsafe_b64decode(raw+"="*(-len(raw)%4)))
     need(set(obj) == {"addr","cap","content"} and set(obj["addr"]) == {"id","addrs"} and
@@ -151,6 +153,13 @@ def rewrite_owned_ticket(ticket, proxy_address=None, *, sha=SHA, size=SIZE, allo
          "wrong source port")
     source=("127.0.0.1",v4[0])
     need(obj["content"]["digest"] == "sha256:"+sha and obj["content"]["size"] == size, "wrong weight pin")
+    if small_pieces:
+        need(set(obj["content"])=={"digest","size","index","layout"} and obj["content"]["layout"]=="v2-1m",
+             "experimental source did not advertise exact layout")
+    else:
+        need(set(obj["content"])=={"digest","size","index"},"legacy source geometry changed")
+    if expected_index is not None:
+        need(obj["content"]["index"]=="sha256:"+expected_index,"source table differs from independent fixture")
     if proxy_address is None:
         return source
     need(proxy_address[0]=="127.0.0.1" and 1<=proxy_address[1]<=65535 and proxy_address != source,
