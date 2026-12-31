@@ -229,6 +229,7 @@ struct SenderSlot {
     attempted: bool,
     bad: bool,
     serial: bool,
+    serial_direct_streak: u8,
     direct_now: bool,
     verified_direct: bool,
     capacity_limit: usize,
@@ -244,6 +245,11 @@ struct SenderSlot {
 
 const MAX_CONSECUTIVE_INTERRUPTION_RETRIES: u8 = 3;
 const MAX_TOTAL_INTERRUPTION_RETRIES: u8 = 24;
+// An interrupted peer starts serial. Only consecutive, complete and fast
+// verified direct pieces on the current capacity generation earn the right
+// to leave recovery. 4 MiB / 8s = 0.5 MiB/s, not a WAN throughput claim.
+const SERIAL_RECOVERY_PIECES: u8 = 3;
+const SERIAL_RECOVERY_TIME: Duration = Duration::from_secs(8);
 
 // A 4 MiB piece within 20s demonstrates >= 204.8 KiB/s application
 // goodput for that request. A 60s piece signals a conservative backoff
@@ -301,6 +307,7 @@ impl SenderSlot {
             attempted: false,
             bad: false,
             serial: false,
+            serial_direct_streak: 0,
             direct_now: false,
             verified_direct: false,
             capacity_limit: 1,
@@ -323,6 +330,7 @@ impl SenderSlot {
     // pieces may still verify but must not re-expand a newly migrated path.
     fn reset_capacity(&mut self) {
         self.capacity_limit = 1;
+        self.serial_direct_streak = 0;
         self.capacity_generation = self.capacity_generation.wrapping_add(1);
         self.verified_direct = false;
     }
@@ -331,6 +339,7 @@ impl SenderSlot {
         let sample = SampledRoute::from_sample(route);
         if sample != self.sampled_route {
             self.sampled_route = sample;
+            self.serial_direct_streak = 0;
             self.reset_score();
         }
         let direct = sample == SampledRoute::Direct;
@@ -368,10 +377,26 @@ impl SenderSlot {
         self.observe_route(route);
         if !self.seed
             || self.bad
-            || self.serial
             || !self.direct_now
             || probe.generation != self.capacity_generation
         {
+            return;
+        }
+        if self.serial {
+            // Do not let a tail, slow piece, stale generation or stale
+            // parallel completion count towards recovery. A verified serial
+            // request must have drained before considering the next ramp.
+            if self.active == 0 && bytes == PIECE && elapsed <= SERIAL_RECOVERY_TIME {
+                self.serial_direct_streak = self.serial_direct_streak.saturating_add(1);
+                if self.serial_direct_streak >= SERIAL_RECOVERY_PIECES {
+                    self.serial = false;
+                    self.reset_capacity();
+                    // The next distinct verified direct allocation must
+                    // still demonstrate useful goodput before expansion.
+                }
+            } else {
+                self.serial_direct_streak = 0;
+            }
             return;
         }
         if elapsed >= PIECE_BACKOFF_TIME {
@@ -475,17 +500,22 @@ impl SenderSlot {
         if epoch != self.epoch {
             return;
         }
+        // Charge the first interruption of each recovery episode against the
+        // same lifetime budget. Fast recovery must never replenish it.
+        self.total_interruptions = self.total_interruptions.saturating_add(1);
+        self.serial_direct_streak = 0;
+        if self.total_interruptions >= MAX_TOTAL_INTERRUPTION_RETRIES {
+            self.bad = true;
+            return;
+        }
         if !self.serial {
             self.serial = true;
             self.reset_capacity();
-            self.epoch += 1;
+            self.epoch = self.epoch.wrapping_add(1);
             return;
         }
         self.consecutive_interruptions += 1;
-        self.total_interruptions += 1;
-        if self.consecutive_interruptions >= MAX_CONSECUTIVE_INTERRUPTION_RETRIES
-            || self.total_interruptions >= MAX_TOTAL_INTERRUPTION_RETRIES
-        {
+        if self.consecutive_interruptions >= MAX_CONSECUTIVE_INTERRUPTION_RETRIES {
             self.bad = true;
         }
     }
@@ -1185,6 +1215,65 @@ mod sender_slots_tests {
         let mut origin = SenderSlot::new(false);
         origin.failure(0, true);
         assert!(origin.bad);
+    }
+
+    #[test]
+    fn recovered_direct_sender_must_earn_parallel_capacity_again() {
+        let mut slot = SenderSlot::new(true);
+        verify(&mut slot, "direct", 1);
+        let stale = slot.capacity_probe();
+        let epoch = slot.start();
+        slot.active -= 1;
+        slot.failure(epoch, true);
+        assert!(slot.serial);
+        assert_eq!(slot.total_interruptions, 1);
+        slot.observe_verified_piece("direct", stale, Duration::from_secs(1), PIECE, 6);
+        assert_eq!(slot.serial_direct_streak, 0);
+        verify(&mut slot, "direct", 1);
+        verify(&mut slot, "direct", 9); // verified but too slow
+        assert_eq!(slot.serial_direct_streak, 0);
+        verify(&mut slot, "direct", 1);
+        let tail = slot.capacity_probe();
+        slot.observe_verified_piece("direct", tail, Duration::from_secs(1), 128, 6);
+        assert_eq!(slot.serial_direct_streak, 0);
+        verify(&mut slot, "direct", 1);
+        slot.observe_route("relay");
+        slot.observe_route("direct");
+        assert_eq!(slot.serial_direct_streak, 0);
+        for _ in 0..super::SERIAL_RECOVERY_PIECES - 1 {
+            verify(&mut slot, "direct", 1);
+            assert!(slot.serial && !slot.can_expand());
+        }
+        verify(&mut slot, "direct", 1);
+        assert!(!slot.serial && !slot.can_expand());
+        assert_eq!(slot.capacity_limit, 1);
+        verify(&mut slot, "direct", 1);
+        assert_eq!(slot.capacity_limit, 2);
+        slot.start();
+        assert!(slot.can_expand());
+    }
+
+    #[test]
+    fn recovery_never_refills_lifetime_interruption_budget() {
+        let mut slot = SenderSlot::new(true);
+        verify(&mut slot, "direct", 1);
+        for count in 1..=super::MAX_TOTAL_INTERRUPTION_RETRIES {
+            let epoch = slot.start();
+            slot.active -= 1;
+            slot.failure(epoch, true);
+            assert_eq!(slot.total_interruptions, count);
+            if count == super::MAX_TOTAL_INTERRUPTION_RETRIES {
+                assert!(slot.bad);
+                break;
+            }
+            assert!(slot.serial && !slot.bad);
+            let serial_epoch = slot.epoch;
+            for _ in 0..super::SERIAL_RECOVERY_PIECES {
+                slot.success(serial_epoch);
+                verify(&mut slot, "direct", 1);
+            }
+            assert!(!slot.serial && !slot.bad);
+        }
     }
 
     #[test]
