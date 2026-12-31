@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Real starter GUI acceptance against the exact CPU candidate in offline Chromium."""
+"""Actual P2P-only starter acquisition and verified local reuse in isolated Chromium."""
 import argparse
 import hashlib
 import json
@@ -28,6 +28,13 @@ def main():
     with tempfile.TemporaryDirectory(prefix='burncloud-smart-ui-') as root:
         server=base['Server'](args.binary,Path(root),8)
         server.env['BURNCLOUD_MAX_LOADED_MODELS']='2'
+        server.env['BURNCLOUD_P2P']='receive-direct'
+        source_root=Path(root)/'owned-source'
+        source_root.mkdir()
+        source=base['Server'](args.binary,source_root,2)
+        source.env.update(BURNCLOUD_P2P='direct',BURNCLOUD_P2P_PORT='0',BURNCLOUD_P2P_UPLOAD_BPS=str(4*1024*1024))
+        shared=False
+        ticket=None
         try:
             runtime=server.start()
             assert runtime['gpu_offload_supported'] is False
@@ -39,12 +46,16 @@ def main():
                                            args=['--disable-dev-shm-usage'])
                 try:
                     ctx=browser.new_context(viewport={'width':1280,'height':800},locale='en-US',color_scheme='light')
-                    errors=[]; external=[]; pulls=[]
+                    errors=[]; external=[]; pulls=[]; fetches=[]
                     def route(r):
                         if not r.request.url.startswith(server.base+'/'):
                             external.append(True);r.abort();return
                         if r.request.url==server.base+'/api/pull':
                             pulls.append(True);r.abort();return
+                        if r.request.url==server.base+'/api/p2p/fetch':
+                            body=r.request.post_data_json
+                            # Record only nonsecret request fields. The owned test ticket is never logged.
+                            fetches.append({k:body.get(k) for k in ('model','expected_digest','expected_bytes','replace','stream')})
                         r.continue_()
                     ctx.route('**/*',route)
                     page=ctx.new_page()
@@ -67,8 +78,42 @@ def main():
                     subprocess.run([str(args.binary),'rm','burncloud-smollm2:135m'],
                                    env={**server.env,'BURNCLOUD_HOST':server.base},cwd=root,check=True,
                                    stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=30)
+                    # Cold no-source path must refuse without a registry or peer transfer.
+                    page.locator('#smartRefresh').click()
+                    page.locator('[data-starter="embedding-small"]').click()
+                    expect(page.locator('#smartStatus')).to_contain_text('provide authorized P2P model tickets',timeout=15000)
+                    assert not fetches and not pulls and server.checked('/api/p2p')['node_id']=='', 'missing ticket started transfer'
+                    # Own isolated direct source with already verified small embedding fixture.
+                    source.start()
+                    source.install('owned-starter',args.embed,base['EMBED_SHA'])
+                    ticket=source.checked('/api/p2p/share',{'model':'owned-starter'})['ticket']
+                    shared=True
+                    assert ticket.startswith('burncloud1_')
+                    # A valid different-model ticket is refused before dialing.
+                    page.locator('#smartPeerTickets').fill(ticket)
+                    page.locator('[data-starter="chat-small"]').click()
+                    expect(page.locator('#smartStatus')).to_contain_text('does not match pinned starter',timeout=15000)
+                    expect(page.locator('#smartPeerTickets')).to_have_value('')
+                    assert server.checked('/api/p2p')['node_id']=='' and not pulls, 'wrong pin dialed or pulled'
+                    assert len(fetches)==1 and fetches[0]['model']=='burncloud-smollm2:135m'
+                    # Exact cold P2P -> independent verify -> actual 384-dimension smoke.
+                    page.locator('#smartPeerTickets').fill(ticket)
+                    page.locator('[data-starter="embedding-small"]').click()
+                    expect(page.locator('#smartStatus')).to_contain_text('Real inference passed',timeout=90000)
+                    expect(page.locator('#smartPeerTickets')).to_have_value('')
+                    final=server.checked('/api/p2p')['last']
+                    size=args.embed.stat().st_size
+                    assert final['status']=='success' and final['model']=='burncloud-minilm:latest'
+                    assert final['peer_bytes']==size and final['origin_bytes']==final['reused_bytes']==0
+                    assert len(fetches)==2 and fetches[1]=={'model':'burncloud-minilm:latest',
+                        'expected_digest':'sha256:'+base['EMBED_SHA'],'expected_bytes':size,'replace':False,'stream':True}
+                    server.verify('burncloud-minilm:latest',base['EMBED_SHA'])
+                    source.checked('/api/p2p/unshare',{'model':'owned-starter'})
+                    shared=False
+                    assert source.checked('/api/p2p')['shares']==[]
+                    ticket=None
+                    # The second deployment reuses both verified local aliases without a source.
                     server.install('burncloud-smollm2:135m',args.chat,base['CHAT_SHA'])
-                    server.install('burncloud-minilm:latest',args.embed,base['EMBED_SHA'])
                     page.locator('#smartRefresh').click()
                     for kind,model,digest in (
                         ('chat-small','burncloud-smollm2:135m',base['CHAT_SHA']),
@@ -82,7 +127,8 @@ def main():
                                    for m in server.checked('/api/ps')['models'])
                         server.verify(model,digest)
                         print(kind+' actual UI smart-deploy PASS',flush=True)
-                    assert not errors and not external and not pulls,'unexpected browser error, network pull or external request'
+                    assert len(fetches)==2 and not errors and not external and not pulls,'unexpected browser error, extra transfer, registry pull or external request'
+                    assert page.locator('#smartPeerTickets').input_value()==''
                     with tempfile.TemporaryDirectory(dir=args.evidence_dir.parent,prefix='.smart-ui-') as tmp:
                         out=Path(tmp)/'evidence';out.mkdir()
                         png=out/'smart-deploy.png'
@@ -90,13 +136,21 @@ def main():
                         report={'result':'pass','candidate':{k:identity[k] for k in ('source_sha','ci_run_id','version','archive_sha256','binary_sha256')},
                                 'screenshot_sha256':hashlib.sha256(png.read_bytes()).hexdigest(),
                                 'browser_version':browser.version,'viewport':page.viewport_size,
-                                'checks':['wrong alias refused, not loaded or overwritten','pinned text and embedding actual one-click smoke','no external browser request or registry pull'],
-                                'scope':'offline same-host Chromium on actual extracted CPU candidate; reused pinned weights, no GPU/WAN or actual network download'}
+                                'checks':['wrong alias refused, not loaded or overwritten','missing source refused before endpoint or pull','wrong independent model pin refused before dial','cold exact peer-only embedding followed by real smoke, grant revoked','pinned text and embedding local reuse','no external browser request or registry pull'],
+                                'peer_acquisition':{'verified_bytes':size,'origin_bytes':0,'reused_bytes':0,'source_revoked':True,'exact_sha256':base['EMBED_SHA']},
+                                'scope':'actual same-host direct P2P and Chromium CPU smart deployment; no WAN, physical GPU or production' }
                         (out/'smart-ui-evidence.json').write_text(json.dumps(report,indent=2)+'\n')
                         out.rename(args.evidence_dir)
+                except Exception as e:
+                    raise RuntimeError('smart UI acceptance failed: '+type(e).__name__) from None
                 finally:
                     browser.close()
         finally:
+            ticket=None
+            if shared:
+                try: source.checked('/api/p2p/unshare',{'model':'owned-starter'})
+                except Exception: pass
+            source.stop()
             server.stop()
 
 if __name__=='__main__':
