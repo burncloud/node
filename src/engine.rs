@@ -59,6 +59,65 @@ struct SharedJob {
     embedding_input_cap: Option<u64>,
 }
 
+// Local owner observation only: successful engine terminals, not customer
+// delivery, independent attestation, billing or payment. This is process
+// local, excludes all warmups/local work, and resets on engine restart.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct SharedUsageTotals {
+    chat_completed_jobs: u64,
+    chat_input_tokens: u64,
+    chat_output_tokens: u64,
+    embedding_completed_jobs: u64,
+    embedding_input_tokens: u64,
+}
+const SHARED_USAGE_SCOPE: &str =
+    "process-local completed owner-shared engine jobs; not proof of delivery, billing, or payment";
+impl SharedUsageTotals {
+    fn observe(&mut self, shared: SharedJob, embed: bool, metrics: &Value) -> Result<()> {
+        if !shared.ready {
+            return Ok(());
+        }
+        let input = metrics["prompt_eval_count"]
+            .as_u64()
+            .filter(|n| *n > 0)
+            .context("invalid shared terminal input token count")?;
+        let add = |a: u64, b: u64| a.checked_add(b).context("shared usage counter overflow");
+        let mut next = self.clone();
+        if embed {
+            ensure!(
+                shared.embedding_input_cap.is_some_and(|cap| input <= cap),
+                "invalid shared embedding terminal token count"
+            );
+            ensure!(
+                metrics["eval_count"].is_null(),
+                "unexpected shared embedding output tokens"
+            );
+            next.embedding_completed_jobs = add(self.embedding_completed_jobs, 1)?;
+            next.embedding_input_tokens = add(self.embedding_input_tokens, input)?;
+        } else {
+            ensure!(
+                shared.embedding_input_cap.is_none(),
+                "invalid shared chat job modality"
+            );
+            let output = metrics["eval_count"]
+                .as_u64()
+                .context("invalid shared terminal output token count")?;
+            let _ = add(input, output)?;
+            next.chat_completed_jobs = add(self.chat_completed_jobs, 1)?;
+            next.chat_input_tokens = add(self.chat_input_tokens, input)?;
+            next.chat_output_tokens = add(self.chat_output_tokens, output)?;
+        }
+        *self = next;
+        Ok(())
+    }
+    fn snapshot(&self) -> Value {
+        json!({"schema":1,"available":true,"scope":SHARED_USAGE_SCOPE,"reset_on_restart":true,
+            "chat":{"completed_jobs":self.chat_completed_jobs,"input_tokens":self.chat_input_tokens,
+                "output_tokens":self.chat_output_tokens},
+            "embedding":{"completed_jobs":self.embedding_completed_jobs,"input_tokens":self.embedding_input_tokens}})
+    }
+}
+
 struct Job {
     model: Model,
     path: PathBuf,
@@ -288,6 +347,7 @@ pub struct Engine {
     available: bool,
     backend: Option<&'static str>,
     admission: Admission,
+    shared_usage: Arc<Mutex<SharedUsageTotals>>,
     control: Arc<WorkerControl>,
 }
 impl Engine {
@@ -313,6 +373,8 @@ impl Engine {
         let snapshot = Snapshot::default();
         let info = snapshot.clone();
         let worker_gate = admission.clone();
+        let shared_usage = Arc::new(Mutex::new(SharedUsageTotals::default()));
+        let worker_usage = shared_usage.clone();
         let shutdown = Arc::new(AtomicBool::new(false));
         let signal = shutdown.clone();
         let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -348,7 +410,21 @@ impl Engine {
                         worker_gate.revoke_shared_epoch(epoch);
                         Err(anyhow::anyhow!(VERIFIED_RESIDENT_LOST))
                     } else {
-                        let result = process(&runtime, bundle.as_ref(), &mut cache, &req);
+                        let result = process(&runtime, bundle.as_ref(), &mut cache, &req).and_then(
+                            |metrics| {
+                                if let Some(shared) = req.shared
+                                    && shared.ready
+                                {
+                                    worker_usage
+                                        .lock()
+                                        .map_err(|_| {
+                                            anyhow::anyhow!("shared usage observation unavailable")
+                                        })?
+                                        .observe(shared, req.embed, &metrics)?;
+                                }
+                                Ok(metrics)
+                            },
+                        );
                         let input_rejected = result
                             .as_ref()
                             .err()
@@ -383,6 +459,7 @@ impl Engine {
             available,
             backend,
             admission,
+            shared_usage,
             control: Arc::new(WorkerControl {
                 shutdown,
                 join: Mutex::new(Some(join)),
@@ -421,6 +498,15 @@ impl Engine {
 
     pub fn admission(&self) -> &Admission {
         &self.admission
+    }
+
+    pub fn shared_usage_observation(&self) -> Value {
+        match self.shared_usage.lock() {
+            Ok(totals) => totals.snapshot(),
+            Err(_) => {
+                json!({"schema":1,"available":false,"scope":SHARED_USAGE_SCOPE,"reset_on_restart":true})
+            }
+        }
     }
 
     pub fn ps(&self) -> Vec<Value> {
@@ -909,6 +995,91 @@ async fn generate(engine: &mut ExternalProcess, j: &Job) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_usage_counts_only_successful_ready_engine_terminals() {
+        let chat = SharedJob {
+            epoch: 1,
+            ready: true,
+            embedding_input_cap: None,
+        };
+        let embed = SharedJob {
+            epoch: 1,
+            ready: true,
+            embedding_input_cap: Some(32),
+        };
+        let mut totals = SharedUsageTotals::default();
+        // Even a valid activation/warmup result is excluded.
+        totals
+            .observe(
+                SharedJob {
+                    ready: false,
+                    ..chat
+                },
+                false,
+                &json!({"prompt_eval_count":100,"eval_count":1}),
+            )
+            .unwrap();
+        totals
+            .observe(
+                SharedJob {
+                    ready: false,
+                    ..embed
+                },
+                true,
+                &json!({"prompt_eval_count":11}),
+            )
+            .unwrap();
+        assert_eq!(totals, SharedUsageTotals::default());
+        totals
+            .observe(chat, false, &json!({"prompt_eval_count":10,"eval_count":3}))
+            .unwrap();
+        totals
+            .observe(chat, false, &json!({"prompt_eval_count":8,"eval_count":0}))
+            .unwrap();
+        totals
+            .observe(embed, true, &json!({"prompt_eval_count":20}))
+            .unwrap();
+        assert_eq!(
+            totals.snapshot()["chat"],
+            json!({"completed_jobs":2,"input_tokens":18,"output_tokens":3})
+        );
+        assert_eq!(
+            totals.snapshot()["embedding"],
+            json!({"completed_jobs":1,"input_tokens":20})
+        );
+        let saved = totals.clone();
+        for metrics in [
+            json!({"prompt_eval_count":10}),
+            json!({"prompt_eval_count":0,"eval_count":3}),
+            json!({"prompt_eval_count":10,"eval_count":-1}),
+            json!({"prompt_eval_count":u64::MAX,"eval_count":1}),
+        ] {
+            assert!(totals.observe(chat, false, &metrics).is_err());
+            assert_eq!(totals, saved);
+        }
+        for metrics in [
+            json!({"prompt_eval_count":33}),
+            json!({"prompt_eval_count":20,"eval_count":0}),
+        ] {
+            assert!(totals.observe(embed, true, &metrics).is_err());
+            assert_eq!(totals, saved);
+        }
+        assert!(
+            totals
+                .observe(chat, true, &json!({"prompt_eval_count":20}))
+                .is_err()
+        );
+        assert_eq!(totals, saved);
+        totals.chat_input_tokens = u64::MAX;
+        let saved = totals.clone();
+        assert!(
+            totals
+                .observe(chat, false, &json!({"prompt_eval_count":1,"eval_count":0}))
+                .is_err()
+        );
+        assert_eq!(totals, saved);
+    }
     #[test]
     fn rejects_invalid_official_timing() {
         assert_eq!(duration_from_ms(&json!(1.25)).unwrap(), 1250000);
