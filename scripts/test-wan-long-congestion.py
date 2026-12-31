@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""915s evolving-loss direct comparator on a disposable loopback namespace.
+"""Long evolving-loss / interrupted-link comparator in a disposable namespace.
 
 One pinned executable, one synthetic source, no public route or user data.
 The root supervisor only changes private netem; both Node processes run as
@@ -28,9 +28,16 @@ candidate_counts, verified_route_health = H["candidate_counts"], H["verified_rou
 netem = K["netem"]
 from hostile_network_profiles import PIECE, AGGREGATE_CAP, gate
 
-PHASES = (("initial", 0.77), ("degraded", 6.0), ("recovery", 0.77))
-PHASE_S = 305
-DURATION = len(PHASES) * PHASE_S
+LOSS_PHASES = (("initial", 0.77, 305), ("degraded", 6.0, 305), ("recovery", 0.77, 305))
+OUTAGE_PHASES = (("initial", 0.77, 305), ("blackout", 100.0, 42),
+                 ("degraded", 6.0, 305), ("recovery", 0.77, 305))
+PHASES = LOSS_PHASES
+DURATION = sum(s for _, _, s in PHASES)
+
+def select_profile(profile):
+    global PHASES, DURATION
+    PHASES = OUTAGE_PHASES if profile == "outage" else LOSS_PHASES
+    DURATION = sum(s for _, _, s in PHASES)
 RTT = 175
 PIECES = 512
 
@@ -138,7 +145,9 @@ def child(a):
                         "origin_bytes":int(last.get("origin_bytes",0)),
                         "per_source_verified":candidate_counts(last,[node]),
                         "verified_route_health":verified_route_health(last),
-                        "retries":last.get("retries",0)}
+                        "retries":last.get("retries",0),
+                        "active_requests":int(last.get("phases",{}).get("peer_payload_observation",{}).get("active_piece_requests",0)),
+                        "peak_requests":int(last.get("phases",{}).get("peer_payload_observation",{}).get("peak_piece_requests_per_source",0))}
             # Even after a terminal receiver failure, observe the complete
             # window. Do not initiate any new transfer or conceal failure.
             while (time.monotonic_ns()-start_ns) < DURATION*1_000_000_000:
@@ -161,6 +170,7 @@ def child(a):
             need(routes == {"direct":peer,"relay":0,"unknown":0}, "non-direct route")
             full = result.get("response",{}).get("status")=="success" and peer==size
             need(not full and elapsed>=DURATION*1000, "short observation or early complete")
+            live = worker.is_alive()
             rx.stop()
             worker.join(5)
             checked = disk_check(rx.root, model, pin, size, peer, full)
@@ -168,12 +178,14 @@ def child(a):
             need(src.status().get("shares")==[], "grant not revoked")
             first = last.get("phases",{}).get("first_verified_peer_piece_ms")
             atomic_json(a.output/"receiver.json", {
-                "scope":"915s controlled direct loopback, neither actual WAN nor GPU",
+                "scope":f"{DURATION}s controlled direct loopback, neither actual WAN nor GPU",
+                "profile":a.profile,
                 "algorithm":a.cc,"receiver_parallelism_ceiling":a.parallel,"binary_sha256":digest(binary),
                 "fixture_sha256":pin,"fixture_bytes":size,"elapsed_ms":elapsed,
                 "peer_bytes":peer,"origin_bytes":origin,"reused_bytes":0,"routes":routes,
                 "first_verified_ms":first,"disk_verified_bytes":checked,"full_hash_verified":False,
                 "receiver_terminal_result":last.get("status"),"retries":row["retries"],
+                "transfer_live_at_observation_end":live,
                 "grant_revoked":True,"samples":samples,"timeline":timeline})
         finally:
             if rx:rx.stop()
@@ -201,7 +213,7 @@ def supervisor(a):
     need(config_loss(initial, PHASES[0][1]), "initial qdisc mismatch")
     cmd=["runuser","-u",a.owner,"--","python3",str(P(__file__).resolve()),"--child",
          "--binary",str(a.binary),"--binary-sha256",a.binary_sha256,
-         "--cc",a.cc,"--parallel",str(a.parallel),"--output",str(a.output)]
+         "--cc",a.cc,"--parallel",str(a.parallel),"--output",str(a.output),"--profile",a.profile]
     proc=subprocess.Popen(cmd)
     intervals=[]
     try:
@@ -212,54 +224,85 @@ def supervisor(a):
             time.sleep(.1)
         start_ns=json.loads(start_file.read_text())["monotonic_ns"]
         need(abs(time.monotonic_ns()-start_ns)<5_000_000_000, "invalid start marker")
-        for i,(name,loss) in enumerate(PHASES):
+        elapsed_plan=0
+        for i,(name,loss,seconds) in enumerate(PHASES):
             if i:
                 subprocess.run(["tc","qdisc","change","dev","lo","parent","1:3",
                                 "handle","30:","netem","limit","20000","delay","87500us","loss",f"{loss}%"],check=True)
             begin=(time.monotonic_ns()-start_ns)//1_000_000
             before=netem()
             need(config_loss(before,loss), "qdisc configuration mismatch")
-            target=start_ns+(i+1)*PHASE_S*1_000_000_000
+            elapsed_plan += seconds
+            target=start_ns+elapsed_plan*1_000_000_000
             while time.monotonic_ns()<target:
                 need(proc.poll() is None,"child exited during observation")
                 time.sleep(min(.2,max(0,(target-time.monotonic_ns())/1e9)))
             after=netem()
             end=(time.monotonic_ns()-start_ns)//1_000_000
             need(config_loss(after,loss),"qdisc changed unexpectedly")
-            need(end-begin>=300000,"phase shorter than 300 seconds")
+            need(end-begin>=(40 if name=="blackout" else 300)*1000,"phase too short")
             intervals.append({"phase":name,"configured_loss_percent":loss,"begin_ms":begin,"end_ms":end,
                               "qdisc_before":before,"qdisc_after":after})
         need(proc.wait(timeout=90)==0,"unprivileged measurement failed")
         report=json.loads((a.output/"receiver.json").read_text())
-        need(report["binary_sha256"]==a.binary_sha256 and report["elapsed_ms"]>=DURATION*1000,
+        need(report["binary_sha256"]==a.binary_sha256 and report["profile"]==a.profile and report["elapsed_ms"]>=DURATION*1000,
              "candidate or duration mismatch")
         need(report["origin_bytes"]==0 and report["routes"]=={"direct":report["peer_bytes"],"relay":0,"unknown":0}
              and report["disk_verified_bytes"]>=report["peer_bytes"],"strict receiver accounting failed")
         for row in intervals:
             row.update(phase_metrics(report["samples"],report["timeline"],row["begin_ms"],row["end_ms"]))
             b,c=row["qdisc_before"],row["qdisc_after"]
-            row["impairment_exercised"]=(c.get("packets",0)>b.get("packets",0) and
-                c.get("drops",0)>b.get("drops",0) and c.get("bytes",0)>b.get("bytes",0)
-                and row["sender_path_samples"]>0 and row["median_rtt_ms"] is not None and row["median_rtt_ms"]>=140)
+            if row["phase"]=="blackout":
+                # Fully dropped UDP need not produce forwarded packets or a
+                # selected-path sample. Actual drop counter and 100% config
+                # prove the forced outage; include in-flight verified bytes.
+                row["impairment_exercised"]=c.get("drops",0)>b.get("drops",0)
+            else:
+                row["impairment_exercised"]=(c.get("packets",0)>b.get("packets",0) and
+                    c.get("drops",0)>b.get("drops",0) and c.get("bytes",0)>b.get("bytes",0)
+                    and row["sender_path_samples"]>0 and row["median_rtt_ms"] is not None and row["median_rtt_ms"]>=140)
         need(intervals[0]["impairment_exercised"],"initial direct impairment not proven")
         report["phases"]=intervals
         wire_bytes=sum(max(0,row["qdisc_after"].get("bytes",0)-row["qdisc_before"].get("bytes",0)) for row in intervals)
         report["observed_netem_bytes"]=wire_bytes
         coverage=all(row["impairment_exercised"] for row in intervals) and wire_bytes>=report["peer_bytes"]
         report["coverage_all_phases"]=coverage
+        if a.profile=="outage":
+            blackout=next(r for r in intervals if r["phase"]=="blackout")
+            report["outage_recovery"]=outage_evidence(report["samples"],blackout["begin_ms"],blackout["end_ms"])
+            report["blackout_proven"]=blackout["impairment_exercised"]
         report["gate"]=gate(report["samples"],report["peer_bytes"],report["elapsed_ms"],
                             report["first_verified_ms"],report["origin_bytes"],
                             report["disk_verified_bytes"],coverage,False)
+        report["gate"]["transfer_live_at_end"]=report["transfer_live_at_observation_end"]
+        report["gate"]["pass"]=report["gate"]["pass"] and report["transfer_live_at_observation_end"]
         report["result"]="measured"
         atomic_json(a.output/"result.json",report)
         print(json.dumps({"algorithm":a.cc,"parallelism_ceiling":a.parallel,
                          "gate":report["gate"],"coverage_all_phases":coverage,
-                         "phase_bps":[r["verified_bps"] for r in intervals]}))
+                         "phase_bps":[r["verified_bps"] for r in intervals],
+                         "outage_recovery":report.get("outage_recovery")}))
     finally:
         if proc.poll() is None:
             proc.terminate()
             try:proc.wait(timeout=20)
             except subprocess.TimeoutExpired:proc.kill();proc.wait()
+
+
+def outage_evidence(rows, start, end):
+    warm=[r for r in rows if r["elapsed_ms"]<=start]
+    after=[r for r in rows if r["elapsed_ms"]>=end]
+    need(warm and after,"missing outage boundary samples")
+    retries=warm[-1]["retries"]
+    serial=next((r for r in after if r["retries"]>retries and r["active_requests"]==1),None)
+    ramp=next((r for r in after if serial and r["elapsed_ms"]>serial["elapsed_ms"] and
+               r["peer_bytes"]>=serial["peer_bytes"]+4*PIECE and r["active_requests"]>=2),None)
+    return {"initial_parallel_observed":any(r["active_requests"]>=2 and r["peer_bytes"]>=PIECE for r in warm),
+            "post_outage_serial_observed":serial is not None,
+            "serial_ms":serial["elapsed_ms"] if serial else None,
+            "reramp_observed":ramp is not None,"reramp_ms":ramp["elapsed_ms"] if ramp else None,
+            "post_outage_verified_bytes":after[-1]["peer_bytes"]-warm[-1]["peer_bytes"],
+            "post_outage_retry_delta":after[-1]["retries"]-retries}
 
 
 def self_test():
@@ -273,7 +316,15 @@ def self_test():
     need(config_loss({"options":{"delay":{"delay":.0875},"loss-random":{"loss":.06}}},6),"valid qdisc")
     need(not config_loss({"options":{"delay":{"delay":.0875},"loss-random":{"loss":.0077}}},6),"wrong loss accepted")
     need(PIECES*PIECE>AGGREGATE_CAP*DURATION,"fixture cap")
-    print("5 long-congestion offline controls passed")
+    need(sum(s for _,_,s in LOSS_PHASES)==915 and sum(s for _,_,s in OUTAGE_PHASES)==957,"profile duration")
+    need(config_loss({"options":{"delay":{"delay":.0875},"loss-random":{"loss":1.0}}},100),"100% blackout")
+    sample=[{"elapsed_ms":n,"peer_bytes":p*PIECE,"retries":r,"active_requests":q}
+            for n,p,r,q in [(0,0,0,1),(100,3,0,6),(200,3,2,1),(300,6,2,1),(400,7,2,2)]]
+    o=outage_evidence(sample,100,200)
+    need(o["initial_parallel_observed"] and o["post_outage_serial_observed"] and o["reramp_observed"] and
+        o["reramp_ms"]==400 and o["post_outage_retry_delta"]==2,"recovery proof controls")
+    need(not outage_evidence(sample[:-1],100,200)["reramp_observed"],"false reramp proof")
+    print("9 long-congestion offline controls passed")
 
 
 def main():
@@ -286,7 +337,9 @@ def main():
     p.add_argument("--cc",choices=("cubic","bbr3"))
     p.add_argument("--parallel",type=int,choices=(1,6))
     p.add_argument("--output",type=P)
+    p.add_argument("--profile",choices=("loss","outage"),default="loss")
     a=p.parse_args()
+    select_profile(a.profile)
     if a.self_test:self_test();return
     need(a.binary and a.binary_sha256 and a.cc and a.parallel and a.output,"exact fixture parameters required")
     if a.child:child(a)
