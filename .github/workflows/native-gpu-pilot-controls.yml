@@ -8,6 +8,9 @@ on:
       - 'scripts/verify-native-long-probe.py'
       - 'scripts/test-verify-native-long-probe.py'
       - 'scripts/test-native-long-probe-cross-check.ps1'
+      - 'scripts/verify-native-full-acquisition.py'
+      - 'scripts/test-verify-native-full-acquisition.py'
+      - 'scripts/test-native-full-acquisition-cross-check.ps1'
       - 'scripts/test-native-pinned-model-p2p.ps1'
       - 'scripts/test-native-pinned-model-p2p-controls.ps1'
       - 'scripts/start-native-pinned-model-seed.ps1'
@@ -55,3 +58,12 @@ jobs:
       - name: Cross-check exact PowerShell 7 synthetic probe reports in Python
         shell: pwsh
         run: pwsh -NoProfile -NonInteractive -File scripts/test-native-long-probe-cross-check.ps1
+      - name: Independent offline native full acquisition report controls (no GPU)
+        shell: pwsh
+        run: python scripts/test-verify-native-full-acquisition.py
+      - name: Cross-check exact PowerShell 5.1 synthetic full acquisition reports in Python
+        shell: powershell
+        run: powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts/test-native-full-acquisition-cross-check.ps1
+      - name: Cross-check exact PowerShell 7 synthetic full acquisition reports in Python
+        shell: pwsh
+        run: pwsh -NoProfile -NonInteractive -File scripts/test-native-full-acquisition-cross-check.ps1

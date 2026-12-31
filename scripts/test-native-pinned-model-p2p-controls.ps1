@@ -5,7 +5,7 @@ $source=Join-Path $PSScriptRoot 'test-native-pinned-model-p2p.ps1'
 $tokens=$null;$errors=$null
 $ast=[Management.Automation.Language.Parser]::ParseFile($source,[ref]$tokens,[ref]$errors)
 if ($errors.Count -gt 0) { throw ($errors | Out-String) }
-$wanted=@('Require','Set-PilotProcessEnvironment','Check-FollowOnOptIn','Check-TicketEnvelope','Start-NoBomTicketChild','Count-Exact','Expected-RelayPolicy','Decode-OwnedRelayConfig','Requested-DirectParallelism','Check-ReceiverStatus','Local-Directory','Local-File','Resolve-PrivateTicketFile','Resolve-OwnerRelayAuthPath','Read-OwnedRelayConfig','Check-ModelProof','Phase-Observation','Network-Observation','Transport-Observation','Recovery-Observation','Check-LongDirectProbe','Long-Direct-Window','Probe-Receipt','Transfer-Totals','Transfer-Receipt','Partial-Observation','Full-Transfer-Sample','Finish-Full-Transfer-Trace','Full-Trace-Performance','Check-ForcedRoute')
+$wanted=@('Require','Set-PilotProcessEnvironment','Check-FollowOnOptIn','Check-TicketEnvelope','Start-NoBomTicketChild','Count-Exact','Expected-RelayPolicy','Decode-OwnedRelayConfig','Requested-DirectParallelism','Check-ReceiverStatus','Local-Directory','Local-File','Resolve-PrivateTicketFile','Resolve-OwnerRelayAuthPath','Read-OwnedRelayConfig','Check-ModelProof','Phase-Observation','Network-Observation','Transport-Observation','Recovery-Observation','Check-LongDirectProbe','Long-Direct-Window','Probe-Receipt','Transfer-Totals','Transfer-Receipt','Partial-Observation','Full-Transfer-Sample','Finish-Full-Transfer-Trace','Full-Trace-Performance','Next-SampleWait','Post300-ObservationGap','Check-ForcedRoute')
 $defs=@($ast.EndBlock.Statements | Where-Object {$_ -is [Management.Automation.Language.FunctionDefinitionAst] -and $_.Name -in $wanted})
 if ($defs.Count -ne $wanted.Count) { throw 'Missing receipt functions' }
 . ([ScriptBlock]::Create(($defs | ForEach-Object {$_.Extent.Text}) -join "`n"))
@@ -251,6 +251,13 @@ $readback=(([ordered]@{samples=$perfGood}|ConvertTo-Json -Depth 8 -Compress)|Con
 $recomputed=Full-Trace-Performance $readback 300000L $perfGood[-1].completed_bytes $false $false $true $true
 Require (($recomputed|ConvertTo-Json -Compress) -ceq ($performance|ConvertTo-Json -Compress)) 'Durable JSON full performance does not recompute exactly';$passed++
 Write-Output 'Durable JSON full-performance readback checked.'
+Require ((Next-SampleWait 0L 900000L) -eq 10000 -and (Next-SampleWait 10250L 900000L) -eq 9750 -and (Next-SampleWait 899500L 900000L) -eq 500 -and (Next-SampleWait 900001L 900000L) -eq 0) 'Monotonic 10-second sampling schedule drifted';$passed++
+$dense400=New-FullPerformanceRows @(0..40 | ForEach-Object {[long]$_*10000L})
+$performance400=Full-Trace-Performance $dense400 400000L $dense400[-1].completed_bytes $false $false $true $true
+Require ($performance400.result -ceq 'pass' -and $performance400.interval_target_ms -eq 10000L -and $performance400.post_300_coverage_proven -and $performance400.post_300_max_observation_gap_ms -eq 10000L) '10-second full acquisition cadence refused';$passed++
+$historic400=New-FullPerformanceRows (@(0..26 | ForEach-Object {[long]$_*15000L})+@(400000L))
+$old400=Full-Trace-Performance $historic400 400000L $historic400[-1].completed_bytes $false $false $true $true
+Require ($old400.result -ceq 'fail' -and -not $old400.post_300_coverage_proven -and $old400.max_observation_gap_ms -eq 15000L -and $old400.minimum_rolling_verified_goodput_bps -ge 524288L) 'Legacy 15-second cadence falsely passed v1.5';$passed++
 $short=New-FullPerformanceRows @(0L,15000L,30000L)
 $performance=Full-Trace-Performance $short 30000L $short[-1].completed_bytes $false $false $true $true
 Require ($performance.result -ceq 'pass' -and -not $performance.long_window_proven -and $null -eq $performance.minimum_rolling_verified_goodput_bps) 'Short completion falsely claims long performance';$passed++
@@ -630,20 +637,27 @@ Expect-Failure {Check-LongDirectProbe $true $true 'Cold' 900 $true $true 1} 'Lon
 Expect-Failure {Check-LongDirectProbe $true $true 'Cold' 900 $false $false 1} 'Long direct probe requires'
 Expect-Failure {Check-LongDirectProbe $true $true 'Cold' 600 $false $true 1} 'Long direct probe requires'
 $long=@();$n=0L
-for ($i=0;$i -le 60;$i++) {
+for ($i=0;$i -le 90;$i++) {
     if ($i -gt 0) {$n+=8388608L}
-    $long+=[ordered]@{elapsed_ms=[long]($i*15000);peer_bytes=$n;reused_bytes=0L;origin_bytes=0L;direct_bytes=$n;relay_bytes=0L;unknown_bytes=0L;selected_path_kinds=@('direct_ipv4')}
+    $long+=[ordered]@{elapsed_ms=[long]($i*10000);peer_bytes=$n;reused_bytes=0L;origin_bytes=0L;direct_bytes=$n;relay_bytes=0L;unknown_bytes=0L;selected_path_kinds=@('direct_ipv4')}
 }
 $longGood=Probe-Receipt $long 900 'Cold' $false $true
-Require ($longGood.result -ceq 'pass' -and $longGood.long_window.result -ceq 'pass' -and $longGood.long_window.rolling_windows -gt 40L -and $longGood.long_direct_path_result -ceq 'pass') 'Valid full-duration stable direct probe refused';$passed++
+Require ($longGood.result -ceq 'pass' -and $longGood.post_300_coverage_proven -and $longGood.interval_target_ms -eq 10000L -and $longGood.long_window.result -ceq 'pass' -and $longGood.long_window.rolling_windows -gt 40L -and $longGood.long_direct_path_result -ceq 'pass') 'Valid full-duration stable direct probe refused';$passed++
 Expect-Failure {Probe-Receipt $long 900 'Cold'} 'Invalid bounded probe'
+$oldLong=@();$n=0L
+for ($i=0;$i -le 60;$i++) {
+    if ($i -gt 0) {$n+=8388608L}
+    $oldLong+=[ordered]@{elapsed_ms=[long]($i*15000);peer_bytes=$n;reused_bytes=0L;origin_bytes=0L;direct_bytes=$n;relay_bytes=0L;unknown_bytes=0L;selected_path_kinds=@('direct_ipv4')}
+}
+$legacy=Probe-Receipt $oldLong 900 'Cold' $false $true
+Require ($legacy.result -ceq 'fail' -and -not $legacy.post_300_coverage_proven -and $legacy.post_300_max_observation_gap_ms -eq 15000L) 'Legacy 15-second probe cadence falsely passed v1.5';$passed++
 $badRoute=@($long|ForEach-Object { $x=[ordered]@{};foreach ($k in $_.Keys) {$x[$k]=$_[$k]};$x })
 foreach ($row in $badRoute) {$row.relay_bytes=$row.peer_bytes;$row.direct_bytes=0L}
 Require ((Probe-Receipt $badRoute 900 'Cold' $false $true).result -ceq 'fail') 'Relay credited as direct long proof';$passed++
 $trough=@();$n=0L
-for ($i=0;$i -le 60;$i++) {
-    if ($i -gt 0) {$n+= $(if ($i -ge 21 -and $i -le 32) {4194304L} else {16777216L})}
-    $trough+=[ordered]@{elapsed_ms=[long]($i*15000);peer_bytes=$n;reused_bytes=0L;origin_bytes=0L;direct_bytes=$n;relay_bytes=0L;unknown_bytes=0L;selected_path_kinds=@('direct_ipv4')}
+for ($i=0;$i -le 90;$i++) {
+    if ($i -gt 0) {$n+= $(if ($i -ge 31 -and $i -le 49) {4194304L} else {16777216L})}
+    $trough+=[ordered]@{elapsed_ms=[long]($i*10000);peer_bytes=$n;reused_bytes=0L;origin_bytes=0L;direct_bytes=$n;relay_bytes=0L;unknown_bytes=0L;selected_path_kinds=@('direct_ipv4')}
 }
 $troughResult=Probe-Receipt $trough 900 'Cold' $false $true
 Require ($troughResult.network_result -ceq 'pass' -and $troughResult.long_window.result -ceq 'fail' -and $troughResult.result -ceq 'fail') 'Sustained mid-session trough falsely passed';$passed++

@@ -8,7 +8,7 @@ $audit=Join-Path $PSScriptRoot 'verify-native-long-probe.py'
 $tokens=$null;$errors=$null
 $ast=[Management.Automation.Language.Parser]::ParseFile($source,[ref]$tokens,[ref]$errors)
 if ($errors.Count -gt 0) { throw 'Pilot syntax failed' }
-$wanted=@('Require','Count-Exact','Long-Direct-Window','Probe-Receipt')
+$wanted=@('Require','Count-Exact','Post300-ObservationGap','Long-Direct-Window','Probe-Receipt')
 $defs=@($ast.EndBlock.Statements | Where-Object {$_ -is [Management.Automation.Language.FunctionDefinitionAst] -and $_.Name -in $wanted})
 if ($defs.Count -ne $wanted.Count) {throw 'Missing exact probe functions'}
 . ([ScriptBlock]::Create(($defs | ForEach-Object {$_.Extent.Text}) -join "`n"))
@@ -17,13 +17,15 @@ $null=New-Item -ItemType Directory -Path $dir
 $sourceSha='a'*40;$binarySha='b'*64;$modelPin='7485fe6f11af29433bc51cab58009521f205840f5b4ae3a32fa7f92e8534fdf5'
 function New-Rows([string]$Case) {
     $n=0L;$rows=@()
-    for ($i=0;$i -le 60;$i++) {
+    $step=if ($Case -ceq 'historic-cadence') {15000L} else {10000L}
+    $count=900000L/$step
+    for ($i=0;$i -le $count;$i++) {
         if ($i -gt 0) {
-            $n+= $(if ($Case -ceq 'zero') {0L} elseif ($Case -ceq 'trough') {if ($i -ge 21 -and $i -le 32) {4194304L} else {16777216L}} else {8388608L})
+            $n+= $(if ($Case -ceq 'zero') {0L} elseif ($Case -ceq 'trough') {if ($i -ge 31 -and $i -le 49) {4194304L} else {16777216L}} else {8388608L})
         }
         $progress=@();$paths=@()
         if ($n -gt 0) {$progress+=,[ordered]@{slot=0L;verified_bytes=$n};$paths=@('direct_ipv4')}
-        $rows+=,[ordered]@{elapsed_ms=[long]($i*15000);peer_bytes=$n;reused_bytes=0L;origin_bytes=0L;
+        $rows+=,[ordered]@{elapsed_ms=[long]($i*$step);peer_bytes=$n;reused_bytes=0L;origin_bytes=0L;
             direct_bytes=$n;relay_bytes=0L;unknown_bytes=0L;selected_path_kinds=$paths;selected_relay_endpoint_slots=@();
             contributing_sources=[long]$progress.Count;source_progress=$progress}
     }
@@ -34,6 +36,7 @@ function Invoke-Audit([string]$Case,[int]$Expected) {
     $rows=@(New-Rows $Case)
     $probe=Probe-Receipt $rows 900 'Cold' $false $true
     if ($Case -ceq 'trough') {Require ($probe.network_result -ceq 'pass' -and $probe.long_window.result -ceq 'fail') 'Synthetic trough must fail only rolling gate'}
+    if ($Case -ceq 'historic-cadence') {Require (-not $probe.post_300_coverage_proven -and $probe.result -ceq 'fail') 'Old 15-second sample interval falsely passed'}
     if ($Case -ceq 'gappy') {Require (-not $probe.long_window.coverage_proven) 'Synthetic observation coverage unexpectedly passed'}
     $reply=[ordered]@{scope='native pinned Qwen3-4B model acquisition only; no GPU or production claim';
         source_sha=$sourceSha;binary_sha256=$binarySha;model='qwen3-4b-pilot:q4_k_m';sha256=$modelPin;bytes=2497280256L;
@@ -48,7 +51,7 @@ function Invoke-Audit([string]$Case,[int]$Expected) {
     $path=Join-Path $dir ($Case+'.json')
     [IO.File]::WriteAllText($path,($reply|ConvertTo-Json -Depth 8),(New-Object Text.UTF8Encoding($false)))
     $sha=(Get-FileHash -Algorithm SHA256 -LiteralPath $path).Hash
-    $out=& python $audit --report $path --report-sha256 $sha --source-sha $sourceSha --binary-sha256 $binarySha --parallelism 1
+    $out=& python $audit --report $path --report-sha256 $sha --source-sha $sourceSha --binary-sha256 $binarySha --parallelism 1 --require-v15
     $code=$LASTEXITCODE
     $result=$out|ConvertFrom-Json
     Require ($code -eq $Expected) 'Independent Python audit exit differs from exact PowerShell control'
@@ -61,6 +64,7 @@ try {
     Invoke-Audit 'trough' 1
     Invoke-Audit 'gappy' 1
     Invoke-Audit 'zero' 1
+    Invoke-Audit 'historic-cadence' 1
     Invoke-Audit 'tampered' 2
-    Write-Output 'PASS five exact PowerShell-to-independent-Python report controls; no network or physical data.'
+    Write-Output 'PASS six exact PowerShell-to-independent-Python report controls; no network or physical data.'
 } finally {Remove-Item -LiteralPath $dir -Recurse -Force}

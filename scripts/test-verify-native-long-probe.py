@@ -14,28 +14,32 @@ SCRIPT=Path(__file__).with_name('verify-native-long-probe.py')
 A=runpy.run_path(str(SCRIPT));SOURCE='a'*40;BINARY='b'*64;PIECE=4194304
 
 
-def fixture(increments):
-    # Exactly 60 evenly spaced 15s observations plus the cold zero baseline.
-    # The fixture's expected windows are eight intervals, avoiding the
+def fixture(increments, step=15000, v15=False):
+    # Exactly spaced 15s historical or 10s v1.5 observations plus a cold zero baseline.
+    # The fixture's expected windows use the exact fixed interval count, avoiding the
     # production auditor's timestamp search and validating it independently.
     size=A['SIZE']; total=0; rows=[]; amounts=[0]
+    width=120000//step; half=60000//step; n_steps=900000//step
+    assert len(increments)==n_steps
     for i,n in enumerate([0,*increments]):
         total+=n
         if i: amounts.append(total)
-        rows.append({'elapsed_ms':i*15000,'peer_bytes':total,'reused_bytes':0,'origin_bytes':0,
+        rows.append({'elapsed_ms':i*step,'peer_bytes':total,'reused_bytes':0,'origin_bytes':0,
                      'direct_bytes':total,'relay_bytes':0,'unknown_bytes':0,
                      'selected_path_kinds':['direct_ipv4'] if i else [],'selected_relay_endpoint_slots':[],
                      'contributing_sources':int(total>0),'source_progress':[{'slot':0,'verified_bytes':total}] if total else []})
-    positives=[(i+1)*15000 for i,n in enumerate(increments) if n]
+    positives=[(i+1)*step for i,n in enumerate(increments) if n]
     first=positives[0] if positives else None
     max_gap=max([b-a for a,b in zip(positives,positives[1:])]+[900000-positives[-1]]) if positives else 0
-    whole=total//900; recent=(amounts[-1]-amounts[-9])//120
-    minimum=min((amounts[i]-amounts[i-8])//120 for i in range(8,61))
+    whole=total//900; recent=(amounts[-1]-amounts[-width-1])//120
+    minimum=min((amounts[i]-amounts[i-width])//120 for i in range(width,n_steps+1))
     network=whole>=524288 and recent>=524288 and max_gap<=60000 and first is not None and first<=60000
-    long=minimum>=524288; passed=network and long; yes=lambda x:'pass' if x else 'fail'
-    recent_rows=[{'slot':0,'first_window_verified_bytes':amounts[-5]-amounts[-9],
-                  'second_window_verified_bytes':amounts[-1]-amounts[-5]}] if total else []
-    return {'scope':'native pinned Qwen3-4B model acquisition only; no GPU or production claim',
+    cadence=not v15 or step<=13500
+    network=network and cadence
+    long=minimum>=524288 and cadence; passed=network and long; yes=lambda x:'pass' if x else 'fail'
+    recent_rows=[{'slot':0,'first_window_verified_bytes':amounts[-half-1]-amounts[-width-1],
+                  'second_window_verified_bytes':amounts[-1]-amounts[-half-1]}] if total else []
+    receipt={'scope':'native pinned Qwen3-4B model acquisition only; no GPU or production claim',
             'source_sha':SOURCE,'binary_sha256':BINARY,'model':A['MODEL'],'sha256':A['PIN'],'bytes':size,
             'probe_profile':'Cold','long_direct_probe':True,'require_two_relay_endpoints':False,
             'relay_allowed':False,'requested_relay_policy':'disabled','confirmed_relay_policy':'disabled',
@@ -58,9 +62,13 @@ def fixture(increments):
                      'final_contributing_sources':int(total>0),'max_sampled_distinct_relay_endpoints':None,
                      'recent_dual_progress_observation_result':'fail','recent_first_window_max_endpoint_groups':0,
                      'recent_second_window_max_endpoint_groups':0,'recent_source_progress':recent_rows,
-                     'long_window':{'minimum_rolling_verified_goodput_bps':minimum,'rolling_windows':53,
-                                    'missing_rolling_windows':0,'maximum_observation_gap_ms':15000,
-                                    'coverage_proven':True,'result':yes(long)},'samples':rows}}
+                     'long_window':{'minimum_rolling_verified_goodput_bps':minimum,'rolling_windows':n_steps-width+1,
+                                    'missing_rolling_windows':0,'maximum_observation_gap_ms':step,
+                                    'coverage_proven':cadence,'result':yes(long)},'samples':rows}}
+    if v15:
+        receipt['probe'].update(interval_target_ms=10000,post_300_max_observation_gap_ms=step,post_300_coverage_proven=cadence)
+        receipt['probe']['long_window']['post_300_max_observation_gap_ms']=step
+    return receipt
 
 
 class Audit(unittest.TestCase):
@@ -71,6 +79,18 @@ class Audit(unittest.TestCase):
     def test_pass(self):
         out=self.audit(self.valid());self.assertEqual(out['result'],'consistent-probe-pass')
         self.assertEqual(out['overall_bps'],559240);self.assertEqual(out['rolling']['rolling_windows'],53)
+    def test_v15_cadence_and_legacy_scope(self):
+        legacy=self.valid();self.assertFalse(self.audit(legacy)['v15_cadence_proven'])
+        self.rejects(lambda:A['verify_report'](legacy,SOURCE,BINARY,1,require_v15=True))
+        good=fixture([2*PIECE]*90,step=10000,v15=True)
+        out=A['verify_report'](good,SOURCE,BINARY,1,require_v15=True)
+        self.assertTrue(out['v15_cadence_proven']);self.assertEqual(out['result'],'consistent-probe-pass')
+        bad=fixture([2*PIECE]*60,v15=True)
+        out=A['verify_report'](bad,SOURCE,BINARY,1,require_v15=True)
+        self.assertFalse(out['v15_cadence_proven']);self.assertEqual(out['result'],'consistent-probe-fail')
+        good['probe']['post_300_max_observation_gap_ms']=9999
+        self.rejects(lambda:self.audit(good))
+
     def test_slow_is_consistent_failure_not_invalid(self):
         out=self.audit(fixture([PIECE]*60));self.assertEqual(out['result'],'consistent-probe-fail')
         self.assertEqual(out['network_gate'],'fail')
