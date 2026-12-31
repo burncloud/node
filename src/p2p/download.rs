@@ -1702,3 +1702,6 @@ mod sender_slots_tests {
         assert_eq!(next_source(&slots, 0, true), None);
     }
 }
+
+#[cfg(all(test, feature = "inference"))]
+mod lease_cache_tests;

@@ -2,6 +2,8 @@
 //! A ticket pins both the final SHA-256 and the fixed-size piece hash table.
 //! Model settings and conversations are never part of the peer protocol.
 mod download;
+#[cfg(test)]
+mod lease;
 mod piece_layout;
 use piece_layout::PieceLayout;
 #[cfg(feature = "inference")]
@@ -171,6 +173,51 @@ fn tickets(v: &Value) -> Result<Vec<Ticket>> {
     list.iter()
         .map(|x| Ticket::decode(x.as_str().context("expected ticket string")?))
         .collect()
+}
+
+/// All independently selected resource pins must have a complete, consistent
+/// ticket group before any connection is attempted. The last field selects
+/// legacy-only piece geometry for executable archives. Does not authenticate
+/// an account, authorize renewal, persist capabilities or activate content.
+#[cfg(any(test, feature = "inference"))]
+fn group_pinned_links(
+    links: &[String],
+    pins: &[(String, u64, bool)],
+) -> Result<Vec<Vec<(String, Ticket)>>> {
+    ensure!(
+        !pins.is_empty() && links.len() <= pins.len() * MAX_PEERS,
+        "too many or no resource pins"
+    );
+    let mut groups = vec![Vec::new(); pins.len()];
+    let mut tables = vec![None::<Content>; pins.len()];
+    for link in links {
+        let ticket = Ticket::decode(link)?;
+        let idx = pins
+            .iter()
+            .position(|(digest, size, _)| {
+                ticket.content.digest == *digest && ticket.content.size == *size
+            })
+            .context("peer ticket does not match any selected resource")?;
+        ensure!(
+            !pins[idx].2 || ticket.content.layout.is_legacy(),
+            "experimental geometry is model-only"
+        );
+        ensure!(
+            tables[idx].as_ref().is_none_or(|c| c == &ticket.content),
+            "inconsistent resource piece tables"
+        );
+        tables[idx] = Some(ticket.content.clone());
+        ensure!(
+            groups[idx].len() < MAX_PEERS,
+            "too many peer tickets for resource"
+        );
+        groups[idx].push((link.clone(), ticket));
+    }
+    ensure!(
+        groups.iter().all(|group| !group.is_empty()),
+        "each selected resource needs a trusted peer ticket"
+    );
+    Ok(groups)
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -960,40 +1007,14 @@ impl Network {
         links: &[String],
         pins: &[(String, u64)],
     ) -> Result<Vec<Value>> {
-        ensure!(
-            !pins.is_empty() && links.len() <= pins.len() * MAX_PEERS,
-            "too many or no official archive pins"
-        );
-        let mut groups = vec![Vec::<String>::new(); pins.len()];
-        let mut tables = vec![None::<Content>; pins.len()];
-        for link in links {
-            let ticket = Ticket::decode(link)?;
-            ensure!(
-                ticket.content.layout.is_legacy(),
-                "experimental geometry is model-only"
-            );
-            let idx = pins
-                .iter()
-                .position(|(digest, size)| {
-                    ticket.content.digest == *digest && ticket.content.size == *size
-                })
-                .context("peer ticket does not match any selected official archive")?;
-            ensure!(
-                tables[idx].as_ref().is_none_or(|c| c == &ticket.content),
-                "inconsistent official archive piece tables"
-            );
-            tables[idx] = Some(ticket.content);
-            ensure!(
-                groups[idx].len() < MAX_PEERS,
-                "too many peer tickets for archive"
-            );
-            groups[idx].push(link.clone());
-        }
-        ensure!(
-            groups.iter().all(|group| !group.is_empty()),
-            "each selected official archive needs a trusted peer ticket"
-        );
-        Ok(groups.into_iter().map(|g| json!(g)).collect())
+        let resources: Vec<_> = pins
+            .iter()
+            .map(|(digest, size)| (digest.clone(), *size, true))
+            .collect();
+        Ok(group_pinned_links(links, &resources)?
+            .into_iter()
+            .map(|group| json!(group.into_iter().map(|(link, _)| link).collect::<Vec<_>>()))
+            .collect())
     }
 
     /// Only a completed independently pinned model fetch can call this.
