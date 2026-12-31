@@ -1,0 +1,37 @@
+[Unit]
+Description=BurnCloud resident official archive seed (dedicated owner)
+StartLimitIntervalSec=60
+StartLimitBurst=3
+After=network-online.target
+
+[Service]
+Type=exec
+User=burncloud-resident-archives
+Group=burncloud-resident-archives
+StateDirectory=burncloud-resident-archives
+StateDirectoryMode=0700
+EnvironmentFile=/etc/burncloud-resident-archives.env
+ExecStart=/opt/burncloud-resident-archives/burncloud engine seed-resident --backend ${BURNCLOUD_ARCHIVES_BACKEND} --target-os ${BURNCLOUD_ARCHIVES_TARGET_OS} --archive-dir ${BURNCLOUD_ARCHIVES_ORIGINALS} --root /var/lib/burncloud-resident-archives/state --bind-ip ${BURNCLOUD_ARCHIVES_IPV4} --port ${BURNCLOUD_ARCHIVES_PORT} --upload-bps ${BURNCLOUD_ARCHIVES_UPLOAD_BPS}
+# The archive pair shares this process cap, not the model process cap.
+UnsetEnvironment=BURNCLOUD_P2P_SENDER_CC BURNCLOUD_P2P_RELAY_URLS BURNCLOUD_P2P_RELAY_AUTH_FILE
+UMask=0077
+NoNewPrivileges=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+KillMode=control-group
+KillSignal=SIGTERM
+TimeoutStopSec=30
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
