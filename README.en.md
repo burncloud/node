@@ -9,11 +9,14 @@ transfer. It does not require an Ollama service. The inference engine uses
 an independently installed, verified official llama.cpp server process; the portable runtime does not
 require Python, Node.js, Docker or WSL.
 
-**Current status: 0.3.2 CPU candidate, not an approved production release.**
-Historical embedded CPU evidence is separate. The external Linux x86_64 CPU route has run real models; native Windows and physical GPU
-inference, public-network/NAT performance, a signed Windows installer,
-long-duration production acceptance and commercial shared-compute settlement
-are still separate gates. The project is looking for design partners who
+**Current status: 0.3.2 candidate, not an approved production release.**
+Historical external-engine candidates have run real Linux and native Windows CPU
+models, and an owner-operated physical RTX 3060 passed Qwen3-4B and embedding
+inference continuously for 900 seconds. A distinct product-answer retest passed
+strict non-thinking output. See [historical acceptance evidence and remaining gates](docs/acceptance-status.md).
+These are not final signed-release evidence. Sustained real cross-network
+throughput, reverse/neighbor distribution, 24-hour durability, other platforms,
+actual installer delivery and commercial shared-compute settlement stay separate. The project is looking for design partners who
 can test a real local AI workflow and report what prevents them from using it.
 
 ## A short first-run test for Linux and native Windows

@@ -20,7 +20,7 @@ Rust 负责下载、模型库、校验、模板、推理队列、模型驻留与
 
 ## 1. 开始使用
 
-下列命令在解压后的 Linux x86_64 程序目录执行。当前迁移候选固定官方 [llama.cpp b13799](https://github.com/ggml-org/llama.cpp/releases/tag/b13799)（上游预发行版，不代表 BurnCloud 正式版本）。从对应平台官方资产独立取得包、校验 SHA-256 后解压到一个新的独立目录。Node 在启动时核对全部文件及链接；不会从 PATH 寻找不受信任的可执行文件，也不会自动退回 CPU。Linux/Windows x64 CPU 与 Windows RTX 3060 CUDA 13.5 小模型物理短测已实测；其他 GPU、4B 和长期耐久待验收，不使用 WSL。
+下列命令在解压后的 Linux x86_64 程序目录执行。当前迁移候选固定官方 [llama.cpp b13799](https://github.com/ggml-org/llama.cpp/releases/tag/b13799)（上游预发行版，不代表 BurnCloud 正式版本）。从对应平台官方资产独立取得包、校验 SHA-256 后解压到一个新的独立目录。Node 在启动时核对全部文件及链接；不会从 PATH 寻找不受信任的可执行文件，也不会自动退回 CPU。Linux/Windows x64 CPU、Windows RTX 3060 CUDA 13.5 小模型及 Qwen3-4B 的 900 秒真机连续推理已在不同历史候选实测；关闭思考模式的产品回答另行通过。真实跨境长传性能、反向与邻居实测、24 小时连续耐久、其他 GPU 和最终签名发行包仍待验收。详见[历史证据与当前边界](docs/acceptance-status.md)，不使用 WSL。
 
 Rust 可执行文件安装本机对应官方包，无需 Python 或原生编译。首次安装前先通过 `engine peer-source-register` 将授权 P2P 小票据注册给对应后端（或显式配置绝对私有 `BURNCLOUD_ENGINE_PEER_SOURCE_FILE`）；参见下方 P2P 步骤。显式选择后端并执行：
 
@@ -263,7 +263,7 @@ curl http://127.0.0.1:11434/v1/chat/completions -H 'Content-Type: application/js
 | BURNCLOUD_MAX_LOADED_MODELS | 1 | 可设 1–32。按最近使用顺序淘汰，权重相同的别名共享同一个槽 |
 | BURNCLOUD_MAX_QUEUE | 16 | 可设 1–256。推理串行执行，队列满时返回 503 |
 | BURNCLOUD_NUM_THREAD | 自动 | 小于 512 MiB 的权重默认 1 线程，其他最多 8。请求和模型的 num_thread 优先 |
-| BURNCLOUD_P2P | direct（Windows: off） | off 禁用，receive-direct 仅按显式凭证直连接收，receive-relay 显式允许已配置的中继，仅接收；两者不共享或保存凭证；direct/relay 分享模式仍仅在非 Windows 使用。[端口、并发、读写限速与节点清单](docs/p2p.md) |
+| BURNCLOUD_P2P | direct（Windows: off） | off 禁用，receive-direct 仅按显式凭证直连接收，receive-relay 显式允许已配置的中继，仅接收；两者不共享或保存凭证；普通 direct/relay 分享模式仍仅在非 Windows 使用；Windows 可由所有者显式执行独立、限时、限速、不可持续自动恢复的 [seed-once](docs/native-one-shot-seed.md)，默认仍仅接收或关闭。[端口、并发、读写限速与节点清单](docs/p2p.md) |
 | BURNCLOUD_P2P_RELAY_URLS | 未设置 | 仅 relay / receive-relay：逗号分隔的最多 8 个所有者明确配置的中继 URL；远端必须 HTTPS，HTTP 仅允许显式非默认端口的数字回环测试地址。未设置时使用受限公共中继；自定义配置不回退到公共中继。 |
 | BURNCLOUD_DEBUG | 未设置 | 设置后输出原生引擎日志 |
 
