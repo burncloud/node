@@ -37,6 +37,19 @@ impl std::fmt::Display for WorkerWeightInUse {
 }
 impl std::error::Error for WorkerWeightInUse {}
 
+/// A competing writer already owns the digest-wide transfer lock. This is
+/// different from a missing/corrupt cache or an inability to open the lock.
+#[derive(Debug)]
+pub(crate) struct WeightTransferInProgress;
+impl std::fmt::Display for WeightTransferInProgress {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(
+            "another transfer is active for this weight; observe its progress before retrying",
+        )
+    }
+}
+impl std::error::Error for WeightTransferInProgress {}
+
 const DEFAULT_REGISTRY: &str = "https://registry.ollama.ai";
 const MANIFEST: &str = "application/vnd.docker.distribution.manifest.v2+json";
 const CONFIG: &str = "application/vnd.docker.container.image.v1+json";
@@ -193,8 +206,13 @@ impl Store {
             .read(true)
             .write(true)
             .open(path)?;
-        fd.try_lock()
-            .context("another transfer is active for this weight")?;
+        match fd.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => {
+                return Err(WeightTransferInProgress.into());
+            }
+            Err(e) => return Err(e).context("cannot lock model transfer cache"),
+        }
         Ok(fd)
     }
 

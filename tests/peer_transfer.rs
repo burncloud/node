@@ -396,6 +396,7 @@ enum SeedFault {
     WrongHash,
     ColdProbe,
     SlowCapacityProbe,
+    PendingAfterFirst,
 }
 async fn native_seed(
     data: Bytes,
@@ -408,6 +409,16 @@ async fn native_seed_fault(
     relay: Option<iroh::RelayUrl>,
     fault: SeedFault,
     first_piece_attempts: Arc<AtomicU64>,
+) -> Result<(iroh::Endpoint, String, String, tokio::task::JoinSet<()>)> {
+    native_seed_fault_counted(data, relay, fault, first_piece_attempts, None).await
+}
+
+async fn native_seed_fault_counted(
+    data: Bytes,
+    relay: Option<iroh::RelayUrl>,
+    fault: SeedFault,
+    first_piece_attempts: Arc<AtomicU64>,
+    sent_bytes: Option<Arc<AtomicU64>>,
 ) -> Result<(iroh::Endpoint, String, String, tokio::task::JoinSet<()>)> {
     use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
     use iroh::{
@@ -481,6 +492,7 @@ async fn native_seed_fault(
                     let Some(incoming)=incoming else {break};
                     let data=seed_data.clone(); let table=table.clone(); let cap=cap.clone();
                     let first_piece_attempts=first_piece_attempts.clone();
+                    let sent_bytes=sent_bytes.clone();
                     clients.spawn(async move {
                         let Ok(Ok(conn))=timeout(TIMEOUT,incoming).await else {return};
                         let mut streams=JoinSet::new();
@@ -491,6 +503,7 @@ async fn native_seed_fault(
                                     let Ok((mut send,mut recv))=incoming else {break};
                                     let cap=cap.clone(); let data=data.clone(); let table=table.clone();
                                     let first_piece_attempts=first_piece_attempts.clone();
+                                    let sent_bytes=sent_bytes.clone();
                                     streams.spawn(async move {
                                         let request=timeout(TIMEOUT,recv.read_to_end(68)).await??;
                                         let body=if request==cap.as_bytes(){Some(table)} else if request.len()==68 && request.starts_with(cap.as_bytes()) {
@@ -498,6 +511,16 @@ async fn native_seed_fault(
                                             i.checked_mul(PIECE).filter(|&start|start<data.len()).map(|start|data.slice(start..(start+PIECE).min(data.len())))
                                         } else {None};
                                         if let Some(b)=body {
+                                            if request.len()==68 && matches!(fault, SeedFault::PendingAfterFirst) &&
+                                                request[64..]!=[0,0,0,0] {
+                                                // A legitimate protocol heartbeat says that the
+                                                // sender is waiting; it is not verified progress.
+                                                // Keep the stream pending until the receiver cancels.
+                                                loop {
+                                                    send.write_all(&[2]).await?;
+                                                    sleep(Duration::from_secs(8)).await;
+                                                }
+                                            }
                                             send.write_all(&[0]).await?;
                                             // The cold-probe fixture holds the first body past the
                                             // former 750ms spare grace. Counter states 1 (first
@@ -564,6 +587,9 @@ async fn native_seed_fault(
                                                 }
                                             }
                                             send.write_all(&b).await?;
+                                            if request.len()==68 && let Some(counter)=sent_bytes {
+                                                counter.fetch_add(b.len() as u64, Ordering::Relaxed);
+                                            }
                                         } else { send.write_all(&[1]).await?; }
                                         send.finish()?;
                                         Ok::<_,anyhow::Error>(())
@@ -638,6 +664,128 @@ async fn cold_single_seed_verifies_one_piece_before_opening_extra_streams() -> R
     receiver.kill().await?;
     assert_no_test_capability(tmp.path(), &ticket, &cap)?;
     sessions.abort_all();
+    Ok(())
+}
+
+#[tokio::test]
+async fn pinned_receive_stream_reports_stall_and_cancel_resume_retains_local_task() -> Result<()> {
+    let data = weights(9);
+    let hash = digest(&data);
+    let (_seed, ticket, cap, mut pending_sessions) = native_seed_fault(
+        data.clone(),
+        None,
+        SeedFault::PendingAfterFirst,
+        Arc::new(AtomicU64::new(0)),
+    )
+    .await?;
+    let tmp = tempdir()?;
+    let receiver = Daemon::with_mode(tmp.path(), None, None, None, Some("receive-direct")).await?;
+    let mut response = receiver
+        .client
+        .post(format!("{}/api/p2p/fetch", receiver.url))
+        .timeout(Duration::from_secs(100))
+        .json(
+            &json!({"model":"stalled-resource","tickets":[ticket],"expected_digest":hash,
+            "expected_bytes":data.len(),"stream":true}),
+        )
+        .send()
+        .await?
+        .error_for_status()?;
+    let mut line_buffer = Vec::new();
+    let mut task_id = None;
+    let mut last_published_gap = 0u64;
+    let mut observed_stall = false;
+    let start = Instant::now();
+    timeout(Duration::from_secs(75), async {
+        'read: while let Some(chunk) = response.chunk().await? {
+            line_buffer.extend_from_slice(&chunk);
+            ensure!(
+                line_buffer.len() <= 1024 * 1024,
+                "unexpected unbounded progress frame"
+            );
+            while let Some(end) = line_buffer.iter().position(|b| *b == b'\n') {
+                let line: Vec<u8> = line_buffer.drain(..=end).collect();
+                let frame: Value = serde_json::from_slice(&line)?;
+                ensure!(frame["error"].is_null(), "stalled test unexpectedly failed");
+                if let Some(id) = frame["local_resource_task_id"].as_str() {
+                    if let Some(ref old) = task_id {
+                        assert_eq!(old, id);
+                    } else {
+                        task_id = Some(id.to_owned());
+                    }
+                }
+                if frame["peer_bytes"] == 4 * MIB as u64 {
+                    assert_eq!(frame["completed"], 4 * MIB as u64);
+                    assert_eq!(frame["origin_bytes"], 0);
+                    let gap = frame["verified_route_health"]["current_gap_ms"]
+                        .as_u64()
+                        .context("missing live gap")?;
+                    assert!(gap >= last_published_gap);
+                    last_published_gap = gap;
+                    if gap >= 55_000 {
+                        ensure!(
+                            gap <= 60_000,
+                            "interactive observation missed 60 second bound"
+                        );
+                        observed_stall = true;
+                        break 'read;
+                    }
+                }
+            }
+        }
+        Ok::<_, anyhow::Error>(())
+    })
+    .await??;
+    ensure!(observed_stall, "no live verified-byte stall observation");
+    let task_id = task_id.context("missing local resource task identity")?;
+    // Dropping the actual stream cancels this receiver job, not its cache.
+    drop(response);
+    timeout(Duration::from_secs(10), async {
+        loop {
+            if receiver.status().await?["active"] == json!([]) {
+                break;
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+        Ok::<_, anyhow::Error>(())
+    })
+    .await??;
+    assert!(!receiver.blob(&hash).exists());
+    assert!(receiver.blob(&hash).with_extension("swarm.part").is_file());
+    assert_no_test_capability(tmp.path(), &ticket, &cap)?;
+    pending_sessions.abort_all();
+    let (_new_seed, new_ticket, new_cap, mut new_sessions) =
+        native_loopback_seed(data.clone()).await?;
+    let resumed = receiver
+        .post(
+            "p2p/fetch",
+            json!({"model":"stalled-resource","tickets":[new_ticket],
+        "expected_digest":hash,"expected_bytes":data.len(),"stream":false}),
+        )
+        .await?;
+    assert_eq!(resumed["local_resource_task_id"], task_id);
+    let status = receiver.status().await?;
+    assert_eq!(status["last"]["local_resource_task_id"], task_id);
+    assert_eq!(status["last"]["reused_bytes"], 4 * MIB as u64);
+    assert_eq!(
+        status["last"]["peer_bytes"],
+        data.len() as u64 - 4 * MIB as u64
+    );
+    assert_eq!(status["last"]["origin_bytes"], 0);
+    receiver.verify("stalled-resource", &hash).await?;
+    assert_eq!(
+        tokio::fs::read(receiver.blob(&hash)).await?.as_slice(),
+        data.as_ref()
+    );
+    eprintln!(
+        "controlled live stall: {} ms gap, cancel and fresh authorized source retained task and reused {} bytes, final SHA verified, elapsed {:.2}s",
+        last_published_gap,
+        4 * MIB,
+        start.elapsed().as_secs_f64()
+    );
+    receiver.kill().await?;
+    assert_no_test_capability(tmp.path(), &new_ticket, &new_cap)?;
+    new_sessions.abort_all();
     Ok(())
 }
 
@@ -2214,6 +2362,141 @@ async fn two_senders_cli_and_revocation_survive_restart() -> Result<()> {
 }
 
 #[tokio::test]
+async fn concurrent_same_weight_install_is_single_transaction_and_warm_verify_is_offline()
+-> Result<()> {
+    // D17 controlled native process/network proof, not the real fixed 4B
+    // cold-start time. Slow the receiver so the second request races an
+    // established, partially completed download.
+    let tmp = tempdir()?;
+    let target = tmp.path().join("receiver");
+    let data = weights(17);
+    let hash = digest(&data);
+    let sent = Arc::new(AtomicU64::new(0));
+    let (seed, ticket, cap, mut sessions) = native_seed_fault_counted(
+        data.clone(),
+        None,
+        SeedFault::None,
+        Arc::new(AtomicU64::new(0)),
+        Some(sent.clone()),
+    )
+    .await?;
+    let receiver =
+        Daemon::with_mode(&target, None, Some(2 * MIB), None, Some("receive-direct")).await?;
+    let fetch = json!({"model":"single-install","tickets":[ticket],"stream":false,
+        "replace":false,"expected_digest":hash,"expected_bytes":data.len()});
+    let request = receiver
+        .client
+        .post(format!("{}/api/p2p/fetch", receiver.url))
+        .json(&fetch);
+    let first = tokio::spawn(async move { request.send().await });
+    timeout(TIMEOUT, async {
+        loop {
+            ensure!(
+                !first.is_finished(),
+                "first acquisition ended before overlapping request"
+            );
+            let active = receiver.status().await?["active"].clone();
+            if active[0]["completed"]
+                .as_u64()
+                .is_some_and(|n| n >= (4 * MIB) as u64 && n < data.len() as u64)
+            {
+                break;
+            }
+            sleep(Duration::from_millis(25)).await;
+        }
+        Ok::<_, anyhow::Error>(())
+    })
+    .await??;
+    for alias in ["single-install", "another-alias-of-the-same-weight"] {
+        let mut duplicate = fetch.clone();
+        duplicate["model"] = json!(alias);
+        let response = receiver
+            .client
+            .post(format!("{}/api/p2p/fetch", receiver.url))
+            .json(&duplicate)
+            .send()
+            .await?;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let v: Value = response.json().await?;
+        assert_eq!(v["code"], "weight_transfer_in_progress");
+        assert!(v.get("tickets").is_none());
+    }
+    let first = first.await??;
+    assert_eq!(first.status(), StatusCode::OK);
+    let receipt: Value = first.json().await?;
+    assert_eq!(receipt["status"], "success");
+    assert_eq!(receipt["independent_pin_verified"], true);
+    let task = receipt["local_resource_task_id"]
+        .as_str()
+        .context("missing local task")?;
+    assert_eq!(task.len(), 64);
+    let done = receiver.status().await?;
+    assert_eq!(done["active"], json!([]));
+    assert_eq!(done["downloaded"], data.len() as u64);
+    assert_eq!(done["last"]["peer_bytes"], data.len() as u64);
+    assert_eq!(done["last"]["local_resource_task_id"], task);
+    assert_eq!(done["last"]["origin_bytes"], 0);
+    assert_eq!(done["last"]["reused_bytes"], 0);
+    assert_eq!(sent.load(Ordering::Relaxed), data.len() as u64);
+    assert_eq!(
+        tokio::fs::read(receiver.blob(&hash)).await?.as_slice(),
+        data.as_ref()
+    );
+    receiver.verify("single-install", &hash).await?;
+    let missing_alias = receiver
+        .client
+        .post(format!("{}/api/show", receiver.url))
+        .json(&json!({"model":"another-alias-of-the-same-weight"}))
+        .send()
+        .await?;
+    assert_eq!(missing_alias.status(), StatusCode::NOT_FOUND);
+
+    // A completed install isn't overwritten by a repeated acquisition.
+    // Verify using the local read-only verification operation, never replay
+    // the old capability to authorize a new request. Both processes restart/
+    // stop independently; the pinned local bytes remain available.
+    let again = receiver
+        .client
+        .post(format!("{}/api/p2p/fetch", receiver.url))
+        .json(&fetch)
+        .send()
+        .await?;
+    assert_eq!(again.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(sent.load(Ordering::Relaxed), data.len() as u64);
+    assert_no_test_capability(tmp.path(), &ticket, &cap)?;
+    sessions.abort_all();
+    seed.close().await;
+    receiver.kill().await?;
+    let receiver = Daemon::with_mode(&target, None, None, None, Some("receive-direct")).await?;
+    let warm = receiver
+        .post("verify", json!({"model":"single-install"}))
+        .await?;
+    assert_eq!(warm["verified"], true);
+    assert_eq!(warm["digest"], hash);
+    assert_eq!(warm["size"], data.len() as u64);
+    let warm_status = receiver.status().await?;
+    assert_eq!(warm_status["downloaded"], 0);
+    assert_eq!(warm_status["uploaded"], 0);
+    assert_eq!(warm_status["active"], json!([]));
+    assert!(warm_status["last"].is_null());
+    // Reject a tampered warm copy without seeking a source or activating it.
+    damage(&receiver.blob(&hash), 4 * MIB + 64).await?;
+    let invalid = receiver
+        .client
+        .post(format!("{}/api/verify", receiver.url))
+        .json(&json!({"model":"single-install"}))
+        .send()
+        .await?;
+    assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(receiver.status().await?["downloaded"], 0);
+    eprintln!(
+        "concurrent same-weight install: one transaction, {} new direct bytes, zero origin; restarted warm verification: zero new payload; corrupted warm bytes refused",
+        data.len()
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn abrupt_exit_resumes_only_verified_pieces() -> Result<()> {
     // D14 engineering fixture: use the same controlled synthetic GGUF and
     // actual process restart, but preserve >=64 MiB even after corrupting
@@ -2233,7 +2516,7 @@ async fn abrupt_exit_resumes_only_verified_pieces() -> Result<()> {
         .post(format!("{}/api/p2p/fetch", receiver.url))
         .json(&fetch);
     let download = tokio::spawn(async move { request.send().await });
-    timeout(TIMEOUT, async {
+    let original_task = timeout(TIMEOUT, async {
         loop {
             ensure!(
                 !download.is_finished(),
@@ -2242,11 +2525,14 @@ async fn abrupt_exit_resumes_only_verified_pieces() -> Result<()> {
             let s = receiver.status().await?;
             let bytes = s["active"][0]["completed"].as_u64().unwrap_or(0);
             if bytes >= 68 * MIB as u64 && bytes < data.len() as u64 {
-                break;
+                let id = s["active"][0]["local_resource_task_id"]
+                    .as_str()
+                    .context("missing durable local resource task ID")?;
+                ensure!(id.len() == 64, "invalid local resource task ID");
+                break Ok::<_, anyhow::Error>(id.to_owned());
             }
             sleep(Duration::from_millis(30)).await;
         }
-        Ok::<_, anyhow::Error>(())
     })
     .await??;
     assert!(!receiver.blob(&hash).exists());
@@ -2281,14 +2567,14 @@ async fn abrupt_exit_resumes_only_verified_pieces() -> Result<()> {
         tokio::fs::copy(path, blobs.join(path.file_name().unwrap())).await?;
     }
     let receiver = Daemon::start(&target, None, None).await?;
-    assert_eq!(
-        receiver.post("p2p/fetch", fetch).await?["status"],
-        "success"
-    );
+    let result = receiver.post("p2p/fetch", fetch).await?;
+    assert_eq!(result["status"], "success");
+    assert_eq!(result["local_resource_task_id"], original_task);
     receiver.verify("resumed", &hash).await?;
     let status = receiver.status().await?;
     assert_eq!(status["active"], json!([]));
     let last = &status["last"];
+    assert_eq!(last["local_resource_task_id"], original_task);
     let reused = last["reused_bytes"].as_u64().context("no resume counter")?;
     assert_eq!(reused, verified as u64);
     assert!(!part.exists() && !map.exists());

@@ -586,6 +586,15 @@ async fn worker_set(State(app): State<App>, Json(body): Json<crate::worker::Cons
 }
 
 pub(crate) fn failure(path: &str, e: anyhow::Error) -> Response {
+    if e.downcast_ref::<crate::store::WeightTransferInProgress>()
+        .is_some()
+    {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({"error":"another transfer is active for this weight; observe its progress before retrying",
+                "code":"weight_transfer_in_progress"})),
+        ).into_response();
+    }
     #[cfg(feature = "inference")]
     if e.downcast_ref::<crate::admission::SharedQueueFull>()
         .is_some()

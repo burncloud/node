@@ -644,6 +644,10 @@ struct PieceJob<'a> {
     index: &'a [u8],
     tx: &'a Sender<Value>,
     phases: &'a TransferPhases,
+    // Only independently pinned model receives need the first-edition
+    // interactive no-progress heartbeat. Other engineering probes keep
+    // their existing transfer framing and long body deadline.
+    report_stall: bool,
 }
 
 impl PieceJob<'_> {
@@ -711,6 +715,7 @@ impl PieceJob<'_> {
             .send(p.update("downloading verified pieces"))
             .await?;
         let mut last_error = None;
+        let mut next_observation = Instant::now() + Duration::from_secs(4);
         loop {
             while inflight.len() < parallel && !tasks.is_empty() {
                 let allow_extra = !discovering || Instant::now() >= spare_grace;
@@ -786,6 +791,14 @@ impl PieceJob<'_> {
                     continue;
                 }
                 next = inflight.next(), if !inflight.is_empty() => next,
+                () = sleep_until(next_observation), if self.report_stall => {
+                    // This advances time, not bytes or source health. Even
+                    // when a pending peer body makes no progress, a browser
+                    // stream sees a fresh, truthful elapsed-gap observation.
+                    next_observation = Instant::now() + Duration::from_secs(4);
+                    self.tx.send(p.update("downloading verified pieces")).await?;
+                    continue;
+                }
                 () = sleep_until(spare_grace), if waiting_for_spare => continue,
                 () = async {
                     if let Some((when, _, _)) = hedge {
@@ -892,6 +905,98 @@ impl PieceJob<'_> {
     }
 }
 
+/// The local resource transfer identity survives a process restart, a new
+/// authorization or a different piece table for the same independently
+/// pinned bytes. It is not an account, a device identity or a bearer grant,
+/// and never permits any transfer without a current valid source.
+async fn local_resource_task(store: &Store, c: &Content) -> Result<String> {
+    let path = store.path(&c.digest)?.with_extension("swarm.task");
+    let seed = match fs::symlink_metadata(&path).await {
+        Ok(meta) => {
+            ensure!(
+                meta.file_type().is_file() && meta.len() == 32,
+                "invalid local resource task record; retain cache and check local state"
+            );
+            // Reopen without following a substituted link or blocking on
+            // a FIFO. Read only the exact checked, bounded ordinary handle.
+            let path = path.clone();
+            tokio::task::spawn_blocking(move || -> Result<String> {
+                use std::io::Read;
+                #[cfg(unix)]
+                let file = {
+                    use std::os::unix::fs::MetadataExt;
+                    let f = std::fs::File::from(rustix::fs::open(
+                        &path,
+                        rustix::fs::OFlags::RDONLY
+                            | rustix::fs::OFlags::NOFOLLOW
+                            | rustix::fs::OFlags::NONBLOCK,
+                        rustix::fs::Mode::empty(),
+                    )?);
+                    let m = f.metadata()?;
+                    ensure!(
+                        m.nlink() == 1 && m.uid() == rustix::process::geteuid().as_raw(),
+                        "invalid local resource task record ownership"
+                    );
+                    f
+                };
+                #[cfg(windows)]
+                let file = {
+                    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+                    let f = std::fs::OpenOptions::new()
+                        .read(true)
+                        .custom_flags(0x00200000)
+                        .open(&path)?;
+                    ensure!(
+                        f.metadata()?.file_attributes() & 0x400 == 0,
+                        "invalid local resource task record reparse point"
+                    );
+                    f
+                };
+                let m = file.metadata()?;
+                ensure!(
+                    m.is_file() && m.len() == 32,
+                    "invalid local resource task record"
+                );
+                let mut data = Vec::new();
+                file.take(33).read_to_end(&mut data)?;
+                ensure!(
+                    data.len() == 32
+                        && data
+                            .iter()
+                            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()),
+                    "invalid local resource task record; retain cache and check local state"
+                );
+                Ok(String::from_utf8(data)?)
+            })
+            .await??
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let mut bytes = [0; 16];
+            getrandom::fill(&mut bytes)
+                .map_err(|_| anyhow::anyhow!("local task identity unavailable"))?;
+            let seed = hex::encode(bytes);
+            // Caller holds the digest lock; atomic write also keeps a crash
+            // from publishing a partially initialized identity.
+            super::atomic_write(&path, seed.as_bytes()).await?;
+            seed
+        }
+        Err(e) => return Err(e.into()),
+    };
+    // Export only a domain-separated local identifier, not the raw contents
+    // of any on-disk record or an identity usable for authorizing a source.
+    let mut h = Sha256::new();
+    h.update(b"burncloud-local-resource-task-v1\0");
+    h.update(c.digest.as_bytes());
+    h.update(c.size.to_be_bytes());
+    h.update(seed.as_bytes());
+    Ok(hex::encode(h.finalize()))
+}
+
+struct LockedTransfer<'a> {
+    _guard: &'a std::fs::File,
+    resource_task_id: Option<&'a str>,
+}
+
 impl Network {
     pub async fn fetch(
         &self,
@@ -933,8 +1038,34 @@ impl Network {
             digest: c.digest.clone(),
             ..Model::default()
         };
+        // The digest lock must cover destination preflight, all peer I/O,
+        // verified manifest commit and the terminal response. Otherwise a
+        // duplicate can enter the gap between publication and registration,
+        // reopen a live source and compete for the same installation.
+        ensure!(
+            list.iter().all(|t| t.content == c),
+            "all tickets must pin the same model and piece table"
+        );
+        self.service.0.require()?;
+        let lock = store.transfer_lock(&c.digest)?;
         store.check_destination(&m.name, replace).await?;
-        self.run(store, &m, list, None, &tx).await?;
+        let resource_task_id = if pin.is_some() {
+            Some(local_resource_task(store, &c).await?)
+        } else {
+            None
+        };
+        self.run_with_lock(
+            store,
+            &m,
+            list,
+            None,
+            &tx,
+            LockedTransfer {
+                _guard: &lock,
+                resource_task_id: resource_task_id.as_deref(),
+            },
+        )
+        .await?;
         crate::starter_notice::fill_if_empty(&mut m.license, &m.digest, m.size);
         tx.send(json!({"status":"writing manifest"})).await?;
         let name = m.name.clone();
@@ -945,7 +1076,8 @@ impl Network {
             "not-independently-pinned"
         };
         tx.send(json!({"status":"success","digest":c.digest,"bytes":c.size,
-            "independent_pin_verified":pin.is_some(),"auto_seed":auto_seed}))
+            "independent_pin_verified":pin.is_some(),"auto_seed":auto_seed,
+            "local_resource_task_id":resource_task_id}))
             .await?;
         Ok(())
     }
@@ -1032,6 +1164,12 @@ impl Network {
         }
         match self.run(store, m, list, Some(origin), tx).await {
             Ok(()) => Ok(true),
+            Err(e)
+                if e.downcast_ref::<crate::store::WeightTransferInProgress>()
+                    .is_some() =>
+            {
+                Err(e)
+            }
             Err(e) if !tx.is_closed() => {
                 tx.send(json!({"status":"falling back to registry","reason":e.to_string()}))
                     .await?;
@@ -1049,6 +1187,32 @@ impl Network {
         origin: Option<Origin>,
         tx: &Sender<Value>,
     ) -> Result<()> {
+        let lock = store.transfer_lock(&list.first().context("missing ticket")?.content.digest)?;
+        self.run_with_lock(
+            store,
+            m,
+            list,
+            origin,
+            tx,
+            LockedTransfer {
+                _guard: &lock,
+                resource_task_id: None,
+            },
+        )
+        .await
+    }
+
+    /// Every entry point obtains the digest-wide file lock. The caller can
+    /// extend its lifetime across the higher-level manifest transaction.
+    async fn run_with_lock(
+        &self,
+        store: &Store,
+        m: &Model,
+        list: Vec<Ticket>,
+        origin: Option<Origin>,
+        tx: &Sender<Value>,
+        transfer: LockedTransfer<'_>,
+    ) -> Result<()> {
         let s = &self.service.0;
         s.require()?;
         let c = list.first().context("missing ticket")?.content.clone();
@@ -1058,8 +1222,9 @@ impl Network {
         );
         let _permit = s.slots.try_acquire().context("too many active transfers")?;
         let path = store.path(&c.digest)?;
-        let _lock = store.transfer_lock(&c.digest)?;
-        let mut p = s.stats.begin(&m.name, &c.digest, c.size);
+        let mut p = s
+            .stats
+            .begin(&m.name, &c.digest, c.size, transfer.resource_task_id);
         let job = async {
             // The registry has already authenticated the model digest. A
             // verified cache hit does not need a UDP socket or a live peer.
@@ -1247,6 +1412,7 @@ impl Network {
                 index: &index,
                 tx,
                 phases: &phases,
+                report_stall: transfer.resource_task_id.is_some(),
             };
             job.run(&mut partial, &mut p, seeds, discovery, deadline)
                 .await?;

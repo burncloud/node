@@ -277,7 +277,7 @@ def test(args, manifest, root, out):
                 page.locator('#peerTransfers').get_by_text('Recent verified P2P', exact=False).wait_for(state='visible', timeout=10000)
                 text=page.locator('#peerTransfers').inner_text()
                 require('Max observed gap:' in text and 'Estimated remaining' not in text
-                        and 'No new verified P2P piece for over 60 s' not in text,
+                        and 'No new verified P2P piece for at least 55 s' not in text,
                         'completed transfer displayed an active estimate or stall warning')
                 page.locator('#peerTransfers details summary').wait_for(state='visible', timeout=10000)
                 page.locator('#peerTransfers details summary').click()

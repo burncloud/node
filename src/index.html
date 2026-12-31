@@ -1706,11 +1706,16 @@ async function starterPeerFetch(p,signal) {
         complete=progress.status==='success';
         if(complete&&(progress.independent_pin_verified!==true||progress.digest!=='sha256:'+p.sha256||progress.bytes!==p.bytes))
           throw new Error('invalid independent completion');
-        smartText([transferLabel(progress.status),progressText(progress),peerRemaining(progress)?.text].filter(Boolean).join(' · '));
+        const warning=peerHealthWarning(progress);
+        const task=typeof progress.local_resource_task_id==='string'&&/^[0-9a-f]{64}$/.test(progress.local_resource_task_id)
+          ? t('本机资源任务 |Local resource task ')+progress.local_resource_task_id.slice(0,12) : '';
+        smartText([transferLabel(progress.status),progressText(progress),peerRemaining(progress)?.text,task,warning].filter(Boolean).join(' · '),warning?'warn':'muted');
       },signal);
     } catch(e) {
       if(signal.aborted)throw e;
       // Do not surface raw API/transport errors or private ticket text here.
+      if(e.message==='another transfer is active for this weight; observe its progress before retrying')
+        throw new Error(t('相同权重已有下载任务。请在 P2P 传输中查看进度，完成后重新校验；未启动第二次下载。|This weight already has an active download. Check P2P transfer progress and verify after completion; no duplicate download started.'));
       if(e.message==='peer ticket does not match independent GGUF pin')
         throw new Error(t('凭证与入门模型固定摘要或字节数不符；未开始传输。|Ticket does not match pinned starter SHA-256 or size. No transfer started.'));
       throw new Error(t('授权 P2P 下载未确认；核对来源和模型凭证，保留缓存，不回退源站。|Authorized P2P download not confirmed; check source and model tickets. Cache retained; no origin fallback.'));
@@ -1914,6 +1919,8 @@ const peerDialog = $('peerManager');
 let peerState, peerTimer, peerRevision=0, peerBusy=false, receiving=null, peerEpoch=0, preferredShare;
 let peerReachability=null;
 function peerFetchError(message,mode) {
+  if(message==='another transfer is active for this weight; observe its progress before retrying')
+    return t('相同权重已有下载任务。请查看进度，完成后重新校验；未启动第二次下载。|This weight already has an active download. Observe its progress and verify after completion; no duplicate download started.');
   if (message==='peer ticket does not match independent GGUF pin') return t('凭证与独立校验的 SHA-256 或字节数不一致；未开始传输。请核对可信发布方的校验值和凭证。|Ticket does not match the independent SHA-256 or byte count. No transfer started. Check the trusted publisher pins and ticket.');
   if (message!=='no reachable peer provided the pinned piece table') return message;
   const retry=t('未找到可访问的已授权来源。请确认分享端在线，重新获取模型凭证后再试。|No authorized source was reachable. Check that the source is online, obtain fresh tickets, and try again.');
@@ -1958,7 +1965,7 @@ function peerHealthWarning(p) {
   // or with time spent checking the final whole-file hash.
   if(!h||p.origin_bytes!==0||!Number.isSafeInteger(p.total)||!Number.isSafeInteger(p.completed)||p.completed>=p.total||
      !['finding peers','downloading verified pieces','retrying interrupted peer stream serially','retrying piece on another source'].includes(p.status)) return '';
-  if(h.gap>60000) return t('已超过 60 秒没有新的已校验 P2P 分片。可暂停保留缓存，核对授权来源；不会自动切换。|No new verified P2P piece for over 60 s. You can pause and retain cache, then check authorized sources; no automatic switch.');
+  if(h.gap>=55000) return t('至少 55 秒没有新的已校验 P2P 分片，来源暂未证实有效。可取消并保留缓存，再核对可达的授权来源。|No new verified P2P piece for at least 55 s; useful source progress is unconfirmed. You can cancel, retain cache and check reachable authorized sources.');
   if(h.window===120000&&h.rate<524288) return t('近期已校验 P2P 速度低于 512 KiB/s；实际剩余时间可能更长。|Recent verified P2P rate is below 512 KiB/s; completion may take longer.');
   return '';
 }
@@ -1972,7 +1979,7 @@ function peerRemaining(p) {
     total<=completed || peer_bytes+origin_bytes===0 || peer_bytes+origin_bytes+reused_bytes!==completed ||
     speed_bps<=0 || elapsed_ms<=0) return null;
   const h=peerHealth(p), useRecent=origin_bytes===0&&h?.window===120000;
-  if(origin_bytes===0&&h&&h.gap>60000) return null;
+  if(origin_bytes===0&&h&&h.gap>=55000) return null;
   const rate=useRecent?h.rate:speed_bps;
   if(rate<=0) return null;
   const seconds=Math.ceil((total-completed)/rate);
@@ -2209,6 +2216,10 @@ function renderPeerStatus(state) {
     const bar=el('progress');
     showMeter(bar,p);
     meter.append(top,bar,el('div','muted',peerStats(p)));
+    if(typeof p.local_resource_task_id==='string'&&/^[0-9a-f]{64}$/.test(p.local_resource_task_id)) {
+      const task=el('div','muted',t('本机资源任务 |Local resource task ')+p.local_resource_task_id.slice(0,12));
+      task.title=p.local_resource_task_id; meter.append(task);
+    }
     const phase=peerPhaseText(p);
     if(phase) meter.append(el('div','muted',phase));
     const raw=peerRawText(p);
