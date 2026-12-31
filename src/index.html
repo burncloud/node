@@ -1714,6 +1714,8 @@ async function starterPeerFetch(p,signal) {
     } catch(e) {
       if(signal.aborted)throw e;
       // Do not surface raw API/transport errors or private ticket text here.
+      if(e.message==='insufficient model cache storage; retain verified pieces and free space before retrying')
+        throw new Error(t('模型缓存磁盘空间不足。请保留已校验分片并释放空间后重试，不会覆盖现有可用模型。|Insufficient model cache storage. Retain verified pieces and free disk space before retrying; no existing model is replaced.'));
       if(e.message==='another transfer is active for this weight; observe its progress before retrying')
         throw new Error(t('相同权重已有下载任务。请在 P2P 传输中查看进度，完成后重新校验；未启动第二次下载。|This weight already has an active download. Check P2P transfer progress and verify after completion; no duplicate download started.'));
       if(e.message==='peer ticket does not match independent GGUF pin')
@@ -1919,6 +1921,8 @@ const peerDialog = $('peerManager');
 let peerState, peerTimer, peerRevision=0, peerBusy=false, receiving=null, peerEpoch=0, preferredShare;
 let peerReachability=null;
 function peerFetchError(message,mode) {
+  if(message==='insufficient model cache storage; retain verified pieces and free space before retrying')
+    return t('模型缓存磁盘空间不足。请保留已校验分片并释放空间后重试。|Insufficient model cache storage. Retain verified pieces and free disk space before retrying.');
   if(message==='another transfer is active for this weight; observe its progress before retrying')
     return t('相同权重已有下载任务。请查看进度，完成后重新校验；未启动第二次下载。|This weight already has an active download. Observe its progress and verify after completion; no duplicate download started.');
   if (message==='peer ticket does not match independent GGUF pin') return t('凭证与独立校验的 SHA-256 或字节数不一致；未开始传输。请核对可信发布方的校验值和凭证。|Ticket does not match the independent SHA-256 or byte count. No transfer started. Check the trusted publisher pins and ticket.');

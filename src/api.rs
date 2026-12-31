@@ -585,7 +585,46 @@ async fn worker_set(State(app): State<App>, Json(body): Json<crate::worker::Cons
     }
 }
 
+const MODEL_STORAGE_MESSAGE: &str =
+    "insufficient model cache storage; retain verified pieces and free space before retrying";
+
+fn model_transfer_storage_failure(path: &str, error: &anyhow::Error) -> bool {
+    matches!(path, "/api/p2p/fetch" | "/api/pull")
+        && crate::diagnostics::DeploymentCode::observed(
+            error,
+            crate::diagnostics::DeploymentCode::NoSource,
+        ) == crate::diagnostics::DeploymentCode::Storage
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn model_storage_refusal_is_typed_and_does_not_expose_local_error() -> Result<()> {
+    let err = std::io::Error::new(std::io::ErrorKind::StorageFull, "fixture-only-path");
+    let response = failure("/api/p2p/fetch", err.into());
+    assert_eq!(response.status(), StatusCode::INSUFFICIENT_STORAGE);
+    let body: Value =
+        serde_json::from_slice(&axum::body::to_bytes(response.into_body(), 4096).await?)?;
+    assert_eq!(body["code"], "insufficient-storage");
+    assert_eq!(body["error"], MODEL_STORAGE_MESSAGE);
+    assert!(!body.to_string().contains("fixture-only-path"));
+    let error = crate::diagnostics::DeploymentCode::Storage.error("private fixture volume");
+    assert!(model_transfer_storage_failure("/api/pull", &error));
+    assert!(!model_transfer_storage_failure("/api/generate", &error));
+    assert!(!model_transfer_storage_failure(
+        "/api/p2p/fetch",
+        &anyhow::anyhow!("generic error")
+    ));
+    Ok(())
+}
+
 pub(crate) fn failure(path: &str, e: anyhow::Error) -> Response {
+    if model_transfer_storage_failure(path, &e) {
+        return (
+            StatusCode::INSUFFICIENT_STORAGE,
+            Json(json!({"error":MODEL_STORAGE_MESSAGE,"code":"insufficient-storage"})),
+        )
+            .into_response();
+    }
     if e.downcast_ref::<crate::store::WeightTransferInProgress>()
         .is_some()
     {
@@ -1075,11 +1114,16 @@ async fn transfer(store: Store, name: String, path: &str, b: Value) -> Result<Re
         task.await??;
         return Ok(json(last.context("empty registry response")?));
     }
+    let transfer_path = path.to_owned();
     let stream = async_stream::stream! {
         if let Some(v)=first{yield Ok::<_,std::convert::Infallible>(format!("{v}\n"));}
         while let Some(v)=rx.recv().await{yield Ok(format!("{v}\n"));}
         if let Err(e)=task.await.context("transfer interrupted").and_then(|r|r){
-            let v=json!({"error":format!("{e:#}")});
+            let v=if model_transfer_storage_failure(&transfer_path,&e) {
+                json!({"error":MODEL_STORAGE_MESSAGE,"code":"insufficient-storage"})
+            } else {
+                json!({"error":format!("{e:#}")})
+            };
             yield Ok(format!("{v}\n"));
         }
     };

@@ -52,3 +52,23 @@ the real authenticated service's account/deployment intent identifier
 fixed 4B/official-CUDA cold deployment and real network/user acceptance.
 These controlled tests neither create a public source nor prove WAN,
 GPU, commercial use, production authorization or formal release.
+
+## Local storage exhaustion
+
+An actual Linux kernel `ENOSPC` injection uses the existing character
+device `/dev/full` (not a filled host volume) only as the data-write handle
+of an isolated two-piece temporary fixture. A previously marked 4 MiB
+piece stays marked, the failing piece remains unmarked, no new final blob
+is published, and the unrelated previous model bytes remain intact.
+Restoring the normal file handle permits writing the missing piece and
+verifying the exact complete raw bytes. This is a component kernel-error
+regression, not a physical full-volume or Windows disk exhaustion claim.
+
+The model pull/fetch boundary classifies actual storage-full errors and
+typed cold-capacity refusal as `insufficient-storage`. Before any streaming
+frame it returns HTTP 507; after headers are sent the NDJSON terminal
+failure includes the same fixed code/message instead of leaking a local
+path. The UI advises retaining verified pieces and freeing space before an
+explicit retry. No automatic deletion, origin fallback or replacement.
+Actual native volume exhaustion and the pinned physical 4B test remain
+part of D14 acceptance.

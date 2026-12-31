@@ -1166,7 +1166,11 @@ impl Network {
             Ok(()) => Ok(true),
             Err(e)
                 if e.downcast_ref::<crate::store::WeightTransferInProgress>()
-                    .is_some() =>
+                    .is_some()
+                    || crate::diagnostics::DeploymentCode::observed(
+                        &e,
+                        crate::diagnostics::DeploymentCode::NoSource,
+                    ) == crate::diagnostics::DeploymentCode::Storage =>
             {
                 Err(e)
             }
@@ -1445,6 +1449,57 @@ mod tests {
         assert!(!valid(&table, 1, b"bad"));
         assert!(!valid(&table, u32::MAX, b"one"));
     }
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn kernel_enospc_preserves_marked_piece_and_old_model() -> Result<()> {
+        // /dev/full is a kernel error-injection device. Never allocate/fill
+        // the host filesystem. Only the temporary fixture is mutated.
+        let root = tempfile::tempdir()?;
+        let old = root.path().join("previous-model");
+        fs::write(&old, b"previous model must survive").await?;
+        let data = [vec![42u8; PIECE as usize], vec![17u8; 128]].concat();
+        let table = data
+            .chunks(PIECE as usize)
+            .flat_map(|piece| Sha256::digest(piece).to_vec())
+            .collect::<Vec<_>>();
+        let c = Content {
+            digest: format!("sha256:{:x}", Sha256::digest(&data)),
+            size: data.len() as u64,
+            index: format!("sha256:{:x}", Sha256::digest(&table)),
+            layout: PieceLayout::Legacy4MiB,
+        };
+        let destination = root.path().join("new-weight");
+        let mut partial = Partial::open(destination.clone(), &c).await?;
+        partial.write(0, &data[..PIECE as usize]).await?;
+        assert_eq!(fs::read(&partial.map_path).await?, [1, 0]);
+        let full = File::from_std(
+            std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open("/dev/full")?,
+        );
+        let original = std::mem::replace(&mut partial.data, full);
+        let error = partial.write(1, &data[PIECE as usize..]).await.unwrap_err();
+        assert_eq!(
+            crate::diagnostics::DeploymentCode::observed(
+                &error,
+                crate::diagnostics::DeploymentCode::NoSource
+            ),
+            crate::diagnostics::DeploymentCode::Storage
+        );
+        let full = std::mem::replace(&mut partial.data, original);
+        drop(full.into_std().await);
+        assert_eq!(fs::read(&partial.map_path).await?, [1, 0]);
+        assert_eq!(fs::read(&old).await?, b"previous model must survive");
+        assert!(!destination.exists());
+        partial.write(1, &data[PIECE as usize..]).await?;
+        assert_eq!(fs::read(&partial.map_path).await?, [1, 1]);
+        partial.data.sync_all().await?;
+        assert_eq!(fs::read(&partial.part).await?, data);
+        assert_eq!(fs::read(&old).await?, b"previous model must survive");
+        Ok(())
+    }
+
     #[test]
     fn exact_tail_and_overflow() {
         assert_eq!(piece_len(PIECE + 3, 1).unwrap(), 3);
