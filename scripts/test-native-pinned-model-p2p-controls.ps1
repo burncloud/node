@@ -5,7 +5,7 @@ $source=Join-Path $PSScriptRoot 'test-native-pinned-model-p2p.ps1'
 $tokens=$null;$errors=$null
 $ast=[Management.Automation.Language.Parser]::ParseFile($source,[ref]$tokens,[ref]$errors)
 if ($errors.Count -gt 0) { throw ($errors | Out-String) }
-$wanted=@('Require','Set-PilotProcessEnvironment','Check-FollowOnOptIn','Check-TicketEnvelope','Start-NoBomTicketChild','Count-Exact','Expected-RelayPolicy','Decode-OwnedRelayConfig','Requested-DirectParallelism','Check-ReceiverStatus','Local-Directory','Local-File','Resolve-PrivateTicketFile','Resolve-OwnerRelayAuthPath','Read-OwnedRelayConfig','Check-ModelProof','Phase-Observation','Network-Observation','Transport-Observation','Recovery-Observation','Check-LongDirectProbe','Long-Direct-Window','Probe-Receipt','Transfer-Totals','Transfer-Receipt','Partial-Observation','Full-Transfer-Sample','Check-ForcedRoute')
+$wanted=@('Require','Set-PilotProcessEnvironment','Check-FollowOnOptIn','Check-TicketEnvelope','Start-NoBomTicketChild','Count-Exact','Expected-RelayPolicy','Decode-OwnedRelayConfig','Requested-DirectParallelism','Check-ReceiverStatus','Local-Directory','Local-File','Resolve-PrivateTicketFile','Resolve-OwnerRelayAuthPath','Read-OwnedRelayConfig','Check-ModelProof','Phase-Observation','Network-Observation','Transport-Observation','Recovery-Observation','Check-LongDirectProbe','Long-Direct-Window','Probe-Receipt','Transfer-Totals','Transfer-Receipt','Partial-Observation','Full-Transfer-Sample','Finish-Full-Transfer-Trace','Full-Trace-Performance','Check-ForcedRoute')
 $defs=@($ast.EndBlock.Statements | Where-Object {$_ -is [Management.Automation.Language.FunctionDefinitionAst] -and $_.Name -in $wanted})
 if ($defs.Count -ne $wanted.Count) { throw 'Missing receipt functions' }
 . ([ScriptBlock]::Create(($defs | ForEach-Object {$_.Extent.Text}) -join "`n"))
@@ -150,6 +150,18 @@ $last=[pscustomobject]@{status='success';model=$name;digest=('sha256:'+$pin);tot
 $receipt=Transfer-Receipt $last $name $pin $len
 Require ($receipt.direct_bytes -eq 400 -and $receipt.relay_bytes -eq 100 -and $receipt.unknown_bytes -eq 100) 'Expected mixed sampled route'
 Require (($receipt | ConvertTo-Json -Compress) -notmatch 'private-node') 'Private node identity leaked'
+$terminalState=[pscustomobject]@{enabled=$true;receive_only=$true;relay=$true;relay_policy='public';source_file=$false;uploaded=0L;shares=@();peers=@();active=@();last=$last}
+$terminalSamples=New-Object 'System.Collections.Generic.List[object]'
+$terminalTrace=[ordered]@{elapsed_ms=0L;available_samples=0L;unavailable_or_rejected_samples=0L;final_sample_proven=$false;samples=@()}
+Finish-Full-Transfer-Trace $terminalTrace $terminalSamples $terminalState $name $pin $len $true 'public' $false $false 1000L $null $receipt
+Require ($terminalTrace.final_sample_proven -and $terminalTrace.available_samples -eq 1L -and $terminalTrace.samples.Count -eq 1 -and $terminalTrace.samples[0].status -ceq 'success') 'Actual final receiver frame was not bound to completed receipt';$passed++
+Finish-Full-Transfer-Trace $terminalTrace $terminalSamples $terminalState $name $pin $len $true 'public' $false $false 1000L $null $receipt
+Require (-not $terminalTrace.final_sample_proven -and $terminalTrace.samples.Count -eq 1 -and $terminalTrace.elapsed_ms -eq 1000L) 'Duplicate elapsed time fabricated another final frame';$passed++
+$wrongReceipt=[ordered]@{peer_bytes=599L;reused_bytes=400L}
+Finish-Full-Transfer-Trace $terminalTrace $terminalSamples $terminalState $name $pin $len $true 'public' $false $false 2000L $null $wrongReceipt
+Require (-not $terminalTrace.final_sample_proven -and $terminalTrace.unavailable_or_rejected_samples -eq 1L -and $terminalTrace.samples[-1].observation -ceq 'unavailable-or-rejected') 'Mismatched completed receipt incorrectly proved final frame';$passed++
+Write-Output 'Completed final-frame binding controls.'
+
 $sourceA.node_id='a'*64;$sourceB.node_id='b'*64
 $probeSlots=[System.Collections.Generic.Dictionary[string,long]]::new()
 $withSlots=Transfer-Totals $last $name $pin $len $probeSlots
@@ -216,6 +228,65 @@ Expect-Failure {Partial-Observation $state $name $pin $len $true 'public'} 'Expe
 $partial.peer_bytes=600L
 # Full acquisition telemetry: distinguish wall-interval goodput, lifetime
 # counters and unobserved samples. No route or identity checks are bypassed.
+# Full-acquisition performance is independent from verified weights or a prior probe.
+# Dense/known-route samples, sparse observations, and slow long-tail counterexamples.
+function New-FullPerformanceRows([long[]]$Times,[bool]$Unknown=$false,[bool]$SlowTail=$false) {
+    $rows=@()
+    foreach ($ms in $Times) {
+        $peer=if ($SlowTail -and $ms -gt 165000L) {165000L*2200L+($ms-165000L)*100L} else {$ms*2200L}
+        $direct=if ($Unknown) {0L} else {$peer};$unknownBytes=if ($Unknown) {$peer} else {0L}
+        $rows+=,[ordered]@{wall_elapsed_ms=$ms;observation='available';status='downloading verified pieces';completed_bytes=$peer;peer_bytes=$peer;reused_bytes=0L;origin_bytes=0L;direct_bytes=$direct;relay_bytes=0L;unknown_bytes=$unknownBytes}
+    }
+    $rows[-1].status='success'
+    return ,$rows
+}
+$perfTimes=@(0..20 | ForEach-Object {[long]$_*15000L})
+$perfGood=New-FullPerformanceRows $perfTimes
+$performance=Full-Trace-Performance $perfGood 300000L $perfGood[-1].completed_bytes $false $false $true $true
+Require ($performance.result -ceq 'pass' -and $performance.long_window_proven -and $performance.route_proven -and $performance.final_sample_proven -and $performance.max_observation_gap_ms -eq 15000L) 'Dense known-route full performance rejected';$passed++
+Write-Output 'Dense full-performance gate checked; cross-version JSON readback next.'
+# Windows PowerShell 5.1 can emit a top-level JSON array as one pipeline
+# object; round-trip the real report's named samples member instead.
+$readback=(([ordered]@{samples=$perfGood}|ConvertTo-Json -Depth 8 -Compress)|ConvertFrom-Json).samples
+$recomputed=Full-Trace-Performance $readback 300000L $perfGood[-1].completed_bytes $false $false $true $true
+Require (($recomputed|ConvertTo-Json -Compress) -ceq ($performance|ConvertTo-Json -Compress)) 'Durable JSON full performance does not recompute exactly';$passed++
+Write-Output 'Durable JSON full-performance readback checked.'
+$short=New-FullPerformanceRows @(0L,15000L,30000L)
+$performance=Full-Trace-Performance $short 30000L $short[-1].completed_bytes $false $false $true $true
+Require ($performance.result -ceq 'pass' -and -not $performance.long_window_proven -and $null -eq $performance.minimum_rolling_verified_goodput_bps) 'Short completion falsely claims long performance';$passed++
+$unknown=New-FullPerformanceRows $perfTimes $true
+$performance=Full-Trace-Performance $unknown 300000L $unknown[-1].completed_bytes $false $false $true $true
+Require ($performance.result -ceq 'fail' -and -not $performance.route_proven -and $performance.complete_verified_model) 'Unknown route falsely passes verified full acquisition';$passed++
+$sparse=New-FullPerformanceRows @(0L,30000L,75000L,120000L,165000L,180000L,225000L,270000L,300000L)
+$performance=Full-Trace-Performance $sparse 300000L $sparse[-1].completed_bytes $false $false $true $true
+Require ($performance.result -ceq 'fail' -and $performance.max_observation_gap_ms -eq 45000L -and $performance.route_proven) 'Sparse sampling falsely passes full performance';$passed++
+$slow=New-FullPerformanceRows $perfTimes $false $true
+$performance=Full-Trace-Performance $slow 300000L $slow[-1].completed_bytes $false $false $true $true
+Require ($performance.result -ceq 'fail' -and $performance.verified_goodput_bps -ge 524288L -and $performance.minimum_rolling_verified_goodput_bps -lt 524288L) 'Fast prefix hid slow complete-transfer tail';$passed++
+$performance=Full-Trace-Performance $perfGood 300000L $perfGood[-1].completed_bytes $false $false $true $false
+Require ($performance.result -ceq 'fail' -and -not $performance.final_sample_proven -and $performance.complete_verified_model) 'Missing final frame was accepted';$passed++
+$performance=Full-Trace-Performance $perfGood 300000L $perfGood[-1].completed_bytes $false $false $false $false
+Require ($performance.result -ceq 'incomplete' -and -not $performance.complete_verified_model) 'Incomplete data falsely reports full pass';$passed++
+$relayRows=New-FullPerformanceRows $perfTimes
+foreach ($row in $relayRows) {$row.relay_bytes=$row.direct_bytes;$row.direct_bytes=0L}
+$performance=Full-Trace-Performance $relayRows 300000L $relayRows[-1].completed_bytes $true $true $true $true
+Require ($performance.result -ceq 'pass' -and $performance.route_proven) 'Forced owned relay performance rejected';$passed++
+$performance=Full-Trace-Performance $relayRows 300000L $relayRows[-1].completed_bytes $false $false $true $true
+Require ($performance.result -ceq 'fail' -and -not $performance.route_proven) 'Unapproved relay classified as direct';$passed++
+$missingFrames=New-FullPerformanceRows $perfTimes
+$missingFrames[2]=[ordered]@{wall_elapsed_ms=30000L;observation='unavailable-or-rejected'}
+$missingFrames[3]=[ordered]@{wall_elapsed_ms=45000L;observation='unavailable-or-rejected'}
+$performance=Full-Trace-Performance $missingFrames 300000L $missingFrames[-1].completed_bytes $false $false $true $true
+Require ($performance.result -ceq 'fail' -and $performance.unavailable_samples -eq 2L -and $performance.max_observation_gap_ms -eq 45000L) 'Missing observations were fabricated or treated as covered';$passed++
+$perfBad=New-FullPerformanceRows $perfTimes
+$perfBad[1].origin_bytes=1L
+Expect-Failure {Full-Trace-Performance $perfBad 300000L $perfBad[-1].completed_bytes $false $false $true $true} 'Invalid full performance byte accounting'
+$perfBad=New-FullPerformanceRows $perfTimes
+$perfBad[2].wall_elapsed_ms=$perfBad[1].wall_elapsed_ms
+Expect-Failure {Full-Trace-Performance $perfBad 300000L $perfBad[-1].completed_bytes $false $false $true $true} 'Full observation wall time regressed'
+$perfBad=New-FullPerformanceRows $perfTimes
+$perfBad[2].peer_bytes=0L
+Expect-Failure {Full-Trace-Performance $perfBad 300000L $perfBad[-1].completed_bytes $false $false $true $true} 'Invalid or regressed full performance bytes'
 $t0=Full-Transfer-Sample $state $name $pin $len $true 'public' $false $false 1000L $null
 Require ($null -eq $t0.interval_goodput_bps -and $t0.peer_bytes -eq 600L -and $t0.sample_lifetime_speed_bps -eq 300L -and $null -eq $t0.raw_body_bytes) 'First full sample fabricated interval or raw data';$passed++
 $t1=Full-Transfer-Sample $state $name $pin $len $true 'public' $false $false 31000L $t0
@@ -397,6 +468,10 @@ $phaseWithRecovery=Phase-Observation $partial 600 2
 Require ($phaseWithRecovery.peer_recovery_observation.sources[0].lifetime_interruptions -eq 1L -and
     $phaseWithRecovery.peer_payload_observation.raw_body_bytes -eq 700L -and
     ($phaseWithRecovery|ConvertTo-Json -Depth 8 -Compress) -notmatch 'private-recovery-fixture') 'Phase recovery propagation failed';$passed++
+$recoveryTrace=Full-Transfer-Sample $state $name $pin $len $true 'custom' $false $false 2000L $null
+Require ($recoveryTrace.receiver_recovery.sources[0].lifetime_interruptions -eq 1L -and
+    $recoveryTrace.receiver_recovery.sources[0].recoverable_failures -eq 1L -and
+    ($recoveryTrace|ConvertTo-Json -Depth 8 -Compress) -notmatch 'private-recovery-fixture') 'Full trace lost or leaked recovery diagnostics';$passed++
 $partial.retries=$previousRetries
 $phases.PSObject.Properties.Remove('peer_recovery_observation')
 $traced=Full-Transfer-Sample $state $name $pin $len $true 'custom' $false $false 2000L $null
