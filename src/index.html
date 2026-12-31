@@ -158,6 +158,10 @@ dialog footer{margin-top:20px}
 #enginePlanRows code{display:block;font-size:12px;white-space:normal;overflow-wrap:anywhere;margin:5px 0}
 #enginePlanRows button{font-size:12px;padding:5px 8px;border:1px solid var(--line)}
 #smartRows .modelRow{border-top:1px solid var(--line);margin-top:5px;padding:8px 0}
+#smartPeerSource{margin:8px 0 10px;padding:7px 0}
+#smartPeerSource label{display:block}
+#smartPeerSource textarea{display:block;width:100%;box-sizing:border-box;margin-top:5px;resize:vertical}
+
 #smartRows .modelRow>div{min-width:0}
 #smartRows .modelRow button{padding:7px 10px;font-size:13px;border:1px solid var(--line)}
 #smartStatus.ready{color:var(--online)}
@@ -1219,6 +1223,15 @@ function starterTransferProof(state,p) {
     [v.peer_bytes,v.reused_bytes].every(n=>Number.isSafeInteger(n)&&n>=0)&&
     v.peer_bytes+v.reused_bytes===p.bytes;
 }
+function starterAcquisitionObservation(v) {
+  return {peer:v.peer_bytes,reused:v.reused_bytes,rate:Number.isSafeInteger(v.speed_bps)&&v.speed_bps>0&&v.peer_bytes>0?v.speed_bps:null};
+}
+function starterAcquisitionText(observation) {
+  if(!observation)return t('已校验本地权重 · 无下载|Verified local weights · no download');
+  let value=t('P2P 已验证接收 |Verified P2P received ')+size(observation.peer)+' · '+t('缓存复用 |Cache reused ')+size(observation.reused)+' · '+t('源站 |Origin ')+'0 B';
+  if(observation.rate!==null)value+=' · '+t('观测平均速度 |Observed average ')+size(observation.rate)+'/s';
+  return value;
+}
 async function starterPeerFetch(p,signal) {
   $('smartPeerSource').open=true;
   let list;
@@ -1246,6 +1259,7 @@ async function starterPeerFetch(p,signal) {
     const after=await (await api('p2p',undefined,undefined,signal)).json();
     if(!complete||!starterTransferProof(after,p))
       throw new Error(t('未取得独立 P2P 完成与零源站字节证明，停止部署。|Missing independent P2P completion and zero-origin accounting; deployment stopped.'));
+    return starterAcquisitionObservation(after.last);
   } finally {list.fill('');list=[];}
 }
 async function deployStarter(pin) {
@@ -1253,6 +1267,8 @@ async function deployStarter(pin) {
   if(!validStarter(pin)||!pin.cpu_eligible)return;
   if(!confirm(t('部署固定入门模型，复用已校验权重；缺少时仅通过授权 P2P 下载，不访问源站：|Deploy pinned starter, reusing verified weights or downloading only via authorized P2P, no origin: ')+pin.model+' · '+size(pin.bytes)))return;
   const controller=smartController=new AbortController(),signal=controller.signal;
+  const deploymentStarted=performance.now();
+  let acquisition=null;
   deploying=true; ++smartRevision;
   $('smartRefresh').disabled=true;$('smartCancel').hidden=false;
   $('download').disabled=true;renderModels();
@@ -1262,7 +1278,7 @@ async function deployStarter(pin) {
     const p=await starterProfile(pin,signal),layers=starterCompute(p);
     let v=await starterVerify(p,signal);
     if(!v){
-      await starterPeerFetch(p,signal);
+      acquisition=await starterPeerFetch(p,signal);
       v=await starterVerify(p,signal);
     }
     if(!v)throw new Error(t('缺少已校验模型|Missing verified starter'));
@@ -1289,7 +1305,8 @@ async function deployStarter(pin) {
        throw new Error(t('未确认模型驻留|Model residency not confirmed'));
     await refresh();
     if(!working&&models.some(m=>m.name===p.model&&'sha256:'+m.digest===v.digest))selectModel(p.model);
-    resultMessage=p.model+' · '+t('实际推理通过|Real inference passed')+' · '+(layers>0?t('请求 GPU，实际卸载未测量|GPU requested, placement unmeasured'):'CPU');
+    const seconds=Math.max(0,(performance.now()-deploymentStarted)/1000);
+    resultMessage=p.model+' · '+t('实际推理通过|Real inference passed')+' · '+(layers>0?t('请求 GPU，实际卸载未测量|GPU requested, placement unmeasured'):'CPU')+' · '+starterAcquisitionText(acquisition)+' · '+t('本次部署耗时 |This deployment elapsed ')+seconds.toFixed(1)+'s';
     smartText(resultMessage,'ready');
     if(!$('manager').open)toast(resultMessage);
   }catch(e){
