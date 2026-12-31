@@ -420,6 +420,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          fetch-depth: 2
           persist-credentials: false
       - name: Provision exact official external Linux CPU engine (no native compilation)
         run: |
@@ -581,6 +582,46 @@ jobs:
           package="$temporary/$(basename "$1" .tar.gz)"
           cmp "$package/burncloud" target/release/burncloud
           python3 scripts/test-benchmark-sender.py --binary "$package/burncloud" --sender "$package/scripts/benchmark-peer-sender.py" --receiver "$package/scripts/benchmark-peer-receiver.py" --fixture "$fixture" --sha256 "$pin"
+      - name: Actual bounded Linux reverse model receiver resume (isolated synthetic only)
+        id: physical_reverse
+        if: matrix.group == 'peer-systemd'
+        timeout-minutes: 3
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]] && git rev-parse --verify HEAD^1 >/dev/null 2>&1; then
+            changed="$(git diff --name-only HEAD^1 HEAD)"
+            if ! grep -Eq '^(scripts/(test-)?physical-wan-model-receiver\.py|\.github/workflows/check\.yml)$' <<<"$changed"; then
+              echo 'Reverse receiver unchanged; dedicated actual fixture not needed'
+              exit 0
+            fi
+          fi
+          sha="$(python3 -c 'import json; print(json.load(open("dist/release-candidate.json"))["binary_sha256"])')"
+          report="$RUNNER_TEMP/physical-reverse-receiver.json"
+          sudo unshare --net -- bash -c '
+            set -euo pipefail
+            ip link set lo up
+            [[ $(ip -o link show | wc -l) == 1 ]]
+            runuser -u "$1" -- python3 "$2" --binary "$3" --binary-sha256 "$4"
+          ' _ "$(id -un)" "$PWD/scripts/test-physical-wan-model-receiver.py" "$PWD/target/release/burncloud" "$sha" > "$report"
+          python3 - "$report" <<'PY2'
+          import json,sys,pathlib
+          p=pathlib.Path(sys.argv[1]);r=json.loads(p.read_text())
+          manifest=json.load(open("dist/release-candidate.json"))
+          assert r["result"]=="pass" and r["binary_sha256"]==manifest["binary_sha256"]
+          assert r["full_origin_bytes"]==0 and r["full_sha"] is True and r["short_probe_refused"] is True
+          assert r["probe_peer_bytes"]>=4194304 and r["full_reused_bytes"]>=r["probe_peer_bytes"]
+          r["source_sha"]=manifest["source_sha"]
+          p.write_text(json.dumps(r,indent=2)+"\n")
+          PY2
+          echo 'ran=true' >> "$GITHUB_OUTPUT"
+      - name: Publish exact bounded reverse receiver evidence
+        if: steps.physical_reverse.outputs.ran == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: burncloud-node-physical-reverse-receiver-evidence
+          path: ${{ runner.temp }}/physical-reverse-receiver.json
+          if-no-files-found: error
+          retention-days: 7
       - name: Actual verified cache auto-seed A-to-B-to-C (isolated synthetic only)
         if: matrix.group == 'peer-systemd'
         timeout-minutes: 4
