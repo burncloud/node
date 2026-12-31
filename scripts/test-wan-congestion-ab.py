@@ -95,16 +95,58 @@ class Node:
 
 
 def sender_counts(state):
-    o=state["upload_observation"];rows=o["active"]+o["recent_closed"]
+    o=state["upload_observation"];active=o["active"];closed=o["recent_closed"];rows=active+closed
     fields=("prepared_bytes","quic_submitted_body_bytes","transport_acked_body_bytes","active_pieces",
             "interrupted_pieces","ack_wait_timeouts","peer_stopped_pieces","ack_wait_errors")
     out={k:sum(row[k] for row in rows) for k in fields}
-    selected=[row["transport"]["selected"] for row in rows if row["transport"]["selected"] is not None]
-    if selected:
-        p=selected[-1]
+    # Recent closed snapshots remain useful for cumulative body accounting,
+    # but must not masquerade as the currently transferring connection.
+    payload=[row for row in active if row["active_pieces"]>0]
+    selected=lambda row:row["transport"]["selected"]
+    out["active_payload_sessions"]=len(payload)
+    out["active_selected_paths"]=sum(selected(row) is not None for row in active)
+    out["closed_selected_paths"]=sum(selected(row) is not None for row in closed)
+    out["path_scope"]="unavailable"
+    row=None
+    if payload:
+        if len(payload)==1 and selected(payload[0]) is not None:
+            row=payload[0];out["path_scope"]="active-payload"
+        elif len(payload)>1:out["path_scope"]="ambiguous-active-payload"
+    elif active:
+        if len(active)==1 and selected(active[0]) is not None:
+            row=active[0];out["path_scope"]="active-idle"
+        elif len(active)>1:out["path_scope"]="ambiguous-active-idle"
+    elif closed:
+        # Preserve a terminal observation for historical short-fixture
+        # reports only. A closed path is never a fresh phase sample.
+        latest=closed[-1]
+        if selected(latest) is not None:
+            row=latest;out["path_scope"]="closed-history"
+    if row is not None:
+        p=selected(row)
+        out["path_attempt"]=row["attempt"]
+        out["path_elapsed_ms"]=row["elapsed_ms"]
         out["path"]={k:p[k] for k in ("kind","rtt_ms","cwnd_bytes","mtu_bytes","sent_packets",
                                       "lost_packets","congestion_events","quic_tx_bytes","bandwidth_estimate_bps")}
     return out
+
+
+def sender_path_controls():
+    def entry(attempt,active,cwnd):
+        path={"kind":"direct_ipv4","rtt_ms":175,"cwnd_bytes":cwnd,"mtu_bytes":1452,"sent_packets":8,
+              "lost_packets":1,"congestion_events":1,"quic_tx_bytes":1000,"bandwidth_estimate_bps":None} if cwnd else None
+        return {"attempt":attempt,"elapsed_ms":20,"prepared_bytes":4096,"quic_submitted_body_bytes":4096,
+                "transport_acked_body_bytes":4096,"active_pieces":active,"interrupted_pieces":0,
+                "ack_wait_timeouts":0,"peer_stopped_pieces":0,"ack_wait_errors":0,"transport":{"selected":path}}
+    def observe(active,closed):return sender_counts({"upload_observation":{"active":active,"recent_closed":closed}})
+    old,new=entry(1,0,11111),entry(2,1,22222)
+    a=observe([new],[old]);need(a["path_attempt"]==2 and a["path"]["cwnd_bytes"]==22222 and a["path_scope"]=="active-payload" and a["transport_acked_body_bytes"]==8192,"active path replaced by closed state or changed aggregate accounting")
+    a=observe([entry(3,1,0)],[old]);need(a["path_scope"]=="unavailable" and "path" not in a,"missing current path credited closed state")
+    a=observe([new,entry(3,1,33333)],[old]);need(a["path_scope"]=="ambiguous-active-payload" and "path" not in a,"multiple payload paths silently attributed")
+    a=observe([entry(3,0,33333)],[old]);need(a["path_scope"]=="active-idle" and a["path_attempt"]==3,"idle active path mislabeled")
+    a=observe([], [old,entry(2,0,22222)]);need(a["path_scope"]=="closed-history" and a["path_attempt"]==2,"terminal closed receipt missing")
+    a=observe([], [old,entry(2,0,0)]);need(a["path_scope"]=="unavailable" and "path" not in a,"stale closed route borrowed across attempts")
+    a=observe([], []);need(a["path_scope"]=="unavailable" and "path" not in a,"empty telemetry invented route")
 
 
 def impairment_valid(report):
@@ -237,7 +279,8 @@ def main():
         # Zero verified bytes can still be an observed low-throughput failure.
         zero=copy.deepcopy(base);zero.update(peer_bytes=0,proxy_coverage_proven=False)
         need(impairment_valid(zero),"verified-zero impaired-path case not classified")
-        print("6 offline impairment proof controls passed")
+        sender_path_controls()
+        print("13 offline impairment and sender path freshness controls passed")
         return
     need(args.binary is not None and args.binary_sha256 is not None and args.report is not None,
          "binary, exact binary SHA-256 and report required")
