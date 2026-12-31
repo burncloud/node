@@ -1,4 +1,4 @@
-name: Long dual-source shared-path comparison (test-only)
+name: Long verified-piece geometry comparison (test-only)
 on:
   pull_request:
     paths:
@@ -9,7 +9,7 @@ permissions:
   contents: read
   actions: read
 jobs:
-  dual-source-outage-957s:
+  piece-layout-outage-957s:
     if: github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-24.04
     timeout-minutes: 28
@@ -19,6 +19,10 @@ jobs:
         include:
           - cc: bbr3
             parallel: 2
+            layout: 4m
+          - cc: bbr3
+            parallel: 2
+            layout: 1m
     steps:
       - uses: actions/checkout@v4
         with:
@@ -37,16 +41,16 @@ jobs:
           import hashlib,io,os,pathlib,runpy,tarfile,zipfile
           d=pathlib.Path(os.environ["RUNNER_TEMP"])/"long-cc-candidate"
           d.mkdir(mode=0o700);artifact=d/"candidate.zip"
-          raw="fa083b3eb64f7b1fbb0e3d09962847a54325f5c670ca741df79080ef0fd08cbb"
-          source="162f22534f5554b7f43c6b3fb5e6c3ce9530ec33"
-          archive="d9ec59405249f4348a0efccbde4a4230ec3f3aa611cdb32f21e4055c426a9b54"
-          binary="e9ab8c21a4c306a9fdc825f89e32c91e4b1ef9f34c9a31ea1d37c171bbbe702e"
+          raw="6d75971746ea3e3a4ae5764bb33890e4b1b7441b5dd75ef4221ba95c10948540"
+          source="af018767d80475d5c12b54c5ba978ab8a316c57f"
+          archive="e4e838d1b585b42a543bf9fbb07786b6fd2d10fa8dc65d147c3a4e881377f2e1"
+          binary="37de3cd08096073bfafc3ce9ec0ea8196e7d7c585ef259422d6cb1c874f21604"
           fetch=runpy.run_path("scripts/verify-uploaded-candidate.py")["fetch_exact"]
-          fetch("https://api.github.com/repos/burncloud/node/actions/artifacts/18326877044",
-                os.environ["GH_TOKEN"],"18326877044","52956423371",raw,artifact,
+          fetch("https://api.github.com/repos/burncloud/node/actions/artifacts/18331768949",
+                os.environ["GH_TOKEN"],"18331768949","52971925311",raw,artifact,
                 artifact_name="burncloud-node-linux-x86_64")
           verify=runpy.run_path("scripts/verify-release-candidate.py")["verify_artifact"]
-          m=verify(artifact,raw,source,"0.3.2",archive,"52956423371")
+          m=verify(artifact,raw,source,"0.3.2",archive,"52971925311")
           assert m["binary_sha256"]==binary
           with zipfile.ZipFile(artifact) as z:
               with tarfile.open(fileobj=io.BytesIO(z.read("burncloud-node-0.3.2-linux-x86_64.tar.gz"))) as t:
@@ -58,6 +62,7 @@ jobs:
         env:
           CC: ${{ matrix.cc }}
           PARALLEL: ${{ matrix.parallel }}
+          LAYOUT: ${{ matrix.layout }}
         run: |
           set -euo pipefail
           out="$RUNNER_TEMP/long-cc-results"
@@ -73,14 +78,16 @@ jobs:
             tc filter add dev lo parent 1: protocol ipv6 prio 2 flower ip_proto udp classid 1:3
             tc filter add dev lo parent 1: protocol all prio 100 matchall classid 1:1
             tc -j filter show dev lo parent 1: > "$6/filters.json"
+            geometry=()
+            case "$7" in 1m) geometry+=(--small-pieces);; 4m) ;; *) exit 1;; esac
             python3 "$2" --owner "$1" --cc "$3" --parallel "$4" --binary "$5" \
-              --binary-sha256 e9ab8c21a4c306a9fdc825f89e32c91e4b1ef9f34c9a31ea1d37c171bbbe702e --sources 2 --profile outage --output "$6"
-          ' _ "$(id -un)" "$PWD/scripts/test-wan-long-congestion.py" "$CC" "$PARALLEL" "$RUNNER_TEMP/long-cc-candidate/burncloud" "$out"
+              --binary-sha256 37de3cd08096073bfafc3ce9ec0ea8196e7d7c585ef259422d6cb1c874f21604 --sources 2 --profile outage --output "$6" "${geometry[@]}"
+          ' _ "$(id -un)" "$PWD/scripts/test-wan-long-congestion.py" "$CC" "$PARALLEL" "$RUNNER_TEMP/long-cc-candidate/burncloud" "$out" "$LAYOUT"
       - name: Publish redacted exact measurement
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: burncloud-long-dual-source-${{ matrix.cc }}-streams-${{ matrix.parallel }}
+          name: burncloud-long-piece-layout-${{ matrix.layout }}-${{ matrix.cc }}-streams-${{ matrix.parallel }}
           path: |
             ${{ runner.temp }}/long-cc-results/result.json
             ${{ runner.temp }}/long-cc-results/receiver.json
