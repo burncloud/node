@@ -26,6 +26,18 @@ firewall, keys, ports, or historical data.
   a configured identity, file pin, or cap; the persistent configuration marker
   refuses silent changes. Preserve the original data, state and grants' privacy.
 
+## Sender congestion control
+
+The fixed units explicitly default to CUBIC, not an inherited manager variable.
+A trusted root-owned EnvironmentFile may explicitly select
+`BURNCLOUD_P2P_SENDER_CC=bbr3` for direct-only evaluation after operator
+approval. The selected policy participates in the persistent configuration
+marker and the actual startup/observe receipt; switching policy under an
+existing root fails closed. Historical markers without this field mean CUBIC
+and remain readable without modification. Use a fresh isolated state root for
+a different policy; do not delete or edit an existing root or revive grants.
+The current BBR3 candidate is not a new default or a WAN performance claim.
+
 ## Allocate the configured payload budget first
 
 Each process enforces its own payload cap, **not a shared host cap**. Two

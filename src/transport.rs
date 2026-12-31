@@ -372,8 +372,10 @@ fn checked_destination_with_policy(
     Ok(address)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SenderCc {
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum SenderCc {
+    #[default]
     Cubic,
     Bbr3,
 }
@@ -386,7 +388,7 @@ impl SenderCc {
             _ => bail!("BURNCLOUD_P2P_SENDER_CC must be cubic or bbr3"),
         }
     }
-    fn selected(relay: bool) -> Result<Self> {
+    pub(crate) fn selected(relay: bool) -> Result<Self> {
         let value = match crate::config::var("BURNCLOUD_P2P_SENDER_CC") {
             Ok(value) => value,
             Err(std::env::VarError::NotPresent) => "cubic".into(),
@@ -396,7 +398,11 @@ impl SenderCc {
         };
         Self::parse(&value, relay)
     }
-    fn label(self) -> &'static str {
+    #[cfg(all(feature = "inference", target_os = "linux"))]
+    pub(crate) fn is_cubic(&self) -> bool {
+        *self == Self::Cubic
+    }
+    pub(crate) fn label(self) -> &'static str {
         match self {
             Self::Cubic => "cubic",
             Self::Bbr3 => "bbr3",
@@ -428,7 +434,7 @@ pub(crate) enum SeedTransport {
     PrivateIpv4(Ipv4Addr),
     AuthenticatedRelay,
     #[cfg(target_os = "linux")]
-    ResidentIpv4(Ipv4Addr, u16),
+    ResidentIpv4(Ipv4Addr, u16, SenderCc),
 }
 
 #[cfg(feature = "inference")]
@@ -559,7 +565,7 @@ impl Node {
             }
             SeedTransport::AuthenticatedRelay => (None, 0),
             #[cfg(target_os = "linux")]
-            SeedTransport::ResidentIpv4(ip, port) => {
+            SeedTransport::ResidentIpv4(ip, port, _) => {
                 ensure!(
                     port >= 1024 && valid_ip(&SocketAddr::from((ip, port))),
                     "resident sender requires an explicit unicast IPv4 and nonprivileged port"
@@ -576,7 +582,11 @@ impl Node {
             "one-shot seed transport policy mismatch"
         );
         let allowed_relays = relay_mode.relay_map();
-        let sender_cc = SenderCc::selected(relay)?;
+        let sender_cc = match transport {
+            #[cfg(target_os = "linux")]
+            SeedTransport::ResidentIpv4(_, _, selected) => selected,
+            _ => SenderCc::selected(relay)?,
+        };
         let config = QuicTransportConfig::builder()
             .max_concurrent_bidi_streams((PER_CONNECTION as u32).into())
             .max_concurrent_uni_streams(0u32.into())
