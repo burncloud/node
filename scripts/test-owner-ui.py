@@ -130,6 +130,23 @@ def check_shared_usage_ui(browser, server, out):
         expect(page.locator("#sharedConsentEnable")).to_be_enabled(timeout=15000)
         stale_guard = server.checked("/api/worker/consent")["owner_activation_guard"]
         expect(page.locator("#sharedConsentTarget")).to_contain_text("sha256:" + base["CHAT_SHA"])
+        # The full pin must be readable, not horizontally clipped by the
+        # manager. Check real rendered text rectangles at desktop and mobile.
+        def check_pin_wrap():
+            target = page.locator("#sharedConsentTarget")
+            expect(target).to_contain_text("sha256:" + base["CHAT_SHA"])
+            assert target.evaluate("""el => {
+                const box = el.getBoundingClientRect();
+                const range = document.createRange(); range.selectNodeContents(el);
+                const lines = Array.from(range.getClientRects());
+                return el.clientWidth > 0 && el.scrollWidth <= el.clientWidth + 1 &&
+                    lines.length > 0 && lines.every(r => r.left >= box.left - 1 &&
+                    r.right <= box.right + 1 && r.right <= window.innerWidth + 1);
+            }"""), "rendered model pin overflows its visible width"
+        check_pin_wrap()
+        page.set_viewport_size({"width": 390, "height": 844})
+        check_pin_wrap()
+        page.set_viewport_size({"width": 1280, "height": 800})
         assert stale_guard["instance_id"] not in page.locator("#ownerPanel").inner_text()
         dialog_choice["accept"] = False
         page.locator("#sharedConsentEnable").click()
@@ -238,7 +255,7 @@ def check_shared_usage_ui(browser, server, out):
         return {"method": "GET", "read_count": requests.count("GET"), "actual_chat_jobs": 1,
                 "owner_consent_post_count": len(consent_posts), "dismissed_no_post": True,
                 "stale_guard_refused_without_reopen": True, "fresh_guard_activated": True,
-                "shared_only_pause_kept_local_intake": True, "guard_not_rendered": True,
+                "shared_only_pause_kept_local_intake": True, "guard_not_rendered": True, "full_pin_wrap_desktop_and_mobile": True,
                 "input_tokens": usage["prompt_tokens"], "output_tokens": usage["completion_tokens"],
                 "warmup_excluded": True, "pause_kept_counters": True, "local_resume_did_not_reauthorize": True, "invalid_cleared": True,
                 "explicit_only": True, "screenshot_sha256": hashlib.sha256(png.read_bytes()).hexdigest(),
