@@ -267,6 +267,45 @@ function Check-ModelProof([object]$Proof,[string]$Name,[string]$Hash,[long]$Leng
 }
 # Older candidates can still resume the verified cache. Only a newer runtime
 # that actually supplies validated phase observations may claim these metrics.
+# Anonymous scheduler outcomes only; never copy raw peer errors or identities.
+function Recovery-Observation([object]$Raw,[object]$Transport,[long]$Retries) {
+    Require ($null -ne $Raw -and (Count-Exact $Raw.schema) -eq 1 -and $null -ne $Transport) 'Invalid peer recovery observation'
+    $seen=@{};$known=@{};$sources=@();$failures=0L
+    foreach ($p in @($Transport.peers)) {$known[[long]$p.attempt]=$true}
+    Require (@($Raw.sources).Count -le 32) 'Excessive peer recovery rows'
+    $outcomes=@('serial_recovery_started','serial_retry','old_epoch_ignored','already_retired',
+        'retired_nonrecoverable','retired_consecutive_budget','retired_lifetime_budget')
+    $retired=@('retired_nonrecoverable','retired_consecutive_budget','retired_lifetime_budget')
+    foreach ($row in @($Raw.sources)) {
+        $a=Count-Exact $row.attempt
+        Require ($a -lt 32L -and $known.ContainsKey($a) -and -not $seen.ContainsKey($a)) 'Invalid peer recovery ordinal'
+        $seen[$a]=$true;$safe=[ordered]@{attempt=$a}
+        foreach($k in @('failures','recoverable_failures','body_deadlines','nonrecoverable_failures','consecutive_interruptions','lifetime_interruptions')){
+            $safe[$k]=Count-Exact $row.$k
+            Require ($safe[$k] -le 1000000L) 'Peer recovery metric out of bounds'
+        }
+        Require ($safe.failures -gt 0 -and $safe.recoverable_failures+$safe.nonrecoverable_failures -eq $safe.failures -and
+            $safe.body_deadlines -le $safe.recoverable_failures -and $safe.consecutive_interruptions -le 3 -and
+            $safe.lifetime_interruptions -le 24 -and $safe.consecutive_interruptions -le $safe.lifetime_interruptions -and
+            $safe.lifetime_interruptions -le $safe.recoverable_failures) 'Peer recovery counters do not reconcile'
+        Require ($row.last_disposition -is [string] -and $row.last_disposition -cin $outcomes) 'Invalid peer recovery disposition'
+        $reason=$row.retired_reason
+        if ($null -ne $reason) {
+            Require ($reason -is [string] -and $reason -cin $retired -and
+                ($row.last_disposition -ceq $reason -or $row.last_disposition -ceq 'already_retired')) 'Invalid peer retirement reason'
+            if ($reason -ceq 'retired_consecutive_budget') { Require ($safe.consecutive_interruptions -eq 3) 'Consecutive retry budget not exhausted' }
+            if ($reason -ceq 'retired_lifetime_budget') { Require ($safe.lifetime_interruptions -eq 24) 'Lifetime retry budget not exhausted' }
+            if ($reason -ceq 'retired_nonrecoverable') { Require ($safe.nonrecoverable_failures -gt 0) 'Missing nonrecoverable failure' }
+        } else {
+            Require ($row.last_disposition -cnotin ($retired+@('already_retired'))) 'Retired peer lacks first retirement reason'
+        }
+        $safe.last_disposition=$row.last_disposition;$safe.retired_reason=$reason
+        $failures+=$safe.failures
+        $sources+=,$safe
+    }
+    Require ($failures -le $Retries) 'Peer recovery failures exceed scheduler retry count'
+    return [ordered]@{schema=1;sources=$sources}
+}
 function Phase-Observation([object]$Last,[long]$PeerBytes,[long]$Contributors) {
     if ($null -eq $Last.PSObject.Properties['phases']) { return $null }
     $phase=$Last.phases
@@ -308,18 +347,22 @@ function Phase-Observation([object]$Last,[long]$PeerBytes,[long]$Contributors) {
         $peak=Count-Exact $raw.peak_piece_requests
         $sourcePeak=Count-Exact $raw.peak_piece_requests_per_source
         $deadlines=Count-Exact $raw.body_deadlines
-        $last=$raw.last_payload_ms
+        $lastPayload=$raw.last_payload_ms
         Require ($bytes -ge $PeerBytes -and $active -le $peak -and $sourcePeak -le $peak -and (($peak -gt 0) -eq ($sourcePeak -gt 0))) 'Invalid peer payload observation accounting'
-        Require (($bytes -gt 0) -eq ($null -ne $last) -and ($bytes -gt 0) -eq ($null -ne $payload)) 'Raw payload timing mismatch'
-        if ($null -ne $last) {
-            $last=Count-Exact $last
-            Require ($payload -le $last -and $last -le $elapsed -and $peak -gt 0) 'Raw payload timing mismatch'
+        Require (($bytes -gt 0) -eq ($null -ne $lastPayload) -and ($bytes -gt 0) -eq ($null -ne $payload)) 'Raw payload timing mismatch'
+        if ($null -ne $lastPayload) {
+            $lastPayload=Count-Exact $lastPayload
+            Require ($payload -le $lastPayload -and $lastPayload -le $elapsed -and $peak -gt 0) 'Raw payload timing mismatch'
         }
         if ($deadlines -gt 0) { Require ($peak -gt 0) 'Invalid peer payload observation accounting' }
-        $safe['peer_payload_observation']=[ordered]@{raw_body_bytes=$bytes;last_payload_ms=$last;active_piece_requests=$active;peak_piece_requests=$peak;peak_piece_requests_per_source=$sourcePeak;body_deadlines=$deadlines}
+        $safe['peer_payload_observation']=[ordered]@{raw_body_bytes=$bytes;last_payload_ms=$lastPayload;active_piece_requests=$active;peak_piece_requests=$peak;peak_piece_requests_per_source=$sourcePeak;body_deadlines=$deadlines}
     }
     if ($null -ne $phase.PSObject.Properties['transport_observation']) {
         $safe['transport_observation']=Transport-Observation $phase.transport_observation $elapsed
+    }
+    if ($null -ne $phase.PSObject.Properties['peer_recovery_observation']) {
+        Require ($safe.Contains('transport_observation')) 'Peer recovery requires anonymous transport observations'
+        $safe['peer_recovery_observation']=Recovery-Observation $phase.peer_recovery_observation $safe.transport_observation (Count-Exact $Last.retries)
     }
     return $safe
 }

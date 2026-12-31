@@ -57,6 +57,74 @@ def recovery_proof(rows):
             'retry_delta': rows[-1]['retries'] - warm[-1]['retries']}
 
 
+# A real one-source outage is also an end-to-end check of the anonymous
+# scheduler diagnostic. A valid synthetic JSON alone would not prove that
+# the actual transfer emitted it or that it matched the published retry frame.
+RECOVERY_KEYS = {
+    'attempt', 'failures', 'recoverable_failures', 'body_deadlines',
+    'nonrecoverable_failures', 'consecutive_interruptions',
+    'lifetime_interruptions', 'last_disposition', 'retired_reason',
+}
+RECOVERY_COUNTERS = RECOVERY_KEYS - {'last_disposition', 'retired_reason'}
+RECOVERY_ACTIVE = {'serial_recovery_started', 'serial_retry', 'old_epoch_ignored'}
+
+
+def checked_recovery(frame):
+    phase = frame.get('phases', {}).get('peer_recovery_observation')
+    if phase is None:
+        need(not frame.get('peer_bytes', 0), 'missing recovery diagnostic on verified frame')
+        return None
+    need(type(phase) is dict and set(phase) == {'schema', 'sources'}
+         and type(phase['schema']) is int and phase['schema'] == 1
+         and type(phase['sources']) is list and len(phase['sources']) <= 1,
+         'unexpected recovery diagnostic envelope for one source')
+    if not phase['sources']:
+        return None
+    row = phase['sources'][0]
+    need(type(row) is dict and set(row) == RECOVERY_KEYS
+         and all(type(row[key]) is int and row[key] >= 0 for key in RECOVERY_COUNTERS),
+         'invalid anonymous recovery diagnostic fields')
+    need(row['failures'] > 0 and row['failures'] <= frame['retries']
+         and row['recoverable_failures'] == row['failures']
+         and row['body_deadlines'] <= row['recoverable_failures']
+         and row['nonrecoverable_failures'] == 0
+         and 0 < row['lifetime_interruptions'] < 24
+         and row['lifetime_interruptions'] <= row['recoverable_failures']
+         and 0 <= row['consecutive_interruptions'] < 3
+         and row['last_disposition'] in RECOVERY_ACTIVE
+         and row['retired_reason'] is None,
+         'recovery diagnostic contradicts live one-source recovery')
+    return row.copy()
+
+
+def diagnostic_proof(rows):
+    seen = []
+    for sample in rows:
+        row = sample['peer_recovery']
+        if row is None:
+            need(not seen, 'published recovery diagnostic disappeared')
+            continue
+        if seen:
+            before = seen[-1]['peer_recovery']
+            need(row['attempt'] == before['attempt']
+                 and all(row[key] >= before[key] for key in
+                         ('failures', 'recoverable_failures', 'body_deadlines',
+                          'lifetime_interruptions')),
+                 'recovery diagnostic counters or anonymous ordinal regressed')
+        seen.append(sample)
+    if not seen:
+        return {'actual_recoverable_failure_observed': False,
+                'verified_progress_after_failure': False, 'final': None}
+    first = seen[0]
+    progressed = any(s['elapsed_ms'] > first['elapsed_ms']
+                     and s['peer_bytes'] > first['peer_bytes']
+                     and s['peer_recovery']['consecutive_interruptions'] == 0
+                     for s in seen[1:])
+    return {'actual_recoverable_failure_observed': True,
+            'verified_progress_after_failure': progressed,
+            'final': seen[-1]['peer_recovery']}
+
+
 def child(a):
     need(os.geteuid() != 0, 'test Node owner must be nonroot')
     netem()
@@ -105,7 +173,8 @@ def child(a):
                         'origin_bytes':int(last.get('origin_bytes',0)),
                         'retries':int(last.get('retries',0)),
                         'active_requests':int(p.get('active_piece_requests',0)),
-                        'peak_requests':int(p.get('peak_piece_requests_per_source',0))}
+                        'peak_requests':int(p.get('peak_piece_requests_per_source',0)),
+                        'peer_recovery':checked_recovery(last)}
             while (time.monotonic_ns()-start) < DURATION*1_000_000_000:
                 rows.append(sample())
                 time.sleep(.5)
@@ -132,7 +201,8 @@ def child(a):
                 'routes':routes,'first_verified_ms':last.get('phases',{}).get('first_verified_peer_piece_ms'),
                 'disk_verified_bytes':checked,'full_hash_verified':False,'grant_revoked':True,
                 'transfer_live_at_observation_end':live,'samples':rows,
-                'sender':src_observation,'recovery':recovery_proof(rows)})
+                'sender':src_observation,'recovery':recovery_proof(rows),
+                'scheduler_recovery':diagnostic_proof(rows)})
         finally:
             if receiver: receiver.stop()
             if worker: worker.join(5)
@@ -187,11 +257,14 @@ def supervisor(a):
         report['gate']=gate(report['samples'],report['peer_bytes'],report['elapsed_ms'],report['first_verified_ms'],
                             report['origin_bytes'],report['disk_verified_bytes'],coverage,False)
         p=report['recovery']
+        diagnostic=report['scheduler_recovery']
         passed=all((coverage,report['transfer_live_at_observation_end'],report['gate']['pass'],
-                    p['initial_parallel_proven'],p['post_outage_serial_observed'],p['reramp_observed'],p['retry_delta']>0))
+                    p['initial_parallel_proven'],p['post_outage_serial_observed'],p['reramp_observed'],p['retry_delta']>0,
+                    diagnostic['actual_recoverable_failure_observed'],
+                    diagnostic['verified_progress_after_failure']))
         report['result']='pass' if passed else 'fail'
         write_new(a.output/'result.json',report)
-        print(json.dumps({'result':report['result'],'recovery':p,'gate':report['gate'],'blackout_proven':coverage}))
+        print(json.dumps({'result':report['result'],'recovery':p,'scheduler_recovery':diagnostic,'gate':report['gate'],'blackout_proven':coverage}))
         need(passed,'direct recovery or re-ramp evidence gate not met')
     finally:
         if proc.poll() is None:
@@ -210,6 +283,37 @@ def self_test():
     need(not recovery_proof(no_retry)['post_outage_serial_observed'],'no retry accepted')
     need(config_matches({'options':{'delay':{'delay':.1},'loss-random':{'loss':1.0}}},100),'valid blackout rejected')
     need(not config_matches({'options':{'delay':{'delay':.1}}},100),'unimpaired path accepted as blackout')
+    # These controls cannot substitute for the 305s actual candidate run.
+    from copy import deepcopy
+    def frame(row, retries=1):
+        return {'peer_bytes': PIECE, 'retries': retries, 'phases': {
+            'peer_recovery_observation': {'schema': 1, 'sources': [row]}}}
+    row={'attempt':0,'failures':1,'recoverable_failures':1,'body_deadlines':0,
+         'nonrecoverable_failures':0,'consecutive_interruptions':0,'lifetime_interruptions':1,
+         'last_disposition':'serial_recovery_started','retired_reason':None}
+    checked=checked_recovery(frame(row))
+    need(checked == row, 'valid anonymous diagnostic rejected')
+    proof=diagnostic_proof([{'elapsed_ms':1,'peer_bytes':PIECE,'peer_recovery':None},
+                            {'elapsed_ms':2,'peer_bytes':PIECE,'peer_recovery':checked},
+                            {'elapsed_ms':3,'peer_bytes':2*PIECE,'peer_recovery':checked}])
+    need(proof['actual_recoverable_failure_observed'] and proof['verified_progress_after_failure'],
+         'verified progress after recovery not recognized')
+    need(not diagnostic_proof([{'elapsed_ms':1,'peer_bytes':PIECE,'peer_recovery':checked}])
+         ['verified_progress_after_failure'], 'a single diagnostic observation proved recovery')
+    def rejected(f):
+        try:
+            f()
+        except (RuntimeError, AssertionError, ValueError):
+            return
+        raise AssertionError('unsafe recovery evidence accepted')
+    for key, value in [('ticket','synthetic-sensitive-field'), ('failures',2),
+                       ('failures',True), ('retired_reason','retired_consecutive_budget'),
+                       ('nonrecoverable_failures',1),('lifetime_interruptions',24)]:
+        bad=deepcopy(row);bad[key]=value
+        rejected(lambda: checked_recovery(frame(bad)))
+    rejected(lambda: checked_recovery({'peer_bytes':PIECE,'retries':0}))
+    rejected(lambda: diagnostic_proof([{'elapsed_ms':1,'peer_bytes':PIECE,'peer_recovery':checked},
+                                        {'elapsed_ms':2,'peer_bytes':PIECE,'peer_recovery':None}]))
     print('Direct outage observation controls PASS')
 
 

@@ -5,7 +5,7 @@ $source=Join-Path $PSScriptRoot 'test-native-pinned-model-p2p.ps1'
 $tokens=$null;$errors=$null
 $ast=[Management.Automation.Language.Parser]::ParseFile($source,[ref]$tokens,[ref]$errors)
 if ($errors.Count -gt 0) { throw ($errors | Out-String) }
-$wanted=@('Require','Set-PilotProcessEnvironment','Check-FollowOnOptIn','Check-TicketEnvelope','Start-NoBomTicketChild','Count-Exact','Expected-RelayPolicy','Decode-OwnedRelayConfig','Requested-DirectParallelism','Check-ReceiverStatus','Local-Directory','Local-File','Resolve-PrivateTicketFile','Resolve-OwnerRelayAuthPath','Read-OwnedRelayConfig','Check-ModelProof','Phase-Observation','Network-Observation','Transport-Observation','Check-LongDirectProbe','Long-Direct-Window','Probe-Receipt','Transfer-Totals','Transfer-Receipt','Partial-Observation','Full-Transfer-Sample','Check-ForcedRoute')
+$wanted=@('Require','Set-PilotProcessEnvironment','Check-FollowOnOptIn','Check-TicketEnvelope','Start-NoBomTicketChild','Count-Exact','Expected-RelayPolicy','Decode-OwnedRelayConfig','Requested-DirectParallelism','Check-ReceiverStatus','Local-Directory','Local-File','Resolve-PrivateTicketFile','Resolve-OwnerRelayAuthPath','Read-OwnedRelayConfig','Check-ModelProof','Phase-Observation','Network-Observation','Transport-Observation','Recovery-Observation','Check-LongDirectProbe','Long-Direct-Window','Probe-Receipt','Transfer-Totals','Transfer-Receipt','Partial-Observation','Full-Transfer-Sample','Check-ForcedRoute')
 $defs=@($ast.EndBlock.Statements | Where-Object {$_ -is [Management.Automation.Language.FunctionDefinitionAst] -and $_.Name -in $wanted})
 if ($defs.Count -ne $wanted.Count) { throw 'Missing receipt functions' }
 . ([ScriptBlock]::Create(($defs | ForEach-Object {$_.Extent.Text}) -join "`n"))
@@ -308,6 +308,34 @@ $rawObservation.peak_piece_requests_per_source=1L;$rawObservation.raw_body_bytes
 Expect-Failure {Phase-Observation $partial 0 0} 'Raw payload timing mismatch'
 $rawObservation.raw_body_bytes=200L;$phases.first_verified_peer_piece_ms=100L
 Expect-Failure {Phase-Observation $partial 600 2} 'Invalid peer payload observation accounting'
+# Anonymized scheduler recovery is separate from raw body or verified bytes.
+$recoverTransport=[ordered]@{peers=@([ordered]@{attempt=3L},[ordered]@{attempt=7L})}
+$recoveryRow=[pscustomobject]@{attempt=3L;failures=7L;recoverable_failures=6L;body_deadlines=2L;nonrecoverable_failures=1L;
+    consecutive_interruptions=3L;lifetime_interruptions=5L;last_disposition='already_retired';
+    retired_reason='retired_consecutive_budget';private_identity='private-recovery-fixture'}
+$recoveryRaw=[pscustomobject]@{schema=1L;sources=@($recoveryRow);private_raw_error='private-recovery-fixture'}
+$rr=Recovery-Observation $recoveryRaw $recoverTransport 9L
+Require ($rr.sources.Count -eq 1 -and $rr.sources[0].retired_reason -ceq 'retired_consecutive_budget' -and
+    $rr.sources[0].body_deadlines -eq 2 -and ($rr|ConvertTo-Json -Compress -Depth 6) -notmatch 'private-recovery-fixture') 'Peer recovery evidence incorrect or sensitive field leaked';$passed++
+$recoveryRow.attempt=8L
+Expect-Failure {Recovery-Observation $recoveryRaw $recoverTransport 9L} 'Invalid peer recovery ordinal'
+$recoveryRow.attempt=3L;$recoveryRaw.sources=@($recoveryRow,$recoveryRow)
+Expect-Failure {Recovery-Observation $recoveryRaw $recoverTransport 14L} 'Invalid peer recovery ordinal'
+$recoveryRaw.sources=@($recoveryRow);$recoveryRow.body_deadlines=7L
+Expect-Failure {Recovery-Observation $recoveryRaw $recoverTransport 9L} 'Peer recovery counters do not reconcile'
+$recoveryRow.body_deadlines=2L;$recoveryRow.last_disposition='private-recovery-fixture'
+Expect-Failure {Recovery-Observation $recoveryRaw $recoverTransport 9L} 'Invalid peer recovery disposition'
+$recoveryRow.last_disposition='already_retired';$recoveryRow.retired_reason=$null
+Expect-Failure {Recovery-Observation $recoveryRaw $recoverTransport 9L} 'Retired peer lacks first retirement reason'
+$recoveryRow.retired_reason='retired_consecutive_budget';$recoveryRow.consecutive_interruptions=2L
+Expect-Failure {Recovery-Observation $recoveryRaw $recoverTransport 9L} 'Consecutive retry budget not exhausted'
+$recoveryRow.consecutive_interruptions=3L
+Expect-Failure {Recovery-Observation $recoveryRaw $recoverTransport 6L} 'Peer recovery failures exceed scheduler retry count'
+$recoveryRow.retired_reason='retired_lifetime_budget';$recoveryRow.last_disposition='retired_lifetime_budget'
+Expect-Failure {Recovery-Observation $recoveryRaw $recoverTransport 9L} 'Lifetime retry budget not exhausted'
+$recoveryRaw.sources=@()
+$rr=Recovery-Observation $recoveryRaw $recoverTransport 0L
+Require ($rr.sources.Count -eq 0) 'Empty recovery observation failed';$passed++
 Write-Output "Native pinned model receipt parser and synthetic controls: $passed passed; no model/network/GPU."
 
 # Redacted live WAN observation controls: no measurement becomes verified bytes.
@@ -357,6 +385,20 @@ Expect-Failure {Transport-Observation $transport 1000L} 'Invalid transport sampl
 $transport.peers[0].sample_elapsed_ms=500L
 $rawObservation.raw_body_bytes=700L
 $phases | Add-Member -NotePropertyName transport_observation -NotePropertyValue $transport
+# New recovery rows bind to the same published retry-count frame and the
+# transport's anonymous attempt ordinal; no verified-byte change.
+$previousRetries=$partial.retries
+$partial.retries=1L
+$phases | Add-Member -NotePropertyName peer_recovery_observation -NotePropertyValue ([pscustomobject]@{
+    schema=1L;sources=@([pscustomobject]@{attempt=0L;failures=1L;recoverable_failures=1L;body_deadlines=1L;
+        nonrecoverable_failures=0L;consecutive_interruptions=0L;lifetime_interruptions=1L;
+        last_disposition='serial_recovery_started';retired_reason=$null;ticket='private-recovery-fixture'})})
+$phaseWithRecovery=Phase-Observation $partial 600 2
+Require ($phaseWithRecovery.peer_recovery_observation.sources[0].lifetime_interruptions -eq 1L -and
+    $phaseWithRecovery.peer_payload_observation.raw_body_bytes -eq 700L -and
+    ($phaseWithRecovery|ConvertTo-Json -Depth 8 -Compress) -notmatch 'private-recovery-fixture') 'Phase recovery propagation failed';$passed++
+$partial.retries=$previousRetries
+$phases.PSObject.Properties.Remove('peer_recovery_observation')
 $traced=Full-Transfer-Sample $state $name $pin $len $true 'custom' $false $false 2000L $null
 Require ($traced.raw_body_bytes -eq 700L -and $traced.peer_bytes -eq 600L -and $traced.active_piece_requests -eq 1L -and
     $traced.receiver_transport.Count -eq 1 -and $traced.receiver_transport[0].receiver_cwnd_bytes -eq 100000L -and

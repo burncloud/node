@@ -3,7 +3,7 @@
 //! A bad piece is never marked present on disk.
 use super::{
     Content, Model, Network, PIECE, PieceLayout, Shared, Store, Ticket,
-    stats::{Progress, TransferPhases},
+    stats::{PeerRetryDisposition, Progress, TransferPhases},
     tickets,
 };
 use crate::{
@@ -545,18 +545,21 @@ impl SenderSlot {
         }
     }
 
-    fn failure(&mut self, epoch: u32, recoverable: bool) {
+    fn failure(&mut self, epoch: u32, recoverable: bool) -> PeerRetryDisposition {
         // A failed observation or old epoch cannot preserve an attractive
         // stale score; successful new pieces must earn it again.
         self.reset_score();
-        if self.bad || !self.seed || !recoverable {
+        if self.bad {
+            return PeerRetryDisposition::AlreadyRetired;
+        }
+        if !self.seed || !recoverable {
             self.bad = true;
-            return;
+            return PeerRetryDisposition::RetiredNonrecoverable;
         }
         // Failed streams launched before serial recovery must not immediately
         // exhaust its retry budget. They still count in transfer diagnostics.
         if epoch != self.epoch {
-            return;
+            return PeerRetryDisposition::OldEpochIgnored;
         }
         // Charge the first interruption of each recovery episode against the
         // same lifetime budget. Fast recovery must never replenish it.
@@ -564,17 +567,20 @@ impl SenderSlot {
         self.serial_direct_streak = 0;
         if self.total_interruptions >= MAX_TOTAL_INTERRUPTION_RETRIES {
             self.bad = true;
-            return;
+            return PeerRetryDisposition::RetiredLifetimeBudget;
         }
         if !self.serial {
             self.serial = true;
             self.reset_capacity();
             self.epoch = self.epoch.wrapping_add(1);
-            return;
+            return PeerRetryDisposition::SerialRecoveryStarted;
         }
         self.consecutive_interruptions += 1;
         if self.consecutive_interruptions >= MAX_CONSECUTIVE_INTERRUPTION_RETRIES {
             self.bad = true;
+            PeerRetryDisposition::RetiredConsecutiveBudget
+        } else {
+            PeerRetryDisposition::SerialRetry
         }
     }
 }
@@ -832,6 +838,11 @@ impl PieceJob<'_> {
                                     now,
                                 );
                             }
+                            self.phases.peer_recovery_success(
+                                *attempt,
+                                slots[src].consecutive_interruptions,
+                                slots[src].total_interruptions,
+                            );
                             p.record_peer(id.clone(), *attempt, &route, n);
                         }
                         Source::Registry(_) => p.origin += n,
@@ -842,7 +853,17 @@ impl PieceJob<'_> {
                 }
                 Err(e) => {
                     let retryable = e.downcast_ref::<RecoverablePeerStream>().is_some();
-                    slots[src].failure(epoch, retryable);
+                    let disposition = slots[src].failure(epoch, retryable);
+                    if let Source::Seed { attempt, .. } = sources[src].as_ref() {
+                        self.phases.peer_recovery_failure(
+                            *attempt,
+                            retryable,
+                            e.downcast_ref::<PeerPieceBodyDeadline>().is_some(),
+                            disposition,
+                            slots[src].consecutive_interruptions,
+                            slots[src].total_interruptions,
+                        );
+                    }
                     last_error = Some(e);
                     if task.2 == 0 {
                         pending.remove(&i);
@@ -1277,26 +1298,47 @@ mod sender_slots_tests {
         let second = slots[0].start();
         assert_eq!(original, second);
         slots[0].active -= 1;
-        slots[0].failure(original, true);
+        assert_eq!(
+            slots[0].failure(original, true),
+            super::PeerRetryDisposition::SerialRecoveryStarted
+        );
         assert!(slots[0].serial && !slots[0].bad);
         assert_eq!(next_source(&slots, 0, true), None);
         slots[0].active -= 1;
-        slots[0].failure(second, true);
+        assert_eq!(
+            slots[0].failure(second, true),
+            super::PeerRetryDisposition::OldEpochIgnored
+        );
         assert_eq!(slots[0].consecutive_interruptions, 0);
         assert_eq!(next_source(&slots, 0, true), Some(0));
         let serial = slots[0].start();
         assert_eq!(next_source(&slots, 0, true), None);
         slots[0].active -= 1;
-        slots[0].failure(serial, true);
+        assert_eq!(
+            slots[0].failure(serial, true),
+            super::PeerRetryDisposition::SerialRetry
+        );
         assert!(!slots[0].bad);
         slots[0].success(serial);
         assert_eq!(slots[0].consecutive_interruptions, 0);
-        for _ in 0..super::MAX_CONSECUTIVE_INTERRUPTION_RETRIES {
-            slots[0].failure(serial, true);
+        for i in 0..super::MAX_CONSECUTIVE_INTERRUPTION_RETRIES {
+            let expected = if i + 1 == super::MAX_CONSECUTIVE_INTERRUPTION_RETRIES {
+                super::PeerRetryDisposition::RetiredConsecutiveBudget
+            } else {
+                super::PeerRetryDisposition::SerialRetry
+            };
+            assert_eq!(slots[0].failure(serial, true), expected);
         }
         assert!(slots[0].bad);
+        assert_eq!(
+            slots[0].failure(serial, true),
+            super::PeerRetryDisposition::AlreadyRetired
+        );
         let mut checksum = SenderSlot::new(true);
-        checksum.failure(0, false);
+        assert_eq!(
+            checksum.failure(0, false),
+            super::PeerRetryDisposition::RetiredNonrecoverable
+        );
         assert!(checksum.bad && !checksum.serial);
         let mut origin = SenderSlot::new(false);
         origin.failure(0, true);

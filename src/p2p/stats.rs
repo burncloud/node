@@ -1,5 +1,6 @@
 use crate::transport::{Peer, PeerObservation, connection_observation};
 use iroh::endpoint::Connection;
+use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -66,6 +67,10 @@ impl Stats {
                 // mark a new verified piece before the byte frame is published.
                 live["first_verified_peer_piece_ms"] =
                     v["phases"]["first_verified_peer_piece_ms"].clone();
+                // Scheduler budget decisions belong to the stored retry-count
+                // frame, rather than a live observation between two frames.
+                live["peer_recovery_observation"] =
+                    v["phases"]["peer_recovery_observation"].clone();
                 snapshot["phases"] = live;
                 // Only the already-published verified frame may contribute.
                 // The elapsed tail advances while a transfer has no progress.
@@ -283,6 +288,40 @@ pub(super) struct Progress {
 /// A successful identity handshake, pinned table and first unverified payload
 /// read are distinct from a complete hashed and persisted piece. These fields
 /// contain no peer identities, ticket, addresses, or raw transport errors.
+/// Fixed anonymous scheduler outcomes, never a raw transport error or ticket.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum PeerRetryDisposition {
+    SerialRecoveryStarted,
+    SerialRetry,
+    OldEpochIgnored,
+    AlreadyRetired,
+    RetiredNonrecoverable,
+    RetiredConsecutiveBudget,
+    RetiredLifetimeBudget,
+}
+impl PeerRetryDisposition {
+    fn retired_reason(self) -> bool {
+        matches!(
+            self,
+            Self::RetiredNonrecoverable
+                | Self::RetiredConsecutiveBudget
+                | Self::RetiredLifetimeBudget
+        )
+    }
+}
+#[derive(Default, Serialize)]
+struct PeerRecoveryCounts {
+    failures: u64,
+    recoverable_failures: u64,
+    body_deadlines: u64,
+    nonrecoverable_failures: u64,
+    consecutive_interruptions: u8,
+    lifetime_interruptions: u8,
+    last_disposition: Option<PeerRetryDisposition>,
+    retired_reason: Option<PeerRetryDisposition>,
+}
+
 #[derive(Default)]
 struct PhaseTimes {
     dial_attempts: u64,
@@ -301,6 +340,7 @@ struct PhaseTimes {
     peak_peer_piece_requests_per_source: u64,
     active_by_source: BTreeMap<usize, u64>,
     peer_piece_body_deadlines: u64,
+    peer_recovery: BTreeMap<usize, PeerRecoveryCounts>,
 }
 struct PeerDiagnostic {
     observer: PeerObservation,
@@ -444,6 +484,47 @@ impl TransferPhases {
         let mut times = self.times.lock().unwrap();
         times.peer_piece_body_deadlines = times.peer_piece_body_deadlines.saturating_add(1);
     }
+    /// Only scheduler-processed failures count here; late duplicate hedge
+    /// responses and discovery failures are not charged to this budget.
+    pub(super) fn peer_recovery_failure(
+        &self,
+        attempt: usize,
+        recoverable: bool,
+        body_deadline: bool,
+        disposition: PeerRetryDisposition,
+        consecutive: u8,
+        lifetime: u8,
+    ) {
+        let mut times = self.times.lock().unwrap();
+        let row = times.peer_recovery.entry(attempt).or_default();
+        row.failures = row.failures.saturating_add(1);
+        if recoverable {
+            row.recoverable_failures = row.recoverable_failures.saturating_add(1);
+            if body_deadline {
+                row.body_deadlines = row.body_deadlines.saturating_add(1);
+            }
+        } else {
+            row.nonrecoverable_failures = row.nonrecoverable_failures.saturating_add(1);
+        }
+        row.last_disposition = Some(disposition);
+        if row.retired_reason.is_none() {
+            row.consecutive_interruptions = consecutive;
+            row.lifetime_interruptions = lifetime;
+            if disposition.retired_reason() {
+                row.retired_reason = Some(disposition);
+            }
+        }
+    }
+
+    pub(super) fn peer_recovery_success(&self, attempt: usize, consecutive: u8, lifetime: u8) {
+        if let Some(row) = self.times.lock().unwrap().peer_recovery.get_mut(&attempt)
+            && row.retired_reason.is_none()
+        {
+            row.consecutive_interruptions = consecutive;
+            row.lifetime_interruptions = lifetime;
+        }
+    }
+
     fn verified_peer_piece(&self) {
         self.mark(|t| &mut t.first_verified_peer_piece_ms);
     }
@@ -465,6 +546,14 @@ impl TransferPhases {
             "cache_scan_complete_ms": t.cache_scan_complete_ms,
             "first_peer_payload_ms": t.first_peer_payload_ms,
             "first_verified_peer_piece_ms": t.first_verified_peer_piece_ms,
+            "peer_recovery_observation": {
+                "schema": 1,
+                "sources": t.peer_recovery.iter().map(|(&attempt, row)| {
+                    let mut value = json!(row);
+                    value["attempt"] = json!(attempt);
+                    value
+                }).collect::<Vec<_>>(),
+            },
             "peer_payload_observation": {
                 "raw_body_bytes": t.raw_peer_body_bytes,
                 "last_payload_ms": t.last_peer_payload_ms,
@@ -679,6 +768,84 @@ impl Drop for Progress {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recovery_decisions_are_bound_to_published_retry_frame() {
+        let stats = Stats::default();
+        let mut progress = stats.begin("synthetic", "sha256:fixture", 128);
+        progress.phases.peer_recovery_failure(
+            0,
+            true,
+            true,
+            PeerRetryDisposition::SerialRecoveryStarted,
+            0,
+            1,
+        );
+        // An observer racing the scheduler may see raw progress, but cannot
+        // pair a newly charged scheduler failure with the previous retry count.
+        let (active, _) = stats.snapshots();
+        assert_eq!(active[0]["retries"], 0);
+        assert_eq!(
+            active[0]["phases"]["peer_recovery_observation"]["sources"],
+            json!([])
+        );
+        progress.retries = 1;
+        progress.update("retrying interrupted peer stream serially");
+        let (active, _) = stats.snapshots();
+        assert_eq!(active[0]["retries"], 1);
+        assert_eq!(
+            active[0]["phases"]["peer_recovery_observation"]["sources"][0]["lifetime_interruptions"],
+            1
+        );
+    }
+
+    #[test]
+    fn anonymous_recovery_counts_preserve_first_budget_retirement() {
+        let phases = TransferPhases::new(Instant::now());
+        let d = PeerRetryDisposition::SerialRecoveryStarted;
+        phases.peer_recovery_failure(3, true, false, d, 0, 1);
+        phases.peer_recovery_failure(3, true, false, PeerRetryDisposition::OldEpochIgnored, 0, 1);
+        phases.peer_recovery_failure(3, true, true, PeerRetryDisposition::SerialRetry, 1, 2);
+        phases.peer_recovery_success(3, 0, 2);
+        phases.peer_recovery_failure(3, true, false, PeerRetryDisposition::SerialRetry, 1, 3);
+        phases.peer_recovery_failure(3, true, false, PeerRetryDisposition::SerialRetry, 2, 4);
+        phases.peer_recovery_failure(
+            3,
+            true,
+            true,
+            PeerRetryDisposition::RetiredConsecutiveBudget,
+            3,
+            5,
+        );
+        // Late successful/failed results cannot hide why this peer retired.
+        phases.peer_recovery_success(3, 0, 5);
+        phases.peer_recovery_failure(3, false, false, PeerRetryDisposition::AlreadyRetired, 0, 5);
+        phases.peer_recovery_failure(
+            7,
+            false,
+            false,
+            PeerRetryDisposition::RetiredNonrecoverable,
+            0,
+            0,
+        );
+        let snapshot = phases.snapshot();
+        let recovery = &snapshot["peer_recovery_observation"];
+        assert_eq!(recovery["schema"], 1);
+        assert_eq!(recovery["sources"].as_array().unwrap().len(), 2);
+        let first = &recovery["sources"][0];
+        assert_eq!(
+            first,
+            &json!({"attempt":3,"failures":7,"recoverable_failures":6,
+            "body_deadlines":2,"nonrecoverable_failures":1,"consecutive_interruptions":3,
+            "lifetime_interruptions":5,"last_disposition":"already_retired",
+            "retired_reason":"retired_consecutive_budget"})
+        );
+        assert_eq!(
+            recovery["sources"][1]["retired_reason"],
+            "retired_nonrecoverable"
+        );
+        assert_eq!(recovery["sources"][1]["lifetime_interruptions"], 0);
+    }
 
     #[test]
     fn rolling_verified_goodput_is_bounded_and_detects_recent_collapse() {
