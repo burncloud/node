@@ -65,14 +65,27 @@ fn shared_open(app: &App) -> bool {
     }
 }
 
+/// Distinguish an actual receive-only configuration using a forbidden
+/// public relay from absent owner receive consent. No address, grant or
+/// authentication material is exposed, and neither condition permits a dial.
+fn receive_policy_reason(status: &Value) -> &'static str {
+    if status["enabled"] != true
+        || status["receive_only"] != true
+        || status["auto_seed_enabled"] != false
+    {
+        return "receive-only-required";
+    }
+    match (status["relay"].as_bool(), status["relay_policy"].as_str()) {
+        (Some(false), Some("disabled")) => "allowed",
+        (Some(true), Some("custom")) if status["relay_auth_configured"] == true => "allowed",
+        (Some(true), Some("public")) => "public-relay-forbidden",
+        (Some(true), Some("custom")) => "relay-auth-required",
+        _ => "receive-only-required",
+    }
+}
+
 fn receive_only_allowed(status: &Value) -> bool {
-    status["enabled"] == true
-        && status["receive_only"] == true
-        && status["auto_seed_enabled"] == false
-        && ((status["relay"] == false && status["relay_policy"] == "disabled")
-            || (status["relay"] == true
-                && status["relay_policy"] == "custom"
-                && status["relay_auth_configured"] == true))
+    receive_policy_reason(status) == "allowed"
 }
 
 pub(super) async fn preview(app: &App, profile: Profile) -> Value {
@@ -94,6 +107,7 @@ pub(super) async fn preview(app: &App, profile: Profile) -> Value {
     } else {
         "recorded-pinned-registry-license"
     };
+    let policy = receive_policy_reason(&app.store.network.status());
     json!({
         "schema":1,
         "target":"this-local-node",
@@ -111,7 +125,8 @@ pub(super) async fn preview(app: &App, profile: Profile) -> Value {
         "license_notice_sha256":crate::starter_notice::catalog_notice(profile.id).map(|(_,digest)|digest),
         "price_scope":"local-only-no-billing-request",
         "commercial_price":null,
-        "receive_only_allowed":receive_only_allowed(&app.store.network.status()),
+        "receive_only_allowed":policy=="allowed",
+        "receive_policy_reason":policy,
         "shared_intake_open":shared_open(app),
         "new_sharing_authorization":false
     })
@@ -175,6 +190,7 @@ mod tests {
         let direct = json!({"enabled":true,"receive_only":true,"auto_seed_enabled":false,
             "relay":false,"relay_policy":"disabled"});
         assert!(receive_only_allowed(&direct));
+        assert_eq!(receive_policy_reason(&direct), "allowed");
         for (key, value) in [
             ("enabled", json!(false)),
             ("receive_only", json!(false)),
@@ -188,7 +204,11 @@ mod tests {
         }
         let mut relay = direct;
         relay["relay"] = json!(true);
+        relay["relay_policy"] = json!("public");
+        assert_eq!(receive_policy_reason(&relay), "public-relay-forbidden");
+        assert!(!receive_only_allowed(&relay));
         relay["relay_policy"] = json!("custom");
+        assert_eq!(receive_policy_reason(&relay), "relay-auth-required");
         assert!(!receive_only_allowed(&relay));
         relay["relay_auth_configured"] = json!(true);
         assert!(receive_only_allowed(&relay));

@@ -1173,7 +1173,13 @@ function validStarterPreview(p) {
     Number.isSafeInteger(v.cold_required_bytes)&&v.cold_required_bytes===p.bytes+16*1024*1024+33*Math.ceil(p.bytes/(1024*1024))&&
     v.license_id==='Apache-2.0'&&v.license_notice_sha256===starterPins[p.id].notice&&v.license_source===(fixedGpuStarter(p)?'pinned-qwen-upstream-model-card':'recorded-pinned-registry-license')&&
     v.price_scope==='local-only-no-billing-request'&&v.commercial_price===null&&
-    typeof v.receive_only_allowed==='boolean'&&typeof v.shared_intake_open==='boolean'&&v.new_sharing_authorization===false;
+    typeof v.receive_only_allowed==='boolean'&&['allowed','public-relay-forbidden','relay-auth-required','receive-only-required'].includes(v.receive_policy_reason)&&
+    v.receive_only_allowed===(v.receive_policy_reason==='allowed')&&typeof v.shared_intake_open==='boolean'&&v.new_sharing_authorization===false;
+}
+function starterReceivePolicyRefusal(reason) {
+  if(reason==='public-relay-forbidden') return t('入门模型仅允许直连或所有者指定的可信认证中继；不会使用公共开发中继。|Starter model requires direct or owner-configured authenticated relay; public development relays are not used.');
+  if(reason==='relay-auth-required') return t('所有者指定的中继缺少认证配置；不会开始下载。|Owner-configured relay authentication is missing; download stopped.');
+  return t('缺少仅接收 P2P 授权；请先配置所有者允许的仅接收模式。|Receive-only P2P is not configured; select an owner-authorized receive-only mode first.');
 }
 function starterPreviewRefusal(p) {
   if(!validStarterPreview(p))return t('本机部署预检不完整；请刷新。|Local deployment preview incomplete; refresh.');
@@ -1181,7 +1187,7 @@ function starterPreviewRefusal(p) {
   if(v.shared_intake_open)return t('共享接单已开启；请先关闭共享，再部署本机模型。|Shared intake is open; close sharing before local deployment.');
   if(['existing-model-conflict','unavailable'].includes(v.cache_state))return t(starterCacheLabels[v.cache_state]);
   if(v.cache_state==='matching-manifest-unverified')return null;
-  if(!v.receive_only_allowed)return t('缺少仅接收 P2P 授权；请先配置所有者允许的仅接收模式。|Receive-only P2P is not configured; select an owner-authorized receive-only mode first.');
+  if(!v.receive_only_allowed)return starterReceivePolicyRefusal(v.receive_policy_reason);
   if(v.available_bytes===null)return t('无法观察磁盘可用空间；下载停止。|Caller-available disk space unknown; download stopped.');
   if(v.cache_state!=='partial-unverified'&&v.available_bytes<v.cold_required_bytes)
     return t('可用空间不足；下载停止，保留缓存。|Insufficient caller-available storage; download stopped, cache retained.');
@@ -1204,7 +1210,7 @@ function starterPreviewLines(p,plan) {
     v.shared_intake_open?t('共享接单已开启；先关闭。|Shared intake is open; close it first.'):
       t('共享接单关闭；本次不会授权共享。|Shared intake closed; this will not authorize sharing.'),
     v.receive_only_allowed?t('P2P 仅接收，关闭自动做种。|P2P receive-only; automatic seeding off.'):
-      t('P2P 仅接收未配置；缺权重时不会开始下载。|Receive-only P2P not configured; missing weights will not download.')
+      starterReceivePolicyRefusal(v.receive_policy_reason)
   ];
 }
 
@@ -1743,7 +1749,7 @@ async function deployStarter(pin) {
     const p=await starterProfile(pin,signal),layers=starterCompute(p);
     const checked=p.local_deployment_preview;
     if(checked.cache_state!==approved.cache_state||checked.receive_only_allowed!==approved.receive_only_allowed||
-       checked.shared_intake_open!==approved.shared_intake_open)
+       checked.receive_policy_reason!==approved.receive_policy_reason||checked.shared_intake_open!==approved.shared_intake_open)
        throw new Error(t('本机缓存或共享条件发生变化，请刷新并重新确认。|Local cache or sharing conditions changed; refresh and confirm again.'));
     let v=await starterVerify(p,signal);
     if(!v){
