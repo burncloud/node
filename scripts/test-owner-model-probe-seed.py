@@ -74,7 +74,26 @@ def controls():
             try:S["check_auth_status"](state,expected)
             except ValueError:pass
             else:raise ValueError("auth status mismatch accepted")
-        print("Offline owner readiness/refusal and auth metadata/status controls passed")
+        a.sender_cc="bbr3"
+        try:S["preflight"](a,pin,size)
+        except ValueError:pass
+        else:raise ValueError("explicit sender CC accepted on relay source")
+        a.sender_cc=None
+        for cc in ("cubic","bbr3"):
+            need(S["requested_sender_cc"](SimpleNamespace(sender_cc=cc,direct_only=True))==cc,
+                 "direct sender opt-in rejected")
+            need(S["check_sender_cc"]({"sender_congestion_control":cc},cc)==cc,
+                 "actual CC not confirmed")
+        need(S["check_sender_cc"]({},None) is None,"legacy default must remain compatible")
+        for state,cc in (({},"bbr3"),({"sender_congestion_control":"cubic"},"bbr3"),
+                         ({"sender_congestion_control":True},"bbr3")):
+            try:S["check_sender_cc"](state,cc)
+            except ValueError:pass
+            else:raise ValueError("missing or mismatched actual CC accepted")
+        try:S["requested_sender_cc"](SimpleNamespace(sender_cc="unknown",direct_only=True))
+        except ValueError:pass
+        else:raise ValueError("unknown algorithm accepted")
+        print("Offline owner readiness/refusal, explicit direct CC and auth metadata/status controls passed")
 
 def actual(binary,relay,report,authenticated=False):
     G=runpy.run_path(str(Path(__file__).with_name("test-relay-endpoint-groups.py")))

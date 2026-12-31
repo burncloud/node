@@ -74,7 +74,21 @@ def check_auth_status(state,expected):
     need((value is expected) or (not expected and "relay_auth_configured" not in state),
          "actual owner relay authorization configuration differs from request")
 
+def requested_sender_cc(a):
+    value=getattr(a,"sender_cc",None)
+    need(value is None or (value in ("cubic","bbr3") and getattr(a,"direct_only",False) is True),
+         "explicit sender congestion control requires owner direct-only source")
+    return value
+
+def check_sender_cc(state,expected):
+    if expected is not None:
+        need(state.get("sender_congestion_control")==expected,
+             "actual direct sender congestion control differs from request")
+        return expected
+    return None
+
 def preflight(a,model_pin=PIN,model_size=SIZE,allow_loopback=False):
+    requested_sender_cc(a)
     need(os.name=="posix" and Path("/proc/self").is_dir(),"Linux owner source required")
     binary,model=regular(a.binary),regular(a.model)
     need(os.access(binary,os.X_OK) and sha(binary)==pin_string(a.binary_sha256),"exact owner binary mismatch")
@@ -163,11 +177,13 @@ def run(a,model_pin=PIN,model_size=SIZE,model_name=MODEL,allow_loopback=False,
     binary,model,pem,cfg,count=preflight(a,model_pin,model_size,allow_loopback)
     auth=owner_auth_path(getattr(a,"owned_relay_auth_file",None))
     direct=getattr(a,"direct_only",False);policy="disabled" if direct else "custom"
+    sender_cc=requested_sender_cc(a);confirmed_sender_cc=None
     info={"scope":"local offline preflight; does not prove network readiness", "binary_sha256":a.binary_sha256,
           "source_sha":a.source_sha,"model_sha256":model_pin,"model_bytes":model_size,
           "recipient_public_sha256":a.recipient_sha256,"owned_relay_config_sha256":a.owned_relay_sha256,
           "owner_relay_count":count,"requested_relay_auth_configured":auth is not None,"upload_limit_bps":CAP,"result":"preflight-pass","source_profile":profile}
     if direct:info.update(relay_policy=policy,requested_udp_port=a.udp_port)
+    if sender_cc is not None:info["requested_sender_congestion_control"]=sender_cc
     if not (a.serve_probe or full):
         print(json.dumps(info));return info
     out=Path(a.output_dir)
@@ -184,6 +200,7 @@ def run(a,model_pin=PIN,model_size=SIZE,model_name=MODEL,allow_loopback=False,
              "BURNCLOUD_REGISTRY":"off","BURNCLOUD_LLAMA_ENGINE_DIR":"off",
              "BURNCLOUD_P2P":"direct" if direct else "relay",
              "BURNCLOUD_P2P_UPLOAD_BPS":str(CAP),"BURNCLOUD_P2P_PARALLELISM":"2"}
+        if sender_cc is not None:env["BURNCLOUD_P2P_SENDER_CC"]=sender_cc
         if direct:env["BURNCLOUD_P2P_PORT"]=str(a.udp_port)
         else:env["BURNCLOUD_P2P_RELAY_URLS"]=cfg.decode("ascii")
         if auth is not None:env["BURNCLOUD_P2P_RELAY_AUTH_FILE"]=str(auth)
@@ -217,6 +234,7 @@ def run(a,model_pin=PIN,model_size=SIZE,model_name=MODEL,allow_loopback=False,
             need(len(state["shares"])==1 and state["shares"][0]["digest"]=="sha256:"+model_pin
                  and state["shares"][0]["size"]==model_size,"unexpected source share scope")
             check_auth_status(state,auth is not None)
+            confirmed_sender_cc=check_sender_cc(state,sender_cc)
             snapshot=observation(state,policy,CAP)
             # Never open, read, decode, or log the actual source grant.
             cipher_tmp=root/"sealed.cms";seal(private,cert,cipher_tmp);private.unlink()
@@ -231,6 +249,7 @@ def run(a,model_pin=PIN,model_size=SIZE,model_name=MODEL,allow_loopback=False,
                       "effective_ready_seconds":remaining}
             if full:identity.update(requested_full_lease_seconds=lease,shutdown_reserve_seconds=0 if synthetic_full_lease is not None else 60)
             if direct:identity["relay_policy"]=policy
+            if sender_cc is not None:identity.update(requested_sender_congestion_control=sender_cc,confirmed_sender_congestion_control=confirmed_sender_cc)
             write_status(out/"status.json",status_value(identity,expires,0,None,0,"awaiting-first-payload",0))
             write_json(out/"receipt.json",{**info,**identity,"scope":("owner separately authorized full acquisition source; no WAN/data proof" if full else "owner one-shot probe seed only; no WAN/data proof"),
                        "result":"ready","expires_at_utc":expires,"initial_observation":snapshot,
@@ -245,6 +264,7 @@ def run(a,model_pin=PIN,model_size=SIZE,model_name=MODEL,allow_loopback=False,
                         raise
                 else:state=api(port,"p2p")
                 check_auth_status(state,auth is not None)
+                check_sender_cc(state,sender_cc)
                 snap=observation(state,policy,CAP)
                 ms=int((time.monotonic()-ready_at)*1000)
                 samples.append({"elapsed_ms":ms,**snap})
@@ -283,9 +303,11 @@ def run(a,model_pin=PIN,model_size=SIZE,model_name=MODEL,allow_loopback=False,
             if armed:
                 write_status(out/"status.json",status_value(identity,expires,last_prepared,first,
                              int((time.monotonic()-ready_at)*1000),"stopped",len(samples)+1))
-            write_json(out/"stop-receipt.json",{"scope":("one owned full acquisition source, no network acceptance" if full else "one owned probe source, no network acceptance"),"source_profile":profile,
+            stop_receipt={"scope":("one owned full acquisition source, no network acceptance" if full else "one owned probe source, no network acceptance"),"source_profile":profile,
                        "reason":reason,"armed":armed,"grant_revoked":revoked,
-                       "owned_process_stopped":stopped,"sample_count":len(samples),"samples":samples})
+                       "owned_process_stopped":stopped,"sample_count":len(samples),"samples":samples}
+            if sender_cc is not None:stop_receipt.update(requested_sender_congestion_control=sender_cc,confirmed_sender_congestion_control=confirmed_sender_cc)
+            write_json(out/"stop-receipt.json",stop_receipt)
     need(stopped,"owned source process failed to stop")
     need(armed and revoked,"owner source did not finish with explicit revocation")
     return {"result":"full-source-stopped" if full else "probe-source-stopped","reason":reason,"grant_revoked":revoked,"owned_process_stopped":stopped}
@@ -297,6 +319,7 @@ if __name__=="__main__":
     p.add_argument("--owned-relay-sha256")
     p.add_argument("--direct-only",action="store_true",help="explicit direct source, no relay")
     p.add_argument("--udp-port",type=int,help="owner-approved dedicated already reachable UDP port (no firewall modifications)")
+    p.add_argument("--sender-cc",choices=("cubic","bbr3"),help="explicit direct-only experiment; omitting preserves the candidate default")
     for key in ("binary-sha256","source-sha","recipient-sha256"):p.add_argument("--"+key,required=True)
     p.add_argument("--owned-relay-auth-file",type=Path,help="owner-private local file path; never send or print its contents")
     modes=p.add_mutually_exclusive_group()
