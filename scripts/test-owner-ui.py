@@ -138,10 +138,23 @@ def check_shared_usage_ui(browser, server, out):
         expect(page.locator("#sharedUsageChat")).to_have_text(expected, timeout=15000)
         expect(page.locator("#sharedUsageState")).to_contain_text("Local shared intake ready")
         expect(page.locator("#sharedUsageNote")).to_contain_text("Not customer delivery, billing, or earnings")
+        # The language selector is outside the native modal. Close it as
+        # a person would, switch language, reopen and explicitly read again.
+        page.locator("#manager .close").click()
         page.locator("#lang").click()
-        expect(page.locator("#sharedUsageChat")).to_contain_text("对话完成数 1")
+        page.locator("#manage").click()
+        expect(page.locator("#sharedUsageResult")).to_be_hidden()
+        assert requests == ["GET"] * 2
+        page.locator("#sharedUsageRead").click()
+        expect(page.locator("#sharedUsageChat")).to_contain_text("对话完成数 1", timeout=15000)
         expect(page.locator("#sharedUsageNote")).to_contain_text("不代表客户收到结果、计费或收益")
+        page.locator("#manager .close").click()
         page.locator("#lang").click()
+        page.locator("#manage").click()
+        expect(page.locator("#sharedUsageResult")).to_be_hidden()
+        assert requests == ["GET"] * 3
+        page.locator("#sharedUsageRead").click()
+        expect(page.locator("#sharedUsageChat")).to_have_text(expected, timeout=15000)
         # Actual browser local pause also revokes shared consent. A local
         # resume must not reauthorize sharing, and both clear old snapshots.
         expect(page.locator("#ownerPause")).to_be_enabled(timeout=15000)
@@ -170,7 +183,7 @@ def check_shared_usage_ui(browser, server, out):
         page.locator("#manager .close").click()
         page.locator("#manage").click()
         expect(page.locator("#sharedUsageResult")).to_be_hidden()
-        assert requests == ["GET"] * 5 and not external and not errors
+        assert requests == ["GET"] * 7 and not external and not errors
         return {"method": "GET", "read_count": len(requests), "actual_chat_jobs": 1,
                 "input_tokens": usage["prompt_tokens"], "output_tokens": usage["completion_tokens"],
                 "warmup_excluded": True, "pause_kept_counters": True, "local_resume_did_not_reauthorize": True, "invalid_cleared": True,
