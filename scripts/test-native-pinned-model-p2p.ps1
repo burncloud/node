@@ -365,6 +365,47 @@ function Partial-Observation([object]$State,[string]$Name,[string]$Hash,[long]$L
         peers=$totals.peers;contributing_sources=$totals.contributing_sources;source_contributions=$totals.source_contributions;source_progress_available=$totals.source_progress_available;source_progress=$totals.source_progress;sample_elapsed_ms=$totals.elapsed_ms;sample_speed_bps=$totals.speed_bps;
         retries=$totals.retries;hedges=$totals.hedges;phase_observation_status=$totals.phase_observation_status;phases=$totals.phases}
 }
+# Bounded full-transfer diagnostics. The caller supplies a monotonic wall time;
+# only validated, independently accounted peer pieces contribute interval rate.
+# Receiver transport counters are not sender congestion or loss measurements.
+function Full-Transfer-Sample([object]$State,[string]$Name,[string]$Hash,[long]$Length,[bool]$AllowRelay,[string]$ExpectedPolicy,[bool]$ForceRelay,[bool]$ExpectAuth,[long]$Elapsed,[object]$Prior) {
+    $ob=Partial-Observation $State $Name $Hash $Length $AllowRelay $ExpectedPolicy $ForceRelay $null $ExpectAuth
+    Require ($Elapsed -gt 0L) 'Invalid full-transfer wall time'
+    $row=[ordered]@{wall_elapsed_ms=$Elapsed;observation='available';status=$ob.status;
+        completed_bytes=$ob.completed_bytes;peer_bytes=$ob.peer_bytes;reused_bytes=$ob.reused_bytes;origin_bytes=$ob.origin_bytes;
+        direct_bytes=$ob.direct_bytes;relay_bytes=$ob.relay_bytes;unknown_bytes=$ob.unknown_bytes;
+        sample_elapsed_ms=$ob.sample_elapsed_ms;sample_lifetime_speed_bps=$ob.sample_speed_bps;
+        retries=$ob.retries;hedges=$ob.hedges;contributing_sources=$ob.contributing_sources;
+        interval_elapsed_ms=$null;interval_peer_bytes=$null;interval_goodput_bps=$null;
+        raw_body_bytes=$null;last_payload_ms=$null;active_piece_requests=$null;peak_piece_requests=$null;body_deadlines=$null;
+        receiver_transport=@()}
+    if ($null -ne $Prior) {
+        Require ($Elapsed -gt $Prior.wall_elapsed_ms) 'Non-monotonic full-transfer wall time'
+        foreach ($key in @('peer_bytes','reused_bytes','direct_bytes','relay_bytes','unknown_bytes')) {
+            Require ($row[$key] -ge $Prior[$key]) 'Non-monotonic full-transfer byte accounting'
+        }
+        $row.interval_elapsed_ms=$Elapsed-$Prior.wall_elapsed_ms
+        $row.interval_peer_bytes=$row.peer_bytes-$Prior.peer_bytes
+        $row.interval_goodput_bps=[long][Math]::Floor(1000.0*$row.interval_peer_bytes/$row.interval_elapsed_ms)
+    }
+    if ($null -ne $ob.phases) {
+        if ($ob.phases.Contains('peer_payload_observation')) {
+            $raw=$ob.phases.peer_payload_observation
+            foreach ($k in @('raw_body_bytes','last_payload_ms','active_piece_requests','peak_piece_requests','body_deadlines')) { $row[$k]=$raw[$k] }
+        }
+        if ($ob.phases.Contains('transport_observation')) {
+            foreach ($p in $ob.phases.transport_observation.peers) {
+                if ($p.fresh -and $null -ne $p.observation -and $null -ne $p.observation.selected) {
+                    $x=$p.observation.selected
+                    $row.receiver_transport+=,[ordered]@{attempt=$p.attempt;sample_elapsed_ms=$p.sample_elapsed_ms;
+                        path_kind=$x.kind;rtt_ms=$x.rtt_ms;receiver_cwnd_bytes=$x.cwnd_bytes;
+                        receiver_congestion_events=$x.congestion_events;receiver_sent_packets=$x.sent_packets;receiver_lost_packets=$x.lost_packets}
+                }
+            }
+        }
+    }
+    return $row
+}
 # Short diagnostic only: a pass is NOT a complete model or GPU proof.
 # Use monotonic wall time and newly verified peer bytes, never cached/raw bytes.
 function Probe-Receipt([object[]]$Samples,[int]$RequestedSeconds,[string]$Profile='Resume',[bool]$RequireTwoEndpoints=$false) {
@@ -767,7 +808,39 @@ try {
                 $probeStopped=$true
                 Write-Output ("Bounded probe: "+$report.probe.verified_goodput_bps+" verified bytes/s; preserved cache.")
             } else {$exited=$true}
-        } else { $exited=$fetch.WaitForExit($MaxTransferSeconds*1000) }
+        } else {
+            # Preserve the original hard wait budget. A bounded loopback sample
+            # is diagnostic only and never restarts or changes the active fetch.
+            $timer=[Diagnostics.Stopwatch]::StartNew()
+            $fullSamples=New-Object 'System.Collections.Generic.List[object]'
+            $prior=$null;$exited=$false
+            $report.full_transfer_trace=[ordered]@{scope='sampled receiver diagnostics only; not a speed, final SHA or GPU acceptance';
+                interval_target_ms=30000L;elapsed_ms=0L;available_samples=0L;unavailable_or_rejected_samples=0L;samples=@()}
+            try {
+                while ($timer.ElapsedMilliseconds -lt $MaxTransferSeconds*1000L) {
+                    $remaining=$MaxTransferSeconds*1000L-$timer.ElapsedMilliseconds
+                    $exited=$fetch.WaitForExit([int][Math]::Max(1,[Math]::Min(30000,$remaining)))
+                    if ($exited) {break}
+                    # Do not issue even a local request in the last 3.1 seconds.
+                    if ($MaxTransferSeconds*1000L-$timer.ElapsedMilliseconds -lt 3100L) {continue}
+                    try {
+                        $state=Local-Json '/api/p2p' $null 3000
+                        $row=Full-Transfer-Sample $state $model $pin $bytes ([bool]$Relay) $relayPolicy ([bool]$RelayOnly) ([bool]$expectAuth) ([long]$timer.ElapsedMilliseconds) $prior
+                        $prior=$row
+                        $report.full_transfer_trace.available_samples++
+                    } catch {
+                        # No unvalidated fields or exception text. Missing
+                        # observations are not fabricated zero-byte samples.
+                        $row=[ordered]@{wall_elapsed_ms=[long]$timer.ElapsedMilliseconds;observation='unavailable-or-rejected'}
+                        $report.full_transfer_trace.unavailable_or_rejected_samples++
+                    }
+                    $fullSamples.Add($row)
+                }
+            } finally {
+                $report.full_transfer_trace.elapsed_ms=[long]$timer.ElapsedMilliseconds
+                $report.full_transfer_trace.samples=$fullSamples.ToArray()
+            }
+        }
         if (-not $probeStopped) {
             if (-not $exited) { $report.transfer_timeout=$true }
             Require $exited 'P2P transfer timed out; rerun the same dedicated cache to resume'
