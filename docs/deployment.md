@@ -253,3 +253,19 @@ This is not an assertion of shared embedding GPU, real remote dispatch,
 customer delivery, payment or a production SLA. The CI parser controls
 are synthetic, and cannot substitute for an actual owner-authorized physical
 run.
+
+
+### Owner-local observation in graphical manager
+
+For an explicitly configured Worker, the local manager's **Shared job token
+observation** button reads the current process counters from the same owner
+endpoint. It performs exactly one read per click; opening the manager does
+not poll this endpoint, activate sharing or generate credentials. It labels
+the observation time and current local readiness as a snapshot. Closing the
+manager or changing local intake clears the result. Local pause also revokes
+shared consent; local resume does not reauthorize the Worker. A missing endpoint,
+unsafe count, unknown schema or failed request never shows a previous or
+fabricated balance. No model alias, authentication material, amount or
+customer identifier is displayed or persisted. This UI is read-only and
+does not replace the explicit Worker activation/revocation procedure, durable
+receipt reconciliation, settlement or physical GPU acceptance.
