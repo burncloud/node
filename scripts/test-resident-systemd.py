@@ -167,8 +167,10 @@ def main():
             systemctl("daemon-reload")
             # StateDirectory is only created by this unique disposable unit.
             created.append(base)
+            first_started = time.monotonic()
             systemctl("start", unit)
             first_pid, first = ready()
+            first_readiness_ms = round((time.monotonic() - first_started) * 1000)
             first_path = tmp / "first.ticket"
             control("issue", "--seconds", "120", "--ticket-file", str(first_path))
             first_ticket = first_path.read_text().strip()
@@ -178,15 +180,17 @@ def main():
 
             # Kill only the exact test unit's main process and let actual
             # systemd Restart=on-failure, not this script, restart it.
+            restart_started = time.monotonic()
             systemctl("kill", "--kill-whom=main", "--signal=SIGKILL", unit)
             second_pid, second = ready(previous=first_pid)
+            restart_readiness_ms = round((time.monotonic() - restart_started) * 1000)
             assert first["node_id"] == second["node_id"]
             assert int(show("NRestarts")) >= 1
 
-            def fetch(name, ticket, success):
+            def fetch(name, ticket, success, pid=second_pid):
                 report = tmp / (name + ".json")
                 capture = sudo(
-                    "nsenter", "--target", str(second_pid), "--net",
+                    "nsenter", "--target", str(pid), "--net",
                     "runuser", "-u", owner, "--", sys.executable, receiver,
                     "--binary", installed_binary, "--binary-sha256", manifest["binary_sha256"],
                     "--sha256", args.sha256, "--size", str(size), "--mode", "direct",
@@ -218,6 +222,46 @@ def main():
             time.sleep(7)  # beyond RestartSec=5
             assert show("MainPID") == "0" and show("ActiveState") == "inactive"
             assert not (state / "control.sock").exists()
+
+            # A changed bound configuration must fail closed against the same
+            # root, not silently replace the identity or resume access.
+            original_env = env.read_text()
+            changed = original_env.replace(f"BURNCLOUD_RESIDENT_UPLOAD_BPS={rate}\n",
+                                           f"BURNCLOUD_RESIDENT_UPLOAD_BPS={rate + 1}\n")
+            assert changed != original_env
+            env.write_text(changed)
+            sudo("install", "-m", "0600", env, env_file)
+            systemctl("start", unit, success=False)
+            deadline = time.monotonic() + 15
+            while time.monotonic() < deadline:
+                journal = sudo("journalctl", "-u", unit, "--no-pager", "-o", "cat")
+                assert_redacted(journal)
+                if "resident source configuration differs" in journal.stdout:
+                    assert control("status", success=False).returncode != 0
+                    break
+                time.sleep(0.2)
+            else:
+                raise AssertionError("changed configuration did not fail against existing marker")
+            systemctl("stop", unit)
+            assert show("MainPID") == "0"
+            env.write_text(original_env)
+            sudo("install", "-m", "0600", env, env_file)
+            systemctl("reset-failed", unit, success=False)
+            restored_started = time.monotonic()
+            systemctl("start", unit)
+            restored_pid, restored = ready()
+            restored_readiness_ms = round((time.monotonic() - restored_started) * 1000)
+            assert restored["node_id"] == first["node_id"]
+            fetch("old-after-config-restore", next_ticket, False, pid=restored_pid)
+            restored_path = tmp / "restored.ticket"
+            control("issue", "--seconds", "120", "--ticket-file", str(restored_path))
+            restored_ticket = restored_path.read_text().strip()
+            assert restored_ticket.startswith("burncloud1_") and restored_ticket not in tickets
+            tickets.append(restored_ticket)
+            fetch("restored-config-grant", restored_ticket, True, pid=restored_pid)
+            systemctl("stop", unit)
+            assert show("MainPID") == "0"
+            assert not (state / "control.sock").exists()
             assert not (state / "p2p" / "state.json").exists()
             assert sha(model) == args.sha256 and sha(fixture) == args.sha256
             journal = sudo("journalctl", "-u", unit, "--no-pager", "-o", "cat")
@@ -227,6 +271,10 @@ def main():
                 "source_sha": manifest["source_sha"], "binary_sha256": manifest["binary_sha256"],
                 "weight_sha256": args.sha256, "bytes": size,
                 "automatic_restart": True, "pid_changed": True, "stable_identity": True,
+                "startup_ready_ms": first_readiness_ms, "restart_ready_ms": restart_readiness_ms,
+                "restored_ready_ms": restored_readiness_ms,
+                "changed_config_refused": True, "restored_config_same_identity": True,
+                "restored_config_new_grant_full_sha": True,
                 "old_grant_denied": True, "new_grant_full_sha": True, "origin_bytes": 0,
                 "explicit_stop_stayed_stopped": True, "unit_hardening_verified": True,
                 "model_unchanged": True, "no_grants_persisted": True, "secret_free_journal": True,

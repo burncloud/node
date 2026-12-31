@@ -364,3 +364,10 @@ burncloud seed-control --root /absolute/private/resident-state revoke GRANT_ID
 CI 对同一模板及候选二进制在可丢弃的托管 Linux VM 中使用唯一测试单元、独立私有回环网络，
 验证 systemd 强制崩溃自动重启、更换 PID、同一身份、旧授权拒绝、新授权 P2P 完整 SHA、显式停止
 保持停止。测试不会 enable 该单元，不涉及真实公网或真实业务机器，不替代 SLC 运维实测。
+
+提示：常驻目录的 marker 固定模型 SHA/长度、IPv4、端口和上传上限。修改配置并沿用同一根目录会拒绝启动；
+恢复原配置保留原身份但仍须签发新授权。首版不支持原地修改这些参数，不能删除 marker 冒充安全迁移，
+另建根目录会创建不同节点身份。systemd unit active 只证明启动进程，不是模型哈希完成或可签发授权的证明；
+须等待同所有者 `seed-control status` 成功、确认 digest/bytes/identity、实际新启动无恢复授权。
+源 `uploaded` 是已准备通过授权检查、交给传输层的字节，并非 QUIC ACK 或接收者已验字节；
+端到端验收以接收端完整 SHA/数量、peer/origin/路径为准。
