@@ -169,6 +169,48 @@ def run(browser_path):
         check_progress({**raw_only,'status':'interrupted'},True,False,
                        ['Interrupted','Raw body reads (not completion): 2.6 MB','Last read before sample: 1 s'],
                        ['Estimated remaining','First verified piece'])
+        # Recent verified goodput is not the lifetime transfer average or raw
+        # network traffic. Historical long gaps do not imply current stall.
+        def health(p, elapsed, recent, first, last, max_gap):
+            total=p['peer_bytes']; window=min(elapsed,120000)
+            return {'observed_elapsed_ms':elapsed,'recent_window_ms':window,
+                    'peer_bytes':total,'recent_peer_bytes':recent,
+                    'overall_bps':total*1000//elapsed if elapsed else 0,
+                    'recent_bps':recent*1000//window if window else 0,
+                    'first_verified_ms':first,'last_verified_ms':last,
+                    'current_gap_ms':elapsed-(last if last is not None else 0),'max_gap_ms':max_gap,
+                    'recent_sampled_route_bytes':{'direct':0,'relay':recent,'unknown':0},
+                    'private_unrecognized_field':'not-for-display'}
+        slow_now={**slow,'verified_route_health':health(slow,300000,4194304,105000,250000,105000)}
+        check_progress(slow_now,True,True,
+                       ['Recent verified P2P (120 s): 35 KB/s','At sample, since last verified piece (or start): 50 s',
+                        'Max observed gap: 105 s','Recent verified P2P rate is below 512 KiB/s',
+                        'Estimated remaining at recent verified P2P rate: 20 h'],
+                       ['Estimated remaining at verified average','No new verified P2P piece for over 60 s','not-for-display'])
+        check_progress(slow_now,False,True,['近期已校验 P2P（120 秒）：35 KB/s','历史最长间隔 105 秒',
+                       '近期已校验 P2P 速度低于 512 KiB/s','按近期已校验 P2P 速度估计剩余 20 小时'],[])
+        stalled={**slow,'verified_route_health':health(slow,300000,0,105000,170000,130000)}
+        check_progress(stalled,True,True,['Recent verified P2P (120 s): 0 B/s','No new verified P2P piece for over 60 s'],
+                       ['Estimated remaining','Estimated time exceeds one hour'])
+        recovered={**slow,'peer_bytes':125829120,'completed':125829120+slow['reused_bytes']}
+        recovered['verified_route_health']=health(recovered,300000,100663296,105000,290000,105000)
+        check_progress(recovered,True,True,['Recent verified P2P (120 s): 838.9 KB/s','Max observed gap: 105 s',
+                       'At sample, since last verified piece (or start): 10 s','Estimated remaining at recent verified P2P rate'],
+                       ['No new verified P2P piece for over 60 s','Recent verified P2P rate is below 512 KiB/s'])
+        early={**slow,'elapsed_ms':80000,'verified_route_health':health(slow,80000,slow['peer_bytes'],20000,75000,20000)}
+        check_progress(early,True,True,['Recent verified P2P (80 s)','Estimated remaining at verified average'],
+                       ['Estimated remaining at recent verified P2P rate','Recent verified P2P rate is below 512 KiB/s'])
+        mixed={**slow_now,'origin_bytes':100,'completed':slow_now['completed']+100}
+        check_progress(mixed,True,True,['Recent verified P2P (120 s)','Estimated remaining at verified average'],
+                       ['Estimated remaining at recent verified P2P rate','Recent verified P2P rate is below 512 KiB/s'])
+        for bad in ({'recent_bps':1234},{'current_gap_ms':999999},
+                    {'recent_sampled_route_bytes':{'direct':0,'relay':1,'unknown':0}},
+                    {'peer_bytes':slow['peer_bytes']-1}):
+            check_progress({**slow_now,'verified_route_health':{**slow_now['verified_route_health'],**bad}},True,True,
+                           ['Estimated remaining at verified average'],['Recent verified P2P','Max observed gap'])
+        finished={**stalled,'status':'success','total':stalled['completed']}
+        check_progress(finished,True,False,['Last','Max observed gap: 130 s'],
+                       ['No new verified P2P piece for over 60 s','Estimated remaining'])
         state['active']=[]; state.pop('last',None)
 
         en = attempt(False, True)
@@ -225,7 +267,7 @@ def run(browser_path):
         assert TICKET not in storage and pin not in storage
         context.close()
         browser.close()
-    print('PASS 30 controlled browser UI cases; relay policy, estimates, phases, raw observations, errors and independent proof, no real network or transfer')
+    print('PASS 41 controlled browser UI cases; relay policy, recent verified health, estimates, phases, raw observations, errors and independent proof, no real network or transfer')
 
 
 if __name__ == '__main__':
