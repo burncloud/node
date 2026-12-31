@@ -205,6 +205,8 @@ def main():
                 "revoked_pair_refused": True, "old_grants_refused_after_restart": True,
                 "stable_identity": True, "verified_cache_reuse": True, "no_extra_source_copy": True,
                 "explicit_stop": True, "private_outputs_and_redacted_logs": True, "no_persisted_grants": True,
+                "sender_observe_matches_receiver": True, "observe_reset_and_offline_reuse_zero": True,
+                "first_observation": first_observation,
             }
             with args.report.open("x") as out:
                 json.dump(proof, out, sort_keys=True)
