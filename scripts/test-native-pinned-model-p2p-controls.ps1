@@ -365,6 +365,33 @@ Require ($traced.raw_body_bytes -eq 700L -and $traced.peer_bytes -eq 600L -and $
 $transport.peers[0].fresh=$false
 $stale=Full-Transfer-Sample $state $name $pin $len $true 'custom' $false $false 32000L $traced
 Require ($stale.receiver_transport.Count -eq 0 -and $stale.receiver_reconnect.Count -eq 0 -and $stale.interval_goodput_bps -eq 0L) 'Stale receiver path treated as current';$passed++
+# The contribution row order is unrelated to dial order. Anonymous dial
+# ordinals must match known transport observations and stay cumulative.
+Require (-not $traced.source_attempts_available -and $traced.source_attempts.Count -eq 0) 'Legacy source invented transport attribution';$passed++
+$transport.peers[0].fresh=$true;$transport.dial_failures=0L
+$oldPeers=$transport.peers
+$transport.peers=@($oldPeers[0], [pscustomobject]@{attempt=1L;fresh=$true;sample_elapsed_ms=500L;observation=$sample;private='private-example'})
+$sourceA | Add-Member -NotePropertyName attempt -NotePropertyValue 1L
+$sourceB | Add-Member -NotePropertyName attempt -NotePropertyValue 0L
+$linked=Full-Transfer-Sample $state $name $pin $len $true 'custom' $false $false 4000L $null
+Require ($linked.source_attempts_available -and $linked.source_attempts.Count -eq 2 -and
+    $linked.source_attempts[0].attempt -eq 0L -and $linked.source_attempts[0].verified_bytes -eq 200L -and
+    $linked.source_attempts[1].attempt -eq 1L -and $linked.source_attempts[1].verified_bytes -eq 400L -and
+    (($linked.source_attempts | ConvertTo-Json -Compress) -notmatch 'private|node_id')) 'Source transport ordinal linkage or redaction failed';$passed++
+$sourceB.attempt=1L
+Expect-Failure {Full-Transfer-Sample $state $name $pin $len $true 'custom' $false $false 5000L $linked} 'Invalid verified source attempt'
+$sourceB.attempt=0L;$sourceA.attempt=2L
+Expect-Failure {Full-Transfer-Sample $state $name $pin $len $true 'custom' $false $false 5000L $linked} 'Verified source attempt lacks transport observation'
+$sourceA.attempt=1L;$sourceB.PSObject.Properties.Remove('attempt')
+Expect-Failure {Full-Transfer-Sample $state $name $pin $len $true 'custom' $false $false 5000L $linked} 'Incomplete verified source attempt attribution'
+$sourceB | Add-Member -NotePropertyName attempt -NotePropertyValue 0L
+$sourceA.bytes=399L;$sourceA.sampled_route_bytes.direct=299L
+$sourceB.bytes=201L;$sourceB.sampled_route_bytes.direct=101L
+Expect-Failure {Full-Transfer-Sample $state $name $pin $len $true 'custom' $false $false 5000L $linked} 'Verified source attempt bytes regressed'
+$sourceA.bytes=400L;$sourceA.sampled_route_bytes.direct=300L;$sourceB.bytes=200L;$sourceB.sampled_route_bytes.direct=100L
+$sourceA.PSObject.Properties.Remove('attempt');$sourceB.PSObject.Properties.Remove('attempt')
+Expect-Failure {Full-Transfer-Sample $state $name $pin $len $true 'custom' $false $false 5000L $linked} 'Verified source attempts disappeared'
+$transport.peers=$oldPeers;$transport.dial_failures=1L;$transport.peers[0].fresh=$false
 Write-Output "Redacted WAN telemetry synthetic controls including legacy cases: $passed PASS"
 
 $probe=@()

@@ -31,7 +31,12 @@ use tokio::{
 };
 
 enum Source {
-    Seed { peer: Peer, cap: String, id: String },
+    Seed {
+        peer: Peer,
+        cap: String,
+        id: String,
+        attempt: usize,
+    },
     Registry(Origin),
 }
 
@@ -647,8 +652,10 @@ impl PieceJob<'_> {
             let (offset, n) = self.content.span(i)?;
             self.shared.down.pace(n as u64).await;
             probe.wire_started = Some(Instant::now());
-            let _request = matches!(source.as_ref(), Source::Seed { .. })
-                .then(|| self.phases.begin_peer_piece(src));
+            let _request = match source.as_ref() {
+                Source::Seed { attempt, .. } => Some(self.phases.begin_peer_piece(*attempt)),
+                Source::Registry(_) => None,
+            };
             let data = source.read(i, offset, n, self.phases).await?;
             ensure!(valid(self.index, i, &data), "piece checksum mismatch");
             Ok(data)
@@ -804,7 +811,9 @@ impl PieceJob<'_> {
                     partial.write(i, &data).await?;
                     let n = data.len() as u64;
                     match sources[src].as_ref() {
-                        Source::Seed { peer, id, .. } => {
+                        Source::Seed {
+                            peer, id, attempt, ..
+                        } => {
                             self.shared.stats.downloaded.fetch_add(n, Ordering::Relaxed);
                             let route = peer.route();
                             slots[src].observe_verified_piece(
@@ -823,7 +832,7 @@ impl PieceJob<'_> {
                                     now,
                                 );
                             }
-                            p.record_peer(id.clone(), &route, n);
+                            p.record_peer(id.clone(), *attempt, &route, n);
                         }
                         Source::Registry(_) => p.origin += n,
                     }
@@ -1086,7 +1095,7 @@ impl Network {
                         match table {
                             Ok(buf) => {
                                 phases.verified_table();
-                                Ok((peer, ticket, buf))
+                                Ok((ordinal, peer, ticket, buf))
                             }
                             Err(error) => {
                                 phases.table_failed();
@@ -1109,7 +1118,7 @@ impl Network {
             };
             let deadline = Instant::now() + Duration::from_secs(seconds);
             while let Ok(Some(result)) = timeout_at(deadline, connected.next()).await {
-                let Ok((peer, t, data)) = result else {
+                let Ok((attempt, peer, t, data)) = result else {
                     p.retries += 1;
                     continue;
                 };
@@ -1118,16 +1127,21 @@ impl Network {
                     peer,
                     id: t.addr.id.to_string(),
                     cap: t.cap,
+                    attempt,
                 });
                 break;
             }
+            // Preserve the anonymous dial ordinal even when a faster, later
+            // ticket finishes its handshake/table first. Scheduler positions
+            // are not transport attempt identifiers.
             // Every late table has already been verified against the same
             // pinned content. Drop its bytes instead of retaining another index.
             let discovery = connected.map(|result| {
-                result.map(|(peer, t, _)| Source::Seed {
+                result.map(|(attempt, peer, t, _)| Source::Seed {
                     peer,
                     id: t.addr.id.to_string(),
                     cap: t.cap,
+                    attempt,
                 })
             });
             // The registry can complete a previous partial download even when

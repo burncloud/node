@@ -8,3 +8,21 @@ The threshold is 524,288 bytes/s and maximum observed gap is 60 seconds includin
 The selected QUIC path may include a numeric `relay_endpoint_slot` in the range 0–63. It groups observations of the same relay URL inside one running process; the process-local table never persists, never reuses a slot, saturates at 64 and then returns unknown for a new endpoint. Direct and unknown paths have no assigned slot. The URL, address, peer identity, ticket and deterministic URL hashes are never included in this diagnostic. Slots from different processes cannot be compared.
 
 The native redacted 300-second report keeps the anonymous selected slots for each sample and `max_sampled_distinct_relay_endpoints` (null if unavailable from an older client or no known relay slot). Two observed peers on the same selected relay endpoint count as one. Distinct endpoint slots are useful for detecting shared relays, not proof of physically independent transit providers, shared-last-mile separation or adequate bandwidth. They never change route authorization, source selection, transfer gates or integrity. A missing or saturated slot is unknown, not a separate route. The sender redaction accepts the same bounded optional field without leaking addresses.
+
+## Correlating verified contributions and transport attempts
+
+A contributing source row also carries its anonymous `attempt`: the dial
+ordinal assigned before the concurrent handshakes, not its place in the
+scheduler or order of first verified bytes. It stays stable when the first
+ticket is slow, a later ticket verifies sooner, or a connection redials.
+The strict native full-acquisition report validates the complete
+`source_attempts` rows against the observed transport ordinals, preserving
+only anonymous verified/direct/relay/unknown counts. Across sampled intervals
+these cumulative values cannot regress or disappear; the legacy contribution
+list remains supported without inventing attribution. `source_attempts` and
+`receiver_transport` can be compared by attempt within the same acquisition
+only. Receiver-side QUIC counters are not sender counters, and sampled path
+selection is not packet-level accounting or physical-path proof. No source
+identity, address, capability or actual ticket enters these new report rows.
+This diagnostic does not change routing, authorizations, integrity checks, or
+throughput gates.
