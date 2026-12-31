@@ -1227,7 +1227,7 @@ let engineInstallBusy=false,engineInstallTimer=null,engineInstallRevision=0;
 let engineInstallPhase='idle';
 function installButtons() {
   const blocked=engineInstallBusy||['acquiring','cancelling','finalizing'].includes(engineInstallPhase);
-  document.querySelectorAll('[data-engine-install]').forEach(b=>{b.disabled=blocked;});
+  document.querySelectorAll('[data-engine-install]').forEach(b=>{b.disabled=blocked||b.dataset.preflightBlocked==='true';});
 }
 const deploymentActions=Object.freeze({
  'source-unreachable':['check-approved-source-online','检查已批准来源是否在线。|Check that the approved source is online.'],
@@ -1236,6 +1236,7 @@ const deploymentActions=Object.freeze({
  'integrity-rejected':['verify-pinned-resource-and-retain-cache','数据未通过完整性校验；核对固定资源并保留已校验缓存。|Integrity rejected; check the pinned resource and retain verified cache.'],
  'insufficient-storage':['check-caller-storage-and-retain-cache','当前用户可用空间不足；检查存储并保留已校验缓存。|Insufficient caller storage; check space and retain verified cache.'],
  'local-setup-refused':['check-local-engine-setup','本机引擎配置拒绝请求；核对本机配置。|Local engine setup refused; check local settings.'],
+ 'cuda-device-unverified':['check-compatible-cuda-driver-and-device','未观察到满足保守条件的 CUDA 设备/驱动；检查驱动和设备可见性，不会下载大包或切换 CPU。|Compatible CUDA device/driver not observed; check driver and device visibility. No large download or CPU fallback.'],
  'installation-failed':['check-local-engine-setup','本机安装失败；核对引擎配置和安装目录。|Local installation failed; check engine setup and installation directory.'],
  'acquisition-failed':['check-approved-source-and-retain-cache','下载失败；核对已批准来源并保留缓存。|Acquisition failed; check approved source and retain cache.'],
  'deadline-reached':['check-approved-source-and-retain-cache','下载达到时限；核对来源并保留缓存。|Download deadline reached; check source and retain cache.'],
@@ -1267,7 +1268,8 @@ function renderEngineInstall(status) {
     interrupted:'请求中断；请刷新状态后再尝试。|Request interrupted; refresh before retrying.',
     complete:'官方引擎已校验安装，未启动。请退出当前 Node 后执行启动命令；GPU 仍需验证。|Official engine verified and installed, not started. Stop Node before running the launch command; GPU still needs validation.'
   };
-  state.textContent=label+' · '+t(message[status.phase]);
+  state.textContent=label+' · '+t(status.phase==='acquiring'&&status.stage==='preflight'?
+    '正在检查本机设备与存储空间，尚未开始下载。|Checking local device and storage capacity; download not started.':message[status.phase]);
   if(validDeploymentFailure(status.failure)&&status.failure.job_id===status.job_id) {
     state.textContent+=' #'+status.failure.job_id+' · '+t(deploymentActions[status.failure.code][1]);
   }
@@ -1305,14 +1307,53 @@ async function refreshEngineInstall() {
     engineInstallTimer=setTimeout(refreshEngineInstall,1000);
   }
 }
+function engineStoragePreflightAllows(s) {
+  if(s?.status==='existing-install-unverified')return s.space_is_snapshot===true; // actual bundle verification required
+  if(!['cold-capacity-observed','warm-cache-deferred'].includes(s?.status)||s.space_is_snapshot!==true||
+      ![s.cache_required_if_cold,s.install_required,s.cache_available,s.install_available].every(n=>Number.isSafeInteger(n)&&n>=0)||
+      typeof s.same_capacity_group!=='boolean')return false;
+  const cache=s.status==='warm-cache-deferred'?0:s.cache_required_if_cold;
+  if(s.same_capacity_group) {
+    const total=cache+s.install_required;
+    return Number.isSafeInteger(total)&&s.cache_available>=total&&s.install_available>=total;
+  }
+  return s.cache_available>=cache&&s.install_available>=s.install_required;
+}
+function enginePreflightAllows(choice) {
+  const p=choice?.local_preflight,s=p?.storage;
+  if(!engineStoragePreflightAllows(s))return false;
+  if(s.status==='existing-install-unverified')return true;
+  if(choice.backend==='cuda13')return p.device==='cuda-candidate-observed';
+  return choice.backend==='cpu'?p.device==='cpu-package':choice.backend==='vulkan'&&p.device==='vulkan-probe-required';
+}
+function showLocalEnginePreflight(row,choice) {
+  const p=choice.local_preflight,s=p?.storage;
+  const device={
+    'cuda-device-unverified':t('CUDA 设备或保守驱动条件未观察到；新安装暂停。|CUDA device or conservative driver conditions not observed; fresh install blocked.'),
+    'cuda-candidate-observed':t('观察到 CUDA 候选设备，安装后仍须实际探测。|CUDA candidate observed; actual device probe still required.'),
+    'vulkan-probe-required':t('Vulkan 需安装后实际探测，未声称设备兼容。|Vulkan requires an actual post-install probe; compatibility not established.'),
+    'cpu-package':t('CPU 包身份固定。|Pinned CPU package.')
+  };
+  if(Object.hasOwn(device,p?.device))row.append(el('div','muted',device[p.device]));
+  if(s?.status==='existing-install-unverified') {
+    row.append(el('div','muted',t('本机已有安装目录；仍须校验全部文件。|Existing local installation directory; full verification still required.')));
+  } else if(['cold-capacity-observed','warm-cache-deferred','insufficient'].includes(s?.status)&&s.space_is_snapshot===true&&
+      [s.cache_required_if_cold,s.install_required,s.cache_available,s.install_available].every(n=>Number.isSafeInteger(n)&&n>=0)) {
+    row.append(el('div','muted',t('冷缓存预算 |Cold cache budget ')+size(s.cache_required_if_cold)+' · '+t('解压预算 |Expansion budget ')+size(s.install_required)+' · '+t('缓存盘可用 |Cache available ')+size(s.cache_available)+' · '+t('安装盘可用 |Install available ')+size(s.install_available)));
+    row.append(el('div','muted',s.status==='insufficient'||!engineStoragePreflightAllows(s)?t('空间不足；不会开始下载。|Insufficient space; download will not start.'):
+      s.status==='warm-cache-deferred'?t('已有缓存：续传容量需在实际写入和解压前复核。|Existing cache: resume capacity rechecked before writes and extraction.'):
+      t('空间快照通过，不代表预留。|Space snapshot passed; not reserved.')));
+  } else row.append(el('div','muted',t('容量无法确认；新安装暂停。|Capacity unavailable; fresh install blocked.')));
+}
 function appendEngineInstall(row,choice) {
   if(choice.source_registration_allowed!==true||choice.source_registered!==true||choice.source_registry_invalid!==false||
      !Number.isSafeInteger(choice.source_generation)||choice.source_generation<1||!['direct','relay'].includes(choice.install_peer_policy))return;
   const policy=choice.install_peer_policy==='relay'?t('所有者已允许中继|Owner permits relay'):t('仅直连|Direct only');
   const button=el('button','',t('P2P 下载并安装|Install via P2P'));button.type='button';button.dataset.engineInstall=choice.backend;
+  button.dataset.preflightBlocked=String(!enginePreflightAllows(choice));button.disabled=button.dataset.preflightBlocked==='true';
   row.append(el('div','muted',policy+' · '+t('来源代次|Source generation')+' '+choice.source_generation),button);
   button.onclick=async()=>{
-    if(engineInstallBusy||['acquiring','cancelling','finalizing'].includes(engineInstallPhase))return;
+    if(!enginePreflightAllows(choice)||engineInstallBusy||['acquiring','cancelling','finalizing'].includes(engineInstallPhase))return;
     if(!confirm(t('使用已登记的确切官方包来源，下载并校验安装？不会启动引擎或回退源站。|Download, verify and install from this exact registered official source? No engine launch or origin fallback.')+' '+policy+' · '+choice.source_generation))return;
     engineInstallBusy=true;installButtons();
     const request=api('engine/install',{backend:choice.backend,generation:choice.source_generation,owner_confirmed:true}).then(response=>response.json(),()=>null);
@@ -1408,6 +1449,7 @@ function showEnginePlan(plan) {
     for(const a of choice.archives)assets.append(el('div','muted',a.name+' · '+size(a.bytes)),el('code','',a.sha256));
     row.append(assets);
     if(!isCurrent) {
+      showLocalEnginePreflight(row,choice);
       const command=(plan.os==='windows'?'.\\burncloud.exe':'burncloud')+' engine serve --backend '+choice.backend;
       row.append(el('code','',command));
       const copy=el('button','',t('复制命令|Copy command'));copy.type='button';

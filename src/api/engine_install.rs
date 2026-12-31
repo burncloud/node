@@ -63,8 +63,7 @@ impl Jobs {
         state.active = true;
         state.cancel = Some(send);
         state.failure = None;
-        state.status =
-            json!({"phase":"acquiring","job_id":id,"backend":backend,"generation":generation});
+        state.status = json!({"phase":"acquiring","stage":"preflight","job_id":id,"backend":backend,"generation":generation});
         Some((
             Job {
                 jobs: self.clone(),
@@ -114,6 +113,15 @@ struct Job {
 }
 
 impl Job {
+    fn begin_acquisition(&self) -> bool {
+        let mut state = self.jobs.lock();
+        if state.serial != self.id || state.status["phase"] != "acquiring" {
+            return false;
+        }
+        state.status["stage"] = json!("acquisition");
+        true
+    }
+
     fn progress(&self, progress: &Value) {
         let mut state = self.jobs.lock();
         if state.serial == self.id && state.status["phase"] == "acquiring" {
@@ -128,6 +136,7 @@ impl Job {
         }
         state.cancel = None;
         state.status["phase"] = json!("finalizing");
+        state.status["stage"] = json!("installation");
         true
     }
 
@@ -152,6 +161,9 @@ impl Job {
     ) -> Value {
         let mut state = self.jobs.lock();
         state.failure = failure;
+        if let Some(failure) = failure {
+            state.status["stage"] = json!(failure.stage);
+        }
         state.status["failure"] = failure.map(FailureReceipt::public).unwrap_or(Value::Null);
         state.status["phase"] = json!(phase);
         state.status["receipt"] = receipt.unwrap_or(Value::Null);
@@ -167,10 +179,10 @@ impl Drop for Job {
         if !self.complete {
             let mut state = self.jobs.lock();
             if state.serial == self.id {
-                let stage = if state.status["phase"] == "finalizing" {
-                    "installation"
-                } else {
-                    "acquisition"
+                let stage = match state.status["stage"].as_str() {
+                    Some("installation") => "installation",
+                    Some("preflight") => "preflight",
+                    _ => "acquisition",
                 };
                 let failure = FailureReceipt {
                     job: self.id,
@@ -277,6 +289,31 @@ pub(super) async fn install(
         }
     };
 
+    // Run fresh storage/driver observations before acquiring any payload.
+    // Cancellation is still owner-authorized while preflight is running.
+    let preflight = tokio::select! {
+        biased;
+        _ = cancelled.changed() => None,
+        result = plan.preflight() => Some(result),
+    };
+    match preflight {
+        Some(Ok(())) => {}
+        Some(Err(error)) => {
+            return Json(job.fail(
+                "failed",
+                "preflight",
+                DeploymentCode::observed(&error, DeploymentCode::LocalSetup),
+            ))
+            .into_response();
+        }
+        None => {
+            return Json(job.fail("cancelled", "preflight", DeploymentCode::Cancelled))
+                .into_response();
+        }
+    }
+    if !job.begin_acquisition() {
+        return Json(job.fail("cancelled", "preflight", DeploymentCode::Cancelled)).into_response();
+    }
     let acquisition = {
         let observer = |progress: &Value| job.progress(progress);
         tokio::select! {
@@ -334,15 +371,20 @@ mod tests {
     fn single_slot_cancellation_and_finalization_are_ordered() {
         let jobs = Jobs::default();
         let (job, recv) = jobs.begin("cuda13", 1).unwrap();
+        assert_eq!(jobs.snapshot()["stage"], "preflight");
         assert!(jobs.begin("cpu", 2).is_none());
         assert!(!jobs.cancel(2));
         assert!(jobs.cancel(1));
         assert!(*recv.borrow());
+        assert!(!job.begin_acquisition());
         assert!(!job.finalize());
         assert!(!jobs.cancel(1));
         assert_eq!(job.finish("cancelled", None)["phase"], "cancelled");
         let (job, _) = jobs.begin("cpu", 2).unwrap();
+        assert!(job.begin_acquisition());
+        assert_eq!(jobs.snapshot()["stage"], "acquisition");
         assert!(job.finalize());
+        assert_eq!(jobs.snapshot()["stage"], "installation");
         assert!(!jobs.cancel(2));
         assert!(jobs.begin("cpu", 2).is_none());
         assert_eq!(
@@ -352,6 +394,7 @@ mod tests {
         let (job, _) = jobs.begin("cpu", 3).unwrap();
         drop(job);
         assert_eq!(jobs.snapshot()["phase"], "interrupted");
+        assert_eq!(jobs.diagnostic().unwrap()["stage"], "preflight");
         assert!(jobs.begin("cpu", 3).is_some());
     }
 
@@ -389,6 +432,11 @@ mod tests {
                 DeploymentCode::LocalSetup,
                 "local-setup-refused",
                 "check-local-engine-setup",
+            ),
+            (
+                DeploymentCode::DriverUnverified,
+                "cuda-device-unverified",
+                "check-compatible-cuda-driver-and-device",
             ),
             (
                 DeploymentCode::AcquireFailed,

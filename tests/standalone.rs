@@ -240,3 +240,48 @@ async fn diagnostic_report_is_offline_by_default_and_never_exports_config() -> R
     assert!(!home.path().join("unused").exists());
     Ok(())
 }
+
+#[cfg(feature = "inference")]
+#[tokio::test]
+async fn fresh_cuda_serve_checks_device_before_source_or_storage_mutation() -> Result<()> {
+    let (addr, log) = decoy().await?;
+    let home = tempfile::tempdir()?;
+    let root = home.path();
+    let destination = root.join("fresh-cuda-engine");
+    let plan = timeout(
+        Duration::from_secs(15),
+        isolated(root, &addr)
+            .env_remove("BURNCLOUD_LLAMA_ENGINE_DIR")
+            .env_remove("BURNCLOUD_LLAMA_BACKEND")
+            .args(["engine", "plan"])
+            .output(),
+    )
+    .await??;
+    ensure!(plan.status.success());
+    let observation: serde_json::Value = serde_json::from_slice(&plan.stdout)?;
+    // This real refusal is applicable on CPU runners, not hosts with an
+    // observed supported CUDA candidate. Never start a network acquisition in
+    // the latter case; synthetic unit controls cover both observations.
+    if observation["single_cuda_candidate_observed"] == false {
+        let result = timeout(
+            Duration::from_secs(15),
+            isolated(root, &addr)
+                .env_remove("BURNCLOUD_LLAMA_ENGINE_DIR")
+                .env_remove("BURNCLOUD_LLAMA_BACKEND")
+                .args(["engine", "serve", "--backend", "cuda13", "--directory"])
+                .arg(&destination)
+                .output(),
+        )
+        .await??;
+        assert!(!result.status.success());
+        assert!(
+            String::from_utf8_lossy(&result.stderr)
+                .contains("compatible CUDA device and conservative driver branch not observed")
+        );
+        assert!(!destination.exists());
+        assert!(!root.join(".burncloud").join("engine-p2p").exists());
+        assert!(log.lock().unwrap().is_empty());
+        eprintln!("actual no-CUDA fresh serve blocked before payload or directory");
+    }
+    Ok(())
+}

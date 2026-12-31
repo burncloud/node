@@ -199,9 +199,25 @@ def test(args, base, runtime, capture_dir=None):
                 choice.update(source_registration_allowed=True, source_registered=True,
                               source_registry_invalid=False, source_generation=1,
                               install_peer_policy='direct')
-            page.route(plan_url, lambda route: route.fulfill(json=install_plan))
+            preflight = install_plan['official_engine_plan']['choices'][0]['local_preflight']
+            assert preflight['device'] == 'cpu-package'
+            assert preflight['storage']['status'] == 'existing-install-unverified'
+            # Browser proof for a synthetic insufficient-space observation.
+            # It must disable the explicit action even with a registered source.
+            blocked_plan=json.loads(json.dumps(install_plan))
+            blocked_plan['official_engine_plan']['choices'][0]['local_preflight']['storage']={
+                'status':'insufficient','cache_required_if_cold':100,'install_required':100,
+                'cache_available':1,'install_available':1,'same_capacity_group':True,'space_is_snapshot':True}
+            page.route(plan_url, lambda route: route.fulfill(json=blocked_plan))
             page.locator('#smartRefresh').click()
             install_button = row.locator('[data-engine-install="cpu"]')
+            expect(install_button).to_be_disabled()
+            expect(row).to_contain_text('Insufficient space; download will not start.')
+            assert api(base, '/api/engine/install')['phase'] == 'idle'
+            page.unroute(plan_url)
+            page.route(plan_url, lambda route: route.fulfill(json=install_plan))
+            page.locator('#smartRefresh').click()
+            expect(install_button).to_be_enabled()
             expect(install_button).to_be_visible()
             page.once('dialog', lambda dialog: dialog.dismiss())
             install_button.click()
