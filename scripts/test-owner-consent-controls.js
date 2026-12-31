@@ -20,7 +20,7 @@ const after = String.raw`
 const pin='sha256:'+'b'.repeat(64),instance='a'.repeat(32);
 const report=(revision='0',accepting=false,busy=false)=>({
  scope:'authenticated loopback Worker only; closed on restart or local owner pause',
- accepting_shared_work:accepting,ready:accepting&&!busy,model:'resilience-chat:latest',modality:'chat',
+ accepting_shared_work:accepting,ready:accepting&&!busy,model_pin_required:false,model:'resilience-chat:latest',modality:'chat',
  owner_activation_in_progress:busy,owner_activation_guard:busy?null:{schema:1,instance_id:instance,revision,model_sha256:pin},
  owner_shared_lease:accepting?{schema:1,state:'bounded',duration_seconds:1800,remaining_ms:1799000}:{schema:1,state:'closed',duration_seconds:null,remaining_ms:null},
  shared_usage_observation:{schema:1,available:true,reset_on_restart:true,scope:'process-local completed owner-shared engine jobs; not proof of delivery, billing, or payment',chat:{completed_jobs:0,input_tokens:0,output_tokens:0},embedding:{completed_jobs:0,input_tokens:0}}
@@ -31,6 +31,7 @@ function good(f){const x=report();f(x);assert.ok(validSharedConsent(x));passed++
 (async()=>{
  good(()=>{});good(x=>x.owner_activation_guard.revision='18446744073709551615');
  good(x=>{x.owner_activation_in_progress=true;x.owner_activation_guard=null});
+ bad(x=>delete x.model_pin_required);bad(x=>x.model_pin_required='false');good(x=>x.model_pin_required=true);
  bad(x=>x.scope='other');bad(x=>x.ready=true);bad(x=>x.model='bad\nname');bad(x=>x.modality='other');
  bad(x=>x.owner_activation_in_progress='false');bad(x=>x.owner_activation_in_progress=true);
  bad(x=>x.owner_activation_guard.schema=2);bad(x=>x.owner_activation_guard.instance_id='A'.repeat(32));
@@ -38,7 +39,7 @@ function good(f){const x=report();f(x);assert.ok(validSharedConsent(x));passed++
  bad(x=>x.owner_activation_guard.revision='00');bad(x=>x.owner_activation_guard.revision='18446744073709551616');
  bad(x=>x.owner_activation_guard.extra='raw');bad(x=>x.owner_activation_guard=null);
  bad(x=>x.model='Library/thing:latest');bad(x=>x.model='model');bad(x=>x.model='registry.ollama.ai/thing:latest');
- const embed=x=>Object.assign(x,{modality:'embedding',embedding_dimensions:384,embedding_input_token_cap:512,serving_profile_sha256:pin,embedding_recovery_enabled:false});
+ const embed=x=>Object.assign(x,{model_pin_required:true,modality:'embedding',embedding_dimensions:384,embedding_input_token_cap:512,serving_profile_sha256:pin,embedding_recovery_enabled:false});
  good(x=>x.owner_shared_lease={schema:1,state:'expired',duration_seconds:null,remaining_ms:null});
  good(x=>{x.accepting_shared_work=true;x.ready=true;x.owner_shared_lease={schema:1,state:'manual',duration_seconds:null,remaining_ms:null}});
  good(x=>{x.owner_activation_in_progress=true;x.owner_activation_guard=null;x.owner_shared_lease={schema:1,state:'bounded',duration_seconds:1,remaining_ms:500}});
@@ -48,7 +49,7 @@ function good(f){const x=report();f(x);assert.ok(validSharedConsent(x));passed++
  bad(x=>{x.accepting_shared_work=true;x.ready=true;x.owner_shared_lease={schema:1,state:'bounded',duration_seconds:60,remaining_ms:60001}});
  bad(x=>{x.accepting_shared_work=true;x.ready=true;x.owner_shared_lease={schema:1,state:'expired',duration_seconds:null,remaining_ms:null}});
  bad(x=>x.owner_shared_lease={schema:1,state:'bounded',duration_seconds:1800,remaining_ms:1000});
- good(embed);bad(x=>{embed(x);x.embedding_dimensions=0});bad(x=>{embed(x);x.embedding_input_token_cap=15});
+ good(embed);bad(x=>{embed(x);x.model_pin_required=false});bad(x=>{embed(x);x.embedding_dimensions=0});bad(x=>{embed(x);x.embedding_input_token_cap=15});
  bad(x=>{embed(x);x.serving_profile_sha256='bad'});bad(x=>{embed(x);x.embedding_recovery_enabled='false'});
  ownerSnapshot={state:{accepting_new_work:true}}; $('manager').open=true;$('sharedLeaseSeconds').value='1800';renderSharedUsage();
  assert.equal(calls.length,0);assert.equal($('sharedConsentControls').hidden,true);passed++;
@@ -56,7 +57,7 @@ function good(f){const x=report();f(x);assert.ok(validSharedConsent(x));passed++
  assert.equal(calls.length,1);assert.equal(calls[0].method,'GET');assert.equal(mayEnableShared(),true);passed++;
  $('sharedLeaseSeconds').value='0';assert.equal(mayEnableShared(),false);assert.equal($('sharedLeaseSeconds').disabled,false);$('sharedLeaseSeconds').value='1800';passed++;
  assert.ok(!$('sharedConsentTarget').textContent.includes(instance));assert.ok($('sharedConsentTarget').textContent.includes(pin));passed++;
- acceptPrompt=false;await setSharedConsent(true);assert.equal(calls.length,1);assert.ok(prompts.at(-1).includes(pin));assert.ok(prompts.at(-1).includes('Maximum sharing minutes (includes verification and warm-up, no renewal): 30'));passed++;
+ acceptPrompt=false;await setSharedConsent(true);assert.equal(calls.length,1);assert.ok(prompts.at(-1).includes(pin));assert.ok(prompts.at(-1).includes('Legacy compatibility: request pin optional'));assert.ok(prompts.at(-1).includes('Maximum sharing minutes (includes verification and warm-up, no renewal): 30'));passed++;
  acceptPrompt=true;handler=()=>response(409,{});await setSharedConsent(true);
  assert.equal(calls.length,2);assert.deepEqual(calls.at(-1).body,{accepting_shared_work:true,expected_owner_guard:report().owner_activation_guard,lease_seconds:1800});
  assert.equal(sharedConsentState,'conflict');assert.equal(sharedUsageSnapshot,null);assert.equal(mayPauseShared(),true);passed++;
