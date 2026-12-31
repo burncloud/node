@@ -241,3 +241,37 @@ resume and independent full SHA checks remain unchanged. A passing probe
 with inadequate remaining lifetime is not a network failure. Stop, preserve
 the verified cache, and obtain separate owner authorization rather than
 automatically renewing or restarting.
+
+### Explicit 900-second cold direct link diagnostic
+
+After a complete model and GPU check, a new, separately approved direct
+source grant can be used for a sustained-link observation. Use a fresh
+`WorkParent`/Cold cache and the current exact verified client and source
+SHA; leave the previous model and every existing cache intact. This does
+not automatically seed or authorize a source lease. Source owner must
+approve enough remaining grant time including safety/cleanup reserve and
+cap upload at 2 MiB/s (2.497 GB fixture cannot complete within 900 seconds
+at this cap). An unexpected early exit is not a long-probe pass. Use only
+a valid recipient-sealed new grant for the exact pinned resource.
+
+```powershell
+& .\test-native-pinned-model-p2p.ps1 -Binary $verifiedExe `
+  -BinarySha256 $verifiedExeSha -SourceSha $verifiedSourceSha `
+  -WorkParent $newSeparateWorkParent -TicketFile $ownerApprovedTicket `
+  -ProbeOnly -LongDirectProbe -ProbeProfile Cold -MaxTransferSeconds 900 `
+  -ReceiverParallelism 1
+```
+
+`-ReceiverParallelism 6` is a separate explicitly chosen comparator; do not
+change it within a run. No relay, no warm cache, no follow-on seeding or
+origin fallback permitted in this 900-second profile. Ordinary probes keep
+the original 300–600 second bound. The long report retains the original
+0.5 MiB/s overall/recent and ≤60 second first/maximum stall limits, and
+additionally requires **every observed rolling ≥120-second window** to
+reach 0.5 MiB/s, ≤30-second sample gaps, no relay/unknown bytes and zero
+reuse. Missing observations invalidate the long probe. This is sampled
+verified-piece throughput only; neither a full-model SHA verification nor
+production/WAN release approval. Preserve cache and report after an
+unsuccessful run, do not repeatedly retry or change defaults. A real
+measurement must be separately authorized; do not activate after an
+unrelated lease or without an explicit operator grant.

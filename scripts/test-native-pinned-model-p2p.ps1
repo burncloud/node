@@ -13,6 +13,7 @@ param(
     [string]$OwnedRelaySha256,
     [string]$OwnedRelayAuthFile,
     [switch]$ProbeOnly,
+    [switch]$LongDirectProbe,
     [ValidateSet('Resume','Cold')][string]$ProbeProfile='Resume',
     [switch]$RequireTwoRelayEndpoints,
     [ValidateRange(1,6)][int]$ReceiverParallelism=1,
@@ -451,9 +452,38 @@ function Full-Transfer-Sample([object]$State,[string]$Name,[string]$Hash,[long]$
 }
 # Short diagnostic only: a pass is NOT a complete model or GPU proof.
 # Use monotonic wall time and newly verified peer bytes, never cached/raw bytes.
-function Probe-Receipt([object[]]$Samples,[int]$RequestedSeconds,[string]$Profile='Resume',[bool]$RequireTwoEndpoints=$false) {
+# Long WAN diagnostics use a fresh cache and explicit direct tuning. Do
+# not broaden the ordinary 300–600 second probe or authorize sharing.
+function Check-LongDirectProbe([bool]$Long,[bool]$OnlyProbe,[string]$Profile,[int]$Seconds,[bool]$HasRelayOptions,[bool]$HaveParallelism,[int]$Parallelism) {
+    if ($Long) {
+        Require ($OnlyProbe -and $Profile -ceq 'Cold' -and $Seconds -eq 900 -and -not $HasRelayOptions -and
+            $HaveParallelism -and $Parallelism -in @(1,6)) 'Long direct probe requires explicit ProbeOnly, Cold, 900 seconds, direct-only ceiling 1 or 6'
+    } elseif ($OnlyProbe) {
+        Require ($Seconds -ge 300 -and $Seconds -le 600) 'ProbeOnly requires MaxTransferSeconds between 300 and 600'
+    }
+}
+function Long-Direct-Window([object[]]$Samples) {
+    $minimum=$null;$windows=0L;$baselineIndex=0;$prior=-1L;$maxObservationGap=0L;$missing=0L
+    foreach ($s in $Samples) {
+        $now=Count-Exact $s.elapsed_ms
+        if ($prior -ge 0L) {$maxObservationGap=[Math]::Max($maxObservationGap,$now-$prior)}
+        $prior=$now
+        if ($now -lt 120000L) {continue}
+        while ($baselineIndex+1 -lt $Samples.Count -and $Samples[$baselineIndex+1].elapsed_ms -le ($now-120000L)) {$baselineIndex++}
+        $b=$Samples[$baselineIndex];$span=$now-$b.elapsed_ms
+        if ($span -lt 120000L -or $span -gt 150000L) {$missing++;continue}
+        $bps=[long][Math]::Floor(($s.peer_bytes-$b.peer_bytes)*1000.0/$span)
+        $minimum=if ($null -eq $minimum) {$bps} else {[Math]::Min($minimum,$bps)}
+        $windows++
+    }
+    $coverage=$maxObservationGap -le 30000L -and $missing -eq 0L -and $windows -ge 2L -and $null -ne $minimum
+    return [ordered]@{minimum_rolling_verified_goodput_bps=$minimum;rolling_windows=$windows;missing_rolling_windows=$missing;
+        maximum_observation_gap_ms=$maxObservationGap;coverage_proven=$coverage;
+        result=$(if ($coverage -and $minimum -ge 524288L) {'pass'} else {'fail'})}
+}
+function Probe-Receipt([object[]]$Samples,[int]$RequestedSeconds,[string]$Profile='Resume',[bool]$RequireTwoEndpoints=$false,[bool]$LongDirect=$false) {
     Require ($Profile -cin @('Resume','Cold')) 'Invalid probe profile' 
-    Require ($RequestedSeconds -ge 300 -and $RequestedSeconds -le 600 -and $Samples.Count -ge 2) 'Invalid bounded probe'
+    Require ($Samples.Count -ge 2 -and (($LongDirect -and $RequestedSeconds -eq 900 -and $Profile -ceq 'Cold' -and -not $RequireTwoEndpoints) -or (-not $LongDirect -and $RequestedSeconds -ge 300 -and $RequestedSeconds -le 600))) 'Invalid bounded probe'
     $priorTime=-1L;$priorBytes=0L;$firstProgress=$null;$lastProgress=$null;$maxGap=0L;$reused=0L
     $safeSamples=@();$maxRelayEndpoints=$null;$lastContributors=$null;$priorContributors=0L;$priorProgress=@{};$progressAvailable=$true;$priorRoute=@{direct_bytes=0L;relay_bytes=0L;unknown_bytes=0L}
     foreach ($s in $Samples) {
@@ -545,7 +575,12 @@ function Probe-Receipt([object[]]$Samples,[int]$RequestedSeconds,[string]$Profil
     $pathPass=-not $RequireTwoEndpoints -or ($null -ne $lastContributors -and $lastContributors -ge 2L -and
         $null -ne $maxRelayEndpoints -and $maxRelayEndpoints -ge 2L -and $priorRoute.direct_bytes -eq 0L -and
         $priorRoute.unknown_bytes -eq 0L -and $priorRoute.relay_bytes -eq $priorBytes)
-    $passes=$networkPass -and $profilePass -and $pathPass
+    $longWindow=$null;$longPathPass=$true
+    if ($LongDirect) {
+        $longWindow=Long-Direct-Window $safeSamples
+        $longPathPass=$priorRoute.direct_bytes -eq $priorBytes -and $priorRoute.relay_bytes -eq 0L -and $priorRoute.unknown_bytes -eq 0L
+    }
+    $passes=$networkPass -and $profilePass -and $pathPass -and $longPathPass -and (-not $LongDirect -or $longWindow.result -ceq 'pass')
     # Separate read-only recent diagnostic: do the same two anonymous
     # contributors advance in both halves, and are two endpoint slots
     # actually observed in each half? No source-to-endpoint attribution
@@ -575,7 +610,7 @@ function Probe-Receipt([object[]]$Samples,[int]$RequestedSeconds,[string]$Profil
         $recentDual=if ($both -ge 2 -and $firstGroup -ge 2 -and $secondGroup -ge 2) {'pass'} else {'fail'}
     }
     return [ordered]@{scope='bounded verified-piece throughput only; NOT full-model verification';
-        profile=$Profile;network_result=$(if ($networkPass) {'pass'} else {'fail'});
+        profile=$Profile;long_direct_probe=$LongDirect;long_direct_path_result=$(if (-not $LongDirect) {'not-applicable'} elseif ($longPathPass) {'pass'} else {'fail'});long_window=$longWindow;network_result=$(if ($networkPass) {'pass'} else {'fail'});
         resume_result=$(if ($Profile -ceq 'Cold') {'not-applicable'} elseif ($resumePass) {'pass'} else {'fail'});
         cache_profile_result=$(if ($profilePass) {'pass'} else {'fail'});
         dual_relay_observation_result=$(if (-not $RequireTwoEndpoints) {'not-applicable'} elseif ($pathPass) {'pass'} else {'fail'});
@@ -685,8 +720,9 @@ function Local-Json([string]$Path,[object]$Body=$null,[int]$TimeoutMs=0) {
 $anySeedOption=$false
 foreach ($option in @('SeedWorkDirectory','SeedBindIp','SeedViaRelay','SeedUploadBps','SeedSeconds','SeedMinReadySeconds')) {if ($PSBoundParameters.ContainsKey($option)) {$anySeedOption=$true}}
 Check-FollowOnOptIn ([bool]$SeedOnceAfterVerified) ([bool]$ProbeOnly) $anySeedOption $SeedWorkDirectory $SeedBindIp ([bool]$SeedViaRelay) $SeedSeconds $SeedMinReadySeconds ($Relay -and $PSBoundParameters.ContainsKey('OwnedRelayConfig') -and $PSBoundParameters.ContainsKey('OwnedRelaySha256') -and $PSBoundParameters.ContainsKey('OwnedRelayAuthFile'))
-Require (-not $ProbeOnly -or ($MaxTransferSeconds -ge 300 -and $MaxTransferSeconds -le 600)) 'ProbeOnly requires MaxTransferSeconds between 300 and 600'
 $ProbeProfile=if ($ProbeProfile -ieq 'Cold') {'Cold'} else {'Resume'}
+$hasRelayOptions=[bool]($Relay -or $RelayOnly -or $RequireTwoRelayEndpoints -or $PSBoundParameters.ContainsKey('OwnedRelayConfig') -or $PSBoundParameters.ContainsKey('OwnedRelaySha256') -or $PSBoundParameters.ContainsKey('OwnedRelayAuthFile'))
+Check-LongDirectProbe ([bool]$LongDirectProbe) ([bool]$ProbeOnly) $ProbeProfile $MaxTransferSeconds $hasRelayOptions ($PSBoundParameters.ContainsKey('ReceiverParallelism')) $ReceiverParallelism
 Require ($ProbeProfile -ceq 'Resume' -or $ProbeOnly) 'Cold profile is for bounded probes only'
 Require (-not $RequireTwoRelayEndpoints -or ($ProbeOnly -and $RelayOnly)) 'Two relay endpoint proof requires explicit forced-relay bounded probe'
 $explicitParallelism=Requested-DirectParallelism ($PSBoundParameters.ContainsKey('ReceiverParallelism')) $ReceiverParallelism ([bool]$Relay) ([bool]$RequireTwoRelayEndpoints) ([bool]$SeedOnceAfterVerified)
@@ -736,6 +772,7 @@ $reportPath=Join-Path $work 'p2p-model-report.json'
 $report=[ordered]@{result='fail';probe_profile=$ProbeProfile;require_two_relay_endpoints=[bool]$RequireTwoRelayEndpoints;scope='native pinned Qwen3-4B model acquisition only; no GPU or production claim';binary_sha256=$BinarySha256;source_sha=$SourceSha;model=$model;sha256=$pin;bytes=$bytes;relay_allowed=[bool]$Relay;requested_relay_policy=$relayPolicy;requested_relay_only=[bool]$RelayOnly;requested_relay_auth_configured=[bool]$expectAuth;relay_only_route_proven=$false;start_utc=[DateTime]::UtcNow.ToString('o')}
 if ($relayPolicy -ceq 'custom') { $report.owned_relay_config_sha256=$OwnedRelaySha256 }
 if ($explicitParallelism -gt 0) { $report.requested_parallelism=[long]$explicitParallelism }
+if ($LongDirectProbe) { $report.long_direct_probe=$true }
 $stage='isolated-receiver'
 $probeStopped=$false
 $node=$null;$fetch=$null;$http=$null
@@ -867,13 +904,16 @@ try {
                 }
             }
             if (-not $exited -and -not $fetch.HasExited) {
-                $report.probe=Probe-Receipt $samples.ToArray() $MaxTransferSeconds $ProbeProfile ([bool]$RequireTwoRelayEndpoints)
+                $report.probe=Probe-Receipt $samples.ToArray() $MaxTransferSeconds $ProbeProfile ([bool]$RequireTwoRelayEndpoints) ([bool]$LongDirectProbe)
                 if ($RelayOnly -and $report.probe.result -ceq 'pass') { Require $report.relay_only_route_proven 'Forced relay proof absent' }
                 $report.result=if ($report.probe.result -ceq 'pass') {'probe-pass'} else {'probe-fail'}
                 $report.verified=$false
                 $probeStopped=$true
                 Write-Output ("Bounded probe: "+$report.probe.verified_goodput_bps+" verified bytes/s; preserved cache.")
-            } else {$exited=$true}
+            } else {
+                $exited=$true
+                if ($LongDirectProbe) { $report.long_probe_early_exit=$true;Require $false 'Long direct probe ended before full observation duration' }
+            }
         } else {
             # Preserve the original hard wait budget. A bounded loopback sample
             # is diagnostic only and never restarts or changes the active fetch.

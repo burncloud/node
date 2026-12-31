@@ -5,7 +5,7 @@ $source=Join-Path $PSScriptRoot 'test-native-pinned-model-p2p.ps1'
 $tokens=$null;$errors=$null
 $ast=[Management.Automation.Language.Parser]::ParseFile($source,[ref]$tokens,[ref]$errors)
 if ($errors.Count -gt 0) { throw ($errors | Out-String) }
-$wanted=@('Require','Set-PilotProcessEnvironment','Check-FollowOnOptIn','Check-TicketEnvelope','Start-NoBomTicketChild','Count-Exact','Expected-RelayPolicy','Decode-OwnedRelayConfig','Requested-DirectParallelism','Check-ReceiverStatus','Local-Directory','Local-File','Resolve-PrivateTicketFile','Resolve-OwnerRelayAuthPath','Read-OwnedRelayConfig','Check-ModelProof','Phase-Observation','Network-Observation','Transport-Observation','Probe-Receipt','Transfer-Totals','Transfer-Receipt','Partial-Observation','Full-Transfer-Sample','Check-ForcedRoute')
+$wanted=@('Require','Set-PilotProcessEnvironment','Check-FollowOnOptIn','Check-TicketEnvelope','Start-NoBomTicketChild','Count-Exact','Expected-RelayPolicy','Decode-OwnedRelayConfig','Requested-DirectParallelism','Check-ReceiverStatus','Local-Directory','Local-File','Resolve-PrivateTicketFile','Resolve-OwnerRelayAuthPath','Read-OwnedRelayConfig','Check-ModelProof','Phase-Observation','Network-Observation','Transport-Observation','Check-LongDirectProbe','Long-Direct-Window','Probe-Receipt','Transfer-Totals','Transfer-Receipt','Partial-Observation','Full-Transfer-Sample','Check-ForcedRoute')
 $defs=@($ast.EndBlock.Statements | Where-Object {$_ -is [Management.Automation.Language.FunctionDefinitionAst] -and $_.Name -in $wanted})
 if ($defs.Count -ne $wanted.Count) { throw 'Missing receipt functions' }
 . ([ScriptBlock]::Create(($defs | ForEach-Object {$_.Extent.Text}) -join "`n"))
@@ -474,6 +474,39 @@ $burst=Probe-Receipt $front 300
 Require ($burst.verified_goodput_bps -ge 524288L -and $burst.recent_verified_goodput_bps -lt 524288L -and $burst.result -ceq 'fail') 'Front loaded speed must not pass after sustained slowdown';$passed++
 $probe[-1].origin_bytes=1L
 Expect-Failure {Probe-Receipt $probe 300} 'Invalid monotonic probe accounting'
+# Explicit cold long direct mode: no silent long probe, no relay/follow-on,
+# and the same 0.5 MiB/s gate for every observed two-minute window.
+Check-LongDirectProbe $false $true 'Cold' 300 $false $false 1;$passed++
+Check-LongDirectProbe $true $true 'Cold' 900 $false $true 1;$passed++
+Check-LongDirectProbe $true $true 'Cold' 900 $false $true 6;$passed++
+Expect-Failure {Check-LongDirectProbe $false $true 'Cold' 900 $false $true 1} 'between 300 and 600'
+Expect-Failure {Check-LongDirectProbe $true $false 'Cold' 900 $false $true 1} 'Long direct probe requires'
+Expect-Failure {Check-LongDirectProbe $true $true 'Resume' 900 $false $true 1} 'Long direct probe requires'
+Expect-Failure {Check-LongDirectProbe $true $true 'Cold' 900 $true $true 1} 'Long direct probe requires'
+Expect-Failure {Check-LongDirectProbe $true $true 'Cold' 900 $false $false 1} 'Long direct probe requires'
+Expect-Failure {Check-LongDirectProbe $true $true 'Cold' 600 $false $true 1} 'Long direct probe requires'
+$long=@();$n=0L
+for ($i=0;$i -le 60;$i++) {
+    if ($i -gt 0) {$n+=8388608L}
+    $long+=[ordered]@{elapsed_ms=[long]($i*15000);peer_bytes=$n;reused_bytes=0L;origin_bytes=0L;direct_bytes=$n;relay_bytes=0L;unknown_bytes=0L;selected_path_kinds=@('direct_ipv4')}
+}
+$longGood=Probe-Receipt $long 900 'Cold' $false $true
+Require ($longGood.result -ceq 'pass' -and $longGood.long_window.result -ceq 'pass' -and $longGood.long_window.rolling_windows -gt 40L -and $longGood.long_direct_path_result -ceq 'pass') 'Valid full-duration stable direct probe refused';$passed++
+Expect-Failure {Probe-Receipt $long 900 'Cold'} 'Invalid bounded probe'
+$badRoute=@($long|ForEach-Object { $x=[ordered]@{};foreach ($k in $_.Keys) {$x[$k]=$_[$k]};$x })
+foreach ($row in $badRoute) {$row.relay_bytes=$row.peer_bytes;$row.direct_bytes=0L}
+Require ((Probe-Receipt $badRoute 900 'Cold' $false $true).result -ceq 'fail') 'Relay credited as direct long proof';$passed++
+$trough=@();$n=0L
+for ($i=0;$i -le 60;$i++) {
+    if ($i -gt 0) {$n+= $(if ($i -ge 21 -and $i -le 32) {4194304L} else {16777216L})}
+    $trough+=[ordered]@{elapsed_ms=[long]($i*15000);peer_bytes=$n;reused_bytes=0L;origin_bytes=0L;direct_bytes=$n;relay_bytes=0L;unknown_bytes=0L;selected_path_kinds=@('direct_ipv4')}
+}
+$troughResult=Probe-Receipt $trough 900 'Cold' $false $true
+Require ($troughResult.network_result -ceq 'pass' -and $troughResult.long_window.result -ceq 'fail' -and $troughResult.result -ceq 'fail') 'Sustained mid-session trough falsely passed';$passed++
+$gappy=@($long|Where-Object {$_.elapsed_ms -lt 450000L -or $_.elapsed_ms -gt 480000L})
+$gappyResult=Probe-Receipt $gappy 900 'Cold' $false $true
+Require ($gappyResult.result -ceq 'fail' -and -not $gappyResult.long_window.coverage_proven -and $gappyResult.long_window.maximum_observation_gap_ms -gt 30000L) 'Incomplete observation coverage falsely passed';$passed++
+
 # Direct serial experiment is explicit and must be confirmed before any transfer.
 Require ((Requested-DirectParallelism $false 1 $true $true $true) -eq 0) 'Omitted tuning changed existing policy';$passed++
 foreach($width in @(1,2,6)) {
