@@ -243,15 +243,21 @@ def main():
             require(after_limit==before+1,'aggregate cap did not exercise actual admission')
             report['aggregate_cap_http']=status
             ready(w,key,True)
+            WORKER['require_zero_shared_usage'](s)
             before=after_limit
             _,raw=expect(w,PATH,key,200,body(),pins())
             report['normal_input_tokens']=actual_vectors(raw,2)
+            count=WORKER['shared_usage'](s)
+            require(count['embedding']=={'completed_jobs':1,'input_tokens':report['normal_input_tokens']}
+                    and all(n==0 for n in count['chat'].values()), 'normal owner embedding usage mismatch')
+            report['shared_usage_observation']={'warmup_and_rejected_excluded':True,'normal_terminal':count['embedding']}
             require(accepted(s)==before+1,'normal actual embedding did not admit exactly once')
             checks.append('closed by default; disabled recovery endpoints; exact schema2; auth and pin failures pre-admission; correct batch input-only usage')
             s.stop()
             s.env['BURNCLOUD_WORKER_EMBED_RECOVERY']='true'
             s.start();w=WORKER['locate_worker'](s);ready(w,key,False)
             s.checked('/api/worker/consent',{'accepting_shared_work':True});ready(w,key,True)
+            WORKER['require_zero_shared_usage'](s)
             _,raw=expect(w,CAP,key,200,headers=pins())
             c=json.loads(raw)
             require(c['fetch_only'] is True and c['ttl_seconds']==60 and c['artifact_sha256']=='sha256:'+PIN
@@ -267,6 +273,10 @@ def main():
             expect(w,RECOVER,None,401,headers=pins(attempt_headers(attempt)))
             expect(w,RECOVER,key,400,headers=[('X-BurnCloud-Model-SHA256','sha256:'+PIN)]+list(attempt_headers(attempt).items()))
             require(accepted(s)==before+1,'fetch or duplicate submitted new actual work')
+            count=WORKER['shared_usage'](s)
+            require(count['embedding']=={'completed_jobs':1,'input_tokens':report['recoverable_input_tokens']}
+                    and all(n==0 for n in count['chat'].values()),'replay or refusal counted extra owner embedding usage')
+            report['shared_usage_observation']['recoverable_terminal_once']=count['embedding']
             checks.append('explicit recovery capability; exact byte replay; duplicate and unauthenticated/wrong-profile fetch rejected; one admission')
             # A remote caller closes its socket without reading the output,
             # after the owner admission counter confirms real acceptance.
@@ -280,11 +290,16 @@ def main():
             report['disconnected_input_tokens']=actual_vectors(recovered,16)
             expect(w,PATH,key,409,body(),pins(attempt_headers(lost)))
             require(accepted(s)==before+1,'disconnected request or retry was not exactly one admission')
+            count=WORKER['shared_usage'](s)
+            require(count['embedding']=={'completed_jobs':2,'input_tokens':report['recoverable_input_tokens']+report['disconnected_input_tokens']}
+                    and all(n==0 for n in count['chat'].values()),'disconnected recovered terminal was not counted exactly once')
+            report['shared_usage_observation']['disconnected_terminal_once']=count['embedding']
             checks.append('actual accepted batch socket closed without reading; exact recoverable result, no duplicate admission')
             s.checked('/api/worker/consent',{'accepting_shared_work':False});ready(w,key,False)
             before=accepted(s)
             expect(w,PATH,key,503,body(),pins())
             require(fetch_recovered(w,key,lost)==recovered and accepted(s)==before,'pause did not drain already retained response without admitting work')
+            require(WORKER['shared_usage'](s)==count,'owner pause or retained response fetch altered usage')
             if native:
                 # Exact temporary key file only. Grant and remove *synthetic*
                 # Everyone read access to prove live native ACL revocation.
@@ -315,6 +330,9 @@ def main():
             s.start();w=WORKER['locate_worker'](s);ready(w,key,False)
             expect(w,RECOVER,key,404,headers=pins(attempt_headers(last)))
             require(accepted(s)==0,'restart replay admitted work')
+            WORKER['require_zero_shared_usage'](s)
+            report['shared_usage_observation']['restart_reset']=True
+            checks.append('actual owner-local embedding terminal token counts; no warmup, rejection or replay double counting; restart clears counts')
             checks.append('process restart clears volatile result and owner consent without inference')
             report['passed']=True
         finally:

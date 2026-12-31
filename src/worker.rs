@@ -672,6 +672,7 @@ impl Worker {
         let ready = self.current().await.is_ok();
         let mut status = json!({"accepting_shared_work":self.0.engine.admission().snapshot().accepting_shared_work,
                "ready":ready,"model":self.0.config.model,
+               "shared_usage_observation":self.0.engine.shared_usage_observation(),
                "scope":"authenticated loopback Worker only; closed on restart or local owner pause"});
         match &self.0.config.mode {
             Mode::Chat => status["modality"] = json!("chat"),
