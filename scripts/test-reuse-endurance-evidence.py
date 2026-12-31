@@ -90,20 +90,33 @@ class Reuse(unittest.TestCase):
             artifact={"id":51,"name":m["NAME"],"expired":False,"size_in_bytes":z.stat().st_size,
                       "digest":"sha256:"+sha,"workflow_run":{"id":42,"head_sha":"a"*40,
                       "repository_id":99,"head_repository_id":99}}
-            def execute(runs, art=artifact):
+            def execute(runs, art=artifact, scoped=False):
                 def api(repo,suffix,token,helper):
                     if "actions/workflows/" in suffix:return {"workflow_runs":runs}
                     if "actions/runs/42/artifacts" in suffix:return {"total_count":1,"artifacts":[art]}
                     raise AssertionError("unexpected prior artifact request")
                 def fetch(endpoint,token,aid,rid,digest,target,name):
                     self.assertEqual((aid,rid,digest),("51","42",sha));target.write_bytes(z.read_bytes())
-                with mock.patch.dict(g,{"api":api,"same_contract":lambda *_:("a"*64,None),
-                                        "verify_packaged_harness":lambda *_:None}),mock.patch.object(
+                def scoped_bind(run,before,repo,token,helper,force_original=False):
+                    self.assertTrue(force_original)
+                    return "exact_main_original_independently_rebound"
+                def scoped_journal(run,before,report,target,repo,token,helper):
+                    self.assertEqual(target.read_bytes(),z.read_bytes())
+                    return {"artifact_id":77,"artifact_sha256":"4"*64,"samples":123,"journal_tip_sha256":"5"*64}
+                extra=({"bind_prior_source":scoped_bind,"verify_prior_continuity":scoped_journal}
+                       if scoped else {})
+                with mock.patch.dict(g,{"api":api,
+                                        "same_contract":lambda *_:("a"*64,m["PR_ONLY_TRANSITION_ID"] if scoped else None),
+                                        "verify_packaged_harness":lambda *_:None,**extra}),mock.patch.object(
                         runpy,"run_path",return_value={"fetch_exact":fetch}):
                     return actual(new,d,"burncloud/node","mock-token","100")
             result=execute([run(43,"cancelled"),run(42)])
             self.assertEqual(result["ignored_cancelled_run_ids"],[43])
             self.assertEqual(result["prior_endurance_run_id"],42)
+            scoped=execute([run(42)],scoped=True)
+            self.assertEqual(scoped["audited_ci_transition"],m["PR_ONLY_TRANSITION_ID"])
+            self.assertEqual(scoped["prior_source_binding"],"exact_main_original_independently_rebound")
+            self.assertEqual(scoped["prior_continuity"]["artifact_id"],77)
             self.assertIsNone(execute([run(43,"failure"),run(42)]))
             self.assertIsNone(execute([run(43,"timed_out"),run(42)]))
             self.assertIsNone(execute([run(42,age=8)]))
@@ -125,7 +138,7 @@ class Reuse(unittest.TestCase):
         bind=m["bind_prior_source"];g=bind.__globals__
         real_run_path=runpy.run_path
 
-        def execute(outer=run, metadata=source_run, asset=artifact, *, ancestry=0, original=None):
+        def execute(outer=run, metadata=source_run, asset=artifact, *, ancestry=0, original=None, force_original=False):
             def api(repo,suffix,token,helper):
                 if suffix=="actions/runs/11":return metadata
                 if suffix.startswith("actions/runs/11/artifacts?"):return {"total_count":1,"artifacts":[asset]}
@@ -140,10 +153,12 @@ class Reuse(unittest.TestCase):
             with mock.patch.dict(g,{"api":api}),mock.patch.object(
                     subprocess,"run",return_value=mock.Mock(returncode=ancestry)),mock.patch.object(
                     runpy,"run_path",side_effect=load):
-                return bind(outer,old,"burncloud/node","mock-token",{"fetch_exact":fetch})
+                return bind(outer,old,"burncloud/node","mock-token",{"fetch_exact":fetch},force_original=force_original)
 
         self.assertEqual(execute(),"triggering_rust_artifact_independently_rebound")
         self.assertEqual(execute(outer={**run,"head_sha":source}),"wrapper_head_matches_candidate")
+        self.assertEqual(execute(outer={**run,"head_sha":source},force_original=True),"exact_main_original_independently_rebound")
+        with self.assertRaises(ValueError):execute(outer={**run,"head_sha":source},force_original=True,asset={**artifact,"id":43})
         for altered in ({**run,"event":"workflow_dispatch"},{**run,"head_sha":"bad"}):
             with self.assertRaises(ValueError):execute(outer=altered)
         with self.assertRaises(ValueError):execute(ancestry=1)
@@ -184,6 +199,101 @@ class Reuse(unittest.TestCase):
                 with self.subTest(path=path,wrong=wrong),self.assertRaises(ValueError):
                     execute(mutated=(new,path,wrong))
         with self.assertRaises(ValueError):execute(mutated=(base,".github/workflows/check.yml",("100644","0"*64)))
+
+    def test_pr_only_step_contract_does_not_ignore_main_or_job_header(self):
+        raw=(Path(__file__).resolve().parent.parent / m["PR_ONLY_CHECK"]).read_bytes()
+        header=m["PR_ONLY_HEADER"].encode()
+        added=b"      - name: Synthetic additional isolated PR acceptance\n        run: echo synthetic\n"
+        modified=raw.replace(header,header+added,1)
+        self.assertNotEqual(raw,modified)
+        self.assertEqual(m["main_check_contract"](raw),m["main_check_contract"](modified))
+        f=m["main_check_contract"]
+        # A change to the main artifact producer or gate cannot disappear
+        # into the skipped PR-only contract.
+        for altered in (
+            modified.replace(b"  linux-cpu-candidate:\n",b"  linux-cpu-candidate:\n    continue-on-error: true\n",1),
+            modified.replace(b'test "$PRODUCER" = success',b'test "$PRODUCER" = skipped',1),
+            modified+b"  new-main-job:\n    runs-on: ubuntu-24.04\n",
+        ):
+            with self.subTest(altered=altered[-80:]):self.assertNotEqual(f(raw),f(altered))
+        for altered in (
+            modified.replace(header,header.replace(b"github.event_name == 'pull_request'",b"always()"),1),
+            modified.replace(header,header.replace(b"actions: read",b"actions: write"),1),
+            modified.replace(header,header+b"    outputs:\n      fake: x\n",1),
+            modified.replace(added,b"      - name: Alias\n        run: *shared\n",1),
+            modified.replace(added,b"      - name: Anchor\n        run: &shared echo x\n",1),
+            modified.replace(added,b"      - name: Merge\n        <<: {run: x}\n",1),
+            modified.replace(added,b"      - name: Tab\n        run:\tx\n",1),
+            modified.replace(added,b"      - name: Tag\n        run: !custom echo x\n",1),
+            modified.replace(added,b"      - name: Unicode break\n        run: x\xe2\x80\xa8x\n",1),
+            modified.replace(added,header+added,1),
+        ):
+            with self.subTest(altered=altered[-80:]),self.assertRaises(ValueError):f(altered)
+
+    def test_pr_only_transition_requires_exact_mode_and_all_cpu_auxiliary_inputs(self):
+        check=m["PR_ONLY_CHECK"]
+        raw=(Path(__file__).resolve().parent.parent / check).read_bytes()
+        header=m["PR_ONLY_HEADER"].encode()
+        changed=raw.replace(header,header+b"      - name: Synthetic PR-only acceptance\n        run: echo x\n",1)
+        validate=m["pr_only_ci_transition"];g=validate.__globals__
+        old="a"*40;new="b"*40
+        def execute(paths=(check,), changed_raw=changed, wrong_path=None, wrong_mode=False):
+            def git(*args):
+                self.assertEqual(args[0],"show")
+                return raw if args[1]==old+":"+check else changed_raw
+            def tracked(commit,path):
+                if path==check:
+                    content=raw if commit==old else changed_raw
+                    return ("100755" if wrong_mode and commit==new else "100644",hashlib.sha256(content).hexdigest())
+                return ("100644","9"*64 if path==wrong_path and commit==new else "8"*64)
+            with mock.patch.dict(g,{"git":git,"tracked_object":tracked}):
+                return validate(old,new,paths)
+        self.assertEqual(execute(),m["PR_ONLY_TRANSITION_ID"])
+        with self.assertRaises(ValueError):execute(paths=(check,"scripts/package-linux.sh"))
+        with self.assertRaises(ValueError):execute(wrong_mode=True)
+        for path in m["PR_ONLY_AUXILIARY"]:
+            with self.subTest(path=path),self.assertRaises(ValueError):execute(wrong_path=path)
+        with self.assertRaises(ValueError):execute(changed_raw=changed.replace(b'test "$PRODUCER" = success',b'test "$PRODUCER" = skipped',1))
+
+    def test_scoped_exception_rebinds_original_continuity_artifact(self):
+        old,report,_=fixture()
+        report["external_engine"]={"kind":"synthetic"}
+        run={"id":42,"head_sha":"a"*40,"repository":{"id":99}}
+        check=m["verify_prior_continuity"];g=check.__globals__
+        with tempfile.TemporaryDirectory() as td:
+            d=Path(td);prior=d/"prior.zip";journal=d/"journal.zip"
+            report_bytes=json.dumps(report).encode()
+            with zipfile.ZipFile(prior,"w") as z:
+                z.writestr("endurance-report.json",report_bytes)
+            journal_bytes=b'{"synthetic":true}\n'
+            with zipfile.ZipFile(journal,"w") as z:
+                z.writestr("external-engine-continuity.ndjson",journal_bytes)
+            pin=hashlib.sha256(journal.read_bytes()).hexdigest()
+            item={"id":51,"name":"official-external-engine-continuity","expired":False,
+                  "size_in_bytes":journal.stat().st_size,"digest":"sha256:"+pin,
+                  "workflow_run":{"id":42,"head_sha":"a"*40,"repository_id":99,"head_repository_id":99}}
+            def execute(metadata=item, actual_report=report, bad_proof=False, missing=False):
+                def api(repo,suffix,token,helper):
+                    self.assertIn("actions/runs/42/artifacts?name=official-external-engine-continuity",suffix)
+                    return {"total_count":0 if missing else 1,"artifacts":[] if missing else [metadata]}
+                def fetch(endpoint,token,aid,rid,digest,target,name):
+                    self.assertEqual((aid,rid,name),("51","42","official-external-engine-continuity"))
+                    target.write_bytes(journal.read_bytes())
+                def verify(j,r,seconds,manifest):
+                    self.assertEqual(j.read_bytes(),journal_bytes)
+                    self.assertEqual(r.read_bytes(),report_bytes)
+                    self.assertEqual((seconds,manifest),(2700,old["candidate"]))
+                    if bad_proof:raise ValueError("invalid chain")
+                    return {"result":"pass","samples":123,"journal_tip_sha256":"7"*64}
+                with mock.patch.dict(g,{"api":api}),mock.patch.object(runpy,"run_path",return_value={"verify":verify}):
+                    return check(run,old,actual_report,prior,"burncloud/node","mock-token",{"fetch_exact":fetch})
+            self.assertEqual(execute(),{"artifact_id":51,"artifact_sha256":pin,"samples":123,"journal_tip_sha256":"7"*64})
+            with self.assertRaises(ValueError):execute(missing=True)
+            with self.assertRaises(ValueError):execute(bad_proof=True)
+            with self.assertRaises(ValueError):execute(metadata={**item,"digest":"sha256:"+"0"*64})
+            with self.assertRaises(ValueError):execute(metadata={**item,"workflow_run":{**item["workflow_run"],"repository_id":100}})
+            with self.assertRaises(ValueError):execute(actual_report={**report,"external_engine":None})
+            with self.assertRaises(ValueError):execute(actual_report={**report,"scope":"changed"})
 
     def test_new_dockerfile_build_input_cannot_bypass_strict_gate(self):
         self.assertIn("deploy/portable-build/Dockerfile",m["BUILD_INPUTS"])

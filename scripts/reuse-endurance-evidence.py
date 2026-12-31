@@ -70,6 +70,38 @@ WORKFLOW_INPUTS = (".github/workflows/check.yml", "scripts/package-linux.sh",
                    "scripts/ci-runtime-acceptance.sh", "scripts/ci-acceptance-candidate.py",
                    "scripts/ci-acceptance-gate.py", "scripts/test-ci-acceptance-gate.py",
                    "scripts/test-ci-runtime-groups.py", "scripts/test-ci-acceptance-candidate.py")
+# Only this reviewed PR job is provably skipped on a successful main push.
+# Bind its full job header and every byte outside its steps. This does NOT
+# exempt changes to the artifact producer, main acceptance gate, runner,
+# workflow trigger, pins, CPU harness, or any other workflow input.
+PR_ONLY_CHECK = ".github/workflows/check.yml"
+PR_ONLY_TRANSITION_ID = "main-cpu-identical-pr-only-steps-v1"
+PR_ONLY_HEADER = (
+    "  linux-pr-acceptance:\n"
+    "    name: linux-pr-acceptance (${{ matrix.group }})\n"
+    "    if: github.event_name == 'pull_request'\n"
+    "    needs: linux-cpu-candidate\n"
+    "    permissions:\n"
+    "      contents: read\n"
+    "      actions: read\n"
+    "    runs-on: ubuntu-24.04\n"
+    "    timeout-minutes: 20\n"
+    "    strategy:\n"
+    "      fail-fast: false\n"
+    "      matrix:\n"
+    "        group: [core, browser, resilience, peer-systemd]\n"
+    "    steps:\n"
+)
+PR_ONLY_AUXILIARY = (
+    WORKFLOW, "scripts/provision-official-engine.py",
+    "scripts/verify-continuity-journal.py", "scripts/select-endurance-artifact.py",
+    "scripts/verify-uploaded-candidate.py", "scripts/verify-release-candidate.py",
+    "scripts/verify-cpu-abi.py",
+)
+# Reject YAML cross-node features rather than trying to interpret them with a
+# line-based contract. Shell && and != followed by whitespace are not aliases.
+YAML_CROSS_NODE = re.compile(r"(?:^|[\s:\[\{,])(?:&(?!&(?=\s|$))|\*|!(?!=\s)|<<:)[^\s,\]\}]+", re.M)
+
 
 
 def require(ok, message):
@@ -194,6 +226,57 @@ def audited_transition(old_sha, new_sha):
     return AUDITED_TRANSITION_ID
 
 
+def main_check_contract(raw):
+    """Keep exact watched main workflow bytes, minus only fixed PR job steps.
+
+    This deliberately narrow textual contract accepts the repository's
+    reviewed plain block layout, not general YAML. Unknown layouts, control
+    characters, aliases/anchors/tags, job-level key changes, and unexpected
+    indentation cause a fresh soak. All other bytes remain exact.
+    """
+    text = raw.decode("utf-8")
+    require(not re.search(r"[\x00-\x09\x0b-\x1f\x7f\u0085\u2028\u2029\ufeff]", text)
+            and not YAML_CROSS_NODE.search(text)
+            and not re.search(r"(?m)^\s*<<\s*:", text)
+            and not re.search(r"(?m)^(?:---|\.\.\.|%|\ufeff)", text)
+            and text.count("\njobs:\n") == 1
+            and text.count("\n  linux-pr-acceptance:\n") == 1
+            and text.count(PR_ONLY_HEADER) == 1,
+            "unrecognized Rust workflow layout")
+    start = text.index(PR_ONLY_HEADER) + len(PR_ONLY_HEADER)
+    tail = text[start:].splitlines(keepends=True)
+    body_len = 0
+    for line in tail:
+        if line.strip() and not line.startswith("      "):
+            break
+        body_len += len(line)
+    require(body_len > 0 and tail and tail[0].startswith("      - ")
+            and start + body_len < len(text), "missing isolated PR steps")
+    remainder = text[start + body_len:]
+    require(re.match(r"(?:  #[^\n]*\n|\n)*  [a-z0-9-]+:\n", remainder) is not None,
+            "unexpected PR job boundary")
+    return text[:start] + "<PR-only steps omitted>\n" + remainder
+
+
+def pr_only_ci_transition(old_sha, new_sha, changed):
+    require(set(changed) == {PR_ONLY_CHECK}, "other CI input changed")
+    old_obj = tracked_object(old_sha, PR_ONLY_CHECK)
+    new_obj = tracked_object(new_sha, PR_ONLY_CHECK)
+    require(old_obj is not None and new_obj is not None
+            and old_obj[0] == new_obj[0] == "100644", "unexpected workflow object mode")
+    old = git("show", old_sha + ":" + PR_ONLY_CHECK)
+    new = git("show", new_sha + ":" + PR_ONLY_CHECK)
+    require(old_obj[1] == sha(old) and new_obj[1] == sha(new)
+            and main_check_contract(old) == main_check_contract(new),
+            "main artifact or acceptance contract changed")
+    for path in PR_ONLY_AUXILIARY:
+        before = tracked_object(old_sha, path)
+        after = tracked_object(new_sha, path)
+        require(before is not None and before == after,
+                "actual CPU provisioning/verification contract changed")
+    return PR_ONLY_TRANSITION_ID
+
+
 def same_contract(old_sha, new_sha):
     require(SHA40.fullmatch(old_sha) and SHA40.fullmatch(new_sha)
             and git("rev-parse", "HEAD").decode().strip() == new_sha, "wrong source")
@@ -209,9 +292,13 @@ def same_contract(old_sha, new_sha):
         require(git("ls-tree", old_sha, "--", path) == git("ls-tree", new_sha, "--", path),
                 "runtime build/dependency/environment inputs changed")
     transition = None
-    if any(git("ls-tree", old_sha, "--", path) != git("ls-tree", new_sha, "--", path)
-           for path in WORKFLOW_INPUTS):
-        transition = audited_transition(old_sha, new_sha)
+    changed = [path for path in WORKFLOW_INPUTS
+               if git("ls-tree", old_sha, "--", path) != git("ls-tree", new_sha, "--", path)]
+    if changed:
+        if old_sha == AUDITED_TRANSITION_BASE:
+            transition = audited_transition(old_sha, new_sha)
+        else:
+            transition = pr_only_ci_transition(old_sha, new_sha, changed)
     return sha(old_harness), transition
 
 
@@ -238,7 +325,7 @@ def verify_packaged_harness(dist, current):
             require(f.read() == (ROOT / HARNESS).read_bytes(), "packaged harness differs from source")
 
 
-def bind_prior_source(run, before, repo, token, helper):
+def bind_prior_source(run, before, repo, token, helper, force_original=False):
     """The workflow_run wrapper may start at a newer default-branch commit.
 
     The actual job checked out the triggering successful Rust push, independently
@@ -250,13 +337,15 @@ def bind_prior_source(run, before, repo, token, helper):
     old = candidate(before)
     wrapper_head = run["head_sha"]
     require(isinstance(wrapper_head, str) and SHA40.fullmatch(wrapper_head), "invalid prior wrapper head")
-    if old["source_sha"] == wrapper_head:
+    same_head = old["source_sha"] == wrapper_head
+    if same_head and not force_original:
         return "wrapper_head_matches_candidate"
-    require(run["event"] == "workflow_run" and
-            subprocess.run(["git", "merge-base", "--is-ancestor", old["source_sha"], wrapper_head],
-                           cwd=ROOT, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                           timeout=20).returncode == 0,
-            "prior source is not an ancestor of the automatic wrapper head")
+    if not same_head:
+        require(run["event"] == "workflow_run" and
+                subprocess.run(["git", "merge-base", "--is-ancestor", old["source_sha"], wrapper_head],
+                               cwd=ROOT, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                               timeout=20).returncode == 0,
+                "prior source is not an ancestor of the automatic wrapper head")
     source_run = api(repo, f"actions/runs/{old['ci_run_id']}", token, helper)
     select = runpy.run_path(str(ROOT / "scripts/select-endurance-artifact.py"))
     select["verify_run"](source_run, old["ci_run_id"], old["source_sha"], repo)
@@ -277,7 +366,52 @@ def bind_prior_source(run, before, repo, token, helper):
         verified = verify(original, before["artifact_sha256"], old["source_sha"], old["version"],
                           old["archive_sha256"], old["ci_run_id"])
         require(verified == old, "prior original manifest or executable differs from completed report")
-    return "triggering_rust_artifact_independently_rebound"
+    return ("exact_main_original_independently_rebound" if same_head
+            else "triggering_rust_artifact_independently_rebound")
+
+
+def verify_prior_continuity(run, before, report, prior_zip, repo, token, helper):
+    """The new scope exception needs the original process-level CPU journal."""
+    name = "official-external-engine-continuity"
+    rid = run["id"]
+    require(report.get("external_engine") is not None, "missing actual engine continuity")
+    listing = api(repo, f"actions/runs/{rid}/artifacts?name={name}&per_page=10", token, helper)
+    arts = listing["artifacts"]
+    require(listing["total_count"] == 1 and len(arts) == 1, "ambiguous original continuity")
+    a = arts[0]
+    require(a["name"] == name and a["expired"] is False and integer(a["id"], 1)
+            and integer(a["size_in_bytes"], 1) and a["size_in_bytes"] <= 16 * 1024 * 1024
+            and re.fullmatch("sha256:[0-9a-f]{64}", a["digest"])
+            and a["workflow_run"]["id"] == rid
+            and a["workflow_run"]["head_sha"] == run["head_sha"]
+            and a["workflow_run"]["head_repository_id"] == a["workflow_run"]["repository_id"]
+            == run["repository"]["id"], "untrusted original continuity")
+    with tempfile.TemporaryDirectory(prefix="node-prior-continuity-") as directory:
+        path = Path(directory)
+        archive = path / "continuity.zip"
+        helper["fetch_exact"](
+            f"https://api.github.com/repos/{repo}/actions/artifacts/{a['id']}", token,
+            str(a["id"]), str(rid), a["digest"][7:], archive, name)
+        require(archive.stat().st_size == a["size_in_bytes"]
+                and sha(archive.read_bytes()) == a["digest"][7:], "original continuity ZIP differs")
+        journal = path / "external-engine-continuity.ndjson"
+        with zipfile.ZipFile(archive) as z:
+            entries = z.infolist()
+            require(len(entries) == 1 and entries[0].filename == journal.name
+                    and not entries[0].is_dir() and 0 < entries[0].file_size <= 32 * 1024 * 1024
+                    and z.testzip() is None, "invalid original continuity layout")
+            journal.write_bytes(z.read(entries[0]))
+        exact_report = path / "endurance-report.json"
+        with zipfile.ZipFile(prior_zip) as z:
+            data = z.read(exact_report.name)
+            require(json.loads(data) == report, "original CPU report differs")
+            exact_report.write_bytes(data)
+        verify = runpy.run_path(str(ROOT / "scripts/verify-continuity-journal.py"))["verify"]
+        proof = verify(journal, exact_report, 2700, candidate(before))
+        require(proof["result"] == "pass" and integer(proof["samples"], 1)
+                and SHA64.fullmatch(proof["journal_tip_sha256"]), "invalid original continuity proof")
+    return {"artifact_id": a["id"], "artifact_sha256": a["digest"][7:],
+            "samples": proof["samples"], "journal_tip_sha256": proof["journal_tip_sha256"]}
 
 
 def find_reuse(current_readback, dist, repo, token, current_id):
@@ -328,9 +462,13 @@ def find_reuse(current_readback, dist, repo, token, current_id):
             helper["fetch_exact"](f"https://api.github.com/repos/{repo}/actions/artifacts/{a['id']}", token,
                                   str(a["id"]), str(rid), a["digest"][7:], target, NAME)
             before, report = read_zip(target, a["size_in_bytes"], a["digest"][7:])
-        old, _ = validate_actual(before, report, current_readback)
-        source_binding = bind_prior_source(run, before, repo, token, helper)
-        harness_sha, transition = same_contract(old["source_sha"], current["source_sha"])
+            old, _ = validate_actual(before, report, current_readback)
+            harness_sha, transition = same_contract(old["source_sha"], current["source_sha"])
+            scoped_pr_change = transition == PR_ONLY_TRANSITION_ID
+            source_binding = bind_prior_source(run, before, repo, token, helper,
+                                               force_original=scoped_pr_change)
+            continuity = (verify_prior_continuity(run, before, report, target, repo, token, helper)
+                          if scoped_pr_change else None)
         result = {"schema": 1, "result": "reused-identical-runtime-not-new-soak",
                 "current_candidate": current, "prior_candidate": old,
                 "prior_endurance_run_id": rid, "prior_endurance_artifact_id": a["id"],
@@ -341,6 +479,8 @@ def find_reuse(current_readback, dist, repo, token, current_id):
                 "scope": "identical CPU executable/model/harness and prior actual 45-minute evidence; not a fresh soak or release approval"}
         if transition is not None:
             result["audited_ci_transition"] = transition
+        if continuity is not None:
+            result["prior_continuity"] = continuity
         return result
     return None
 
