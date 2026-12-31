@@ -4,9 +4,9 @@ The authenticated resource service, external production grant and
 physical network acceptance remain pending. The existing local
 independently pinned model receiver can now retain the most recent
 observed failure associated with its local resource task identifier.
-The local, same-origin, explicit support report advances to schema 3
+The local, same-origin, explicit support report uses schema 4
 and contains optional `model_transfer_failure` alongside the existing
-official engine installation failure. It never copies source identity,
+official engine installation and startup failure fields. It never copies source identity,
 address, credential, ticket, model filename, real filesystem path,
 private prompt or arbitrary error strings.
 

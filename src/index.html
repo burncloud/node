@@ -1838,9 +1838,19 @@ function validModelTransferFailure(v) {
   ['preflight','discovery','cache','acquisition','verification','registration','receipt'].includes(v.stage)&&
   Object.hasOwn(modelFailureNext,v.code)&&v.next_step===modelFailureNext[v.code];
 }
+const engineStartKinds={
+ 'process-start':['engine-process-start-failed','check-verified-engine-and-local-execution-permission'],
+ 'readiness':['engine-readiness-failed','check-verified-engine-model-and-local-resources'],
+ 'gpu-offload':['engine-offload-unverified','check-compatible-device-driver-and-gpu-memory'],
+ 'verification':['engine-startup-unverified','check-verified-engine-model-and-local-configuration']
+};
+function validEngineStartFailure(v) {
+ return supportKeys(v,['local_attempt','stage','code','next_step'])&&supportNumber(v.local_attempt)&&v.local_attempt>0&&v.local_attempt<=4294967295&&Object.hasOwn(engineStartKinds,v.stage)&&
+  v.code===engineStartKinds[v.stage][0]&&v.next_step===engineStartKinds[v.stage][1];
+}
 function validSupportReport(r) {
- if(!supportKeys(r,['schema','product','client_version','scope','hardware','local_service','engine_install_failure','model_transfer_failure'])
-  ||r.schema!==3||(r.engine_install_failure!==null&&!validDeploymentFailure(r.engine_install_failure))||
+ if(!supportKeys(r,['schema','product','client_version','scope','hardware','local_service','engine_install_failure','model_transfer_failure','engine_start_failure'])
+  ||r.schema!==4||(r.engine_start_failure!==null&&!validEngineStartFailure(r.engine_start_failure))||(r.engine_install_failure!==null&&!validDeploymentFailure(r.engine_install_failure))||
   (r.model_transfer_failure!==null&&!validModelTransferFailure(r.model_transfer_failure))||r.product!=='BurnCloud Node'||typeof r.client_version!=='string'||!/^\d{1,6}\.\d{1,6}\.\d{1,6}$/.test(r.client_version)
   ||r.scope!=='read-only local support data; no upload; observed hardware is not proof of GPU inference')return false;
  const h=r.hardware;

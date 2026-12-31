@@ -1,6 +1,7 @@
 //! One bounded Rust worker owns explicitly authenticated external llama-server processes.
 use crate::{
     admission::{Admission, Ticket},
+    diagnostics::EngineStartFailure,
     external_engine::{ExternalProcess, VerifiedBundle},
     options::{Options, keep_alive},
     prompt,
@@ -178,6 +179,8 @@ struct Cache {
     limit: usize,
     snapshot: Snapshot,
     gate: Admission,
+    startup_attempts: u32,
+    startup_failure: Arc<Mutex<Option<EngineStartFailure>>>,
 }
 impl Cache {
     fn publish(&self) {
@@ -306,7 +309,11 @@ impl Cache {
                 Some(3) => "last",
                 _ => "mean",
             };
-            let process = runtime.block_on(ExternalProcess::start_options(
+            self.startup_attempts = self
+                .startup_attempts
+                .checked_add(1)
+                .context("local engine start counter exhausted")?;
+            let result = runtime.block_on(ExternalProcess::start_options(
                 bundle,
                 &j.path,
                 embedding,
@@ -315,7 +322,18 @@ impl Cache {
                 j.options.num_batch,
                 pooling,
                 j.options.num_gpu,
-            ))?;
+            ));
+            let process = match result {
+                Ok(process) => {
+                    *self.startup_failure.lock().unwrap() = None;
+                    process
+                }
+                Err(err) => {
+                    *self.startup_failure.lock().unwrap() =
+                        Some(EngineStartFailure::observed(self.startup_attempts, &err));
+                    return Err(err);
+                }
+            };
             let info = report(j, process.gpu_layers());
             Resident {
                 process,
@@ -377,6 +395,7 @@ pub struct Engine {
     engine_executable_sha256: Option<String>,
     admission: Admission,
     shared_usage: Arc<Mutex<SharedUsageTotals>>,
+    startup_failure: Arc<Mutex<Option<EngineStartFailure>>>,
     control: Arc<WorkerControl>,
 }
 impl Engine {
@@ -408,6 +427,8 @@ impl Engine {
         let worker_gate = admission.clone();
         let shared_usage = Arc::new(Mutex::new(SharedUsageTotals::default()));
         let worker_usage = shared_usage.clone();
+        let startup_failure = Arc::new(Mutex::new(None));
+        let worker_startup_failure = startup_failure.clone();
         let shutdown = Arc::new(AtomicBool::new(false));
         let signal = shutdown.clone();
         let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -422,6 +443,8 @@ impl Engine {
                     limit: slots,
                     snapshot: info,
                     gate: worker_gate.clone(),
+                    startup_attempts: 0,
+                    startup_failure: worker_startup_failure,
                 };
                 while !signal.load(Ordering::Acquire) {
                     let wait = cache.expire(&runtime);
@@ -495,11 +518,16 @@ impl Engine {
             engine_executable_sha256,
             admission,
             shared_usage,
+            startup_failure,
             control: Arc::new(WorkerControl {
                 shutdown,
                 join: Mutex::new(Some(join)),
             }),
         })
+    }
+
+    pub(crate) fn startup_failure(&self) -> Option<EngineStartFailure> {
+        *self.startup_failure.lock().unwrap()
     }
 
     pub fn descriptor(&self) -> Value {

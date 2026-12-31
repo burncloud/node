@@ -30,12 +30,19 @@ def support_route(route, base_url, state):
             "local_resource_task_id":"1"*64, "stage":"acquisition", "code":"integrity-rejected",
             "next_step":"verify-pinned-resource-and-retain-cache", "raw":"synthetic-secret"}}
         route.fulfill(status=200, content_type="application/json",body=json.dumps(forged))
+    elif state.get("bad_start"):
+        forged = {**state["good"], "engine_start_failure":{
+            "local_attempt": 2, "stage":"readiness", "code":"engine-readiness-failed",
+            "next_step":"check-verified-engine-model-and-local-resources", "raw":"synthetic-secret"}}
+        route.fulfill(status=200, content_type="application/json",body=json.dumps(forged))
     elif state.get("typed_fixture"):
         fixture = {**state["good"], "engine_install_failure": {
             "job_id": 3, "stage": "acquisition", "code": "source-refused",
             "next_step": "check-current-owner-authorization"},
             "model_transfer_failure":{"local_resource_task_id":"1"*64,"stage":"acquisition",
-                "code":"integrity-rejected","next_step":"verify-pinned-resource-and-retain-cache"}}
+                "code":"integrity-rejected","next_step":"verify-pinned-resource-and-retain-cache"},
+            "engine_start_failure":{"local_attempt":2,"stage":"readiness","code":"engine-readiness-failed",
+                "next_step":"check-verified-engine-model-and-local-resources"}}
         route.fulfill(status=200, content_type="application/json", body=json.dumps(fixture))
     else:
         route.continue_()
@@ -52,8 +59,8 @@ def check_support_ui(ctx, page, server, state):
     raw = page.locator("#supportReport").input_value()
     report = json.loads(raw)
     state["good"] = report
-    assert report["schema"] == 3 and report["product"] == "BurnCloud Node"
-    assert report["engine_install_failure"] is None and report["model_transfer_failure"] is None
+    assert report["schema"] == 4 and report["product"] == "BurnCloud Node"
+    assert report["engine_install_failure"] is None and report["model_transfer_failure"] is None and report["engine_start_failure"] is None
     assert report["local_service"]["status"] == "connected"
     assert report["local_service"]["inference"] is True
     assert report["local_service"]["gpu_offload_supported"] is False
@@ -86,6 +93,14 @@ def check_support_ui(ctx, page, server, state):
     assert "synthetic-secret" not in page.locator("#supportState").inner_text()
     page.locator("#supportClear").click()
     state["bad_model"] = False
+    state["bad_start"] = True
+    page.locator("#supportGenerate").click()
+    expect(page.locator("#supportState")).to_contain_text("Diagnostics unavailable", timeout=15000)
+    expect(page.locator("#supportCopy")).to_be_disabled()
+    assert page.locator("#supportReport").input_value() == ""
+    assert "synthetic-secret" not in page.locator("#supportState").inner_text()
+    page.locator("#supportClear").click()
+    state["bad_start"] = False
     # Browser schema control only; not a claim that this real source refused.
     state["typed_fixture"] = True
     page.locator("#supportGenerate").click()
@@ -96,6 +111,9 @@ def check_support_ui(ctx, page, server, state):
     assert json.loads(page.locator("#supportReport").input_value())["model_transfer_failure"] == {
         "local_resource_task_id":"1"*64, "stage":"acquisition", "code":"integrity-rejected",
         "next_step":"verify-pinned-resource-and-retain-cache"}
+    assert json.loads(page.locator("#supportReport").input_value())["engine_start_failure"] == {
+        "local_attempt":2,"stage":"readiness","code":"engine-readiness-failed",
+        "next_step":"check-verified-engine-model-and-local-resources"}
     page.locator("#supportClear").click()
     state["typed_fixture"] = False
 
@@ -330,6 +348,8 @@ def main():
     if args.evidence_dir.exists() or args.evidence_dir.is_symlink():
         raise ValueError("evidence directory must not already exist")
     args.evidence_dir.parent.mkdir(parents=True, exist_ok=True)
+    engine_startup = base["engine_startup_diagnostic"](args.binary, args.embed)
+    print(json.dumps({"engine_startup_diagnostic":engine_startup}), flush=True)
     with base["isolated"](args.binary, 2) as (server, runtime):
         assert runtime["gpu_offload_supported"] is False
         server.install("resilience-chat", args.chat, base["CHAT_SHA"])
@@ -428,6 +448,7 @@ def main():
                         "screenshot_sha256": hashlib.sha256(png.read_bytes()).hexdigest(),
                         "viewport": viewport,
                         "shared_usage_observation": shared_usage,
+                        "engine_startup_diagnostic": engine_startup,
                         "checks": [
                             "invalid simulated status disables owner actions",
                             "one real active and queued request drained after explicit browser pause",
@@ -436,6 +457,7 @@ def main():
                             "exact two POST actions; no external requests or JS errors",
                             "explicit local diagnostic GET and actual clipboard copy; no automatic request or raw sensitive fields",
                             "closing report discards text; unknown schema rejected without revealing unexpected value",
+                            "actual exact official CPU loader refusal; warm unaffected model and new-start recovery; redacted typed browser validation",
                             "explicit actual shared CPU Worker token snapshot, guarded bounded owner activation and stale rejection, cancel does not POST, 30-minute default and 15-minute explicit choice, shared-only pause clears lease and preserves local intake, no automatic refresh or currency",
                             "unconfigured 404, invalid snapshot clears previous counts, closing dialog discards observation",
                         ],

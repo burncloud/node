@@ -195,6 +195,73 @@ impl ModelTransferFailure {
     }
 }
 
+/// Local actual engine-start attempt only. No model name, path, process
+/// identifier, endpoint, client input or raw loader output is exported.
+#[cfg(feature = "inference")]
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum EngineStartStage {
+    Spawn,
+    Readiness,
+    Offload,
+    Verification,
+}
+#[cfg(feature = "inference")]
+impl std::fmt::Display for EngineStartStage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Spawn => "official engine process start",
+            Self::Readiness => "official engine readiness",
+            Self::Offload => "official engine offload verification",
+            Self::Verification => "official engine startup verification",
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, serde::Serialize)]
+pub(crate) struct EngineStartFailure {
+    local_attempt: u32,
+    stage: &'static str,
+    code: &'static str,
+    next_step: &'static str,
+}
+#[cfg(feature = "inference")]
+impl EngineStartFailure {
+    pub(crate) fn observed(attempt: u32, error: &anyhow::Error) -> Self {
+        let stage = error
+            .downcast_ref::<EngineStartStage>()
+            .copied()
+            .unwrap_or(EngineStartStage::Verification);
+        let (stage, code, next_step) = match stage {
+            EngineStartStage::Spawn => (
+                "process-start",
+                "engine-process-start-failed",
+                "check-verified-engine-and-local-execution-permission",
+            ),
+            EngineStartStage::Readiness => (
+                "readiness",
+                "engine-readiness-failed",
+                "check-verified-engine-model-and-local-resources",
+            ),
+            EngineStartStage::Offload => (
+                "gpu-offload",
+                "engine-offload-unverified",
+                "check-compatible-device-driver-and-gpu-memory",
+            ),
+            EngineStartStage::Verification => (
+                "verification",
+                "engine-startup-unverified",
+                "check-verified-engine-model-and-local-configuration",
+            ),
+        };
+        Self {
+            local_attempt: attempt,
+            stage,
+            code,
+            next_step,
+        }
+    }
+}
+
 fn loopback_url(raw: &str) -> Option<Url> {
     let mut url = Url::parse(raw).ok()?;
     if url.scheme() != "http"
@@ -348,16 +415,18 @@ fn report_value(
     service: Value,
     engine_install: Option<Value>,
     model_transfer: Option<ModelTransferFailure>,
+    engine_start: Option<EngineStartFailure>,
 ) -> Value {
     json!({
-        "schema":3,
+        "schema":4,
         "product":"BurnCloud Node",
         "client_version":env!("CARGO_PKG_VERSION"),
         "scope":"read-only local support data; no upload; observed hardware is not proof of GPU inference",
         "hardware":hardware_summary(hardware),
         "local_service":service,
         "engine_install_failure":engine_install,
-        "model_transfer_failure":model_transfer
+        "model_transfer_failure":model_transfer,
+        "engine_start_failure":engine_start
     })
 }
 
@@ -369,7 +438,7 @@ pub async fn report(include_service: bool) -> Value {
         json!({"status":"not-requested"})
     };
     // CLI probe does not copy server-owned job JSON from a local HTTP body.
-    report_value(&hardware, service, None, None)
+    report_value(&hardware, service, None, None, None)
 }
 
 /// Explicit local UI request: use the server's own typed status without
@@ -380,6 +449,7 @@ pub async fn server_report(
     admission: Option<Value>,
     engine_install: Option<Value>,
     model_transfer: Option<ModelTransferFailure>,
+    engine_start: Option<EngineStartFailure>,
 ) -> Value {
     let hardware =
         crate::hardware::snapshot_for_engine(Some(gpu_offload_supported), Some(inference))
@@ -392,7 +462,13 @@ pub async fn server_report(
         "gpu_offload_supported":gpu_offload_supported,
         "admission":admission.as_ref().and_then(admission_summary)
     });
-    report_value(&hardware, service, engine_install, model_transfer)
+    report_value(
+        &hardware,
+        service,
+        engine_install,
+        model_transfer,
+        engine_start,
+    )
 }
 
 #[cfg(test)]
@@ -403,6 +479,44 @@ mod tests {
         Arc,
         atomic::{AtomicUsize, Ordering},
     };
+
+    #[cfg(feature = "inference")]
+    #[test]
+    fn engine_start_diagnostic_only_exports_observed_fixed_categories() {
+        for (stage, stage_label, code) in [
+            (
+                EngineStartStage::Spawn,
+                "process-start",
+                "engine-process-start-failed",
+            ),
+            (
+                EngineStartStage::Readiness,
+                "readiness",
+                "engine-readiness-failed",
+            ),
+            (
+                EngineStartStage::Offload,
+                "gpu-offload",
+                "engine-offload-unverified",
+            ),
+            (
+                EngineStartStage::Verification,
+                "verification",
+                "engine-startup-unverified",
+            ),
+        ] {
+            let e = anyhow::anyhow!("private model path and raw loader token").context(stage);
+            let value = serde_json::to_value(EngineStartFailure::observed(7, &e)).unwrap();
+            assert_eq!(value["local_attempt"], 7);
+            assert_eq!(value["stage"], stage_label);
+            assert_eq!(value["code"], code);
+            assert_eq!(value.as_object().unwrap().len(), 4);
+            assert!(!value.to_string().contains("private"));
+        }
+        let raw = anyhow::anyhow!("private alleged GPU offload failed");
+        let report = EngineStartFailure::observed(8, &raw);
+        assert_eq!(report.code, "engine-startup-unverified");
+    }
 
     #[test]
     fn model_failure_is_typed_and_never_serializes_raw_error() {

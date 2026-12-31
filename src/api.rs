@@ -538,6 +538,16 @@ async fn diagnostic_status(
             admission,
             failure,
             app.store.network.model_transfer_failure(),
+            {
+                #[cfg(feature = "inference")]
+                {
+                    app.engine.startup_failure()
+                }
+                #[cfg(not(feature = "inference"))]
+                {
+                    None
+                }
+            },
         )
         .await,
     )

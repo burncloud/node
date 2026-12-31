@@ -711,7 +711,8 @@ impl ExternalProcess {
         }
         let mut child = command
             .spawn()
-            .context("start official external llama-server")?;
+            .context("start official external llama-server")
+            .context(crate::diagnostics::EngineStartStage::Spawn)?;
         let (tx, mut rx) = mpsc::channel(4);
         let layers = Arc::new(AtomicU64::new(0));
         tokio::spawn(drain(
@@ -726,12 +727,14 @@ impl ExternalProcess {
         ));
         let port = tokio::time::timeout(Duration::from_secs(90), rx.recv())
             .await
-            .context("official engine readiness timeout")?
-            .context("official engine exited without port")?;
-        ensure!(
-            child.try_wait()?.is_none(),
-            "official engine exited during readiness"
-        );
+            .context("official engine readiness timeout")
+            .context(crate::diagnostics::EngineStartStage::Readiness)?
+            .context("official engine exited without port")
+            .context(crate::diagnostics::EngineStartStage::Readiness)?;
+        if child.try_wait()?.is_some() {
+            return Err(anyhow::anyhow!("official engine exited during readiness")
+                .context(crate::diagnostics::EngineStartStage::Readiness));
+        }
         let offloaded = if use_gpu {
             // The listener and loader evidence can arrive via different
             // pipes. Do not mistake scheduling order for zero GPU layers.
@@ -743,10 +746,11 @@ impl ExternalProcess {
             let observed = evidence
                 .map(|(n, total)| format!("{n}/{total}"))
                 .unwrap_or_else(|| "missing".into());
-            ensure!(
-                gpu_layer_evidence_matches(evidence, gpu_layers),
-                "GPU execution refused: official model loader did not prove requested GPU offload (observed {observed}; requested {gpu_layers})"
-            );
+            if !gpu_layer_evidence_matches(evidence, gpu_layers) {
+                return Err(anyhow::anyhow!(
+                    "GPU execution refused: official model loader did not prove requested GPU offload (observed {observed}; requested {gpu_layers})"
+                ).context(crate::diagnostics::EngineStartStage::Offload));
+            }
             evidence
         } else {
             let count = layers.load(Ordering::Acquire);
