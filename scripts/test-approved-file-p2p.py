@@ -68,10 +68,12 @@ def run(binary, original, candidate, output):
         cmd(["verify","--id",ID,"--file",str(root/"subdirectory"/".."/NAME)],False)
         cmd(["verify","--id",ID,"--file",NAME],False)
         bad=root/"wrong.json";b=bytearray(src.read_bytes());b[-1]^=1;bad.write_bytes(b)
+        converted=root/"crlf-converted.json";converted.write_bytes(src.read_bytes().replace(b"\n",b"\r\n"))
+        need(converted.stat().st_size!=SIZE and sha(converted)!=PIN,"newline conversion fixture did not change exact bytes")
         lfs=root/"pointer";lfs.write_text("version https://git-lfs.github.com/spec/v1\noid sha256:"+"0"*64+"\nsize 52367\n")
         html=root/"error.html";html.write_text("<html>upstream unavailable</html>")
         seed=["seed-once","--id",ID,"--bind-ip","127.0.0.1","--seconds","60","--min-ready-seconds","15"]
-        for i,f in enumerate((bad,lfs,html,root/"missing-original.json")):
+        for i,f in enumerate((bad,converted,lfs,html,root/"missing-original.json")):
             cmd(["verify","--id",ID,"--file",str(f)],False)
             wrong=root/("bad-work-"+str(i))
             cmd(seed+["--file",str(f),"--work-dir",str(wrong)],False)
@@ -125,7 +127,7 @@ def run(binary, original, candidate, output):
                     "repository_commit":COMMIT,"path":"engines/"+NAME,"bytes":SIZE,"sha256":PIN,
                     "new_direct_bytes":first["direct_bytes"],"first_origin_bytes":0,"full_sha":True,
                     "reused_bytes":second["reused_bytes"],"reuse_new_peer_bytes":0,
-                    "wrong_hash_refused":True,"lfs_pointer_refused":True,"html_refused":True,
+                    "wrong_hash_refused":True,"newline_conversion_refused":True,"lfs_pointer_refused":True,"html_refused":True,
                     "unreviewed_snapshot_and_traversal_refused":True,"engine_selection_refused":True,
                     "no_model_or_engine_activation":True,"no_ticket_contents_read_or_logged":True}
         finally:
