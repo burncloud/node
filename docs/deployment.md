@@ -266,8 +266,8 @@ manager or changing local intake clears the result. Local pause also revokes
 shared consent; local resume does not reauthorize the Worker. A missing endpoint,
 unsafe count, unknown schema or failed request never shows a previous or
 fabricated balance. No model alias, authentication material, amount or
-customer identifier is displayed or persisted. This UI is read-only and
-does not replace the explicit Worker activation/revocation procedure, durable
+customer identifier is displayed or persisted. These counters are read-only and
+do not replace explicit Worker activation/revocation, durable
 receipt reconciliation, settlement or physical GPU acceptance.
 
 
@@ -306,12 +306,38 @@ this management endpoint. No Router routing, GPU attestation, billing,
 settlement or earnings follow from the guard.
 
 
+#### Optional bounded sharing lease
+
+A guarded owner activation may additionally specify an integer
+`"lease_seconds": 1..86400` (up to 24 hours). A bounded enable requires
+the exact fresh `expected_owner_guard`; null, non-integer and out-of-range
+durations are rejected. The process monotonic deadline starts when the
+admission lock consumes the snapshot, before verification and warm-up.
+A separate wall-clock upper bound can shorten (never extend) it after
+system suspension or clock correction; a clock earlier than the start
+fails closed.
+The owner-only status includes `owner_shared_lease` schema 1 with state
+`closed`, `manual`, `bounded` or `expired`, and duration/remaining
+milliseconds only for a bounded lease. Remaining time is a local
+advisory snapshot, not a wall-clock timestamp. A failed or canceled
+activation revokes its own pending epoch. No old or already-open
+snapshot extends the lease. Expiration is enforced when the admission
+lock is taken and again at the actual reservation check; it closes only
+new shared intake, preserves admitted jobs and ordinary local intake,
+and does not guarantee that GPU memory is released. Pause or restart
+clears the lease; the existing explicitly invoked owner API without a
+duration remains manual. No automatic renewal, persisted consent,
+remote management, billing or earnings are implied.
+
 #### Graphical owner control
 
 Open the local manager and explicitly read the shared job observation first.
 Only a current, valid guard for the configured model and open local intake
-enables **Authorize shared intake**. The confirmation shows the configured
-model alias and full weight digest. For embedding, it also identifies the
+enables **Authorize shared intake**. Choose this session's duration (15 minutes, 30 minutes by default, one,
+four or 24 hours). The confirmation shows the chosen upper bound, the
+configured model alias and full weight digest. The lease starts before
+verification and warm-up; there is no automatic renewal. A manually read
+snapshot labels remaining time at that observation, not a live countdown. For embedding, it also identifies the
 verified serving profile digest, dimensions, input cap and recovery choice.
 Canceling performs no mutation. After
 a conflict or ambiguous response, the interface never retries activation
