@@ -220,3 +220,36 @@ Native CPU contract tests compare real JSON/SSE and embedding response token
 counts with the owner observation, prove no warmup/refusal/replay charge
 and a restart reset. Physical GPU, cross-host requests, actual billing and
 customer payment are not established by these local tests.
+
+
+### Owner-supervised native physical shared chat (no WAN or settlement)
+
+After a candidate with the owner-local shared usage observation has passed
+its actual native CPU contract, the owner may separately run
+`scripts/test-native-official-cuda-pilot.ps1 -SharedWorkerOnly` on the
+RTX 3060 with the same already verified Qwen3-4B GGUF and installed official
+CUDA13 engine used for the physical inference pilot. Pass the exact candidate
+binary, binary SHA-256 and source SHA separately, `-ChatProfile
+qwen3-4b-q4km -Backend cuda13`, a fresh work parent on local NTFS, and the
+existing chat model and engine directory; do not pass an embedding, archive,
+startup diagnostic, product-only or endurance parameter. No new model or
+engine download, public listener, firewall change, actual Router or payment
+is involved. Explicit owner supervision of the physical test remains required.
+
+This distinct proof starts the isolated owner and authenticated Worker
+listeners on different loopback ports, creates a fresh owner-only synthetic
+Worker credential, confirms shared work is closed by default and unauthenticated
+catalog access is refused, then activates only the synthetic chat workload.
+It checks the exact model digest, all 37 offloaded layers and positive
+PID-specific dedicated GPU memory, rejects a wrong artifact pin without a
+counter change, executes one authenticated JSON and one SSE chat completion
+with exact terminal token totals, reconciles each independently with the
+owner's process-local counters, and proves the same official GPU child is
+resident for both. It pauses owner sharing, verifies refusal and unchanged
+counters, unloads the owned child and checks GPU memory returns near baseline.
+The generated fixture credential is removed, not shared or included in the
+evidence. Return only the redacted `gpu-pilot-report.json` and its SHA-256.
+This is not an assertion of shared embedding GPU, real remote dispatch,
+customer delivery, payment or a production SLA. The CI parser controls
+are synthetic, and cannot substitute for an actual owner-authorized physical
+run.
