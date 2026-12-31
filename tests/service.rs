@@ -348,6 +348,166 @@ async fn http_boundaries_and_cli() -> Result<()> {
     Ok(())
 }
 
+// Native HTTP negative cases for the single-file D09 deployment boundary.
+// All files here are synthetic, never an actual model or a public source.
+#[tokio::test]
+async fn single_gguf_boundary_refuses_shards_indexes_and_html_without_publication() -> Result<()> {
+    use sha2::{Digest, Sha256};
+
+    fn fixture(split: &[(&str, u32)]) -> Vec<u8> {
+        fn text(out: &mut Vec<u8>, value: &str) {
+            out.extend((value.len() as u64).to_le_bytes());
+            out.extend(value.as_bytes());
+        }
+        let mut out = b"GGUF".to_vec();
+        out.extend(3u32.to_le_bytes());
+        out.extend(1u64.to_le_bytes());
+        out.extend((1 + split.len() as u64).to_le_bytes());
+        text(&mut out, "general.architecture");
+        out.extend(8u32.to_le_bytes());
+        text(&mut out, "llama");
+        for &(key, value) in split {
+            text(&mut out, key);
+            out.extend(4u32.to_le_bytes());
+            out.extend(value.to_le_bytes());
+        }
+        text(&mut out, "test.weight");
+        out.extend(1u32.to_le_bytes());
+        out.extend(8u64.to_le_bytes());
+        out.extend(0u32.to_le_bytes());
+        out.extend(0u64.to_le_bytes());
+        out.resize(out.len().next_multiple_of(32) + 32, 0);
+        out
+    }
+
+    fn digest(data: &[u8]) -> String {
+        format!("sha256:{:x}", Sha256::digest(data))
+    }
+
+    let s = Server::start_configured(None, None).await?;
+    let original = fixture(&[]);
+    let original_digest = digest(&original);
+    let import = |name: &str, pin: &str, data: Vec<u8>| {
+        s.client
+            .post(format!("{}/api/import", s.url))
+            .query(&[("model", name), ("sha256", pin)])
+            .body(data)
+            .send()
+    };
+    let accepted: Value = import("original", &original_digest, original.clone())
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(accepted["digest"], original_digest);
+    let first = fixture(&[("split.count", 2), ("split.no", 0)]);
+    let second = fixture(&[("split.count", 2), ("split.no", 1)]);
+    let index = serde_json::to_vec(&json!({
+        "weight_map": {"test.weight": "model-00001-of-00002.gguf"},
+        "files": [digest(&first), digest(&second)]
+    }))?;
+    let wrong_index = serde_json::to_vec(&json!({
+        "weight_map": {"test.weight": "../model-00003-of-00002.gguf"},
+        "files": [digest(&first), "sha256:wrong"]
+    }))?;
+    let inconsistent = fixture(&[
+        ("split.count", 1),
+        ("split.no", 0),
+        ("split.tensors.count", 2),
+    ]);
+    let html = b"<!doctype html><title>download unavailable</title>".to_vec();
+    for (name, data, pin) in [
+        ("shard-first", first.clone(), digest(&first)),
+        ("shard-second", second.clone(), digest(&second)),
+        (
+            "inconsistent-shard",
+            inconsistent.clone(),
+            digest(&inconsistent),
+        ),
+        ("index", index.clone(), digest(&index)),
+        ("wrong-index", wrong_index.clone(), digest(&wrong_index)),
+        ("html", html.clone(), digest(&html)),
+        (
+            "wrong-pin",
+            original.clone(),
+            format!("sha256:{}", "0".repeat(64)),
+        ),
+    ] {
+        let response = import(name, &pin, data.clone()).await?;
+        assert_eq!(response.status(), 400, "{name}");
+        let bad = s
+            .root
+            .path()
+            .join("models/blobs")
+            .join(pin.replace(':', "-"));
+        assert!(!bad.exists(), "{name} committed an invalid import");
+        let share = s
+            .client
+            .post(format!("{}/api/p2p/share", s.url))
+            .json(&json!({"model":name}))
+            .send()
+            .await?;
+        assert!(share.status().is_client_error(), "{name} became a share");
+    }
+    // Low-level blob upload exists for compatibility and does not create a
+    // model. Even correctly hashed shards/index/HTML cannot activate one.
+    for bytes in [&first, &second, &index, &wrong_index, &html] {
+        s.client
+            .post(format!("{}/api/blobs/{}", s.url, digest(bytes)))
+            .body(bytes.clone())
+            .send()
+            .await?
+            .error_for_status()?;
+    }
+    for files in [
+        json!({"model-00001-of-00002.gguf":digest(&first)}),
+        json!({"model-00001-of-00002.gguf":digest(&first),"model-00002-of-00002.gguf":digest(&second)}),
+        json!({"model-00001-of-00002.gguf":digest(&first),"model-00002-of-00002.gguf":format!("sha256:{}", "0".repeat(64))}),
+        json!({"model.gguf.index.json":digest(&index)}),
+        json!({"model.gguf.index.json":digest(&wrong_index)}),
+        json!({"model.gguf.index.json":original_digest}), // even valid GGUF bytes cannot impersonate an index
+        json!({"model.gguf":digest(&html)}),
+    ] {
+        // Failed replacement must also preserve the already checked model.
+        let rejected = s
+            .client
+            .post(format!("{}/api/create", s.url))
+            .json(&json!({"model":"original","files":files,"stream":false}))
+            .send()
+            .await?;
+        assert_eq!(rejected.status(), 400);
+    }
+    let tags: Value = s
+        .client
+        .get(format!("{}/api/tags", s.url))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let models = tags["models"].as_array().context("models list")?;
+    assert_eq!(models.len(), 1);
+    assert_eq!(models[0]["digest"], &original_digest[7..]);
+    let state: Value = s
+        .client
+        .get(format!("{}/api/p2p", s.url))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(state["shares"], json!([]));
+    assert_eq!(state["uploaded"], 0);
+    assert_eq!(state["downloaded"], 0);
+    let original_path = s
+        .root
+        .path()
+        .join("models/blobs")
+        .join(original_digest.replace(':', "-"));
+    assert_eq!(std::fs::read(original_path)?, original);
+    Ok(())
+}
+
 #[tokio::test]
 #[cfg(feature = "inference")]
 #[ignore = "set BURNCLOUD_TEST_CHAT and BURNCLOUD_TEST_EMBED to SmolLM2 135M and all-minilm GGUF paths"]

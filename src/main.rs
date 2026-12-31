@@ -25,6 +25,8 @@ mod pilot;
 mod prompt;
 #[cfg(feature = "inference")]
 mod protocol;
+#[cfg(feature = "inference")]
+mod qwen_profile;
 mod starter_notice;
 mod store;
 mod time_compat;

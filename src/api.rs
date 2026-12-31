@@ -570,6 +570,16 @@ async fn worker_set(State(app): State<App>, Json(body): Json<crate::worker::Cons
 
 pub(crate) fn failure(path: &str, e: anyhow::Error) -> Response {
     #[cfg(feature = "inference")]
+    if e.downcast_ref::<crate::admission::SharedQueueFull>()
+        .is_some()
+    {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(json!({"error":{"message":"shared Worker inference queue is full; request not admitted",
+                "type":"rate_limit_error","param":null,"code":"worker_queue_full"}})),
+        ).into_response();
+    }
+    #[cfg(feature = "inference")]
     let draining = e.downcast_ref::<crate::admission::Draining>().is_some()
         || e.downcast_ref::<crate::admission::SharedClosed>().is_some();
     #[cfg(not(feature = "inference"))]
@@ -879,12 +889,22 @@ async fn create(s: &Store, name: &str, b: &Value) -> Result<Response> {
     }
     let mut m = match (b["from"].as_str(), b["files"].as_object()) {
         (Some(src), None) => s.get(src).await?,
-        (None, Some(files)) if files.len() == 1 => {
-            let digest = files
-                .values()
-                .next()
-                .and_then(Value::as_str)
-                .context("missing file digest")?;
+        (None, Some(files)) => {
+            // A per-file digest does not authenticate a shard index or all
+            // files that a loader may discover next to a shard. The current
+            // first-edition model store activates one independently checked
+            // GGUF; do not interpret an index (even a single-entry index)
+            // as a model or silently select one file from a multi-file set.
+            ensure!(
+                files.len() == 1,
+                "multi-file or indexed model bundles are not supported; select one complete GGUF"
+            );
+            let (filename, digest) = files.iter().next().context("missing file")?;
+            ensure!(
+                !filename.to_ascii_lowercase().ends_with(".json"),
+                "model indexes are not supported; select one complete GGUF"
+            );
+            let digest = digest.as_str().context("missing file digest")?;
             let mut blob = tokio::fs::File::open(s.path(digest)?)
                 .await
                 .context("upload the blob before creating a model")?;
@@ -1035,4 +1055,38 @@ async fn transfer(store: Store, name: String, path: &str, b: Value) -> Result<Re
         }
     };
     Ok(frames(false, Body::from_stream(stream)))
+}
+
+#[cfg(all(test, feature = "inference"))]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn only_explicit_shared_queue_full_is_pre_admission_429() -> Result<()> {
+        for path in ["/v1/chat/completions", "/v1/embeddings"] {
+            let response = failure(path, crate::admission::SharedQueueFull.into());
+            assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+            let body: Value =
+                serde_json::from_slice(&axum::body::to_bytes(response.into_body(), 4096).await?)?;
+            assert_eq!(body["error"]["code"], "worker_queue_full");
+            assert!(body.get("usage").is_none());
+            assert_eq!(
+                failure(path, crate::admission::SharedClosed.into()).status(),
+                StatusCode::SERVICE_UNAVAILABLE,
+            );
+            assert_eq!(
+                failure(path, anyhow::anyhow!("inference queue unavailable")).status(),
+                StatusCode::SERVICE_UNAVAILABLE,
+            );
+        }
+        assert_eq!(
+            failure(
+                "/api/generate",
+                anyhow::anyhow!("inference queue unavailable")
+            )
+            .status(),
+            StatusCode::SERVICE_UNAVAILABLE,
+        );
+        Ok(())
+    }
 }

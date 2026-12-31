@@ -43,3 +43,55 @@ old verified consent epoch before another shared job can be accepted; a
 local preload cannot reopen shared work. Explicit fresh owner activation and
 verified prewarm are required. Actual GPU and remote first-edition T01/T04/T09
 acceptance remains pending until independently witnessed on the frozen release.
+
+## Fixed Qwen3-4B first-edition shared boundary
+
+For the independently verified Qwen3-4B Q4_K_M weight
+`sha256:7485fe6f11af29433bc51cab58009521f205840f5b4ae3a32fa7f92e8534fdf5`,
+activation additionally requires the unmodified embedded template, no owner
+preset messages or system override, Q4_K_M and a 4096-token context. The
+actual GGUF header is checked after complete weight verification:
+embedded template SHA-256
+`57f1fd00f0013a2be96aa79b857391f27e23df5b5f847072b524c897e24d0361`.
+A mutable manifest cannot substitute a different template identity.
+
+Only this fixed model's technical profile record advances to schema 2 to
+include the actual embedded template digest and the independently pinned
+reference tokenizer JSON identity
+`aeb13307a71acd8fe81861d94ad54ab689df773318809eed3cbe794b4492dae4`
+([Qwen tokenizer, fixed revision](https://huggingface.co/Qwen/Qwen3-4B/blob/1cfa9a7208912126459214e8b04321603b3df60c/tokenizer.json)).
+The Node uses the official engine's embedded GGUF tokenizer, not that
+JSON file. Its actual raw tokenizer material remains bound to the complete
+GGUF SHA. The reference identity is explicitly labeled and is not a claim
+of independent tokenizer parity. Owners with a previous expected profile
+hash must independently review and authorize the changed record; no
+automatic expansion of consent.
+
+The fixed shared request requires optional system first, alternation
+user/assistant, final user, and <=16,384 bytes of plain text. All 26 added
+tokens from the pinned reference are refused as user text. The actual
+engine-tokenized input plus requested output must fit the lesser of the
+actual context and 4096; it is not silently shortened. A generated reserved
+marker, including one split between stream chunks, fails the request rather
+than stripping it and reporting a success; a possible incomplete marker
+suffix is held until it can be emitted safely. Other shared profiles retain
+their prior controls. Actual engine token counters are
+never rewritten to force agreement with the Router's separately defined
+visible-text billing convention.
+
+The existing real CPU Qwen fixture also records the actual engine count for
+one independent locked synthetic input from Router #184, compared to the
+reference count of 26. The actual raw output is compared to the reference
+visible count of 6 only if the bytes are exactly `{"answer":56}`; different
+formatting cannot be treated as the same token sequence. This observation
+does not validate billing, actual shared GPU, or independent Router
+settlement. A difference remains an explicit cross-service acceptance gap.
+
+Engineering cross-check: the pinned public revision returned an exact
+16 MiB HTTP 206 metadata range with advertised full length 2,497,280,256;
+the GGUF metadata ended at 5,932,859 bytes in this range. Its template
+was 4,100 bytes and matched the independent template SHA above; file type
+was 15 (Q4_K_M). The separate public tokenizer reference matched the
+11,422,654-byte independent SHA and its 26 added-token strings. This is a
+bounded engineering metadata inspection, not a new full model download,
+a customer-side origin transfer, or full rescan of that remote weight.

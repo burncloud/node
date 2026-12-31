@@ -19,6 +19,8 @@ pub(crate) enum DeploymentCode {
     #[cfg(feature = "inference")]
     LocalSetup,
     #[cfg(feature = "inference")]
+    DriverUnverified,
+    #[cfg(feature = "inference")]
     AcquireFailed,
     #[cfg(feature = "inference")]
     InstallFailed,
@@ -39,6 +41,7 @@ impl DeploymentCode {
             Self::Storage => "insufficient-storage",
             Self::SourceChanged => "source-changed",
             Self::LocalSetup => "local-setup-refused",
+            Self::DriverUnverified => "cuda-device-unverified",
             Self::AcquireFailed => "acquisition-failed",
             Self::InstallFailed => "installation-failed",
             Self::Deadline => "deadline-reached",
@@ -54,6 +57,7 @@ impl DeploymentCode {
             Self::Integrity => "verify-pinned-resource-and-retain-cache",
             Self::Storage => "check-caller-storage-and-retain-cache",
             Self::LocalSetup | Self::InstallFailed => "check-local-engine-setup",
+            Self::DriverUnverified => "check-compatible-cuda-driver-and-device",
             Self::AcquireFailed | Self::Deadline => "check-approved-source-and-retain-cache",
             Self::Cancelled | Self::Interrupted => "refresh-status-before-resuming",
         }
