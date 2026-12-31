@@ -1,14 +1,15 @@
-name: Long evolving-loss and blackout sender comparator (test-only)
+name: Long sender live-path telemetry repeat (test-only)
 on:
   pull_request:
     paths:
       - '.github/workflows/long-congestion-comparator.yml'
       - 'scripts/test-wan-long-congestion.py'
+      - 'scripts/test-wan-congestion-ab.py'
 permissions:
   contents: read
   actions: read
 jobs:
-  evolving-loss-outage-957s:
+  live-path-outage-957s:
     if: github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-24.04
     timeout-minutes: 28
@@ -16,21 +17,18 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - cc: cubic
-            parallel: 1
           - cc: bbr3
             parallel: 1
-          - cc: bbr3
-            parallel: 6
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
       - name: Offline interval and impairment controls
         run: |
+          python3 scripts/test-wan-congestion-ab.py --self-test
           python3 scripts/test-wan-long-congestion.py --self-test --profile loss
           python3 scripts/test-wan-long-congestion.py --self-test --profile outage
-      - name: Verify identical stored telemetry candidate for both algorithms
+      - name: Verify identical stored telemetry candidate
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -82,7 +80,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: burncloud-long-outage-${{ matrix.cc }}-streams-${{ matrix.parallel }}
+          name: burncloud-long-live-path-${{ matrix.cc }}-streams-${{ matrix.parallel }}
           path: |
             ${{ runner.temp }}/long-cc-results/result.json
             ${{ runner.temp }}/long-cc-results/receiver.json
