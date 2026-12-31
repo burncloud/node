@@ -8,7 +8,7 @@ use super::{
 };
 use crate::{
     diagnostics::ModelReceiveStage,
-    store::{Origin, hash_file},
+    store::{Origin, cache_file, hash_file},
     transport::{Peer, PeerPieceBodyDeadline, RecoverablePeerStream},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -90,17 +90,10 @@ impl Partial {
     async fn open(path: PathBuf, c: &Content) -> Result<Self> {
         let part = path.with_extension("swarm.part");
         let map_path = path.with_extension(c.sidecar_extension("map"));
-        let open = |p: &PathBuf| -> Result<File> {
-            let fd = std::fs::OpenOptions::new()
-                .create(true)
-                .truncate(false)
-                .read(true)
-                .write(true)
-                .open(p)?;
-            Ok(File::from_std(fd))
-        };
-        let data = open(&part)?;
-        let map = open(&map_path)?;
+        cache_file::verify_existing(&part)?;
+        cache_file::verify_existing(&map_path)?;
+        let data = File::from_std(cache_file::open_write(&part)?);
+        let map = File::from_std(cache_file::open_write(&map_path)?);
         let old_len = data.metadata().await?.len();
         if old_len != c.size {
             ensure!(
@@ -117,10 +110,11 @@ impl Partial {
             .count(c.size)
             .context("invalid legacy geometry")? as usize;
         let legacy_bits = if !c.layout.is_legacy() && old_len == c.size {
-            match File::open(path.with_extension("swarm.map")).await {
-                Ok(file) => {
+            match cache_file::open_read(&path.with_extension("swarm.map"))? {
+                Some(file) => {
                     let mut bits = Vec::new();
-                    file.take(legacy_count as u64 + 1)
+                    File::from_std(file)
+                        .take(legacy_count as u64 + 1)
                         .read_to_end(&mut bits)
                         .await?;
                     if bits.len() == legacy_count {
@@ -129,8 +123,7 @@ impl Partial {
                         Vec::new()
                     }
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-                Err(e) => return Err(e.into()),
+                None => Vec::new(),
             }
         } else {
             Vec::new()
@@ -160,9 +153,8 @@ impl Partial {
         // A previous registry-only pull may have left a contiguous prefix.
         // Borrow complete pieces only, and authenticate each against the
         // pinned index. Leave the original intact until final verification.
-        let mut prefix = File::open(self.final_path.with_extension("partial"))
-            .await
-            .ok();
+        let mut prefix =
+            cache_file::open_read(&self.final_path.with_extension("partial"))?.map(File::from_std);
         let prefix_len = match &prefix {
             Some(f) => f.metadata().await?.len().min(c.size),
             None => 0,
@@ -284,9 +276,10 @@ async fn verify_gguf_payload(path: &std::path::Path) -> Result<()> {
 }
 
 async fn cached(path: &std::path::Path, c: &Content) -> Result<bool> {
-    let Ok(mut file) = File::open(path).await else {
+    let Some(file) = cache_file::open_read(path)? else {
         return Ok(false);
     };
+    let mut file = File::from_std(file);
     if file.metadata().await?.len() != c.size
         || format!("sha256:{:x}", hash_file(&mut file).await?.finalize()) != c.digest
     {
@@ -1043,36 +1036,8 @@ async fn local_resource_task(store: &Store, c: &Content) -> Result<String> {
             let path = path.clone();
             tokio::task::spawn_blocking(move || -> Result<String> {
                 use std::io::Read;
-                #[cfg(unix)]
-                let file = {
-                    use std::os::unix::fs::MetadataExt;
-                    let f = std::fs::File::from(rustix::fs::open(
-                        &path,
-                        rustix::fs::OFlags::RDONLY
-                            | rustix::fs::OFlags::NOFOLLOW
-                            | rustix::fs::OFlags::NONBLOCK,
-                        rustix::fs::Mode::empty(),
-                    )?);
-                    let m = f.metadata()?;
-                    ensure!(
-                        m.nlink() == 1 && m.uid() == rustix::process::geteuid().as_raw(),
-                        "invalid local resource task record ownership"
-                    );
-                    f
-                };
-                #[cfg(windows)]
-                let file = {
-                    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
-                    let f = std::fs::OpenOptions::new()
-                        .read(true)
-                        .custom_flags(0x00200000)
-                        .open(&path)?;
-                    ensure!(
-                        f.metadata()?.file_attributes() & 0x400 == 0,
-                        "invalid local resource task record reparse point"
-                    );
-                    f
-                };
+                let file = cache_file::open_read(&path)?
+                    .context("local resource task record disappeared")?;
                 let m = file.metadata()?;
                 ensure!(
                     m.is_file() && m.len() == 32,
@@ -1316,10 +1281,14 @@ impl Network {
             Err(e)
                 if e.downcast_ref::<crate::store::WeightTransferInProgress>()
                     .is_some()
-                    || crate::diagnostics::DeploymentCode::observed(
-                        &e,
-                        crate::diagnostics::DeploymentCode::NoSource,
-                    ) == crate::diagnostics::DeploymentCode::Storage =>
+                    || matches!(
+                        crate::diagnostics::DeploymentCode::observed(
+                            &e,
+                            crate::diagnostics::DeploymentCode::NoSource,
+                        ),
+                        crate::diagnostics::DeploymentCode::Storage
+                            | crate::diagnostics::DeploymentCode::CacheUnsafe
+                    ) =>
             {
                 Err(e)
             }
@@ -1380,6 +1349,17 @@ impl Network {
             .stats
             .begin(&m.name, &c.digest, c.size, transfer.resource_task_id);
         let job = async {
+            cache_file::verify_existing(&path)?;
+            for ext in [
+                "partial",
+                "swarm.part",
+                "swarm.map",
+                "swarm.hashes",
+                &c.sidecar_extension("map"),
+                &c.sidecar_extension("hashes"),
+            ] {
+                cache_file::verify_existing(&path.with_extension(ext))?;
+            }
             // The registry has already authenticated the model digest. A
             // verified cache hit does not need a UDP socket or a live peer.
             // Direct fetch still requires a live, non-revoked capability.
@@ -1521,8 +1501,9 @@ impl Network {
                 Some(index) => index,
                 None if origin.is_some() && fs::try_exists(&saved).await? => {
                     let mut index = Vec::new();
-                    File::open(&saved)
-                        .await?
+                    let file =
+                        cache_file::open_read(&saved)?.context("saved piece table disappeared")?;
+                    File::from_std(file)
                         .take(32 * c.pieces() as u64 + 1)
                         .read_to_end(&mut index)
                         .await?;

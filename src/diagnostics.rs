@@ -14,6 +14,7 @@ pub(crate) enum DeploymentCode {
     SourceRefused,
     Integrity,
     Storage,
+    CacheUnsafe,
     #[cfg(feature = "inference")]
     SourceChanged,
     #[cfg(feature = "inference")]
@@ -39,6 +40,7 @@ impl DeploymentCode {
             Self::SourceRefused => "source-refused",
             Self::Integrity => "integrity-rejected",
             Self::Storage => "insufficient-storage",
+            Self::CacheUnsafe => "cache-entry-refused",
             Self::SourceChanged => "source-changed",
             Self::LocalSetup => "local-setup-refused",
             Self::DriverUnverified => "cuda-device-unverified",
@@ -56,6 +58,7 @@ impl DeploymentCode {
             Self::SourceRefused | Self::SourceChanged => "check-current-owner-authorization",
             Self::Integrity => "verify-pinned-resource-and-retain-cache",
             Self::Storage => "check-caller-storage-and-retain-cache",
+            Self::CacheUnsafe => "check-local-cache-path-and-retain-files",
             Self::LocalSetup | Self::InstallFailed => "check-local-engine-setup",
             Self::DriverUnverified => "check-compatible-cuda-driver-and-device",
             Self::AcquireFailed | Self::Deadline => "check-approved-source-and-retain-cache",
@@ -165,6 +168,10 @@ impl ModelTransferFailure {
                 Some(DeploymentCode::Integrity) => (
                     "integrity-rejected",
                     "verify-pinned-resource-and-retain-cache",
+                ),
+                Some(DeploymentCode::CacheUnsafe) => (
+                    "cache-entry-refused",
+                    "check-local-cache-path-and-retain-files",
                 ),
                 _ if interrupted => ("request-interrupted", "refresh-status-before-resuming"),
                 _ if matches!(

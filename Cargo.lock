@@ -347,6 +347,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "win32job",
+ "winapi-util",
  "zip",
 ]
 

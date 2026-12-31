@@ -1300,6 +1300,7 @@ const deploymentActions=Object.freeze({
  'source-refused':['check-current-owner-authorization','有来源明确拒绝当前请求；核对当前机主授权。|A source refused the request; check current owner authorization.'],
  'source-changed':['check-current-owner-authorization','来源已变更；刷新并核对当前机主授权。|Source changed; refresh and verify current owner authorization.'],
  'integrity-rejected':['verify-pinned-resource-and-retain-cache','数据未通过完整性校验；核对固定资源并保留已校验缓存。|Integrity rejected; check the pinned resource and retain verified cache.'],
+ 'cache-entry-refused':['check-local-cache-path-and-retain-files','缓存路径不安全；请保留文件并核对本机缓存目录，不会自动修复链接。|Unsafe cache entry; retain files and inspect local cache paths. No automatic link repair.'],
  'insufficient-storage':['check-caller-storage-and-retain-cache','当前用户可用空间不足；检查存储并保留已校验缓存。|Insufficient caller storage; check space and retain verified cache.'],
  'local-setup-refused':['check-local-engine-setup','本机引擎配置拒绝请求；核对本机配置。|Local engine setup refused; check local settings.'],
  'cuda-device-unverified':['check-compatible-cuda-driver-and-device','未观察到满足保守条件的 CUDA 设备/驱动；检查驱动和设备可见性，不会下载大包或切换 CPU。|Compatible CUDA device/driver not observed; check driver and device visibility. No large download or CPU fallback.'],
@@ -1825,6 +1826,7 @@ const supportOptionalNumber=v=>v===null||supportNumber(v);
 const supportBool=v=>typeof v==='boolean';
 const modelFailureNext={
  'insufficient-storage':'check-caller-storage-and-retain-cache',
+ 'cache-entry-refused':'check-local-cache-path-and-retain-files',
  'source-unreachable':'check-approved-source-online',
  'source-refused':'check-current-owner-authorization',
  'integrity-rejected':'verify-pinned-resource-and-retain-cache',

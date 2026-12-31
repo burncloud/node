@@ -227,6 +227,40 @@ impl Fixture {
 }
 
 #[tokio::test]
+async fn linked_http_cache_refuses_without_origin_payload_or_unrelated_write() -> Result<()> {
+    for ext in [
+        "partial",
+        "swarm.part",
+        "swarm.map",
+        "swarm.hashes",
+        "transfer.lock",
+    ] {
+        let f = Fixture::new(Mode::Normal, 2).await?;
+        let sentinel = f._dir.path().join("synthetic-unrelated-owner-file");
+        let bytes = b"original user bytes must not change";
+        fs::write(&sentinel, bytes).await?;
+        let alias = f.blob().with_extension(ext);
+        std::fs::hard_link(&sentinel, &alias)?;
+        let error = f
+            .download()
+            .await
+            .expect_err("linked cache entry was accepted");
+        assert_eq!(
+            crate::diagnostics::DeploymentCode::observed(
+                &error,
+                crate::diagnostics::DeploymentCode::NoSource
+            ),
+            crate::diagnostics::DeploymentCode::CacheUnsafe
+        );
+        assert!(f.server.received.lock().unwrap().is_empty());
+        assert_eq!(fs::read(&sentinel).await?, bytes);
+        assert_eq!(fs::read(&alias).await?, bytes);
+        assert!(!f.blob().exists());
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn parallel_reads_append_in_order_and_reuse_cached_blobs() -> Result<()> {
     let fixture = Fixture::new(Mode::OutOfOrder, 2).await?;
     fixture.download().await?;

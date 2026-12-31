@@ -1,6 +1,6 @@
 //! Registry-only transfers use bounded parallel reads but append in order.
 //! An interrupted transfer is still a contiguous, resumable .partial file.
-use super::{Layer, Origin, Store, hash_file};
+use super::{Layer, Origin, Store, cache_file, hash_file};
 use anyhow::{Context, Result, bail, ensure};
 use futures_util::{StreamExt, stream};
 use reqwest::{Response, StatusCode, header};
@@ -293,7 +293,10 @@ impl Store {
         tx: &Sender<Value>,
     ) -> Result<DownloadReceipt> {
         let path = self.path(&layer.digest)?;
-        if let Ok(mut file) = File::open(&path).await
+        for ext in ["partial", "swarm.part", "swarm.map", "swarm.hashes"] {
+            cache_file::verify_existing(&path.with_extension(ext))?;
+        }
+        if let Some(mut file) = cache_file::open_read(&path)?.map(File::from_std)
             && file.metadata().await?.len() == layer.size
             && format!("sha256:{:x}", hash_file(&mut file).await?.finalize()) == layer.digest
         {
@@ -315,13 +318,7 @@ impl Store {
         // transfer lock and this per-part lock already serialize writers.
         // Use full read/write access with explicit cursor positioning instead
         // of depending on append semantics after an HTTP 200 reset.
-        let raw = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&part)
-            .context("open HTTP download partial")?;
+        let raw = cache_file::open_write(&part).context("open HTTP download partial")?;
         raw.try_lock()
             .context("another download is already writing this layer")?;
         let mut file = File::from_std(raw);

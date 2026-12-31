@@ -3,7 +3,7 @@
 //! allocated capacity. Existing checkpoints are never changed by preflight.
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
-use std::{io::ErrorKind, path::Path};
+use std::path::Path;
 
 const METADATA_ALLOWANCE: u64 = 16 * 1024 * 1024;
 
@@ -53,26 +53,19 @@ pub(crate) fn preflight(
         "invalid model cache checkpoint kind"
     );
     let checkpoint = path.with_extension(checkpoint_extension);
-    match std::fs::symlink_metadata(&checkpoint) {
-        Ok(meta) => {
-            ensure!(
-                meta.file_type().is_file(),
-                "model cache checkpoint must be a regular file"
-            );
-            // Do not subtract a sparse file's logical length from the
-            // required bytes, or erase a previously verified checkpoint.
-            if meta.len() != 0 {
-                return Ok(json!({
-                    "mode": "resume-allocation-deferred",
-                    "model_bytes": bytes,
-                    "logical_length_not_allocation": true
-                }));
-            }
-            // A zero-length checkpoint has no retained model bytes. Treat
-            // it as a cold plan, without resetting or deleting the file.
+    if let Some(file) = super::cache_file::open_read(&checkpoint)? {
+        let meta = file.metadata()?;
+        // Do not subtract a sparse file's logical length from the
+        // required bytes, or erase a previously verified checkpoint.
+        if meta.len() != 0 {
+            return Ok(json!({
+                "mode": "resume-allocation-deferred",
+                "model_bytes": bytes,
+                "logical_length_not_allocation": true
+            }));
         }
-        Err(e) if e.kind() == ErrorKind::NotFound => {}
-        Err(e) => return Err(e).context("inspect model cache checkpoint"),
+        // A zero-length checkpoint has no retained model bytes. Treat
+        // it as a cold plan, without resetting or deleting the file.
     }
     let required = required_bytes(bytes, metadata_bytes)?;
     let parent = path.parent().context("model cache parent unavailable")?;

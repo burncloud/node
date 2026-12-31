@@ -1318,6 +1318,97 @@ async fn single_seed_repeated_short_fin_is_bounded_and_wrong_hash_never_retried(
 }
 
 #[tokio::test]
+async fn single_seed_cache_alias_refused_before_dial_and_never_changes_owner_file() -> Result<()> {
+    let data = weights(1);
+    let hash = digest(&data);
+    let sent = Arc::new(AtomicU64::new(0));
+    let (_seed, ticket, cap, mut sessions) = native_seed_fault_counted(
+        data.clone(),
+        None,
+        SeedFault::None,
+        Arc::new(AtomicU64::new(0)),
+        Some(sent.clone()),
+    )
+    .await?;
+    // Each case owns its isolated directory and its synthetic unrelated
+    // sentinel. On Windows hardlinks are ordinary NTFS operations, not an
+    // admin-only symlink creation privilege.
+    for ext in [
+        "swarm.part",
+        "swarm.map",
+        "swarm.hashes",
+        "partial",
+        "transfer.lock",
+    ] {
+        let root = tempdir()?;
+        let receiver =
+            Daemon::with_mode(root.path(), None, None, None, Some("receive-direct")).await?;
+        let sentinel = root.path().join("private-synthetic-owner-file");
+        let bytes = b"unrelated file must remain byte identical";
+        std::fs::write(&sentinel, bytes)?;
+        let blob = receiver.blob(&hash);
+        let alias = blob.with_extension(ext);
+        std::fs::hard_link(&sentinel, &alias)?;
+        assert!(
+            receiver
+                .post(
+                    "p2p/fetch",
+                    json!({
+                        "model":"cache-safety-fixture","tickets":[ticket],
+                        "expected_digest":hash,"expected_bytes":data.len(),"stream":false
+                    })
+                )
+                .await
+                .is_err()
+        );
+        assert_eq!(std::fs::read(&sentinel)?, bytes);
+        assert_eq!(std::fs::read(&alias)?, bytes);
+        assert!(!blob.exists());
+        let state = receiver.status().await?;
+        assert_eq!(state["node_id"], "");
+        assert_eq!(state["downloaded"], 0);
+        assert_eq!(state["uploaded"], 0);
+        assert_eq!(state["shares"], json!([]));
+        assert_eq!(sent.load(Ordering::SeqCst), 0);
+        if ext != "transfer.lock" {
+            let report: Value = receiver
+                .client
+                .get(format!("{}/api/diagnostics", receiver.url))
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+            assert_eq!(report["model_transfer_failure"]["stage"], "preflight");
+            assert_eq!(
+                report["model_transfer_failure"]["code"],
+                "cache-entry-refused"
+            );
+            assert_eq!(
+                report["model_transfer_failure"]["next_step"],
+                "check-local-cache-path-and-retain-files"
+            );
+            assert!(!report.to_string().contains("private-synthetic-owner-file"));
+            assert!(!report.to_string().contains(&ticket));
+            assert!(!report.to_string().contains(&cap));
+        }
+        let tags: Value = receiver
+            .client
+            .get(format!("{}/api/tags", receiver.url))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        assert_eq!(tags["models"], json!([]));
+        receiver.kill().await?;
+        assert_no_test_capability(root.path(), &ticket, &cap)?;
+    }
+    sessions.abort_all();
+    Ok(())
+}
+
+#[tokio::test]
 async fn single_seed_pinned_html_is_quarantined_before_model_publication() -> Result<()> {
     let data = Bytes::from_static(b"<html>synthetic invalid model masquerading as GGUF</html>");
     let hash = digest(&data);
