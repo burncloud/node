@@ -15,7 +15,9 @@ param(
     [switch]$StartupDiagnosticOnly,
     [switch]$ProductAnswerOnly,
     [ValidateSet('smollm2-135m','qwen3-4b-q4km')][string]$ChatProfile='smollm2-135m',
-    [ValidateRange(0,86400)][int]$EnduranceSeconds=0
+    [ValidateRange(0,86400)][int]$EnduranceSeconds=0,
+    [switch]$DurabilityEvidence,
+    [ValidateRange(60,85)][int]$ThermalLimitC=83
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -24,6 +26,11 @@ $embedPin = '797b70c4edf85907fe0a49eb85811256f65fa0f7bf52166b147fd16be2be4662'
 # Official Qwen/Qwen3-4B-GGUF Q4_K_M content pin; no download by this script.
 if ($ChatProfile -eq 'qwen3-4b-q4km') { $chatPin='7485fe6f11af29433bc51cab58009521f205840f5b4ae3a32fa7f92e8534fdf5' }
 if ($EnduranceSeconds -gt 0 -and $EnduranceSeconds -lt 60) { throw 'Endurance must run at least 60 seconds' }
+if (($DurabilityEvidence -or $EnduranceSeconds -eq 86400) -and
+    (-not $DurabilityEvidence -or $EnduranceSeconds -ne 86400 -or $Backend -ne 'cuda13' -or $ChatProfile -ne 'qwen3-4b-q4km')) {
+    throw '24-hour durability requires explicit DurabilityEvidence, cuda13, and Qwen3-4B'
+}
+if (-not $DurabilityEvidence -and $PSBoundParameters.ContainsKey('ThermalLimitC')) { throw 'ThermalLimitC requires explicit DurabilityEvidence' }
 if ($StartupDiagnosticOnly -and $EnduranceSeconds -gt 0) { throw 'Startup diagnostic is not endurance' }
 if ($ProductAnswerOnly -and ($StartupDiagnosticOnly -or $EnduranceSeconds -gt 0 -or $ChatProfile -ne 'qwen3-4b-q4km')) { throw 'ProductAnswerOnly requires Qwen3-4B and excludes startup diagnostics/endurance' }
 if (-not $ProductAnswerOnly -and [string]::IsNullOrWhiteSpace($Embed)) { throw 'Embed is required for the full pilot' }
@@ -358,6 +365,73 @@ function Check-Resident([string]$Name,[string]$Pin,[int]$Layers) {
     $entry=$resident[0]
     Require ($entry.digest -ceq $Pin -and $entry.engine_gpu_layers -eq $Layers -and $entry.engine_total_layers -eq $Layers -and $Layers -gt 0) 'GPU endurance residency/placement drift'
 }
+# A full day is a separate opt-in physical test, never an automatic
+# extension of a 900-second pilot. These records do not constitute a pass.
+function Parse-DurabilityThermal([string]$Text,[int]$Limit) {
+    $rows=@($Text -split '\r?\n' | Where-Object {-not [string]::IsNullOrWhiteSpace($_)})
+    Require ($rows.Count -eq 1 -and $Text.Length -le 4096) 'Durability thermal observation must contain exactly one device'
+    $row=@($rows[0] -split ',' | ForEach-Object {$_.Trim()})
+    Require ($row.Count -eq 3 -and $row[0] -ceq '0' -and $row[1] -match '^\d{1,3}$') 'Durability thermal telemetry unavailable'
+    $temp=[int]$row[1]
+    Require ($temp -ge 0 -and $temp -le 120) 'Invalid measured GPU temperature'
+    Require ($temp -lt $Limit) 'Owner thermal guard reached; stop isolated GPU endurance'
+    $power=$null
+    if ($row[2] -notin @('N/A','[Not Supported]')) {
+        $value=0.0
+        Require ([double]::TryParse($row[2],[Globalization.NumberStyles]::AllowDecimalPoint,[Globalization.CultureInfo]::InvariantCulture,[ref]$value) -and
+            -not [double]::IsNaN($value) -and -not [double]::IsInfinity($value) -and $value -ge 0 -and $value -le 1000) 'Invalid measured GPU power'
+        $power=$value
+    }
+    [ordered]@{temperature_c=$temp;power_w=$power}
+}
+function Read-DurabilityThermal([int]$Limit) {
+    $si=New-Object Diagnostics.ProcessStartInfo
+    $si.FileName=$script:smi
+    $si.Arguments='--query-gpu=index,temperature.gpu,power.draw --format=csv,noheader,nounits'
+    $si.UseShellExecute=$false;$si.CreateNoWindow=$true
+    $si.RedirectStandardOutput=$true;$si.RedirectStandardError=$true
+    $p=New-Object Diagnostics.Process;$p.StartInfo=$si
+    try {
+        Require ($p.Start()) 'Cannot launch physical GPU thermal observation'
+        $out=$p.StandardOutput.ReadToEndAsync();$err=$p.StandardError.ReadToEndAsync()
+        if (-not $p.WaitForExit(5000)) {
+            $p.Kill();$null=$p.WaitForExit(5000)
+            throw 'Physical thermal observation timed out'
+        }
+        Require ($p.ExitCode -eq 0) 'Physical GPU thermal observation failed'
+        $raw=$out.GetAwaiter().GetResult();$stderr=$err.GetAwaiter().GetResult()
+        Require ($stderr.Length -le 4096) 'Unexpected thermal diagnostic size'
+        Parse-DurabilityThermal $raw $Limit
+    } finally { $p.Dispose() }
+}
+function Write-DurabilityCheckpoint([string]$Root,[int]$Number,[string]$PriorSha,[object]$Snapshot,[object]$Identity) {
+    Require ($Number -ge 1 -and $Number -le 2000 -and $PriorSha -cmatch '^[0-9a-f]{64}$') 'Invalid durability checkpoint sequence'
+    $record=[ordered]@{schema=1;scope='incomplete physical GPU observation, not a release or pass';sequence=$Number;
+        previous_sha256=$PriorSha;observed_utc=[DateTime]::UtcNow.ToString('o');
+        source_sha=$Identity.source_sha;binary_sha256=$Identity.binary_sha256;chat_sha256=$Identity.chat_sha256;
+        embedding_sha256=$Identity.embedding_sha256;engine_sha256=$Identity.engine_sha256;
+        requested_seconds=86400;elapsed_seconds=[Math]::Round([double]$Snapshot.elapsed_seconds,3);
+        cycles=[long]$Snapshot.cycles;output_tokens=[long]$Snapshot.output_tokens;embedding_tokens=[long]$Snapshot.embedding_tokens;
+        gpu_samples=[long]$Snapshot.gpu_samples;temperature_c=[int]$Snapshot.temperature_c;temperature_peak_c=[int]$Snapshot.temperature_peak_c;
+        thermal_sample_elapsed_seconds=[Math]::Round([double]$Snapshot.thermal_sample_elapsed_seconds,3);
+        maximum_thermal_gap_seconds=[Math]::Round([double]$Snapshot.maximum_thermal_gap_seconds,3);
+        power_w=$Snapshot.power_w;power_peak_w=$Snapshot.power_peak_w;device_peak_mib=[long]$Snapshot.device_peak_mib;
+        chat_min_dedicated_bytes=[long]$Snapshot.chat_min_dedicated_bytes;embed_min_dedicated_bytes=[long]$Snapshot.embed_min_dedicated_bytes}
+    Require ($record.source_sha -cmatch '^[0-9a-f]{40}$') 'Invalid durability source identity'
+    foreach ($key in @('binary_sha256','chat_sha256','embedding_sha256','engine_sha256')) { Require ($record[$key] -cmatch '^[0-9a-f]{64}$') 'Invalid durability pinned identity' }
+    Require (-not [double]::IsNaN($record.elapsed_seconds) -and -not [double]::IsInfinity($record.elapsed_seconds) -and $record.elapsed_seconds -gt 0 -and $record.cycles -gt 0 -and $record.output_tokens -gt 0 -and
+        $record.embedding_tokens -gt 0 -and $record.gpu_samples -gt 0 -and $record.temperature_c -ge 0 -and
+        $record.thermal_sample_elapsed_seconds -ge 0 -and $record.thermal_sample_elapsed_seconds -le $record.elapsed_seconds -and
+        ($record.elapsed_seconds-$record.thermal_sample_elapsed_seconds) -le 30 -and
+        $record.maximum_thermal_gap_seconds -ge 0 -and $record.maximum_thermal_gap_seconds -le 30 -and
+        $record.temperature_peak_c -ge $record.temperature_c -and $record.chat_min_dedicated_bytes -gt 0 -and
+        $record.embed_min_dedicated_bytes -gt 0) 'Invalid incomplete durability observation'
+    $path=Join-Path $Root ('checkpoint-{0:D4}.json' -f $Number)
+    $bytes=(New-Object Text.UTF8Encoding($false)).GetBytes(($record | ConvertTo-Json -Depth 5 -Compress))
+    $stream=[IO.File]::Open($path,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::Read)
+    try {$stream.Write($bytes,0,$bytes.Length);$stream.Flush($true)} finally {$stream.Dispose()}
+    (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()
+}
 function Run-GpuEndurance([string]$ChatAlias,[string]$EmbedAlias,[int]$Seconds) {
     $chatPid=[int]$script:report.chat.process_id
     $embedPid=[int]$script:report.embedding.process_id
@@ -370,6 +444,25 @@ function Run-GpuEndurance([string]$ChatAlias,[string]$EmbedAlias,[int]$Seconds) 
     $maxDevice=0L; $minChat=[long]::MaxValue; $minEmbed=[long]::MaxValue
     $nextSample=0.0
     $script:report.endurance=[ordered]@{result='incomplete';requested_seconds=$Seconds;completed_cycles=0;start_utc=$wall.ToString('o');scope='continuous isolated physical GPU test; sequential text/embedding, not concurrent production SLA'}
+    $checkpointCount=0;$checkpointAt=0.0;$nextCheckpoint=0.0;$checkpointHash=('0'*64)
+    $thermal=$null;$peakTemperature=0;$peakPower=$null;$thermalAt=0.0;$maxThermalGap=0.0
+    $checkpointRoot=$null;$identity=$null
+    if ($DurabilityEvidence) {
+        $checkpointRoot=Join-Path $script:work 'durability-checkpoints'
+        Require (-not (Test-Path -LiteralPath $checkpointRoot)) 'Refuse existing durability checkpoint directory'
+        [IO.Directory]::CreateDirectory($checkpointRoot) | Out-Null
+        $identity=[ordered]@{source_sha=$script:report.source_sha;binary_sha256=$script:report.binary_sha256;
+            chat_sha256=$script:chatPin;embedding_sha256=$script:embedPin;engine_sha256=$script:report.engine.executable_sha256}
+        $script:report.endurance.durability_evidence_requested=$true
+        $script:report.endurance.thermal_limit_c=$ThermalLimitC
+        $script:report.endurance.checkpoints=0
+        $script:report.endurance.checkpoint_scope='incomplete observations; final report and owner unload still required'
+        $thermal=Read-DurabilityThermal $ThermalLimitC
+        $thermalAt=$clock.Elapsed.TotalSeconds
+        $peakTemperature=[int]$thermal.temperature_c
+        $peakPower=$thermal.power_w
+        $maxThermalGap=$thermalAt
+    }
     do {
         $cycle++
         $t=[Diagnostics.Stopwatch]::StartNew()
@@ -400,6 +493,18 @@ function Run-GpuEndurance([string]$ChatAlias,[string]$EmbedAlias,[int]$Seconds) 
             $chatMemory=GpuMemory $chatPid; $embedMemory=GpuMemory $embedPid; $device=Device
             $minChat=[Math]::Min($minChat,[long]$chatMemory.dedicated_bytes);$minEmbed=[Math]::Min($minEmbed,[long]$embedMemory.dedicated_bytes)
             $maxDevice=[Math]::Max($maxDevice,[long]$device.used_mib); $samples++
+            if ($DurabilityEvidence) {
+                Require ($clock.Elapsed.TotalSeconds-$thermalAt -le 30.0) 'Durability thermal sampling gap'
+                $thermal=Read-DurabilityThermal $ThermalLimitC
+                $nowThermal=$clock.Elapsed.TotalSeconds
+                Require ($nowThermal-$thermalAt -le 30.0) 'Durability thermal sampling gap'
+                $maxThermalGap=[Math]::Max($maxThermalGap,$nowThermal-$thermalAt)
+                $thermalAt=$nowThermal
+                $peakTemperature=[Math]::Max($peakTemperature,[int]$thermal.temperature_c)
+                if ($null -ne $thermal.power_w) {
+                    $peakPower=if ($null -eq $peakPower) {[double]$thermal.power_w} else {[Math]::Max($peakPower,[double]$thermal.power_w)}
+                }
+            }
             $nextSample=$clock.Elapsed.TotalSeconds+15
         }
         Check-ContinuousWindow $clock.Elapsed.TotalSeconds (([DateTime]::UtcNow-$wall).TotalSeconds) $last 60
@@ -408,9 +513,28 @@ function Run-GpuEndurance([string]$ChatAlias,[string]$EmbedAlias,[int]$Seconds) 
         $script:report.endurance.elapsed_seconds=[Math]::Round($last,3)
         $script:report.endurance.output_tokens=$tokens
         $script:report.endurance.embedding_tokens=$embedTokens
+        if ($DurabilityEvidence -and ($last -ge $nextCheckpoint -or $last -ge $Seconds)) {
+            Require ($null -ne $thermal -and $last-$checkpointAt -le 75.0) 'Durability checkpoint sampling gap'
+            $checkpointCount++
+            $snapshot=[ordered]@{elapsed_seconds=$last;cycles=$cycle;output_tokens=$tokens;embedding_tokens=$embedTokens;
+                gpu_samples=$samples;temperature_c=$thermal.temperature_c;temperature_peak_c=$peakTemperature;
+                thermal_sample_elapsed_seconds=$thermalAt;maximum_thermal_gap_seconds=$maxThermalGap;
+                power_w=$thermal.power_w;power_peak_w=$peakPower;device_peak_mib=$maxDevice;
+                chat_min_dedicated_bytes=$minChat;embed_min_dedicated_bytes=$minEmbed}
+            $checkpointHash=Write-DurabilityCheckpoint $checkpointRoot $checkpointCount $checkpointHash $snapshot $identity
+            $checkpointAt=$last;$nextCheckpoint=$last+60.0
+            $script:report.endurance.checkpoints=$checkpointCount
+            $script:report.endurance.checkpoint_chain_sha256=$checkpointHash
+            $script:report.endurance.temperature_peak_c=$peakTemperature
+            $script:report.endurance.maximum_thermal_gap_seconds=[Math]::Round($maxThermalGap,3)
+            $script:report.endurance.power_peak_w=$peakPower
+        }
         if ($clock.Elapsed.TotalSeconds -lt $Seconds) { Start-Sleep -Milliseconds 200 }
     } while ($last -lt $Seconds)
     Require ($cycle -gt 0 -and $samples -gt 0 -and $last -ge $Seconds) 'Incomplete GPU endurance'
+    if ($DurabilityEvidence) {
+        Require ($checkpointCount -ge [Math]::Ceiling($Seconds/75.0) -and $checkpointAt -ge $Seconds -and $checkpointHash -cmatch '^[0-9a-f]{64}$') 'Incomplete durability evidence chain'
+    }
     $clock.Stop()
     $script:report.endurance.result='pass'
     $script:report.endurance.wall_seconds=[Math]::Round(([DateTime]::UtcNow-$wall).TotalSeconds,3)
@@ -483,6 +607,7 @@ $workPrefix=if ($Backend -eq 'cuda13') {'official-cuda-pilot-'} else {'official-
 $work=Join-Path $parent ($workPrefix+[DateTime]::UtcNow.ToString('yyyyMMdd-HHmmss')+'-'+[Guid]::NewGuid().ToString('N'))
 [IO.Directory]::CreateDirectory($work) | Out-Null
 $report=[ordered]@{result='fail';scope='native Windows physical GPU pilot only, no WAN, production, durability or release claim';source_sha=$SourceSha;binary_sha256=$BinarySha256;weights=@{chat=$chatPin;embed=$embedPin};engine=@{kind='official-llama.cpp';tag='b13799';backend=$Backend};start_utc=[DateTime]::UtcNow.ToString('o')}
+if ($DurabilityEvidence) { $report.scope='native Windows isolated 24-hour physical GPU durability; no WAN, concurrent production SLA or release claim' }
 if ($ProductAnswerOnly) {
     $report.scope='native Windows physical GPU product-answer-only; no new endurance, embedding, WAN, or release claim'
     $report.weights=@{chat=$chatPin}
@@ -509,6 +634,7 @@ try {
     $smi=@("$env:SystemRoot\System32\nvidia-smi.exe", "$env:ProgramFiles\NVIDIA Corporation\NVSMI\nvidia-smi.exe") | Where-Object {Test-Path -LiteralPath $_ -PathType Leaf} | Select-Object -First 1
     Require (-not [string]::IsNullOrEmpty($smi)) 'Trusted local NVIDIA tooling not found'
     $report.device_before=Device
+    if ($DurabilityEvidence) { $report.durability_thermal_preflight=Read-DurabilityThermal $ThermalLimitC }
     if ($Backend -eq 'vulkan') {
         $report.engine.physical_device=Probe-Vulkan
     }
@@ -651,7 +777,7 @@ try {
         $report.endurance.unload_pending=$false
         $report.endurance.unload_proven=$true
     }
-    if ($ProductAnswerOnly -and $report.product_answer.result -ne 'pass') {
+    if (($ProductAnswerOnly -or $DurabilityEvidence) -and $report.product_answer.result -ne 'pass') {
         $report.result='fail';$report.failure_stage='visible-answer';$report.failure_type='ProductAnswerMismatch'
     } else { $report.result='pass' }
 } catch {
