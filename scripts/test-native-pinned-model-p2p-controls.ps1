@@ -160,6 +160,7 @@ Require (-not $terminalTrace.final_sample_proven -and $terminalTrace.samples.Cou
 $wrongReceipt=[ordered]@{peer_bytes=599L;reused_bytes=400L}
 Finish-Full-Transfer-Trace $terminalTrace $terminalSamples $terminalState $name $pin $len $true 'public' $false $false 2000L $null $wrongReceipt
 Require (-not $terminalTrace.final_sample_proven -and $terminalTrace.unavailable_or_rejected_samples -eq 1L -and $terminalTrace.samples[-1].observation -ceq 'unavailable-or-rejected') 'Mismatched completed receipt incorrectly proved final frame';$passed++
+Write-Output 'Completed final-frame binding controls.'
 
 $sourceA.node_id='a'*64;$sourceB.node_id='b'*64
 $probeSlots=[System.Collections.Generic.Dictionary[string,long]]::new()
@@ -243,9 +244,13 @@ $perfTimes=@(0..20 | ForEach-Object {[long]$_*15000L})
 $perfGood=New-FullPerformanceRows $perfTimes
 $performance=Full-Trace-Performance $perfGood 300000L $perfGood[-1].completed_bytes $false $false $true $true
 Require ($performance.result -ceq 'pass' -and $performance.long_window_proven -and $performance.route_proven -and $performance.final_sample_proven -and $performance.max_observation_gap_ms -eq 15000L) 'Dense known-route full performance rejected';$passed++
-$readback=@(($perfGood|ConvertTo-Json -Depth 8 -Compress)|ConvertFrom-Json)
+Write-Output 'Dense full-performance gate checked; cross-version JSON readback next.'
+# Windows PowerShell 5.1 can emit a top-level JSON array as one pipeline
+# object; round-trip the real report's named samples member instead.
+$readback=(([ordered]@{samples=$perfGood}|ConvertTo-Json -Depth 8 -Compress)|ConvertFrom-Json).samples
 $recomputed=Full-Trace-Performance $readback 300000L $perfGood[-1].completed_bytes $false $false $true $true
 Require (($recomputed|ConvertTo-Json -Compress) -ceq ($performance|ConvertTo-Json -Compress)) 'Durable JSON full performance does not recompute exactly';$passed++
+Write-Output 'Durable JSON full-performance readback checked.'
 $short=New-FullPerformanceRows @(0L,15000L,30000L)
 $performance=Full-Trace-Performance $short 30000L $short[-1].completed_bytes $false $false $true $true
 Require ($performance.result -ceq 'pass' -and -not $performance.long_window_proven -and $null -eq $performance.minimum_rolling_verified_goodput_bps) 'Short completion falsely claims long performance';$passed++
