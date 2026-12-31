@@ -272,7 +272,7 @@ pub(super) struct Progress {
     size: u64,
     pub origin: u64,
     pub reused: u64,
-    sources: BTreeMap<String, RouteSamples>,
+    sources: BTreeMap<String, (usize, RouteSamples)>,
     verified: VerifiedRouteWindow,
     pub retries: u32,
     pub hedges: u32,
@@ -620,8 +620,16 @@ impl VerifiedRouteWindow {
 
 impl Progress {
     /// Record only a successfully verified, newly written piece.
-    pub fn record_peer(&mut self, node: String, route: &str, bytes: u64) {
-        self.sources.entry(node).or_default().record(route, bytes);
+    pub fn record_peer(&mut self, node: String, attempt: usize, route: &str, bytes: u64) {
+        let (ordinal, samples) = self
+            .sources
+            .entry(node)
+            .or_insert_with(|| (attempt, RouteSamples::default()));
+        debug_assert_eq!(
+            *ordinal, attempt,
+            "one authorized peer has one dial ordinal"
+        );
+        samples.record(route, bytes);
         self.verified
             .record(self.start.elapsed().as_millis() as u64, route, bytes);
         self.phases.verified_peer_piece();
@@ -631,10 +639,10 @@ impl Progress {
         let sources = self
             .sources
             .iter()
-            .map(|(node, samples)| {
+            .map(|(node, (attempt, samples))| {
                 let bytes = samples.total();
                 peer_bytes += bytes;
-                json!({"node_id":node,"route":samples.observed(),"last_route":samples.last,"bytes":bytes,
+                json!({"node_id":node,"attempt":attempt,"route":samples.observed(),"last_route":samples.last,"bytes":bytes,
                     "sampled_route_bytes":{"direct":samples.direct,"relay":samples.relay,"unknown":samples.unknown}})
             })
             .collect::<Vec<_>>();
@@ -734,7 +742,7 @@ mod tests {
     fn verified_window_does_not_publish_uncommitted_progress() {
         let stats = Stats::default();
         let mut p = stats.begin("model", "digest", 100);
-        p.record_peer("synthetic".into(), "direct", 10);
+        p.record_peer("synthetic".into(), 0, "direct", 10);
         let (active, _) = stats.snapshots();
         assert_eq!(active[0]["peer_bytes"], 0);
         assert_eq!(active[0]["verified_route_health"]["peer_bytes"], 0);
@@ -781,7 +789,7 @@ mod tests {
         drop(c);
         assert!(t["first_handshake_ms"].as_u64() <= t["first_verified_table_ms"].as_u64());
         phases.verified_table();
-        p.record_peer("a".into(), "relay", 10);
+        p.record_peer("a".into(), 0, "relay", 10);
         let (active, _) = stats.snapshots();
         assert_eq!(active[0]["peer_bytes"], 0);
         assert!(active[0]["phases"]["first_verified_peer_piece_ms"].is_null());
@@ -811,16 +819,18 @@ mod tests {
         let mut p = stats.begin("model", "digest", 100);
         p.reused = 11;
         p.origin = 13;
-        p.record_peer("a".into(), "relay", 20);
+        p.record_peer("a".into(), 1, "relay", 20);
         let first = p.update("downloading");
         assert_eq!(first["sources"][0]["route"], "relay");
-        p.record_peer("a".into(), "direct", 25);
-        p.record_peer("b".into(), "direct", 31);
+        p.record_peer("a".into(), 1, "direct", 25);
+        p.record_peer("b".into(), 0, "direct", 31);
         let second = p.update("downloading");
         let a = &second["sources"][0];
         assert_eq!(a["route"], "mixed");
         assert_eq!(a["last_route"], "direct");
         assert_eq!(a["bytes"], 45);
+        assert_eq!(a["attempt"], 1);
+        assert_eq!(second["sources"][1]["attempt"], 0);
         assert_eq!(
             a["sampled_route_bytes"],
             json!({"direct":25,"relay":20,"unknown":0})
@@ -839,9 +849,9 @@ mod tests {
     fn unknown_route_sample_is_not_attributed_to_direct_or_relay() {
         let stats = Stats::default();
         let mut p = stats.begin("model", "digest", 100);
-        p.record_peer("a".into(), "direct", 4);
-        p.record_peer("a".into(), "unknown", 6);
-        p.record_peer("a".into(), "direct", 10);
+        p.record_peer("a".into(), 0, "direct", 4);
+        p.record_peer("a".into(), 0, "unknown", 6);
+        p.record_peer("a".into(), 0, "direct", 10);
         let sample = p.update("downloading");
         let a = &sample["sources"][0];
         assert_eq!(a["route"], "unknown");
@@ -852,7 +862,7 @@ mod tests {
         );
         assert_eq!(a["bytes"], 20);
         assert_eq!(sample["peer_bytes"], 20);
-        p.record_peer("a".into(), "relay", 7);
+        p.record_peer("a".into(), 0, "relay", 7);
         let a = &p.update("downloading")["sources"][0];
         assert_eq!(a["route"], "mixed");
         assert_eq!(a["last_route"], "relay");
