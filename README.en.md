@@ -129,6 +129,7 @@ Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:11434/v1/embeddings" -Cont
 ```
 
 The two official starter hashes have separate [third-party model notices](docs/model-notices/README.md).
+The [Smart deploy starter](docs/smart-starter-p2p.md) reuses verified local weights or requires authorized, independently pinned P2P tickets with zero origin bytes; it never silently falls back to a model registry or public development relay.
 New verified imports, direct downloads, and peer-only fetches preserve the
 observed registry license when missing. Inspect installed text with
 `burncloud show burncloud-minilm:latest --license`. The upstream conversion
