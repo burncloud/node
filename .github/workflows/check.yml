@@ -309,6 +309,7 @@ jobs:
         with:
           name: burncloud-node-ui-peer-evidence
           path: |
+            ${{ runner.temp }}/burncloud-node-ui-peer-evidence/engine-source-unavailable.png
             ${{ runner.temp }}/burncloud-node-ui-peer-evidence/p2p-receive.png
             ${{ runner.temp }}/burncloud-node-ui-peer-evidence/p2p-inference.png
             ${{ runner.temp }}/burncloud-node-ui-peer-evidence/ui-peer-evidence.json
@@ -939,6 +940,7 @@ jobs:
         with:
           name: burncloud-node-ui-peer-evidence
           path: |
+            ${{ runner.temp }}/burncloud-node-ui-peer-evidence/engine-source-unavailable.png
             ${{ runner.temp }}/burncloud-node-ui-peer-evidence/p2p-receive.png
             ${{ runner.temp }}/burncloud-node-ui-peer-evidence/p2p-inference.png
             ${{ runner.temp }}/burncloud-node-ui-peer-evidence/ui-peer-evidence.json
