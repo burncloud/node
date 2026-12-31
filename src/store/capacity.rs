@@ -31,10 +31,11 @@ fn caller_available_bytes(parent: &Path) -> Result<u64> {
 }
 
 fn check_capacity(required: u64, available: u64) -> Result<()> {
-    ensure!(
-        available >= required,
-        "insufficient model cache capacity: requires at least {required} additional bytes, {available} available to caller; use another model cache volume"
-    );
+    if available < required {
+        return Err(crate::diagnostics::DeploymentCode::Storage.error(format!(
+            "insufficient model cache capacity: requires at least {required} additional bytes, {available} available to caller; use another model cache volume"
+        )));
+    }
     Ok(())
 }
 

@@ -1102,7 +1102,10 @@ async fn receive(
         match status[0] {
             READY => break,
             PENDING if remaining > 0 => remaining -= 1,
-            DENIED => bail!("peer declined this request"),
+            DENIED => {
+                return Err(crate::diagnostics::DeploymentCode::SourceRefused
+                    .error("peer declined this request"));
+            }
             _ => bail!("invalid peer response"),
         }
     }
@@ -1602,6 +1605,13 @@ mod tests {
         });
         response?;
         let error = denied.expect_err("capability denied");
+        assert_eq!(
+            crate::diagnostics::DeploymentCode::observed(
+                &error,
+                crate::diagnostics::DeploymentCode::NoSource
+            ),
+            crate::diagnostics::DeploymentCode::SourceRefused
+        );
         assert!(error.downcast_ref::<RecoverablePeerStream>().is_none());
         assert_eq!(
             observer.sample().context("denial sample")?["reconnect"]["attempts"],

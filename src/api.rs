@@ -493,7 +493,10 @@ async fn ui() -> impl IntoResponse {
     )
 }
 
-async fn diagnostic_status(State(app): State<App>) -> Json<Value> {
+async fn diagnostic_status(
+    State(app): State<App>,
+    #[cfg(feature = "inference")] axum::Extension(jobs): axum::Extension<engine_install::Jobs>,
+) -> Json<Value> {
     #[cfg(feature = "inference")]
     let (gpu, inference, admission) = (
         app.engine.supports_gpu_offload(),
@@ -507,7 +510,11 @@ async fn diagnostic_status(State(app): State<App>) -> Json<Value> {
         let _ = app;
         (false, false, None)
     };
-    Json(crate::diagnostics::server_report(gpu, inference, admission).await)
+    #[cfg(feature = "inference")]
+    let failure = jobs.diagnostic();
+    #[cfg(not(feature = "inference"))]
+    let failure = None;
+    Json(crate::diagnostics::server_report(gpu, inference, admission, failure).await)
 }
 
 #[cfg(feature = "inference")]

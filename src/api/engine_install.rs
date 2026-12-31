@@ -1,7 +1,10 @@
 //! One owner-confirmed request owns an installation. No background download,
 //! process launch or service switch is created by closing the browser.
 use super::{App, allow_engine_source_registration};
-use crate::external_engine::install::{prepare_browser_install, public_transfer};
+use crate::{
+    diagnostics::DeploymentCode,
+    external_engine::install::{prepare_browser_install, public_transfer},
+};
 use axum::{
     Extension, Json,
     body::Bytes,
@@ -26,6 +29,22 @@ struct JobState {
     active: bool,
     cancel: Option<watch::Sender<bool>>,
     status: Value,
+    failure: Option<FailureReceipt>,
+}
+
+/// A process-local job number and fixed enum labels only. Never export the
+/// backend registry generation, ticket, archive path, or raw error chain.
+#[derive(Clone, Copy)]
+struct FailureReceipt {
+    job: u32,
+    stage: &'static str,
+    code: DeploymentCode,
+}
+impl FailureReceipt {
+    fn public(self) -> Value {
+        json!({"job_id": self.job, "stage": self.stage,
+            "code":self.code.label(),"next_step":self.code.next()})
+    }
 }
 
 impl Jobs {
@@ -43,6 +62,7 @@ impl Jobs {
         state.serial = id;
         state.active = true;
         state.cancel = Some(send);
+        state.failure = None;
         state.status =
             json!({"phase":"acquiring","job_id":id,"backend":backend,"generation":generation});
         Some((
@@ -62,6 +82,10 @@ impl Jobs {
         } else {
             state.status.clone()
         }
+    }
+
+    pub(super) fn diagnostic(&self) -> Option<Value> {
+        self.lock().failure.map(FailureReceipt::public)
     }
 
     fn cancel(&self, id: u32) -> bool {
@@ -107,8 +131,28 @@ impl Job {
         true
     }
 
-    fn finish(mut self, phase: &str, receipt: Option<Value>) -> Value {
+    fn finish(self, phase: &str, receipt: Option<Value>) -> Value {
+        self.finish_with(phase, receipt, None)
+    }
+
+    fn fail(self, phase: &str, stage: &'static str, code: DeploymentCode) -> Value {
+        let failure = FailureReceipt {
+            job: self.id,
+            stage,
+            code,
+        };
+        self.finish_with(phase, None, Some(failure))
+    }
+
+    fn finish_with(
+        mut self,
+        phase: &str,
+        receipt: Option<Value>,
+        failure: Option<FailureReceipt>,
+    ) -> Value {
         let mut state = self.jobs.lock();
+        state.failure = failure;
+        state.status["failure"] = failure.map(FailureReceipt::public).unwrap_or(Value::Null);
         state.status["phase"] = json!(phase);
         state.status["receipt"] = receipt.unwrap_or(Value::Null);
         state.active = false;
@@ -123,6 +167,18 @@ impl Drop for Job {
         if !self.complete {
             let mut state = self.jobs.lock();
             if state.serial == self.id {
+                let stage = if state.status["phase"] == "finalizing" {
+                    "installation"
+                } else {
+                    "acquisition"
+                };
+                let failure = FailureReceipt {
+                    job: self.id,
+                    stage,
+                    code: DeploymentCode::Interrupted,
+                };
+                state.failure = Some(failure);
+                state.status["failure"] = failure.public();
                 state.status["phase"] = json!("interrupted");
                 state.active = false;
                 state.cancel = None;
@@ -203,11 +259,22 @@ pub(super) async fn install(
     if !request.owner_confirmed || request.generation == 0 || request.generation > 1024 {
         return refusal(StatusCode::BAD_REQUEST);
     }
-    let Ok(plan) = prepare_browser_install(&request.backend, request.generation) else {
+    if !matches!(request.backend.as_str(), "cpu" | "cuda13" | "vulkan") {
         return refusal(StatusCode::BAD_REQUEST);
-    };
+    }
     let Some((job, mut cancelled)) = jobs.begin(&request.backend, request.generation) else {
         return refusal(StatusCode::CONFLICT);
+    };
+    let plan = match prepare_browser_install(&request.backend, request.generation) {
+        Ok(plan) => plan,
+        Err(error) => {
+            let code = DeploymentCode::observed(&error, DeploymentCode::LocalSetup);
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(job.fail("failed", "preflight", code)),
+            )
+                .into_response();
+        }
     };
 
     let acquisition = {
@@ -220,19 +287,37 @@ pub(super) async fn install(
     };
     let archives = match acquisition {
         Some(Ok(Ok(archives))) => archives,
-        Some(Ok(Err(_))) => return Json(job.finish("failed", None)).into_response(),
-        Some(Err(_)) => return Json(job.finish("timed_out", None)).into_response(),
-        None => return Json(job.finish("cancelled", None)).into_response(),
+        Some(Ok(Err(error))) => {
+            return Json(job.fail(
+                "failed",
+                "acquisition",
+                DeploymentCode::observed(&error, DeploymentCode::AcquireFailed),
+            ))
+            .into_response();
+        }
+        Some(Err(_)) => {
+            return Json(job.fail("timed_out", "acquisition", DeploymentCode::Deadline))
+                .into_response();
+        }
+        None => {
+            return Json(job.fail("cancelled", "acquisition", DeploymentCode::Cancelled))
+                .into_response();
+        }
     };
     if !job.finalize() {
-        return Json(job.finish("cancelled", None)).into_response();
+        return Json(job.fail("cancelled", "acquisition", DeploymentCode::Cancelled))
+            .into_response();
     }
     // Fixed catalog archives only, atomic local staging and verification.
     // The request cannot cancel finalization or admit a competing install.
     // Even an abandoned request retains the guard inside this blocking task.
     match tokio::task::spawn_blocking(move || match plan.finish(archives) {
         Ok(receipt) => job.finish("complete", Some(receipt)),
-        Err(_) => job.finish("failed", None),
+        Err(error) => job.fail(
+            "failed",
+            "installation",
+            DeploymentCode::observed(&error, DeploymentCode::InstallFailed),
+        ),
     })
     .await
     {
@@ -268,6 +353,99 @@ mod tests {
         drop(job);
         assert_eq!(jobs.snapshot()["phase"], "interrupted");
         assert!(jobs.begin("cpu", 3).is_some());
+    }
+
+    #[test]
+    fn terminal_diagnostic_keeps_only_typed_failure_and_job_number() {
+        let jobs = Jobs::default();
+        assert!(jobs.diagnostic().is_none());
+        let cases = [
+            (
+                DeploymentCode::NoSource,
+                "source-unreachable",
+                "check-approved-source-online",
+            ),
+            (
+                DeploymentCode::SourceRefused,
+                "source-refused",
+                "check-current-owner-authorization",
+            ),
+            (
+                DeploymentCode::Integrity,
+                "integrity-rejected",
+                "verify-pinned-resource-and-retain-cache",
+            ),
+            (
+                DeploymentCode::Storage,
+                "insufficient-storage",
+                "check-caller-storage-and-retain-cache",
+            ),
+            (
+                DeploymentCode::SourceChanged,
+                "source-changed",
+                "check-current-owner-authorization",
+            ),
+            (
+                DeploymentCode::LocalSetup,
+                "local-setup-refused",
+                "check-local-engine-setup",
+            ),
+            (
+                DeploymentCode::AcquireFailed,
+                "acquisition-failed",
+                "check-approved-source-and-retain-cache",
+            ),
+            (
+                DeploymentCode::InstallFailed,
+                "installation-failed",
+                "check-local-engine-setup",
+            ),
+            (
+                DeploymentCode::Deadline,
+                "deadline-reached",
+                "check-approved-source-and-retain-cache",
+            ),
+            (
+                DeploymentCode::Cancelled,
+                "owner-cancelled",
+                "refresh-status-before-resuming",
+            ),
+        ];
+        for (i, (code, label, next)) in cases.into_iter().enumerate() {
+            let (job, _) = jobs.begin("cuda13", 897).unwrap();
+            assert!(jobs.diagnostic().is_none());
+            let error = code
+                .error("synthetic-private-grant-and-address")
+                .context("synthetic-private-path");
+            let observed = DeploymentCode::observed(&error, DeploymentCode::AcquireFailed);
+            let expected =
+                json!({"job_id":i+1,"stage":"acquisition","code":label,"next_step":next});
+            assert_eq!(
+                job.fail("failed", "acquisition", observed)["failure"],
+                expected
+            );
+            assert_eq!(jobs.diagnostic(), Some(expected.clone()));
+            assert!(!expected.to_string().contains("private"));
+        }
+        let (job, _) = jobs.begin("cuda13", 1).unwrap();
+        assert!(job.finalize());
+        drop(job);
+        assert_eq!(jobs.diagnostic().unwrap()["stage"], "installation");
+        assert_eq!(jobs.diagnostic().unwrap()["code"], "request-interrupted");
+        let (job, _) = jobs.begin("cpu", 1).unwrap();
+        assert!(jobs.diagnostic().is_none());
+        job.finish("complete", Some(json!({"verified":true})));
+        assert!(jobs.diagnostic().is_none());
+        let raw = anyhow::anyhow!("peer declined this request at synthetic-private-address");
+        assert_eq!(
+            DeploymentCode::observed(&raw, DeploymentCode::AcquireFailed),
+            DeploymentCode::AcquireFailed
+        );
+        let full = anyhow::Error::new(std::io::Error::from(std::io::ErrorKind::StorageFull));
+        assert_eq!(
+            DeploymentCode::observed(&full, DeploymentCode::AcquireFailed),
+            DeploymentCode::Storage
+        );
     }
 
     #[test]

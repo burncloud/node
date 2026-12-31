@@ -197,7 +197,11 @@ async fn diagnostic_report_is_offline_by_default_and_never_exports_config() -> R
     .await??;
     ensure!(result.status.success() && result.stderr.is_empty());
     let body: serde_json::Value = serde_json::from_slice(&result.stdout)?;
-    assert_eq!(body["schema"], 1);
+    assert_eq!(body["schema"], 2);
+    assert_eq!(
+        body.get("engine_install_failure"),
+        Some(&serde_json::Value::Null)
+    );
     assert_eq!(body["local_service"]["status"], "not-requested");
     assert_eq!(
         body["hardware"]["inference_build"],

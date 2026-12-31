@@ -24,6 +24,8 @@ from playwright.sync_api import sync_playwright
 
 EMBED_SHA = '797b70c4edf85907fe0a49eb85811256f65fa0f7bf52166b147fd16be2be4662'
 MODEL = 'ui-peer-embedding'
+# Keep both explicit workflow upload allowlists in sync with this exact set.
+SCREENSHOTS = ('engine-source-unavailable.png', 'p2p-receive.png', 'p2p-inference.png')
 
 
 def digest(path):
@@ -117,6 +119,26 @@ def test(args, manifest, root, out):
         require(not api(base, '/api/tags')['models'], 'receiver was not cold')
         state = api(base, '/api/p2p')
         require(state['enabled'] and not state['relay'] and state['downloaded'] == 0, 'receiver not direct-only cold')
+        # Actual no-registered-engine-source failure on the isolated direct
+        # receiver. Owner confirmation and same-origin request are necessary;
+        # no source is imported, no engine launched, no payload requested.
+        phase = 'actual no-source preflight diagnostic'
+        request = urllib.request.Request(base + '/api/engine/install',
+            data=json.dumps({'backend':'cpu','generation':1,'owner_confirmed':True}).encode(),
+            headers={'Content-Type':'application/json','Origin':base})
+        try:
+            urllib.request.build_opener(urllib.request.ProxyHandler({})).open(request, timeout=15)
+            raise AcceptanceFailure('empty source registry unexpectedly accepted')
+        except urllib.error.HTTPError as exc:
+            require(exc.code == 400, 'missing source must refuse')
+            failure = json.load(exc)
+        expected_engine_failure = {'job_id':1,'stage':'preflight','code':'source-unreachable',
+            'next_step':'check-approved-source-online'}
+        require(failure['phase'] == 'failed' and failure['failure'] == expected_engine_failure,
+                'missing source not classified at preflight')
+        require(api(base, '/api/diagnostics')['engine_install_failure'] == expected_engine_failure,
+                'actual redacted support report missing failed job')
+        require(api(base, '/api/p2p')['downloaded'] == 0, 'missing source requested payload')
         captures = []
         def capture(page, name):
             # Capture only when inputs were cleared normally and private panel hidden.
@@ -151,6 +173,15 @@ def test(args, manifest, root, out):
                 if page.locator('html').get_attribute('lang') != 'en':
                     page.locator('#lang').click()
                 require(page.locator('html').get_attribute('lang') == 'en', 'wrong UI language')
+                page.locator('#manage').click()
+                page.locator('#supportGenerate').click()
+                page.locator('#supportCopy').wait_for(state='visible', timeout=15000)
+                page.locator("#supportCopy:not([disabled])").wait_for(state="visible", timeout=15000)
+                exported = json.loads(page.locator('#supportReport').input_value())
+                require(exported['engine_install_failure'] == expected_engine_failure,
+                        'browser export missing typed no-source diagnostic')
+                capture(page, 'engine-source-unavailable.png')
+                page.locator('#manager .close').click()
                 page.locator('#peerMenu').click()
                 page.locator('#peerContent').wait_for(state='visible')
                 require('Direct only' in page.locator('#peerStatus').inner_text(), 'UI not direct-only')
@@ -337,12 +368,18 @@ def test(args, manifest, root, out):
             require(ticket not in receiver_log.read_text(errors='replace'), 'receiver leaked ticket')
             source_reports.append(data)
         require({x['local_node_id'] for x in source_reports} == {x['node_id'] for x in sources}, 'source contributors do not match the two sender processes')
+        # Never issue a passing evidence manifest with missing promised
+        # screenshots. The workflow publishes exactly this safe allowlist.
+        require(tuple(x['file'] for x in captures) == SCREENSHOTS, 'incomplete UI evidence set')
+        for record in captures:
+            require(digest(out / record['file']) == record['sha256'], 'UI evidence digest changed')
         # No raw network identifiers, URLs or tickets are included.
         report = {'result':'pass', 'candidate':{k: manifest[k] for k in ('source_sha', 'ci_run_id', 'version', 'archive_sha256', 'binary_sha256')},
                   'browser_version': browser_version, 'model_sha256': EMBED_SHA, 'bytes': fixture_size,
                   'peer_bytes': final['peer_bytes'], 'origin_bytes': 0, 'reused_bytes': 0,
                   'source_contributions': [{'bytes': s['bytes'], 'sampled_route_bytes': s['sampled_route_bytes']} for s in sources],
-                  'verified': True, 'independent_pin_verified': True, 'rejected_before_network': 2, 'client_invalid_pins_rejected': 3, 'dimensions': len(vector), 'source_grants_revoked': True, 'recent_verified_health_displayed': True,
+                  'verified': True, 'independent_pin_verified': True, 'rejected_before_network': 2, 'client_invalid_pins_rejected': 3, 'dimensions': len(vector), 'source_grants_revoked': True, 'recent_verified_health_displayed': True, 'actual_no_engine_source_preflight_diagnostic': True,
+                  'redacted_engine_failure': expected_engine_failure,
                   'recent_verified_health': {k:h[k] for k in ('recent_peer_bytes','recent_window_ms','recent_bps','max_gap_ms')}, 'screenshots': captures,
                   'scope':'actual offline Chromium, same-host direct-only two-source P2P receive; not WAN, wire traffic, GPU, or Xunlei comparison'}
         (out / 'ui-peer-evidence.json').write_text(json.dumps(report, indent=2)+'\n', encoding='utf-8')

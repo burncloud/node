@@ -1214,6 +1214,24 @@ function installButtons() {
   const blocked=engineInstallBusy||['acquiring','cancelling','finalizing'].includes(engineInstallPhase);
   document.querySelectorAll('[data-engine-install]').forEach(b=>{b.disabled=blocked;});
 }
+const deploymentActions=Object.freeze({
+ 'source-unreachable':['check-approved-source-online','检查已批准来源是否在线。|Check that the approved source is online.'],
+ 'source-refused':['check-current-owner-authorization','有来源明确拒绝当前请求；核对当前机主授权。|A source refused the request; check current owner authorization.'],
+ 'source-changed':['check-current-owner-authorization','来源已变更；刷新并核对当前机主授权。|Source changed; refresh and verify current owner authorization.'],
+ 'integrity-rejected':['verify-pinned-resource-and-retain-cache','数据未通过完整性校验；核对固定资源并保留已校验缓存。|Integrity rejected; check the pinned resource and retain verified cache.'],
+ 'insufficient-storage':['check-caller-storage-and-retain-cache','当前用户可用空间不足；检查存储并保留已校验缓存。|Insufficient caller storage; check space and retain verified cache.'],
+ 'local-setup-refused':['check-local-engine-setup','本机引擎配置拒绝请求；核对本机配置。|Local engine setup refused; check local settings.'],
+ 'installation-failed':['check-local-engine-setup','本机安装失败；核对引擎配置和安装目录。|Local installation failed; check engine setup and installation directory.'],
+ 'acquisition-failed':['check-approved-source-and-retain-cache','下载失败；核对已批准来源并保留缓存。|Acquisition failed; check approved source and retain cache.'],
+ 'deadline-reached':['check-approved-source-and-retain-cache','下载达到时限；核对来源并保留缓存。|Download deadline reached; check source and retain cache.'],
+ 'owner-cancelled':['refresh-status-before-resuming','已取消；保留缓存，恢复前刷新状态。|Cancelled; cache retained, refresh before resuming.'],
+ 'request-interrupted':['refresh-status-before-resuming','请求中断；恢复前刷新状态。|Request interrupted; refresh before resuming.']
+});
+function validDeploymentFailure(f) {
+ return supportKeys(f,['job_id','stage','code','next_step'])&&supportNumber(f.job_id)&&f.job_id>0&&
+  ['preflight','acquisition','installation'].includes(f.stage)&&typeof f.code==='string'&&Object.hasOwn(deploymentActions,f.code)&&
+  f.next_step===deploymentActions[f.code][0];
+}
 function renderEngineInstall(status) {
   const state=$('engineInstallState'),cancel=$('engineInstallCancel');
   cancel.hidden=true;cancel.onclick=null;
@@ -1235,6 +1253,9 @@ function renderEngineInstall(status) {
     complete:'官方引擎已校验安装，未启动。请退出当前 Node 后执行启动命令；GPU 仍需验证。|Official engine verified and installed, not started. Stop Node before running the launch command; GPU still needs validation.'
   };
   state.textContent=label+' · '+t(message[status.phase]);
+  if(validDeploymentFailure(status.failure)&&status.failure.job_id===status.job_id) {
+    state.textContent+=' #'+status.failure.job_id+' · '+t(deploymentActions[status.failure.code][1]);
+  }
   if(status.phase==='complete'&&(!status.receipt||status.receipt.verified!==true||status.receipt.backend!==status.backend||status.receipt.tag!=='b13799')) {
     state.textContent=t('安装回执不完整，请检查并刷新。|Incomplete installation receipt; check and refresh.');
   }
@@ -1624,8 +1645,8 @@ const supportNumber=v=>Number.isSafeInteger(v)&&v>=0;
 const supportOptionalNumber=v=>v===null||supportNumber(v);
 const supportBool=v=>typeof v==='boolean';
 function validSupportReport(r) {
- if(!supportKeys(r,['schema','product','client_version','scope','hardware','local_service'])
-  ||r.schema!==1||r.product!=='BurnCloud Node'||typeof r.client_version!=='string'||!/^\d{1,6}\.\d{1,6}\.\d{1,6}$/.test(r.client_version)
+ if(!supportKeys(r,['schema','product','client_version','scope','hardware','local_service','engine_install_failure'])
+  ||r.schema!==2||(r.engine_install_failure!==null&&!validDeploymentFailure(r.engine_install_failure))||r.product!=='BurnCloud Node'||typeof r.client_version!=='string'||!/^\d{1,6}\.\d{1,6}\.\d{1,6}$/.test(r.client_version)
   ||r.scope!=='read-only local support data; no upload; observed hardware is not proof of GPU inference')return false;
  const h=r.hardware;
  if(!supportKeys(h,['os','architecture','logical_cpus','inference_build','cpu_preflight','declared_cuda_targets','memory_total_bytes','memory_available_bytes','cgroup_headroom_bytes','gpu_observation','gpu_visibility_filtered','gpus'])

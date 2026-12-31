@@ -6,6 +6,91 @@ use std::{net::IpAddr, time::Duration};
 
 const BODY_LIMIT: usize = 64 * 1024;
 
+/// Typed, locally observed failure categories. A source refusal is NOT proof
+/// of expiry or revocation; no response is NOT proof that a grant is invalid.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DeploymentCode {
+    NoSource,
+    SourceRefused,
+    Integrity,
+    Storage,
+    #[cfg(feature = "inference")]
+    SourceChanged,
+    #[cfg(feature = "inference")]
+    LocalSetup,
+    #[cfg(feature = "inference")]
+    AcquireFailed,
+    #[cfg(feature = "inference")]
+    InstallFailed,
+    #[cfg(feature = "inference")]
+    Deadline,
+    #[cfg(feature = "inference")]
+    Cancelled,
+    #[cfg(feature = "inference")]
+    Interrupted,
+}
+impl DeploymentCode {
+    #[cfg(feature = "inference")]
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::NoSource => "source-unreachable",
+            Self::SourceRefused => "source-refused",
+            Self::Integrity => "integrity-rejected",
+            Self::Storage => "insufficient-storage",
+            Self::SourceChanged => "source-changed",
+            Self::LocalSetup => "local-setup-refused",
+            Self::AcquireFailed => "acquisition-failed",
+            Self::InstallFailed => "installation-failed",
+            Self::Deadline => "deadline-reached",
+            Self::Cancelled => "owner-cancelled",
+            Self::Interrupted => "request-interrupted",
+        }
+    }
+    #[cfg(feature = "inference")]
+    pub(crate) fn next(self) -> &'static str {
+        match self {
+            Self::NoSource => "check-approved-source-online",
+            Self::SourceRefused | Self::SourceChanged => "check-current-owner-authorization",
+            Self::Integrity => "verify-pinned-resource-and-retain-cache",
+            Self::Storage => "check-caller-storage-and-retain-cache",
+            Self::LocalSetup | Self::InstallFailed => "check-local-engine-setup",
+            Self::AcquireFailed | Self::Deadline => "check-approved-source-and-retain-cache",
+            Self::Cancelled | Self::Interrupted => "refresh-status-before-resuming",
+        }
+    }
+    pub(crate) fn error(self, detail: impl Into<String>) -> anyhow::Error {
+        anyhow::Error::new(DeploymentProblem {
+            code: self,
+            detail: detail.into(),
+        })
+    }
+    pub(crate) fn observed(error: &anyhow::Error, fallback: Self) -> Self {
+        if let Some(problem) = error.downcast_ref::<DeploymentProblem>() {
+            return problem.code;
+        }
+        if error.chain().any(|cause| {
+            cause
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|io| io.kind() == std::io::ErrorKind::StorageFull)
+        }) {
+            return Self::Storage;
+        }
+        fallback
+    }
+}
+
+#[derive(Debug)]
+struct DeploymentProblem {
+    code: DeploymentCode,
+    detail: String,
+}
+impl std::fmt::Display for DeploymentProblem {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.detail)
+    }
+}
+impl std::error::Error for DeploymentProblem {}
+
 fn loopback_url(raw: &str) -> Option<Url> {
     let mut url = Url::parse(raw).ok()?;
     if url.scheme() != "http"
@@ -154,14 +239,19 @@ async fn local_service(raw: &str) -> Value {
     })
 }
 
-fn report_value(hardware: &crate::hardware::Hardware, service: Value) -> Value {
+fn report_value(
+    hardware: &crate::hardware::Hardware,
+    service: Value,
+    engine_install: Option<Value>,
+) -> Value {
     json!({
-        "schema":1,
+        "schema":2,
         "product":"BurnCloud Node",
         "client_version":env!("CARGO_PKG_VERSION"),
         "scope":"read-only local support data; no upload; observed hardware is not proof of GPU inference",
         "hardware":hardware_summary(hardware),
-        "local_service":service
+        "local_service":service,
+        "engine_install_failure":engine_install
     })
 }
 
@@ -172,7 +262,8 @@ pub async fn report(include_service: bool) -> Value {
     } else {
         json!({"status":"not-requested"})
     };
-    report_value(&hardware, service)
+    // CLI probe does not copy server-owned job JSON from a local HTTP body.
+    report_value(&hardware, service, None)
 }
 
 /// Explicit local UI request: use the server's own typed status without
@@ -181,6 +272,7 @@ pub async fn server_report(
     gpu_offload_supported: bool,
     inference: bool,
     admission: Option<Value>,
+    engine_install: Option<Value>,
 ) -> Value {
     let hardware =
         crate::hardware::snapshot_for_engine(Some(gpu_offload_supported), Some(inference))
@@ -193,7 +285,7 @@ pub async fn server_report(
         "gpu_offload_supported":gpu_offload_supported,
         "admission":admission.as_ref().and_then(admission_summary)
     });
-    report_value(&hardware, service)
+    report_value(&hardware, service, engine_install)
 }
 
 #[cfg(test)]

@@ -505,11 +505,15 @@ pub(crate) fn prepare_browser_install(backend: &str, generation: u64) -> Result<
     );
     let selection = Selection::current(backend)?;
     let destination = serve_destination(None, backend)?;
-    let registered = registered_for(backend)?.context("no registered official engine source")?;
-    ensure!(
-        registered.generation == generation,
-        "registered source changed"
-    );
+    let Some(registered) = registered_for(backend)? else {
+        return Err(crate::diagnostics::DeploymentCode::NoSource
+            .error("no registered official engine source"));
+    };
+    if registered.generation != generation {
+        return Err(
+            crate::diagnostics::DeploymentCode::SourceChanged.error("registered source changed")
+        );
+    }
     let source = resolve_peer_source(
         PeerOptions::default(),
         None,
@@ -1924,10 +1928,10 @@ async fn receive_exact_archive(
 
 fn verified_archive(path: &Path, asset: &Asset) -> Result<File> {
     let meta = fs::symlink_metadata(path)?;
-    ensure!(
-        meta.is_file() && !meta.file_type().is_symlink() && meta.len() == asset.bytes,
-        "official archive length/type mismatch"
-    );
+    if !meta.is_file() || meta.file_type().is_symlink() || meta.len() != asset.bytes {
+        return Err(crate::diagnostics::DeploymentCode::Integrity
+            .error("official archive length/type mismatch"));
+    }
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
@@ -1949,10 +1953,10 @@ fn verified_archive(path: &Path, asset: &Asset) -> Result<File> {
         ensure!(count <= asset.bytes, "official archive exceeded pin");
         hash.update(&buffer[..n]);
     }
-    ensure!(
-        count == asset.bytes && hex::encode(hash.finalize()) == asset.sha256,
-        "official archive SHA-256 mismatch"
-    );
+    if count != asset.bytes || hex::encode(hash.finalize()) != asset.sha256 {
+        return Err(crate::diagnostics::DeploymentCode::Integrity
+            .error("official archive SHA-256 mismatch"));
+    }
     file.seek(SeekFrom::Start(0))?;
     Ok(file)
 }
@@ -2141,6 +2145,30 @@ fn install(selection: Selection, backend: Backend, dest: &Path, archive_dir: &Pa
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn observed_archive_corruption_is_typed_and_never_overwritten() -> Result<()> {
+        use crate::diagnostics::DeploymentCode;
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("fixture.zip");
+        let asset = Asset {
+            name: "fixture.zip".into(),
+            bytes: 3,
+            sha256: hex::encode(Sha256::digest(b"abc")),
+            url: "https://invalid.example/never-requested".into(),
+        };
+        fs::write(&path, b"abc")?;
+        drop(verified_archive(&path, &asset)?);
+        for wrong in [b"abd".as_slice(), b"a".as_slice()] {
+            fs::write(&path, wrong)?;
+            let error = verified_archive(&path, &asset).expect_err("corrupt original refused");
+            assert_eq!(
+                DeploymentCode::observed(&error, DeploymentCode::InstallFailed),
+                DeploymentCode::Integrity
+            );
+            assert_eq!(fs::read(&path)?, wrong);
+        }
+        Ok(())
+    }
     #[test]
     fn pinned_selections_and_redirects() -> Result<()> {
         let a = Selection::for_platform("linux", "x86_64", Backend::Cpu)?;
