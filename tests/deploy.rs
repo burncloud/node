@@ -664,7 +664,23 @@ async fn hardware_command_is_local_and_recommendations_are_loopback_only() -> Re
         cfg!(feature = "inference")
     );
     assert!(report["hardware"]["gpu_offload_supported"].is_null());
-    assert_eq!(report["profiles"].as_array().context("profiles")?.len(), 2);
+    let profiles = report["profiles"].as_array().context("profiles")?;
+    assert_eq!(profiles.len(), 3);
+    let fixed = profiles
+        .iter()
+        .find(|p| p["id"] == "qwen3-4b")
+        .context("fixed profile missing")?;
+    assert_eq!(fixed["bytes"], 2_497_280_256u64);
+    assert_eq!(
+        fixed["sha256"],
+        "7485fe6f11af29433bc51cab58009521f205840f5b4ae3a32fa7f92e8534fdf5"
+    );
+    assert_eq!(fixed.get("download_url"), Some(&Value::Null));
+    assert_eq!(fixed["gpu_required"], true);
+    assert_eq!(
+        fixed["source_revision"],
+        "bc640142c66e1fdd12af0bd68f40445458f3869b"
+    );
     assert!(
         report["scope"]
             .as_str()
@@ -853,6 +869,155 @@ async fn quick_deploy_rejects_untrusted_profile_and_pins_network_request() -> Re
             assert!(error.contains("starter profile differs"), "{error}");
         }
         assert_eq!(generates.load(Ordering::SeqCst), 0);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn fixed_4b_cli_refuses_cpu_origin_and_wrong_revision_before_payload() -> Result<()> {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    const SHA: &str = "7485fe6f11af29433bc51cab58009521f205840f5b4ae3a32fa7f92e8534fdf5";
+    for (compute, revision, expected_verifies) in [
+        ("cpu", "bc640142c66e1fdd12af0bd68f40445458f3869b", 0),
+        ("gpu", "wrong", 0),
+        ("gpu", "bc640142c66e1fdd12af0bd68f40445458f3869b", 1),
+    ] {
+        let verifies = Arc::new(AtomicUsize::new(0));
+        let forbidden = Arc::new(AtomicUsize::new(0));
+        let router = mock_daemon()
+            .route(
+                "/api/recommendations",
+                get(move || async move {
+                    Json(json!({
+                        "official_engine_plan":{"running_backend":"cuda13"},
+                        "profiles":[{
+                            "id":"qwen3-4b","model":"burncloud-qwen3:4b-q4km",
+                            "bytes":2497280256u64,"sha256":SHA,
+                            "gpu_required":true,"cpu_eligible":true,"gpu_eligible":true,
+                            "download_url":null,"source_revision":revision,
+                            "source_file":"Qwen3-4B-Q4_K_M.gguf"
+                        }]
+                    }))
+                }),
+            )
+            .route(
+                "/api/verify",
+                post({
+                    let verifies = verifies.clone();
+                    move || {
+                        let verifies = verifies.clone();
+                        async move {
+                            verifies.fetch_add(1, Ordering::SeqCst);
+                            (
+                                StatusCode::NOT_FOUND,
+                                Json(json!({"code":"model_not_found","error":"missing"})),
+                            )
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/api/pull",
+                post({
+                    let forbidden = forbidden.clone();
+                    move || async move {
+                        forbidden.fetch_add(1, Ordering::SeqCst);
+                        StatusCode::BAD_REQUEST
+                    }
+                }),
+            )
+            .route(
+                "/api/generate",
+                post({
+                    let forbidden = forbidden.clone();
+                    move || async move {
+                        forbidden.fetch_add(1, Ordering::SeqCst);
+                        StatusCode::BAD_REQUEST
+                    }
+                }),
+            );
+        let address = endpoint(router).await?;
+        let result = cli(
+            &address,
+            &["quick-deploy", "qwen3-4b", "--compute", compute, "--json"],
+            "",
+        )
+        .await?;
+        assert!(!result.status.success());
+        assert_eq!(verifies.load(Ordering::SeqCst), expected_verifies);
+        assert_eq!(forbidden.load(Ordering::SeqCst), 0);
+        let error = String::from_utf8_lossy(&result.stderr);
+        assert!(error.contains(if expected_verifies == 0 {
+            "fixed Qwen3-4B CUDA13 sample requires"
+        } else {
+            "origin fallback is disabled"
+        }));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn fixed_4b_cli_requires_exact_raw_answer_and_full_reported_layers() -> Result<()> {
+    // Synthetic API contract only: no actual GPU or model result is claimed.
+    const SHA: &str = "7485fe6f11af29433bc51cab58009521f205840f5b4ae3a32fa7f92e8534fdf5";
+    const MODEL: &str = "burncloud-qwen3:4b-q4km";
+    for (raw, thought, layers, expected) in [
+        (r#"{"answer":56}"#, "", 37, true),
+        (r#"{"answer":56}"#, "", 36, false),
+        (r#"{"answer":56,"answer":56}"#, "", 37, false),
+        (r#"{"answer":56}"#, "synthetic hidden thought", 37, false),
+    ] {
+        let router = mock_daemon()
+            .route("/api/recommendations", get(|| async {
+                Json(json!({
+                    "official_engine_plan":{"running_backend":"cuda13"},
+                    "profiles":[{
+                        "id":"qwen3-4b","model":MODEL,"bytes":2497280256u64,"sha256":SHA,
+                        "gpu_required":true,"cpu_eligible":true,"gpu_eligible":true,
+                        "download_url":null,"source_revision":"bc640142c66e1fdd12af0bd68f40445458f3869b",
+                        "source_file":"Qwen3-4B-Q4_K_M.gguf"
+                    }]
+                }))
+            }))
+            .route("/api/verify",post(|| async {
+                Json(json!({"verified":true,"model":MODEL,"size":2497280256u64,
+                    "digest":format!("sha256:{SHA}")}))
+            }))
+            .route("/api/generate",post(move |Json(body):Json<Value>|async move {
+                assert_eq!(body["model"],MODEL);
+                assert_eq!(body["expected_digest"],format!("sha256:{SHA}"));
+                assert_eq!(body["think"],false);
+                assert_eq!(body["options"]["num_gpu"],10000);
+                assert_eq!(body["options"]["num_ctx"],2048);
+                assert_eq!(body["options"]["num_predict"],64);
+                if body["prompt"]=="" {
+                    Json(json!({"model":MODEL,"done":true,"done_reason":"load"}))
+                } else {
+                    Json(json!({"model":MODEL,"done":true,"eval_count":8,
+                        "response":raw,"thinking":thought}))
+                }
+            }))
+            .route("/api/ps",get(move || async move {
+                Json(json!({"models":[{"name":MODEL,"digest":SHA,"expires_at":"synthetic-expiry",
+                    "engine_gpu_layers":layers,"engine_total_layers":37}]}))
+            }));
+        let address = endpoint(router).await?;
+        let result = cli(
+            &address,
+            &["quick-deploy", "qwen3-4b", "--compute", "gpu", "--json"],
+            "",
+        )
+        .await?;
+        assert_eq!(result.status.success(), expected);
+        if expected {
+            let proof: Value = serde_json::from_slice(&result.stdout)?;
+            assert_eq!(proof["real_inference"]["raw_json_correct"], true);
+            assert_eq!(proof["engine_full_gpu_offload_observed"], true);
+            assert_eq!(proof["actual_gpu_placement_verified"], false);
+        }
     }
     Ok(())
 }
