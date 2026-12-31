@@ -332,7 +332,7 @@ function Transfer-Totals([object]$Last,[string]$Name,[string]$Hash,[long]$Length
     $origin=Count-Exact $Last.origin_bytes
     Require ($origin -eq 0 -and $peer -le $Length -and $reused -le $Length -and $peer+$reused -eq $completed) 'Non-peer origin or incomplete byte accounting'
     $direct=0L; $relayBytes=0L; $unknown=0L
-    $contributions=@();$sourceProgress=@();$seenSlots=@{}
+    $contributions=@();$sourceProgress=@();$seenSlots=@{};$sourceAttempts=@();$seenAttempts=@{}
     Require (@($Last.sources).Count -le 32) 'Excessive source contribution rows'
     foreach ($source in @($Last.sources)) {
         $d=Count-Exact $source.sampled_route_bytes.direct
@@ -344,6 +344,14 @@ function Transfer-Totals([object]$Last,[string]$Name,[string]$Hash,[long]$Length
         $direct+=$d; $relayBytes+=$r; $unknown+=$u
         if ($sourceBytes -gt 0L) {
             $contributions+=,[ordered]@{verified_bytes=$sourceBytes;direct_bytes=$d;relay_bytes=$r;unknown_bytes=$u}
+            # New clients attach the same anonymous dial ordinal used by
+            # transport observations; older clients cannot correlate these.
+            if ($null -ne $source.PSObject.Properties['attempt']) {
+                $attempt=Count-Exact $source.attempt
+                Require ($attempt -lt 32L -and -not $seenAttempts.ContainsKey($attempt)) 'Invalid verified source attempt'
+                $seenAttempts[$attempt]=$true
+                $sourceAttempts+=,[ordered]@{attempt=$attempt;verified_bytes=$sourceBytes;direct_bytes=$d;relay_bytes=$r;unknown_bytes=$u}
+            }
             if ($null -ne $SourceSlots) {
                 # Use the identity only in a private, process-local ordinal
                 # map for this probe, never in any serialized receipt.
@@ -362,9 +370,16 @@ function Transfer-Totals([object]$Last,[string]$Name,[string]$Hash,[long]$Length
     Require ($direct+$relayBytes+$unknown -eq $peer) 'Sampled route totals mismatch'
     Require ((Count-Exact $Last.peers) -eq @($Last.sources).Count) 'Peer count differs from receipt'
     $phases=Phase-Observation $Last $peer (Count-Exact $Last.peers)
+    $attemptsAvailable=$sourceAttempts.Count -gt 0
+    if ($attemptsAvailable) {
+        Require ($sourceAttempts.Count -eq $contributions.Count -and $null -ne $phases -and $phases.Contains('transport_observation')) 'Incomplete verified source attempt attribution'
+        $observed=@{}
+        foreach ($p in $phases.transport_observation.peers) {$observed[$p.attempt]=$true}
+        foreach ($a in $sourceAttempts) {Require ($observed.ContainsKey($a.attempt)) 'Verified source attempt lacks transport observation'}
+    }
     # No node IDs, addresses, capabilities or local file paths enter the receipt.
     [ordered]@{phase_observation_status=$(if ($null -eq $phases) {'unavailable'} else {'available'});phases=$phases;peer_bytes=$peer;reused_bytes=$reused;origin_bytes=$origin;direct_bytes=$direct;relay_bytes=$relayBytes;unknown_bytes=$unknown;
-        peers=(Count-Exact $Last.peers);contributing_sources=$contributions.Count;source_contributions=@($contributions|Sort-Object -Property {$_.verified_bytes} -Descending);source_progress_available=($null -ne $SourceSlots);source_progress=@($sourceProgress|Sort-Object -Property {$_.slot});elapsed_ms=(Count-Exact $Last.elapsed_ms);speed_bps=(Count-Exact $Last.speed_bps);
+        peers=(Count-Exact $Last.peers);contributing_sources=$contributions.Count;source_contributions=@($contributions|Sort-Object -Property {$_.verified_bytes} -Descending);source_attempts_available=$attemptsAvailable;source_attempts=@($sourceAttempts|Sort-Object -Property {$_.attempt});source_progress_available=($null -ne $SourceSlots);source_progress=@($sourceProgress|Sort-Object -Property {$_.slot});elapsed_ms=(Count-Exact $Last.elapsed_ms);speed_bps=(Count-Exact $Last.speed_bps);
         retries=(Count-Exact $Last.retries);hedges=(Count-Exact $Last.hedges)}
 }
 function Transfer-Receipt([object]$Last,[string]$Name,[string]$Hash,[long]$Length) {
@@ -403,7 +418,7 @@ function Partial-Observation([object]$State,[string]$Name,[string]$Hash,[long]$L
         status=$snapshot.status;completed_bytes=(Count-Exact $snapshot.completed);total_bytes=$Length;
         peer_bytes=$totals.peer_bytes;reused_bytes=$totals.reused_bytes;origin_bytes=$totals.origin_bytes;
         direct_bytes=$totals.direct_bytes;relay_bytes=$totals.relay_bytes;unknown_bytes=$totals.unknown_bytes;
-        peers=$totals.peers;contributing_sources=$totals.contributing_sources;source_contributions=$totals.source_contributions;source_progress_available=$totals.source_progress_available;source_progress=$totals.source_progress;sample_elapsed_ms=$totals.elapsed_ms;sample_speed_bps=$totals.speed_bps;
+        peers=$totals.peers;contributing_sources=$totals.contributing_sources;source_contributions=$totals.source_contributions;source_attempts_available=$totals.source_attempts_available;source_attempts=$totals.source_attempts;source_progress_available=$totals.source_progress_available;source_progress=$totals.source_progress;sample_elapsed_ms=$totals.elapsed_ms;sample_speed_bps=$totals.speed_bps;
         retries=$totals.retries;hedges=$totals.hedges;phase_observation_status=$totals.phase_observation_status;phases=$totals.phases}
 }
 # Bounded full-transfer diagnostics. The caller supplies a monotonic wall time;
@@ -419,7 +434,7 @@ function Full-Transfer-Sample([object]$State,[string]$Name,[string]$Hash,[long]$
         retries=$ob.retries;hedges=$ob.hedges;contributing_sources=$ob.contributing_sources;
         interval_elapsed_ms=$null;interval_peer_bytes=$null;interval_goodput_bps=$null;
         raw_body_bytes=$null;last_payload_ms=$null;active_piece_requests=$null;peak_piece_requests=$null;body_deadlines=$null;
-        receiver_transport=@();receiver_reconnect=@()}
+        receiver_transport=@();receiver_reconnect=@();source_attempts_available=$ob.source_attempts_available;source_attempts=$ob.source_attempts}
     if ($null -ne $Prior) {
         Require ($Elapsed -gt $Prior.wall_elapsed_ms) 'Non-monotonic full-transfer wall time'
         foreach ($key in @('peer_bytes','reused_bytes','direct_bytes','relay_bytes','unknown_bytes')) {
@@ -428,6 +443,17 @@ function Full-Transfer-Sample([object]$State,[string]$Name,[string]$Hash,[long]$
         $row.interval_elapsed_ms=$Elapsed-$Prior.wall_elapsed_ms
         $row.interval_peer_bytes=$row.peer_bytes-$Prior.peer_bytes
         $row.interval_goodput_bps=[long][Math]::Floor(1000.0*$row.interval_peer_bytes/$row.interval_elapsed_ms)
+        if ($Prior.source_attempts_available) {
+            Require ($row.source_attempts_available) 'Verified source attempts disappeared'
+            $cur=@{}
+            foreach ($a in $row.source_attempts) {$cur[$a.attempt]=$a}
+            foreach ($priorAttempt in $Prior.source_attempts) {
+                Require ($cur.ContainsKey($priorAttempt.attempt)) 'Verified source attempt disappeared'
+                foreach ($k in @('verified_bytes','direct_bytes','relay_bytes','unknown_bytes')) {
+                    Require ($cur[$priorAttempt.attempt][$k] -ge $priorAttempt[$k]) 'Verified source attempt bytes regressed'
+                }
+            }
+        }
     }
     if ($null -ne $ob.phases) {
         if ($ob.phases.Contains('peer_payload_observation')) {
