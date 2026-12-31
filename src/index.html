@@ -344,6 +344,13 @@ dialog footer{margin-top:20px}
    <div class="row between"><p id="engineInstallState" role="status" aria-live="polite" class="muted"></p>
     <button id="engineInstallCancel" hidden type="button" data-t="取消引擎下载|Cancel engine download"></button></div>
   </details>
+  <details id="smartPeerSource">
+   <summary data-t="入门模型 · 授权 P2P 来源|Starter model · authorized P2P source"></summary>
+   <p class="muted" data-t="已校验本地模型直接复用；缺少模型时只使用此处的授权凭证，不回退仓库或源站。初始镜像导入是单独的所有者操作。|Reuse verified local models. Missing weights use only authorized tickets entered here; no registry or origin fallback. Initial mirror import is a separate owner action."></p>
+   <label><span data-t="私密模型凭证|Private model tickets"></span>
+    <textarea id="smartPeerTickets" rows="3" maxlength="1048576" autocomplete="off" spellcheck="false" autocapitalize="off" autocorrect="off" data-placeholder="每行一个授权来源；不会保存于浏览器|One authorized source per line; never saved in the browser"></textarea>
+   </label>
+  </details>
   <div id="smartRows"></div>
   <div class="row between"><p id="smartStatus" role="status" aria-live="polite"></p>
    <button id="smartCancel" hidden data-t="取消|Cancel"></button></div>
@@ -1145,7 +1152,7 @@ function showSmart(plan) {
     info.append(el('div','muted details',!eligible?t('资源或推理能力不足/未知|Insufficient or unknown resources'):p.gpu_eligible?t('预计可请求 GPU，实际卸载尚未验证|GPU request estimated; placement not proven'):t('建议 CPU|CPU recommended')));
     const button=el('button','load',t('一键部署|Deploy starter'));
     button.dataset.starter=p.id;
-    button.disabled=!eligible||deploying||!!pulling||!!working||!!importRequest;
+    button.disabled=!eligible||deploying||!!pulling||!!working||!!importRequest||!!receiving;
     button.onclick=()=>deployStarter(p);
     row.append(info,button);rows.append(row);
   }
@@ -1186,10 +1193,65 @@ async function starterVerify(p, signal) {
     throw new Error(t('已安装权重无法与固定摘要匹配，拒绝覆盖。|Installed weights do not match the pin; refusing replacement.'));
   return v;
 }
+// Pinned smart deployment never calls the hybrid/registry pull endpoint.
+// A new receiver needs explicit, local, transient authorized source tickets.
+function clearSmartPeerTickets() {
+  $('smartPeerTickets').value='';
+}
+function starterTicketList(raw) {
+  if(typeof raw!=='string'||raw.length>1024*1024)throw new Error(t('模型凭证过大。|Model ticket input too large.'));
+  const list=raw.trim().split(/\s+/).filter(Boolean);
+  if(!list.length)throw new Error(t('缺少已校验模型；请先提供授权 P2P 模型凭证。不会访问源站。|Missing verified model; provide authorized P2P model tickets. No origin request.'));
+  if(list.length>32||list.some(x=>x.length>8192||!/^burncloud[12]_[A-Za-z0-9_-]+$/.test(x)))
+    throw new Error(t('模型凭证格式或数量无效；未开始传输。|Invalid model ticket format or count. No transfer started.'));
+  return list;
+}
+function starterPeerMode(state) {
+  if(state?.enabled!==true||typeof state.relay!=='boolean')
+    throw new Error(t('P2P 未启用；请使用所有者明确配置的仅接收模式或已校验本地模型。|P2P is disabled; use the owner-configured receive-only mode or a verified local model.'));
+  if(state.relay===true&&state.relay_policy!=='custom')
+    throw new Error(t('入门模型仅允许直连或所有者指定的可信中继；不会使用公共开发中继。|Starter model requires direct or owner-configured trusted relay; public development relays are not used.'));
+}
+function starterTransferProof(state,p) {
+  const v=state?.last;
+  return v?.status==='success'&&v.model===p.model&&v.digest==='sha256:'+p.sha256&&
+    v.total===p.bytes&&v.completed===p.bytes&&v.origin_bytes===0&&
+    [v.peer_bytes,v.reused_bytes].every(n=>Number.isSafeInteger(n)&&n>=0)&&
+    v.peer_bytes+v.reused_bytes===p.bytes;
+}
+async function starterPeerFetch(p,signal) {
+  $('smartPeerSource').open=true;
+  let list;
+  try {list=starterTicketList($('smartPeerTickets').value);} finally {clearSmartPeerTickets();}
+  try {
+    const before=await (await api('p2p',undefined,undefined,signal)).json();
+    starterPeerMode(before);
+    let complete=false;
+    try {
+      await stream('p2p/fetch',{model:p.model,tickets:list,replace:false,expected_digest:'sha256:'+p.sha256,expected_bytes:p.bytes},progress=>{
+        if(progress.origin_bytes>0||progress.status==='falling back to registry')
+          throw new Error('unexpected origin');
+        complete=progress.status==='success';
+        if(complete&&(progress.independent_pin_verified!==true||progress.digest!=='sha256:'+p.sha256||progress.bytes!==p.bytes))
+          throw new Error('invalid independent completion');
+        smartText([transferLabel(progress.status),progressText(progress),peerRemaining(progress)?.text].filter(Boolean).join(' · '));
+      },signal);
+    } catch(e) {
+      if(signal.aborted)throw e;
+      // Do not surface raw API/transport errors or private ticket text here.
+      if(e.message==='peer ticket does not match independent GGUF pin')
+        throw new Error(t('凭证与入门模型固定摘要或字节数不符；未开始传输。|Ticket does not match pinned starter SHA-256 or size. No transfer started.'));
+      throw new Error(t('授权 P2P 下载未确认；核对来源和模型凭证，保留缓存，不回退源站。|Authorized P2P download not confirmed; check source and model tickets. Cache retained; no origin fallback.'));
+    }
+    const after=await (await api('p2p',undefined,undefined,signal)).json();
+    if(!complete||!starterTransferProof(after,p))
+      throw new Error(t('未取得独立 P2P 完成与零源站字节证明，停止部署。|Missing independent P2P completion and zero-origin accounting; deployment stopped.'));
+  } finally {list.fill('');list=[];}
+}
 async function deployStarter(pin) {
-  if(smartController||deploying||pulling||working||importRequest)return;
+  if(smartController||deploying||pulling||working||importRequest||receiving)return;
   if(!validStarter(pin)||!pin.cpu_eligible)return;
-  if(!confirm(t('自动部署固定入门模型，必要时下载 |Deploy pinned starter, downloading if needed: ')+pin.model+' · '+size(pin.bytes)))return;
+  if(!confirm(t('部署固定入门模型，复用已校验权重；缺少时仅通过授权 P2P 下载，不访问源站：|Deploy pinned starter, reusing verified weights or downloading only via authorized P2P, no origin: ')+pin.model+' · '+size(pin.bytes)))return;
   const controller=smartController=new AbortController(),signal=controller.signal;
   deploying=true; ++smartRevision;
   $('smartRefresh').disabled=true;$('smartCancel').hidden=false;
@@ -1200,12 +1262,7 @@ async function deployStarter(pin) {
     const p=await starterProfile(pin,signal),layers=starterCompute(p);
     let v=await starterVerify(p,signal);
     if(!v){
-      let complete=false;
-      await stream('pull',{model:p.model,url:p.download_url,digest:'sha256:'+p.sha256,if_missing:true},progress=>{
-        complete=progress.status==='success';
-        smartText(transferLabel(progress.status)+' '+progressText(progress));
-      },signal);
-      if(!complete)throw new Error(t('下载未确认成功|Download not confirmed'));
+      await starterPeerFetch(p,signal);
       v=await starterVerify(p,signal);
     }
     if(!v)throw new Error(t('缺少已校验模型|Missing verified starter'));
@@ -1240,8 +1297,9 @@ async function deployStarter(pin) {
     smartText(resultMessage,'warn');
     if(!$('manager').open)toast(resultMessage);
   }finally{
-    smartController=null;deploying=false;$('smartCancel').hidden=true;$('smartRefresh').disabled=false;$('download').disabled=false;
+    clearSmartPeerTickets();smartController=null;deploying=false;$('smartCancel').hidden=true;$('smartRefresh').disabled=false;$('download').disabled=false;
     await refresh();if(smartPlan)showSmart(smartPlan);
+    if(peerDialog.open)peerActions();
   }
 }
 $('smartRefresh').onclick=refreshSmart;
@@ -1329,6 +1387,7 @@ function manager() {
 }
 $('manager').onclose = () => {
   clearEngineSourceInputs();
+  clearSmartPeerTickets();
   clearTimeout(engineInstallTimer);engineInstallTimer=null;
   clearSupport();
   stopOwner();
@@ -1493,9 +1552,9 @@ function peerPage(name) {
   $('peerMessage').textContent = $('peerError').textContent = '';
 }
 function peerActions() {
-  const busy=peerBusy || !!receiving;
+  const busy=peerBusy || !!receiving || deploying;
   $('saveSources').disabled = $('privateIn').disabled = $('fetchName').disabled = $('peerExpectedSha').disabled = $('peerExpectedBytes').disabled = busy;
-  $('peerFetch').disabled = peerBusy;
+  $('peerFetch').disabled = peerBusy || deploying;
   $('peerFetch').hidden = !!receiving;
   $('peerCancel').hidden = !receiving;
   for (const btn of peerDialog.querySelectorAll('#shareList button,#sourceList button')) btn.disabled=peerBusy;
@@ -1748,7 +1807,7 @@ $('peerCancel').onclick=()=>receiving?.abort();
 $('peerForm').onsubmit=async event=>{
   event.preventDefault();
   const model=$('fetchName').value.trim(), list=tickets();
-  if (peerBusy||receiving) return;
+  if (peerBusy||receiving||deploying) return;
   $('peerMessage').textContent=$('peerError').textContent='';
   if(!model||!list.length){
     $('peerError').textContent=t('请填写凭证和本地模型名称。|Enter tickets and a local model name.');
