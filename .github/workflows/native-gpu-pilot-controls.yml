@@ -4,6 +4,7 @@ on:
     paths:
       - 'scripts/test-native-official-cuda-pilot.ps1'
       - 'scripts/test-native-official-cuda-pilot-controls.ps1'
+      - 'scripts/verify-native-gpu-durability.py'
       - 'scripts/test-native-pinned-model-p2p.ps1'
       - 'scripts/test-native-pinned-model-p2p-controls.ps1'
       - 'scripts/start-native-pinned-model-seed.ps1'
@@ -39,3 +40,6 @@ jobs:
           & scripts/test-native-pinned-model-p2p-controls.ps1
           & scripts/test-native-pinned-model-seed-controls.ps1
           & scripts/test-native-qwen4b-p2p-gpu-controls.ps1
+      - name: Offline 24-hour durability receipt chain controls (no GPU)
+        shell: pwsh
+        run: python scripts/verify-native-gpu-durability.py --self-test

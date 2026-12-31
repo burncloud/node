@@ -8,7 +8,7 @@ $ast=[Management.Automation.Language.Parser]::ParseFile($pilot,[ref]$tokens,[ref
 if ($errors.Count -ne 0) { throw ($errors | Out-String) }
 # Load only the known top-level functions from our own test script; never run
 # its Windows/physical entry point. Substitute read-only synthetic observations.
-$wanted=@('Require','Exact-File','Device','Format-NodeApiFailure','Json-Api','Canonical-ChildPath','Classify-Child','Children','GpuMemory','Model-Placement','Vulkan-Identity','Probe-CudaStartup','Check-EmbeddingResult','P95','Check-ContinuousWindow','Check-Resident','New-FixedProductRequest','Check-FixedProductAnswer')
+$wanted=@('Require','Exact-File','Device','Format-NodeApiFailure','Json-Api','Canonical-ChildPath','Classify-Child','Children','GpuMemory','Model-Placement','Vulkan-Identity','Probe-CudaStartup','Check-EmbeddingResult','P95','Check-ContinuousWindow','Parse-DurabilityThermal','Write-DurabilityCheckpoint','Check-Resident','New-FixedProductRequest','Check-FixedProductAnswer')
 $defs=@($ast.EndBlock.Statements | Where-Object {$_ -is [Management.Automation.Language.FunctionDefinitionAst] -and $_.Name -in $wanted})
 if ($defs.Count -ne $wanted.Count) { throw 'Pilot control function missing' }
 . ([ScriptBlock]::Create(($defs | ForEach-Object {$_.Extent.Text}) -join "`n"))
@@ -205,6 +205,26 @@ try {
     Require ($visible.result -eq 'fail' -and $visible.separate_thinking_present) 'Separate thinking incorrectly passed'
     Require (($visible | ConvertTo-Json -Compress) -notmatch 'sensitive synthetic thought') 'Separate reasoning leaked'
     $passes++
+    $thermal=Parse-DurabilityThermal '0, 71, 122.18' 83
+    Require ($thermal.temperature_c -eq 71 -and $thermal.power_w -eq 122.18) 'Physical sensor parser mismatch';$passes++
+    Require ($null -eq (Parse-DurabilityThermal '0, 75, N/A' 83).power_w) 'Unsupported power must not be invented';$passes++
+    Expect-Failure {Parse-DurabilityThermal '0, 83, 100' 83} 'thermal guard reached'
+    Expect-Failure {Parse-DurabilityThermal '0, N/A, 100' 83} 'thermal telemetry unavailable'
+    Expect-Failure {Parse-DurabilityThermal "0, 70, 120`n1, 72, 110" 83} 'exactly one device'
+    Expect-Failure {Parse-DurabilityThermal '0, 70, NaN' 83} 'Invalid measured GPU power'
+    $checkpointRoot=Join-Path $root 'durability-control'
+    [IO.Directory]::CreateDirectory($checkpointRoot)|Out-Null
+    $id=[ordered]@{source_sha=('a'*40);binary_sha256=('b'*64);chat_sha256=('c'*64);embedding_sha256=('d'*64);engine_sha256=('e'*64)}
+    $snapshot=[ordered]@{elapsed_seconds=60.1;cycles=10;output_tokens=640;embedding_tokens=33;gpu_samples=5;temperature_c=70;temperature_peak_c=72;thermal_sample_elapsed_seconds=58.0;maximum_thermal_gap_seconds=15.2;power_w=110.5;power_peak_w=115.2;device_peak_mib=4000;chat_min_dedicated_bytes=3000000000L;embed_min_dedicated_bytes=200000000L;untrusted='must not leak'}
+    $a=Write-DurabilityCheckpoint $checkpointRoot 1 ('0'*64) $snapshot $id
+    $snapshot.elapsed_seconds=120.2;$snapshot.cycles=20;$snapshot.thermal_sample_elapsed_seconds=118.0
+    $b=Write-DurabilityCheckpoint $checkpointRoot 2 $a $snapshot $id
+    $one=Join-Path $checkpointRoot 'checkpoint-0001.json';$two=Join-Path $checkpointRoot 'checkpoint-0002.json'
+    $r=[IO.File]::ReadAllText($two)|ConvertFrom-Json
+    Require ($r.previous_sha256 -ceq $a -and $a -ceq (Get-FileHash $one -Algorithm SHA256).Hash.ToLowerInvariant() -and $b -ceq (Get-FileHash $two -Algorithm SHA256).Hash.ToLowerInvariant() -and $r.scope -match 'incomplete' -and -not $r.PSObject.Properties['untrusted']) 'Incomplete checkpoint chain or whitelist mismatch';$passes++
+    Expect-Failure {Write-DurabilityCheckpoint $checkpointRoot 2 $a $snapshot $id} 'exist'
+    $snapshot.gpu_samples=0
+    Expect-Failure {Write-DurabilityCheckpoint $checkpointRoot 3 $b $snapshot $id} 'Invalid incomplete durability observation'
     # Exercise diagnostic-only subprocess/ACL/redirect paths with the local
     # PowerShell executable, which rejects the official llama-server flags.
     # This checks actual process logging and cleanup, not a GPU or upstream.
