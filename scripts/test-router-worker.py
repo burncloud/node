@@ -35,6 +35,10 @@ require = BASE["require"]
 
 
 def send(base, path, body=None, key=None, headers=None, stream=False):
+    # Production-like callers use the exact pin; tests can explicitly pass
+    # an empty header map to exercise legacy/strict missing-pin behavior.
+    if headers is None and path == PATH:
+        headers = {"X-BurnCloud-Model-SHA256": "sha256:" + CHAT_SHA}
     hdr = {"Content-Type": "application/json", **(headers or {})}
     if key is not None:
         hdr["Authorization"] = "Bearer " + key
@@ -796,10 +800,15 @@ def main():
                     "already_open_guard_does_not_warm_up": True,
                     "rejections_do_not_change_admission_or_shared_usage": True,
                 }
-                ready(worker,key)
-                tokens+=assert_real(send(worker,PATH,payload(),key=key))
-                # Reboot while explicitly paused. Existing local API reopens as
-                # documented, but separate shared eligibility must fail closed.
+                listing = ready(worker,key)
+                require(listing.get("burncloud_model_pin_required") is False
+                        and server.checked("/api/worker/consent").get("model_pin_required") is False,
+                        "legacy model pin policy was not explicitly indicated")
+                tokens+=assert_real(send(worker,PATH,payload(),key=key,headers={}))
+                # Reboot while explicitly paused. Switch only this synthetic
+                # Worker to strict pin policy; retain the original real job.
+                report["strict_model_pin"] = {"legacy_unpinned_inference": True}
+                # Existing local API reopens as documented; shared eligibility stays closed.
                 paused = server.checked("/api/worker/consent",{"accepting_shared_work":False})
                 require(paused["owner_shared_lease"] == {"schema":1,"state":"closed","duration_seconds":None,"remaining_ms":None},
                         "explicit pause did not revoke bounded lease")
@@ -819,6 +828,7 @@ def main():
                 report['shared_usage_observation']['ordinary_local_excluded']=True
                 old_process_guard = owner_guard(server)
                 server.stop()
+                server.env["BURNCLOUD_WORKER_REQUIRE_MODEL_PIN"] = "true"
                 server.start()
                 worker=locate_worker(server)
                 require(server.checked("/api/admission")["state"]["accepting_new_work"],
@@ -838,8 +848,20 @@ def main():
                 guarded_denied(server, worker, key, old_process_guard, 409)
                 activate_with_fresh_guard(server, worker, key)
                 report["owner_activation_guard"]["old_process_snapshot_refused"] = True
-                ready(worker,key)
+                listing = ready(worker,key)
+                require(listing.get("burncloud_model_pin_required") is True
+                        and server.checked("/api/worker/consent").get("model_pin_required") is True,
+                        "strict model pin policy not indicated")
+                before = wait_state(server, lambda s:s["state"]["active"]==0 and s["state"]["queued"]==0)
+                usage_before=shared_usage(server)
+                status,err=send(worker,PATH,payload(),key=key,headers={})
+                require(status==400 and err.get("error",{}).get("code")=="worker_artifact_pin_required",
+                        "strict Worker did not refuse missing model pin")
+                require(server.checked("/api/admission")==before and shared_usage(server)==usage_before,
+                        "missing required artifact pin changed admission or shared usage")
                 tokens+=assert_real(send(worker,PATH,payload(),key=key))
+                report["strict_model_pin"].update({"strict_readiness_advertised":True,
+                    "missing_pin_refused_before_admission":True,"matching_pin_inference":True})
                 server.checked("/api/generate",{"model":ALIAS,"keep_alive":0,"stream":False})
                 ready(worker,key,False)
                 require(server.checked("/api/worker/consent")["accepting_shared_work"] is False,
