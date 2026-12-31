@@ -545,6 +545,17 @@ pub(crate) struct ExternalProcess {
     client: Client,
 }
 
+// The pinned official b13799 /apply-template uses the OAI chat parser.
+// Only explicitly requested thinking control is forwarded; absence preserves
+// the GGUF template's default. Never strip generated text to simulate it.
+fn template_request(messages: Value, enable_thinking: Option<bool>) -> Value {
+    let mut body = json!({"messages":messages});
+    if let Some(enabled) = enable_thinking {
+        body["chat_template_kwargs"] = json!({"enable_thinking":enabled});
+    }
+    body
+}
+
 impl ExternalProcess {
     #[cfg(test)]
     pub(crate) async fn start_cpu(
@@ -898,9 +909,16 @@ impl ExternalProcess {
             .collect()
     }
 
-    pub(crate) async fn template(&mut self, messages: Value) -> Result<String> {
+    pub(crate) async fn template(
+        &mut self,
+        messages: Value,
+        enable_thinking: Option<bool>,
+    ) -> Result<String> {
         let result = self
-            .call("apply-template", Some(json!({"messages":messages})))
+            .call(
+                "apply-template",
+                Some(template_request(messages, enable_thinking)),
+            )
             .await?;
         Ok(result["prompt"]
             .as_str()
@@ -1054,6 +1072,23 @@ pub(crate) fn exec_child(mut args: impl Iterator<Item = std::ffi::OsString>) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn official_template_receives_explicit_non_thinking_boolean_only() {
+        let messages = json!([{"role":"user","content":"What is 7 times 8?"}]);
+        assert_eq!(
+            template_request(messages.clone(), None),
+            json!({"messages":messages})
+        );
+        assert_eq!(
+            template_request(messages.clone(), Some(false)),
+            json!({"messages":messages,"chat_template_kwargs":{"enable_thinking":false}})
+        );
+        assert_eq!(
+            template_request(messages.clone(), Some(true)),
+            json!({"messages":messages,"chat_template_kwargs":{"enable_thinking":true}})
+        );
+    }
+
     #[cfg(windows)]
     #[test]
     fn windows_key_uses_canonical_protected_parent() -> Result<()> {

@@ -484,6 +484,41 @@ jobs:
         env:
           ACCEPTANCE_GROUP: ${{ matrix.group }}
         run: bash scripts/ci-runtime-acceptance.sh "$ACCEPTANCE_GROUP"
+      - name: Actual pinned Qwen3-4B hard non-thinking product answer (CPU only)
+        id: qwen3_product
+        if: matrix.group == 'resilience'
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          if git rev-parse --verify HEAD^1 >/dev/null 2>&1; then
+            changed="$(git diff --name-only HEAD^1 HEAD)"
+            if ! grep -Eq '^(src/(engine|external_engine|prompt|protocol|compat)\.rs|scripts/test-qwen3-product-answer\.py)$' <<<"$changed"; then
+              echo 'Qwen3 product-answer contract unchanged'
+              exit 0
+            fi
+          fi
+          root="$(mktemp -d "$RUNNER_TEMP/qwen3-product.XXXXXXXX")"
+          trap 'rm -rf -- "$root"' EXIT
+          [[ $(df -B1 --output=avail "$root" | tail -1 | tr -d ' ') -ge 6000000000 ]]
+          model="$root/Qwen3-4B-Q4_K_M.gguf"
+          curl -fLsS --retry 1 --retry-max-time 300 --max-time 300 'https://huggingface.co/Qwen/Qwen3-4B-GGUF/resolve/bc640142c66e1fdd12af0bd68f40445458f3869b/Qwen3-4B-Q4_K_M.gguf' -o "$model"
+          [[ $(stat -c '%s' "$model") == 2497280256 ]]
+          printf '%s  %s\n' 7485fe6f11af29433bc51cab58009521f205840f5b4ae3a32fa7f92e8534fdf5 "$model" | sha256sum -c -
+          sudo unshare --net -- bash -c '
+            set -euo pipefail
+            ip link set lo up
+            [[ $(ip -o link show | wc -l) == 1 ]]
+            runuser -u "$1" -- env BURNCLOUD_TEST_OFFICIAL_BUNDLE="$2" RUNNER_TEMP="$3" python3 "$4" --binary "$5" --manifest "$6" --source-sha "$7" --model "$8" --report "$9"
+          ' _ "$(id -un)" "$BURNCLOUD_TEST_OFFICIAL_BUNDLE" "$RUNNER_TEMP" "$PWD/scripts/test-qwen3-product-answer.py" "$PWD/target/release/burncloud" "$PWD/dist/release-candidate.json" "$(git rev-parse HEAD)" "$model" "$RUNNER_TEMP/qwen3-product-answer-evidence.json"
+          echo 'proved=true' >> "$GITHUB_OUTPUT"
+      - name: Publish actual Qwen3-4B CPU product-answer evidence
+        if: matrix.group == 'resilience' && steps.qwen3_product.outputs.proved == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: burncloud-node-qwen3-product-answer-evidence
+          path: ${{ runner.temp }}/qwen3-product-answer-evidence.json
+          if-no-files-found: error
+          retention-days: 7
       - name: Download frozen previous candidate for 0.3.2 transition
         if: matrix.group == 'peer-systemd' && (github.head_ref == 'chore/0.3.2-candidate' || github.ref_name == 'chore/0.3.2-candidate')
         uses: actions/download-artifact@v4

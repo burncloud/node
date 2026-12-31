@@ -6,13 +6,14 @@ param(
     [Parameter(Mandatory=$true)][ValidatePattern('^[0-9a-f]{64}$')][string]$BinarySha256,
     [Parameter(Mandatory=$true)][ValidatePattern('^[0-9a-f]{40}$')][string]$SourceSha,
     [Parameter(Mandatory=$true)][string]$Chat,
-    [Parameter(Mandatory=$true)][string]$Embed,
+    [string]$Embed,
     [Parameter(Mandatory=$true)][string]$EngineDirectory,
     [string]$ArchiveDirectory,
     [Parameter(Mandatory=$true)][string]$WorkParent,
     [string]$ExpectedGpuName = 'NVIDIA GeForce RTX 3060',
     [ValidateSet('cuda13','vulkan')][string]$Backend = 'cuda13',
     [switch]$StartupDiagnosticOnly,
+    [switch]$ProductAnswerOnly,
     [ValidateSet('smollm2-135m','qwen3-4b-q4km')][string]$ChatProfile='smollm2-135m',
     [ValidateRange(0,86400)][int]$EnduranceSeconds=0
 )
@@ -24,6 +25,8 @@ $embedPin = '797b70c4edf85907fe0a49eb85811256f65fa0f7bf52166b147fd16be2be4662'
 if ($ChatProfile -eq 'qwen3-4b-q4km') { $chatPin='7485fe6f11af29433bc51cab58009521f205840f5b4ae3a32fa7f92e8534fdf5' }
 if ($EnduranceSeconds -gt 0 -and $EnduranceSeconds -lt 60) { throw 'Endurance must run at least 60 seconds' }
 if ($StartupDiagnosticOnly -and $EnduranceSeconds -gt 0) { throw 'Startup diagnostic is not endurance' }
+if ($ProductAnswerOnly -and ($StartupDiagnosticOnly -or $EnduranceSeconds -gt 0 -or $ChatProfile -ne 'qwen3-4b-q4km')) { throw 'ProductAnswerOnly requires Qwen3-4B and excludes startup diagnostics/endurance' }
+if (-not $ProductAnswerOnly -and [string]::IsNullOrWhiteSpace($Embed)) { throw 'Embed is required for the full pilot' }
 function Require([bool]$Condition, [string]$Message) {
     if (-not $Condition) { throw $Message }
 }
@@ -425,6 +428,10 @@ function Run-GpuEndurance([string]$ChatAlias,[string]$EmbedAlias,[int]$Seconds) 
 }
 # Separate product-answer evidence; the physical GPU and endurance gates
 # remain unchanged. Never preserve any generated reasoning or raw text.
+function New-FixedProductRequest([string]$Alias) {
+    # Hard, explicit API switch, not a soft /no_think prompt suffix.
+    @{model=$Alias;prompt='What is 7 times 8? Respond only with one JSON object having the numeric key "answer". No explanation.';think=$false;stream=$false;keep_alive='5m';options=@{num_gpu=-1;num_predict=128;temperature=0;seed=0;num_ctx=1024}}
+}
 function Check-FixedProductAnswer([object]$Response) {
     $raw=if ($Response.PSObject.Properties['response'] -and $Response.response -is [string]) {$Response.response.Trim()} else {''}
     $format='\A\{\s*"answer"\s*:\s*56\s*\}\z'
@@ -461,7 +468,7 @@ function Install-Model([string]$Name,[string]$File,[string]$Pin) {
 Require ($env:OS -eq 'Windows_NT' -and [Environment]::Is64BitOperatingSystem) 'Native 64-bit Windows is required'
 $exe=Exact-File $Binary $BinarySha256
 $chatFile=Exact-File $Chat $chatPin
-$embedFile=Exact-File $Embed $embedPin
+$embedFile=if (-not $ProductAnswerOnly) { Exact-File $Embed $embedPin } else { $null }
 $parentItem=Get-Item -LiteralPath $WorkParent
 Require ($parentItem.PSIsContainer -and -not ($parentItem.Attributes -band [IO.FileAttributes]::ReparsePoint)) 'Work parent must be an existing non-reparse directory'
 $parent=$parentItem.FullName
@@ -476,12 +483,19 @@ $workPrefix=if ($Backend -eq 'cuda13') {'official-cuda-pilot-'} else {'official-
 $work=Join-Path $parent ($workPrefix+[DateTime]::UtcNow.ToString('yyyyMMdd-HHmmss')+'-'+[Guid]::NewGuid().ToString('N'))
 [IO.Directory]::CreateDirectory($work) | Out-Null
 $report=[ordered]@{result='fail';scope='native Windows physical GPU pilot only, no WAN, production, durability or release claim';source_sha=$SourceSha;binary_sha256=$BinarySha256;weights=@{chat=$chatPin;embed=$embedPin};engine=@{kind='official-llama.cpp';tag='b13799';backend=$Backend};start_utc=[DateTime]::UtcNow.ToString('o')}
+if ($ProductAnswerOnly) {
+    $report.scope='native Windows physical GPU product-answer-only; no new endurance, embedding, WAN, or release claim'
+    $report.weights=@{chat=$chatPin}
+    $report.product_answer_only=$true
+    $report.chat_profile=$ChatProfile
+}
 $stage='engine-package'
 $node=$null
 $http=$null
 $changed=@{}
 try {
     if (-not (Test-Path -LiteralPath $engine)) {
+        Require (-not $ProductAnswerOnly) 'Product-only retest requires the already installed official engine'
         Require (-not [string]::IsNullOrWhiteSpace($ArchiveDirectory)) 'Exact offline archive directory required; pilot never downloads'
         $offline=(Get-Item -LiteralPath $ArchiveDirectory).FullName
         $installer=& $exe engine install --backend $Backend --archive-dir $offline --directory $engine | ConvertFrom-Json
@@ -512,9 +526,11 @@ try {
         BURNCLOUD_LLAMA_ENGINE_DIR=$engine;BURNCLOUD_LLAMA_BACKEND=$Backend
         BURNCLOUD_MAX_LOADED_MODELS='2';BURNCLOUD_NUM_THREAD='1'
     }
+    if ($ProductAnswerOnly) { $settings.BURNCLOUD_MAX_LOADED_MODELS='1' }
     foreach ($key in $settings.Keys) {
         $changed[$key]=[Environment]::GetEnvironmentVariable($key,'Process')
-        [Environment]::SetEnvironmentVariable($key,$settings[$key],'Process')
+        if ($null -eq $settings[$key]) { Remove-Item -LiteralPath ('Env:'+$key) -ErrorAction SilentlyContinue }
+        else { [Environment]::SetEnvironmentVariable($key,$settings[$key],'Process') }
     }
     $stdout=Join-Path $work 'node-stdout.log'
     $stderr=Join-Path $work 'node-stderr.log'
@@ -547,53 +563,76 @@ try {
     $chatAlias=if ($Backend -eq 'cuda13') {'cuda-pilot-chat'} else {'vulkan-pilot-chat'}
     $embedAlias=if ($Backend -eq 'cuda13') {'cuda-pilot-embed'} else {'vulkan-pilot-embed'}
     Install-Model $chatAlias $chatFile $chatPin
-    Install-Model $embedAlias $embedFile $embedPin
-    $stage='physical-chat'
-    $r=Json-Api '/api/generate' @{model=$chatAlias;prompt='What is the capital of France?';stream=$false;keep_alive='5m';options=@{num_gpu=-1;num_predict=16;temperature=0;seed=0;num_ctx=1024}}
-    Require ($r.done -eq $true -and -not [string]::IsNullOrWhiteSpace($r.response) -and $r.eval_count -gt 0 -and $r.eval_duration -gt 0 -and $r.prompt_eval_count -gt 0) 'Actual generated text/token timing missing'
-    $report.chat=Model-Placement $chatAlias $chatPin @()
-    $report.chat.output_tokens=[int]$r.eval_count
-    $report.chat.tokens_per_second=[Math]::Round(([double]$r.eval_count*1e9/[double]$r.eval_duration),3)
-    $before=@(Children)
-    $stage='physical-embedding'
-    $embedding=Json-Api '/api/embed' @{model=$embedAlias;input=@('hello world','local GPU pilot');truncate=$false;keep_alive='5m';options=@{num_gpu=-1;num_ctx=1024}}
-    Check-EmbeddingResult $embedding
-    $report.embedding=Model-Placement $embedAlias $embedPin $before
-    $report.embedding.vectors=2
-    $report.embedding.dimensions=384
-    $report.embedding.input_tokens=[int]$embedding.prompt_eval_count
-    $report.chat_profile=$ChatProfile
-    if ($EnduranceSeconds -gt 0) {
-        $stage='physical-gpu-endurance'
-        Run-GpuEndurance $chatAlias $embedAlias $EnduranceSeconds
-    }
-    # Run once AFTER timing the hardware workload. Qwen3 may emit thought-only
-    # text with a small token budget; the original smoke is hardware evidence,
-    # while this checks a specific user-visible answer separately.
-    if ($ChatProfile -eq 'qwen3-4b-q4km') {
+    $aliases=@($chatAlias)
+    if ($ProductAnswerOnly) {
         $stage='visible-answer'
-        $report.product_answer=[ordered]@{result='fail';route='/api/generate';stream=$false;non_thinking_requested=$true}
-        $answerClock=[Diagnostics.Stopwatch]::StartNew()
+        $report.product_answer=[ordered]@{result='fail';route='/api/generate';stream=$false;non_thinking_requested=$true;hard_thinking_control=$true}
+        $clock=[Diagnostics.Stopwatch]::StartNew()
         try {
-            $answer=Json-Api '/api/generate' @{model=$chatAlias;prompt='What is 7 times 8? Respond only with one JSON object having the numeric key "answer". No explanation. /no_think';stream=$false;keep_alive='5m';options=@{num_gpu=-1;num_predict=128;temperature=0;seed=0;num_ctx=1024}}
+            $answer=Json-Api '/api/generate' (New-FixedProductRequest $chatAlias)
             $report.product_answer=Check-FixedProductAnswer $answer
-        } catch {
-            $report.product_answer.failure_type=$_.Exception.GetType().Name
+            $report.product_answer.hard_thinking_control=$true
         } finally {
-            $answerClock.Stop()
-            $report.product_answer.wall_ms=[Math]::Round($answerClock.Elapsed.TotalMilliseconds,3)
+            $clock.Stop()
+            $report.product_answer.wall_ms=[Math]::Round($clock.Elapsed.TotalMilliseconds,3)
         }
-        # A semantic failure must not be misreported as a GPU failure, nor
-        # may it weaken the already required full offload/process residency.
+        $report.chat=Model-Placement $chatAlias $chatPin @()
+        Require ($report.chat.gpu_layers -eq 37 -and $report.chat.total_layers -eq 37) 'Pinned Qwen3-4B full 37-layer GPU offload not proven'
         Check-Resident $chatAlias $chatPin ([int]$report.chat.gpu_layers)
-        Check-Resident $embedAlias $embedPin ([int]$report.embedding.gpu_layers)
         $answerChildren=@(Children)
-        Require ($answerChildren.Count -eq 2 -and [int]$report.chat.process_id -in $answerChildren -and [int]$report.embedding.process_id -in $answerChildren) 'Product answer GPU residency changed'
+        Require ($answerChildren.Count -eq 1 -and [int]$report.chat.process_id -in $answerChildren) 'Product answer GPU residency changed'
         $report.product_answer.gpu_residency_proven=$true
+    } else {
+        Install-Model $embedAlias $embedFile $embedPin
+        $aliases+=@($embedAlias)
+        $stage='physical-chat'
+        $r=Json-Api '/api/generate' @{model=$chatAlias;prompt='What is the capital of France?';stream=$false;keep_alive='5m';options=@{num_gpu=-1;num_predict=16;temperature=0;seed=0;num_ctx=1024}}
+        Require ($r.done -eq $true -and -not [string]::IsNullOrWhiteSpace($r.response) -and $r.eval_count -gt 0 -and $r.eval_duration -gt 0 -and $r.prompt_eval_count -gt 0) 'Actual generated text/token timing missing'
+        $report.chat=Model-Placement $chatAlias $chatPin @()
+        $report.chat.output_tokens=[int]$r.eval_count
+        $report.chat.tokens_per_second=[Math]::Round(([double]$r.eval_count*1e9/[double]$r.eval_duration),3)
+        $before=@(Children)
+        $stage='physical-embedding'
+        $embedding=Json-Api '/api/embed' @{model=$embedAlias;input=@('hello world','local GPU pilot');truncate=$false;keep_alive='5m';options=@{num_gpu=-1;num_ctx=1024}}
+        Check-EmbeddingResult $embedding
+        $report.embedding=Model-Placement $embedAlias $embedPin $before
+        $report.embedding.vectors=2
+        $report.embedding.dimensions=384
+        $report.embedding.input_tokens=[int]$embedding.prompt_eval_count
+        $report.chat_profile=$ChatProfile
+        if ($EnduranceSeconds -gt 0) {
+            $stage='physical-gpu-endurance'
+            Run-GpuEndurance $chatAlias $embedAlias $EnduranceSeconds
+        }
+        # Run once AFTER timing the hardware workload. Qwen3 may emit thought-only
+        # text with a small token budget; the original smoke is hardware evidence,
+        # while this checks a specific user-visible answer separately.
+        if ($ChatProfile -eq 'qwen3-4b-q4km') {
+            $stage='visible-answer'
+            $report.product_answer=[ordered]@{result='fail';route='/api/generate';stream=$false;non_thinking_requested=$true}
+            $answerClock=[Diagnostics.Stopwatch]::StartNew()
+            try {
+                $answer=Json-Api '/api/generate' (New-FixedProductRequest $chatAlias)
+                $report.product_answer=Check-FixedProductAnswer $answer
+                $report.product_answer.hard_thinking_control=$true
+            } catch {
+                $report.product_answer.failure_type=$_.Exception.GetType().Name
+            } finally {
+                $answerClock.Stop()
+                $report.product_answer.wall_ms=[Math]::Round($answerClock.Elapsed.TotalMilliseconds,3)
+            }
+            # A semantic failure must not be misreported as a GPU failure, nor
+            # may it weaken the already required full offload/process residency.
+            Check-Resident $chatAlias $chatPin ([int]$report.chat.gpu_layers)
+            Check-Resident $embedAlias $embedPin ([int]$report.embedding.gpu_layers)
+            $answerChildren=@(Children)
+            Require ($answerChildren.Count -eq 2 -and [int]$report.chat.process_id -in $answerChildren -and [int]$report.embedding.process_id -in $answerChildren) 'Product answer GPU residency changed'
+            $report.product_answer.gpu_residency_proven=$true
+        }
     }
     $stage='owned-unload'
     $ids=@(Children)
-    foreach ($alias in @($chatAlias,$embedAlias)) {
+    foreach ($alias in $aliases) {
         $null=Json-Api '/api/generate' @{model=$alias;keep_alive=0;stream=$false}
     }
     $deadline=[DateTime]::UtcNow.AddSeconds(10)
@@ -612,7 +651,9 @@ try {
         $report.endurance.unload_pending=$false
         $report.endurance.unload_proven=$true
     }
-    $report.result='pass'
+    if ($ProductAnswerOnly -and $report.product_answer.result -ne 'pass') {
+        $report.result='fail';$report.failure_stage='visible-answer';$report.failure_type='ProductAnswerMismatch'
+    } else { $report.result='pass' }
 } catch {
     $report.failure_stage=$stage
     $report.failure_type=$_.Exception.GetType().Name
@@ -623,7 +664,8 @@ try {
         try { $node.Kill(); Require ($node.WaitForExit(10000)) 'Owned Node cleanup timed out'  } catch { $report.result='fail'; $report.failure_stage='owned-process-cleanup' }
     }
     foreach ($key in $changed.Keys) {
-        [Environment]::SetEnvironmentVariable($key,$changed[$key],'Process')
+        if ($null -eq $changed[$key]) { Remove-Item -LiteralPath ('Env:'+$key) -ErrorAction SilentlyContinue }
+        else { [Environment]::SetEnvironmentVariable($key,$changed[$key],'Process') }
     }
     $report.end_utc=[DateTime]::UtcNow.ToString('o')
     $reportPath=Join-Path $work 'gpu-pilot-report.json'
