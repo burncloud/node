@@ -236,6 +236,17 @@ def test(args, manifest, root, out):
                 require(hashlib.sha256(model_license.encode()).hexdigest() == 'c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4', 'exact starter registry license missing after peer-only fetch')
                 require(any(m['name'] == MODEL + ':latest' and m['digest'] == EMBED_SHA
                             for m in api(base, '/api/tags')['models']), 'installed model missing')
+                # Actual backend-verified recent window must be rendered as
+                # such, without claiming the completed small transfer stalled.
+                h=final['verified_route_health']
+                require(h['peer_bytes']==fixture_size and h['recent_peer_bytes']>0
+                        and h['recent_window_ms']>0 and h['recent_bps']>0,
+                        'actual verified recent window missing')
+                page.locator('#peerTransfers').get_by_text('Recent verified P2P', exact=False).wait_for(state='visible', timeout=10000)
+                text=page.locator('#peerTransfers').inner_text()
+                require('Max observed gap:' in text and 'Estimated remaining' not in text
+                        and 'No new verified P2P piece for over 60 s' not in text,
+                        'completed transfer displayed an active estimate or stall warning')
                 page.locator('#peerTransfers details summary').wait_for(state='visible', timeout=10000)
                 page.locator('#peerTransfers details summary').click()
                 phase = 'capture completed transfer after private fields clear'
@@ -331,7 +342,8 @@ def test(args, manifest, root, out):
                   'browser_version': browser_version, 'model_sha256': EMBED_SHA, 'bytes': fixture_size,
                   'peer_bytes': final['peer_bytes'], 'origin_bytes': 0, 'reused_bytes': 0,
                   'source_contributions': [{'bytes': s['bytes'], 'sampled_route_bytes': s['sampled_route_bytes']} for s in sources],
-                  'verified': True, 'independent_pin_verified': True, 'rejected_before_network': 2, 'client_invalid_pins_rejected': 3, 'dimensions': len(vector), 'source_grants_revoked': True, 'screenshots': captures,
+                  'verified': True, 'independent_pin_verified': True, 'rejected_before_network': 2, 'client_invalid_pins_rejected': 3, 'dimensions': len(vector), 'source_grants_revoked': True, 'recent_verified_health_displayed': True,
+                  'recent_verified_health': {k:h[k] for k in ('recent_peer_bytes','recent_window_ms','recent_bps','max_gap_ms')}, 'screenshots': captures,
                   'scope':'actual offline Chromium, same-host direct-only two-source P2P receive; not WAN, wire traffic, GPU, or Xunlei comparison'}
         (out / 'ui-peer-evidence.json').write_text(json.dumps(report, indent=2)+'\n', encoding='utf-8')
         print(json.dumps(report, indent=2), flush=True)
