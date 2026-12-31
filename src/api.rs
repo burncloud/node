@@ -531,7 +531,16 @@ async fn diagnostic_status(
     let failure = jobs.diagnostic();
     #[cfg(not(feature = "inference"))]
     let failure = None;
-    Json(crate::diagnostics::server_report(gpu, inference, admission, failure).await)
+    Json(
+        crate::diagnostics::server_report(
+            gpu,
+            inference,
+            admission,
+            failure,
+            app.store.network.model_transfer_failure(),
+        )
+        .await,
+    )
 }
 
 #[cfg(feature = "inference")]

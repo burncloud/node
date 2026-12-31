@@ -25,10 +25,17 @@ def support_route(route, base_url, state):
             "job_id": 1, "stage": "acquisition", "code": "source-refused",
             "next_step": "check-current-owner-authorization", "raw": "synthetic-secret"}}
         route.fulfill(status=200, content_type="application/json", body=json.dumps(forged))
+    elif state.get("bad_model"):
+        forged = {**state["good"], "model_transfer_failure": {
+            "local_resource_task_id":"1"*64, "stage":"acquisition", "code":"integrity-rejected",
+            "next_step":"verify-pinned-resource-and-retain-cache", "raw":"synthetic-secret"}}
+        route.fulfill(status=200, content_type="application/json",body=json.dumps(forged))
     elif state.get("typed_fixture"):
         fixture = {**state["good"], "engine_install_failure": {
             "job_id": 3, "stage": "acquisition", "code": "source-refused",
-            "next_step": "check-current-owner-authorization"}}
+            "next_step": "check-current-owner-authorization"},
+            "model_transfer_failure":{"local_resource_task_id":"1"*64,"stage":"acquisition",
+                "code":"integrity-rejected","next_step":"verify-pinned-resource-and-retain-cache"}}
         route.fulfill(status=200, content_type="application/json", body=json.dumps(fixture))
     else:
         route.continue_()
@@ -45,8 +52,8 @@ def check_support_ui(ctx, page, server, state):
     raw = page.locator("#supportReport").input_value()
     report = json.loads(raw)
     state["good"] = report
-    assert report["schema"] == 2 and report["product"] == "BurnCloud Node"
-    assert report["engine_install_failure"] is None
+    assert report["schema"] == 3 and report["product"] == "BurnCloud Node"
+    assert report["engine_install_failure"] is None and report["model_transfer_failure"] is None
     assert report["local_service"]["status"] == "connected"
     assert report["local_service"]["inference"] is True
     assert report["local_service"]["gpu_offload_supported"] is False
@@ -71,6 +78,14 @@ def check_support_ui(ctx, page, server, state):
     page.locator("#supportClear").click()
     expect(page.locator("#supportResult")).to_be_hidden()
     state["bad"] = False
+    state["bad_model"] = True
+    page.locator("#supportGenerate").click()
+    expect(page.locator("#supportState")).to_contain_text("Diagnostics unavailable", timeout=15000)
+    expect(page.locator("#supportCopy")).to_be_disabled()
+    assert page.locator("#supportReport").input_value()==""
+    assert "synthetic-secret" not in page.locator("#supportState").inner_text()
+    page.locator("#supportClear").click()
+    state["bad_model"] = False
     # Browser schema control only; not a claim that this real source refused.
     state["typed_fixture"] = True
     page.locator("#supportGenerate").click()
@@ -78,6 +93,9 @@ def check_support_ui(ctx, page, server, state):
     assert json.loads(page.locator("#supportReport").input_value())["engine_install_failure"] == {
         "job_id": 3, "stage": "acquisition", "code": "source-refused",
         "next_step": "check-current-owner-authorization"}
+    assert json.loads(page.locator("#supportReport").input_value())["model_transfer_failure"] == {
+        "local_resource_task_id":"1"*64, "stage":"acquisition", "code":"integrity-rejected",
+        "next_step":"verify-pinned-resource-and-retain-cache"}
     page.locator("#supportClear").click()
     state["typed_fixture"] = False
 

@@ -1823,9 +1823,25 @@ function supportKeys(v,keys) {
 const supportNumber=v=>Number.isSafeInteger(v)&&v>=0;
 const supportOptionalNumber=v=>v===null||supportNumber(v);
 const supportBool=v=>typeof v==='boolean';
+const modelFailureNext={
+ 'insufficient-storage':'check-caller-storage-and-retain-cache',
+ 'source-unreachable':'check-approved-source-online',
+ 'source-refused':'check-current-owner-authorization',
+ 'integrity-rejected':'verify-pinned-resource-and-retain-cache',
+ 'request-interrupted':'refresh-status-before-resuming',
+ 'publication-failed':'check-local-model-state-and-retain-cache',
+ 'acquisition-failed':'check-approved-source-and-retain-cache'
+};
+function validModelTransferFailure(v) {
+ return supportKeys(v,['local_resource_task_id','stage','code','next_step'])&&
+  typeof v.local_resource_task_id==='string'&&/^[0-9a-f]{64}$/.test(v.local_resource_task_id)&&
+  ['preflight','discovery','cache','acquisition','verification','registration','receipt'].includes(v.stage)&&
+  Object.hasOwn(modelFailureNext,v.code)&&v.next_step===modelFailureNext[v.code];
+}
 function validSupportReport(r) {
- if(!supportKeys(r,['schema','product','client_version','scope','hardware','local_service','engine_install_failure'])
-  ||r.schema!==2||(r.engine_install_failure!==null&&!validDeploymentFailure(r.engine_install_failure))||r.product!=='BurnCloud Node'||typeof r.client_version!=='string'||!/^\d{1,6}\.\d{1,6}\.\d{1,6}$/.test(r.client_version)
+ if(!supportKeys(r,['schema','product','client_version','scope','hardware','local_service','engine_install_failure','model_transfer_failure'])
+  ||r.schema!==3||(r.engine_install_failure!==null&&!validDeploymentFailure(r.engine_install_failure))||
+  (r.model_transfer_failure!==null&&!validModelTransferFailure(r.model_transfer_failure))||r.product!=='BurnCloud Node'||typeof r.client_version!=='string'||!/^\d{1,6}\.\d{1,6}\.\d{1,6}$/.test(r.client_version)
   ||r.scope!=='read-only local support data; no upload; observed hardware is not proof of GPU inference')return false;
  const h=r.hardware;
  if(!supportKeys(h,['os','architecture','logical_cpus','inference_build','cpu_preflight','declared_cuda_targets','memory_total_bytes','memory_available_bytes','cgroup_headroom_bytes','gpu_observation','gpu_visibility_filtered','gpus'])

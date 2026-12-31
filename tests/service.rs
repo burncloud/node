@@ -1154,8 +1154,9 @@ async fn diagnostic_report_reads_only_safe_local_service_status() -> Result<()> 
     .await??;
     ensure!(result.status.success() && result.stderr.is_empty());
     let report: Value = serde_json::from_slice(&result.stdout)?;
-    assert_eq!(report["schema"], 2);
+    assert_eq!(report["schema"], 3);
     assert_eq!(report.get("engine_install_failure"), Some(&Value::Null));
+    assert_eq!(report.get("model_transfer_failure"), Some(&Value::Null));
     let service = &report["local_service"];
     assert_eq!(service["status"], "connected");
     assert_eq!(service["same_client_version"], true);
@@ -1188,8 +1189,9 @@ async fn diagnostic_report_reads_only_safe_local_service_status() -> Result<()> 
         .await?
         .error_for_status()?;
     let browser: Value = response.json().await?;
-    assert_eq!(browser["schema"], 2);
+    assert_eq!(browser["schema"], 3);
     assert_eq!(browser.get("engine_install_failure"), Some(&Value::Null));
+    assert_eq!(browser.get("model_transfer_failure"), Some(&Value::Null));
     assert_eq!(browser["local_service"], *service);
     assert!(browser["hardware"].get("gpus").is_some());
     assert!(!browser.to_string().contains(&server.url));

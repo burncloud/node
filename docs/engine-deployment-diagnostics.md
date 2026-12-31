@@ -1,7 +1,7 @@
 # Local official-engine deployment diagnostics (D22 engineering scope)
 
 The local, same-origin owner UI's official engine installation status and
-manually generated support report (schema 2) contain the most recent terminal
+manually generated support report (schema 3, retaining the engine failure fields from schema 2) contain the most recent terminal
 engine installation failure during the current Node process. A record is
 limited to process-local `job_id`, `stage`, `code`, and a fixed `next_step`
 label. The job's result remains failed or cancelled, not inferred ready.

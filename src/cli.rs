@@ -121,6 +121,10 @@ enum Command {
         #[command(flatten)]
         native_seed: crate::p2p::once::ModelSeedOptions,
     },
+    /// Verify an independently pinned local shard index and each GGUF;
+    /// never install, activate, share, or contact a source.
+    #[cfg(feature = "inference")]
+    ModelBundleVerify(crate::store::bundle::BundleVerify),
     /// Check approved HTTPS model mirror metadata without downloading payloads.
     ModelMirrorProbe {
         /// One or more explicitly approved public mirror HTTPS URLs (max 8).
@@ -299,6 +303,10 @@ pub async fn run() -> Result<()> {
         return model_mirror_range_probe(urls, &sha256, bytes, sample_bytes).await;
     }
     #[cfg(feature = "inference")]
+    if let Command::ModelBundleVerify(args) = command {
+        return args.run();
+    }
+    #[cfg(feature = "inference")]
     if let Command::Infer(args) = command {
         return args.run().await;
     }
@@ -437,7 +445,11 @@ async fn dispatch(client: &Client, command: Command) -> Result<()> {
     );
     match command {
         #[cfg(feature = "inference")]
-        Command::Infer(_) | Command::Engine(_) | Command::Artifact(_) | Command::SeedOnce(_) => {
+        Command::Infer(_)
+        | Command::Engine(_)
+        | Command::Artifact(_)
+        | Command::SeedOnce(_)
+        | Command::ModelBundleVerify(_) => {
             unreachable!()
         }
         #[cfg(all(target_os = "linux", feature = "inference"))]

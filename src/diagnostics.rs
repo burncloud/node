@@ -95,6 +95,106 @@ impl std::fmt::Display for DeploymentProblem {
 }
 impl std::error::Error for DeploymentProblem {}
 
+/// Local model-resource attempt phases. These describe the observed
+/// operation, not a remote grant or a production deployment state.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum ModelReceiveStage {
+    Preflight,
+    Discovery,
+    Cache,
+    Transfer,
+    Verification,
+    Registration,
+    Receipt,
+}
+impl ModelReceiveStage {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Preflight => "preflight",
+            Self::Discovery => "discovery",
+            Self::Cache => "cache",
+            Self::Transfer => "acquisition",
+            Self::Verification => "verification",
+            Self::Registration => "registration",
+            Self::Receipt => "receipt",
+        }
+    }
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+pub(crate) struct ModelTransferFailure {
+    local_resource_task_id: String,
+    stage: &'static str,
+    code: &'static str,
+    next_step: &'static str,
+}
+impl ModelTransferFailure {
+    pub(crate) fn observed(
+        task_id: &str,
+        stage: ModelReceiveStage,
+        error: &anyhow::Error,
+        interrupted: bool,
+    ) -> Option<Self> {
+        if task_id.len() != 64
+            || !task_id
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return None;
+        }
+        // Classify only typed observed causes. A declined request could be
+        // expired, revoked or otherwise refused; do not invent a reason.
+        let code = error.downcast_ref::<DeploymentProblem>().map(|p| p.code);
+        let (code, next_step) = if error.chain().any(|e| {
+            e.downcast_ref::<std::io::Error>()
+                .is_some_and(|e| e.kind() == std::io::ErrorKind::StorageFull)
+        }) || code == Some(DeploymentCode::Storage)
+        {
+            (
+                "insufficient-storage",
+                "check-caller-storage-and-retain-cache",
+            )
+        } else {
+            match code {
+                Some(DeploymentCode::NoSource) => {
+                    ("source-unreachable", "check-approved-source-online")
+                }
+                Some(DeploymentCode::SourceRefused) => {
+                    ("source-refused", "check-current-owner-authorization")
+                }
+                Some(DeploymentCode::Integrity) => (
+                    "integrity-rejected",
+                    "verify-pinned-resource-and-retain-cache",
+                ),
+                _ if interrupted => ("request-interrupted", "refresh-status-before-resuming"),
+                _ if matches!(
+                    stage,
+                    ModelReceiveStage::Registration | ModelReceiveStage::Receipt
+                ) =>
+                {
+                    (
+                        "publication-failed",
+                        "check-local-model-state-and-retain-cache",
+                    )
+                }
+                _ => (
+                    "acquisition-failed",
+                    "check-approved-source-and-retain-cache",
+                ),
+            }
+        };
+        Some(Self {
+            local_resource_task_id: task_id.to_owned(),
+            stage: stage.label(),
+            code,
+            next_step,
+        })
+    }
+    pub(crate) fn same_task(&self, task: &str) -> bool {
+        self.local_resource_task_id == task
+    }
+}
+
 fn loopback_url(raw: &str) -> Option<Url> {
     let mut url = Url::parse(raw).ok()?;
     if url.scheme() != "http"
@@ -247,15 +347,17 @@ fn report_value(
     hardware: &crate::hardware::Hardware,
     service: Value,
     engine_install: Option<Value>,
+    model_transfer: Option<ModelTransferFailure>,
 ) -> Value {
     json!({
-        "schema":2,
+        "schema":3,
         "product":"BurnCloud Node",
         "client_version":env!("CARGO_PKG_VERSION"),
         "scope":"read-only local support data; no upload; observed hardware is not proof of GPU inference",
         "hardware":hardware_summary(hardware),
         "local_service":service,
-        "engine_install_failure":engine_install
+        "engine_install_failure":engine_install,
+        "model_transfer_failure":model_transfer
     })
 }
 
@@ -267,7 +369,7 @@ pub async fn report(include_service: bool) -> Value {
         json!({"status":"not-requested"})
     };
     // CLI probe does not copy server-owned job JSON from a local HTTP body.
-    report_value(&hardware, service, None)
+    report_value(&hardware, service, None, None)
 }
 
 /// Explicit local UI request: use the server's own typed status without
@@ -277,6 +379,7 @@ pub async fn server_report(
     inference: bool,
     admission: Option<Value>,
     engine_install: Option<Value>,
+    model_transfer: Option<ModelTransferFailure>,
 ) -> Value {
     let hardware =
         crate::hardware::snapshot_for_engine(Some(gpu_offload_supported), Some(inference))
@@ -289,7 +392,7 @@ pub async fn server_report(
         "gpu_offload_supported":gpu_offload_supported,
         "admission":admission.as_ref().and_then(admission_summary)
     });
-    report_value(&hardware, service, engine_install)
+    report_value(&hardware, service, engine_install, model_transfer)
 }
 
 #[cfg(test)]
@@ -300,6 +403,55 @@ mod tests {
         Arc,
         atomic::{AtomicUsize, Ordering},
     };
+
+    #[test]
+    fn model_failure_is_typed_and_never_serializes_raw_error() {
+        let id = "a".repeat(64);
+        let errors = [
+            (
+                DeploymentCode::NoSource.error("fixture-private-address"),
+                "source-unreachable",
+                "check-approved-source-online",
+            ),
+            (
+                DeploymentCode::SourceRefused.error("fixture-secret-ticket"),
+                "source-refused",
+                "check-current-owner-authorization",
+            ),
+            (
+                DeploymentCode::Integrity.error("fixture-private-path"),
+                "integrity-rejected",
+                "verify-pinned-resource-and-retain-cache",
+            ),
+            (
+                std::io::Error::new(std::io::ErrorKind::StorageFull, "fixture-private-volume")
+                    .into(),
+                "insufficient-storage",
+                "check-caller-storage-and-retain-cache",
+            ),
+        ];
+        for (error, code, next) in errors {
+            let v = serde_json::to_value(
+                ModelTransferFailure::observed(&id, ModelReceiveStage::Transfer, &error, false)
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(v["code"], code);
+            assert_eq!(v["next_step"], next);
+            assert_eq!(v["local_resource_task_id"], id);
+            assert!(!v.to_string().contains("fixture"));
+            assert_eq!(v.as_object().unwrap().len(), 4);
+        }
+        assert!(
+            ModelTransferFailure::observed(
+                "not-a-task",
+                ModelReceiveStage::Discovery,
+                &anyhow::anyhow!("private"),
+                false
+            )
+            .is_none()
+        );
+    }
 
     #[test]
     fn loopback_only_and_no_credentials_or_raw_addresses() {

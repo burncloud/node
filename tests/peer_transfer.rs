@@ -420,6 +420,7 @@ enum SeedFault {
     PendingAfterFirst,
     DelayedTable,
     DelayedTablePaced,
+    DeniedTable,
 }
 async fn native_seed(
     data: Bytes,
@@ -534,6 +535,11 @@ async fn native_seed_fault_counted(
                                             i.checked_mul(PIECE).filter(|&start|start<data.len()).map(|start|data.slice(start..(start+PIECE).min(data.len())))
                                         } else {None};
                                         if let Some(b)=body {
+                                            if request.len()==64 && matches!(fault, SeedFault::DeniedTable) {
+                                                send.write_all(&[1]).await?;
+                                                send.finish()?;
+                                                return Ok(());
+                                            }
                                             if request.len()==64 && matches!(fault, SeedFault::DelayedTable | SeedFault::DelayedTablePaced) {
                                                 // Give the initial source time to deliver its
                                                 // first piece and enter PENDING on the next.
@@ -783,6 +789,31 @@ async fn pinned_receive_stream_reports_stall_and_cancel_resume_retains_local_tas
         Ok::<_, anyhow::Error>(())
     })
     .await??;
+    // Model failure is recorded by the enclosing installation transaction
+    // immediately after the download progress entry is retired.
+    timeout(Duration::from_secs(5), async {
+        loop {
+            let report: Value = receiver
+                .client
+                .get(format!("{}/api/diagnostics", receiver.url))
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+            let failure = &report["model_transfer_failure"];
+            if !failure.is_null() {
+                assert_eq!(failure["local_resource_task_id"], task_id);
+                assert_eq!(failure["stage"], "acquisition");
+                assert_eq!(failure["code"], "request-interrupted");
+                assert_eq!(failure["next_step"], "refresh-status-before-resuming");
+                break;
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+        Ok::<_, anyhow::Error>(())
+    })
+    .await??;
     assert!(!receiver.blob(&hash).exists());
     assert!(receiver.blob(&hash).with_extension("swarm.part").is_file());
     assert_no_test_capability(tmp.path(), &ticket, &cap)?;
@@ -805,6 +836,15 @@ async fn pinned_receive_stream_reports_stall_and_cancel_resume_retains_local_tas
         data.len() as u64 - 4 * MIB as u64
     );
     assert_eq!(status["last"]["origin_bytes"], 0);
+    let diagnostic: Value = receiver
+        .client
+        .get(format!("{}/api/diagnostics", receiver.url))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert!(diagnostic["model_transfer_failure"].is_null());
     receiver.verify("stalled-resource", &hash).await?;
     assert_eq!(
         tokio::fs::read(receiver.blob(&hash)).await?.as_slice(),
@@ -1210,6 +1250,34 @@ async fn single_seed_repeated_short_fin_is_bounded_and_wrong_hash_never_retried(
         assert_eq!(attempts.load(Ordering::Relaxed), maximum);
         let status = receiver.status().await?;
         let last = &status["last"];
+        let diagnostic: Value = receiver
+            .client
+            .get(format!("{}/api/diagnostics", receiver.url))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        let failure = &diagnostic["model_transfer_failure"];
+        assert_eq!(
+            failure["local_resource_task_id"],
+            last["local_resource_task_id"]
+        );
+        assert_eq!(failure["stage"], "acquisition");
+        if matches!(fault, SeedFault::WrongHash) {
+            assert_eq!(failure["code"], "integrity-rejected");
+            assert_eq!(
+                failure["next_step"],
+                "verify-pinned-resource-and-retain-cache"
+            );
+        } else {
+            assert_eq!(failure["code"], "acquisition-failed");
+        }
+        let public = diagnostic.to_string();
+        assert!(
+            !public.contains(&ticket) && !public.contains(&cap) && !public.contains(&receiver.url)
+        );
+        assert_eq!(failure.as_object().unwrap().len(), 4);
         // Only piece zero is intentionally corrupted. A different in-flight
         // piece may legitimately complete before the sender is refused.
         // Reconcile every marked piece against the exact original fixture.
@@ -1244,6 +1312,146 @@ async fn single_seed_repeated_short_fin_is_bounded_and_wrong_hash_never_retried(
         assert_eq!(raw["body_deadlines"], 0);
         receiver.kill().await?;
         assert_no_test_capability(tmp.path(), &ticket, &cap)?;
+        sessions.abort_all();
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn single_seed_pinned_html_is_quarantined_before_model_publication() -> Result<()> {
+    let data = Bytes::from_static(b"<html>synthetic invalid model masquerading as GGUF</html>");
+    let hash = digest(&data);
+    let (_seed, ticket, cap, mut sessions) = native_loopback_seed(data.clone()).await?;
+    let root = tempdir()?;
+    let receiver = Daemon::with_mode(root.path(), None, None, None, Some("receive-direct")).await?;
+    assert!(
+        receiver
+            .post(
+                "p2p/fetch",
+                json!({"model":"not-a-model","tickets":[ticket],
+        "expected_digest":hash,"expected_bytes":data.len(),"stream":false})
+            )
+            .await
+            .is_err()
+    );
+    assert!(
+        !receiver.blob(&hash).exists(),
+        "non-GGUF bytes became an available final model blob"
+    );
+    let part = receiver.blob(&hash).with_extension("swarm.part");
+    assert_eq!(tokio::fs::read(part).await?.as_slice(), data.as_ref());
+    let status = receiver.status().await?;
+    assert_eq!(status["last"]["status"], "interrupted");
+    assert_eq!(status["last"]["origin_bytes"], 0);
+    assert_eq!(status["shares"], json!([]));
+    let tags: Value = receiver
+        .client
+        .get(format!("{}/api/tags", receiver.url))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(tags["models"], json!([]));
+    let report: Value = receiver
+        .client
+        .get(format!("{}/api/diagnostics", receiver.url))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(report["model_transfer_failure"]["stage"], "verification");
+    assert_eq!(
+        report["model_transfer_failure"]["code"],
+        "integrity-rejected"
+    );
+    assert_eq!(
+        report["model_transfer_failure"]["local_resource_task_id"],
+        status["last"]["local_resource_task_id"]
+    );
+    receiver.kill().await?;
+    assert_no_test_capability(root.path(), &ticket, &cap)?;
+    sessions.abort_all();
+    Ok(())
+}
+
+#[tokio::test]
+async fn single_seed_model_diagnostic_distinguishes_declined_and_unreachable_tables() -> Result<()>
+{
+    for refused in [true, false] {
+        let data = weights(3);
+        let hash = digest(&data);
+        let (seed, ticket, cap, mut sessions) = native_seed_fault(
+            data.clone(),
+            None,
+            if refused {
+                SeedFault::DeniedTable
+            } else {
+                SeedFault::None
+            },
+            Arc::new(AtomicU64::new(0)),
+        )
+        .await?;
+        if !refused {
+            sessions.abort_all();
+            seed.close().await;
+        }
+        let root = tempdir()?;
+        let receiver =
+            Daemon::with_mode(root.path(), None, None, None, Some("receive-direct")).await?;
+        assert!(
+            receiver
+                .post(
+                    "p2p/fetch",
+                    json!({"model":"diagnostic-fixture","tickets":[ticket],
+            "expected_digest":hash,"expected_bytes":data.len(),"stream":false})
+                )
+                .await
+                .is_err()
+        );
+        let state = receiver.status().await?;
+        assert_eq!(state["downloaded"], 0);
+        assert_eq!(state["last"]["origin_bytes"], 0);
+        assert!(!receiver.blob(&hash).exists());
+        let report: Value = receiver
+            .client
+            .get(format!("{}/api/diagnostics", receiver.url))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        let fail = &report["model_transfer_failure"];
+        assert_eq!(
+            fail["local_resource_task_id"],
+            state["last"]["local_resource_task_id"]
+        );
+        assert_eq!(fail["stage"], "discovery");
+        assert_eq!(
+            fail["code"],
+            if refused {
+                "source-refused"
+            } else {
+                "source-unreachable"
+            }
+        );
+        assert_eq!(
+            fail["next_step"],
+            if refused {
+                "check-current-owner-authorization"
+            } else {
+                "check-approved-source-online"
+            }
+        );
+        assert_eq!(fail.as_object().unwrap().len(), 4);
+        assert!(
+            !report.to_string().contains(&ticket)
+                && !report.to_string().contains(&cap)
+                && !report.to_string().contains(&receiver.url)
+        );
+        receiver.kill().await?;
+        assert_no_test_capability(root.path(), &ticket, &cap)?;
         sessions.abort_all();
     }
     Ok(())

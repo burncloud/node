@@ -50,10 +50,33 @@ pub(super) struct Stats {
     pub downloaded: AtomicU64,
     next: AtomicU64,
     history: Arc<Mutex<History>>,
+    model_failure: Mutex<Option<crate::diagnostics::ModelTransferFailure>>,
     upload_next: AtomicU64,
     upload_history: Arc<Mutex<UploadHistory>>,
 }
 impl Stats {
+    pub(crate) fn record_model_failure(
+        &self,
+        id: &str,
+        phase: crate::diagnostics::ModelReceiveStage,
+        error: &anyhow::Error,
+        interrupted: bool,
+    ) {
+        if let Some(failure) =
+            crate::diagnostics::ModelTransferFailure::observed(id, phase, error, interrupted)
+        {
+            *self.model_failure.lock().unwrap() = Some(failure);
+        }
+    }
+    pub(crate) fn clear_model_failure(&self, id: &str) {
+        let mut f = self.model_failure.lock().unwrap();
+        if f.as_ref().is_some_and(|old| old.same_task(id)) {
+            *f = None;
+        }
+    }
+    pub(crate) fn model_failure(&self) -> Option<crate::diagnostics::ModelTransferFailure> {
+        self.model_failure.lock().unwrap().clone()
+    }
     pub fn snapshots(&self) -> (Vec<Value>, Option<Value>) {
         let s = self.history.lock().unwrap();
         let active = s

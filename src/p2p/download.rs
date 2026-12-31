@@ -7,6 +7,7 @@ use super::{
     tickets,
 };
 use crate::{
+    diagnostics::ModelReceiveStage,
     store::{Origin, hash_file},
     transport::{Peer, PeerPieceBodyDeadline, RecoverablePeerStream},
 };
@@ -217,11 +218,28 @@ impl Partial {
         self.map.flush().await?;
         Ok(())
     }
-    async fn commit(mut self, store: &Store, c: &Content, keep_part: bool) -> Result<()> {
+    async fn commit(
+        mut self,
+        store: &Store,
+        c: &Content,
+        keep_part: bool,
+        model_payload: bool,
+    ) -> Result<()> {
         self.data.sync_all().await?;
         self.data.seek(SeekFrom::Start(0)).await?;
         let digest = format!("sha256:{:x}", hash_file(&mut self.data).await?.finalize());
-        ensure!(digest == c.digest, "final model SHA-256 mismatch");
+        if digest != c.digest {
+            return Err(
+                crate::diagnostics::DeploymentCode::Integrity.error("final model SHA-256 mismatch")
+            );
+        }
+        // A valid checksum can pin invalid GGUF bytes. Never publish a
+        // malformed, split or HTML model into the finished blob namespace.
+        // Engine archives and reviewed data-only files use a separate
+        // isolated cache and their own exact structural verification.
+        if model_payload {
+            verify_gguf_payload(&self.part).await?;
+        }
         let _guard = store.writes.lock().await;
         store.require_worker_weight_mutable(&c.digest)?;
         // Windows rename/delete must not race with a retained Tokio file handle.
@@ -243,6 +261,25 @@ impl Partial {
             let _ = fs::remove_file(self.final_path.with_extension("partial")).await;
         }
         Ok(())
+    }
+}
+
+async fn verify_gguf_payload(path: &std::path::Path) -> Result<()> {
+    let path = path.to_owned();
+    match tokio::task::spawn_blocking(move || crate::store::inspect(&path)).await? {
+        Ok(_) => Ok(()),
+        Err(error)
+            if error.downcast_ref::<std::io::Error>().is_some_and(|io| {
+                !matches!(
+                    io.kind(),
+                    std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::InvalidData
+                )
+            }) =>
+        {
+            Err(error)
+        }
+        Err(_) => Err(crate::diagnostics::DeploymentCode::Integrity
+            .error("verified bytes are not a supported complete GGUF")),
     }
 }
 
@@ -1079,6 +1116,14 @@ async fn local_resource_task(store: &Store, c: &Content) -> Result<String> {
 struct LockedTransfer<'a> {
     _guard: &'a std::fs::File,
     resource_task_id: Option<&'a str>,
+    stage: Option<&'a mut ModelReceiveStage>,
+}
+impl LockedTransfer<'_> {
+    fn enter(&mut self, stage: ModelReceiveStage) {
+        if let Some(value) = self.stage.as_deref_mut() {
+            *value = stage;
+        }
+    }
 }
 
 impl Network {
@@ -1138,33 +1183,53 @@ impl Network {
         } else {
             None
         };
-        self.run_with_lock(
-            store,
-            &m,
-            list,
-            None,
-            &tx,
-            LockedTransfer {
-                _guard: &lock,
-                resource_task_id: resource_task_id.as_deref(),
-            },
-        )
-        .await?;
-        crate::starter_notice::fill_if_empty(&mut m.license, &m.digest, m.size);
-        tx.send(json!({"status":"writing manifest"})).await?;
-        let name = m.name.clone();
-        store.put_checked(m, replace).await?;
-        let auto_seed = if pin.is_some() {
-            self.auto_seed_verified(store, &name, &c.digest).await
-        } else {
-            "not-independently-pinned"
-        };
-        tx.send(json!({"status":"success","digest":c.digest,"bytes":c.size,
-            "independent_pin_verified":pin.is_some(),"auto_seed":auto_seed,
-            "local_resource_task_id":resource_task_id}))
+        let mut stage = ModelReceiveStage::Preflight;
+        let result: Result<()> = async {
+            self.run_with_lock(
+                store,
+                &m,
+                list,
+                None,
+                &tx,
+                LockedTransfer {
+                    _guard: &lock,
+                    resource_task_id: resource_task_id.as_deref(),
+                    stage: Some(&mut stage),
+                },
+            )
             .await?;
-        Ok(())
+            stage = ModelReceiveStage::Registration;
+            crate::starter_notice::fill_if_empty(&mut m.license, &m.digest, m.size);
+            tx.send(json!({"status":"writing manifest"})).await?;
+            let name = m.name.clone();
+            store.put_checked(m, replace).await?;
+            let auto_seed = if pin.is_some() {
+                self.auto_seed_verified(store, &name, &c.digest).await
+            } else {
+                "not-independently-pinned"
+            };
+            stage = ModelReceiveStage::Receipt;
+            tx.send(json!({"status":"success","digest":c.digest,"bytes":c.size,
+                "independent_pin_verified":pin.is_some(),"auto_seed":auto_seed,
+                "local_resource_task_id":resource_task_id}))
+                .await?;
+            Ok(())
+        }
+        .await;
+        if let Some(id) = resource_task_id.as_deref() {
+            match &result {
+                Ok(()) => self.service.0.stats.clear_model_failure(id),
+                Err(error) => {
+                    self.service
+                        .0
+                        .stats
+                        .record_model_failure(id, stage, error, tx.is_closed())
+                }
+            }
+        }
+        result
     }
+
     /// Pinned executable archive transfer, without registering a model.
     /// Only the official catalog supplies digest and size; tickets never
     /// become the final authority on executable bytes.
@@ -1285,6 +1350,7 @@ impl Network {
             LockedTransfer {
                 _guard: &lock,
                 resource_task_id: None,
+                stage: None,
             },
         )
         .await
@@ -1299,7 +1365,7 @@ impl Network {
         list: Vec<Ticket>,
         origin: Option<Origin>,
         tx: &Sender<Value>,
-        transfer: LockedTransfer<'_>,
+        mut transfer: LockedTransfer<'_>,
     ) -> Result<()> {
         let s = &self.service.0;
         s.require()?;
@@ -1318,6 +1384,10 @@ impl Network {
             // verified cache hit does not need a UDP socket or a live peer.
             // Direct fetch still requires a live, non-revoked capability.
             if origin.is_some() && cached(&path, &c).await? {
+                if !s.isolated_engine {
+                    transfer.enter(ModelReceiveStage::Verification);
+                    verify_gguf_payload(&path).await?;
+                }
                 p.reused = c.size;
                 tx.send(p.update("using verified local weight")).await?;
                 return Ok(());
@@ -1336,6 +1406,7 @@ impl Network {
                 tx.send(json!({"status":"model cache space checked","cache_capacity":capacity}))
                     .await?;
             }
+            transfer.enter(ModelReceiveStage::Discovery);
             tx.send(p.update("finding peers")).await?;
             let node = self.node().await?;
             let mut unique = HashSet::new();
@@ -1466,12 +1537,17 @@ impl Network {
             if let Some(origin) = origin {
                 seeds.push(Source::Registry(origin));
             } else if cached(&path, &c).await? {
+                if !s.isolated_engine {
+                    transfer.enter(ModelReceiveStage::Verification);
+                    verify_gguf_payload(&path).await?;
+                }
                 p.reused = c.size;
                 tx.send(p.update("using verified local weight")).await?;
                 return Ok(());
             }
             // A verified table is available. Distinguish local persistence
             // failure from discovery failure without exposing bearer grants.
+            transfer.enter(ModelReceiveStage::Cache);
             tx.send(p.update("verified piece table")).await?;
             // Only model transfers can fall back to a registry using a saved
             // table. Engine archives always require a live authenticated
@@ -1502,11 +1578,18 @@ impl Network {
                 phases: &phases,
                 report_stall: transfer.resource_task_id.is_some(),
             };
+            transfer.enter(ModelReceiveStage::Transfer);
             job.run(&mut partial, &mut p, seeds, discovery, deadline)
                 .await?;
+            transfer.enter(ModelReceiveStage::Verification);
             tx.send(p.update("verifying sha256 digest")).await?;
             partial
-                .commit(store, &c, cfg!(windows) && s.isolated_engine)
+                .commit(
+                    store,
+                    &c,
+                    cfg!(windows) && s.isolated_engine,
+                    !s.isolated_engine,
+                )
                 .await?;
             let _ = fs::remove_file(saved).await;
             Ok::<(), anyhow::Error>(())

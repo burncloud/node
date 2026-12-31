@@ -315,7 +315,7 @@ async fn three_resources_reuse_verified_cache_after_natural_lease_expiry() -> Re
                             assert!(valid(&table, n, &data));
                             partial.write(n, &data).await?;
                         }
-                        partial.commit(&store, c, false).await?;
+                        partial.commit(&store, c, false, false).await?;
                         assert_eq!(fs::read(path).await?, source.payloads[i]);
                     }
                 }
