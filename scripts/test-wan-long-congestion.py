@@ -6,6 +6,8 @@ The root supervisor only changes private netem; both Node processes run as
 the unprivileged CI owner. An acceptance miss is reported, not hidden.
 """
 import argparse
+import base64
+import bisect
 import hashlib
 import json
 import os
@@ -154,6 +156,57 @@ def phase_metrics(samples, timeline, begin, end):
             "median_rtt_ms":statistics.median([p["rtt_ms"] for p in paths]) if paths else None}
 
 
+def independent_index(path, piece_bytes):
+    sha=hashlib.sha256()
+    with path.open("rb") as f:
+        while True:
+            data=f.read(piece_bytes)
+            if not data:break
+            sha.update(hashlib.sha256(data).digest())
+    return sha.hexdigest()
+
+
+def check_small_piece_disk(root, source, pin, size, peer, table_pin):
+    base=root/"models"/"blobs"/("sha256-"+pin)
+    part=base.with_suffix(".swarm.part")
+    bitmap=base.with_suffix(".swarm-v2-1m-"+table_pin+".map")
+    if peer==0 and not bitmap.exists():return 0
+    need(part.is_file() and bitmap.is_file(),"missing v2 checkpoint")
+    unit=1<<20;bits=bitmap.read_bytes()
+    need(len(bits)==(size+unit-1)//unit and set(bits)<={0,1},"invalid v2 bitmap")
+    checked=0
+    with source.open("rb") as good,part.open("rb") as rx:
+        for i,bit in enumerate(bits):
+            if bit:
+                off=i*unit;n=min(unit,size-off);good.seek(off);rx.seek(off)
+                truth=good.read(n);actual=rx.read(n)
+                need(len(truth)==len(actual)==n and hashlib.sha256(truth).digest()==hashlib.sha256(actual).digest(),
+                     "persisted v2 piece differs from original")
+                checked+=n
+    need(checked>=peer,"sample exceeds independently rehashed disk")
+    return checked
+
+
+def rolling_verified_gate(samples):
+    times=[s["elapsed_ms"] for s in samples];rows=[]
+    need(len(times)>=2 and all(a<b for a,b in zip(times,times[1:])),"invalid rolling sample clock")
+    need(all(a["peer_bytes"]<=b["peer_bytes"] for a,b in zip(samples,samples[1:])),"non-monotonic verified bytes")
+    max_gap=max(b-a for a,b in zip(times,times[1:]))
+    missing=0
+    for row in samples:
+        target=row["elapsed_ms"]-120000
+        if target<times[0]:continue
+        i=bisect.bisect_right(times,target)-1
+        prev=samples[i];span=row["elapsed_ms"]-prev["elapsed_ms"]
+        if not 120000<=span<=150000:
+            missing+=1;continue
+        rows.append(((row["peer_bytes"]-prev["peer_bytes"])*1000//span,prev["elapsed_ms"],row["elapsed_ms"]))
+    worst=min(rows) if rows else None
+    return {"minimum_bps":worst[0] if worst else None,"begin_ms":worst[1] if worst else None,
+            "end_ms":worst[2] if worst else None,"windows":len(rows),"missing":missing,
+            "maximum_sample_gap_ms":max_gap,"pass":bool(worst and worst[0]>=524288 and missing==0 and max_gap<=30000)}
+
+
 def child(a):
     need(os.geteuid() != 0, "Node must be unprivileged")
     netem()
@@ -162,12 +215,14 @@ def child(a):
     with tempfile.TemporaryDirectory(prefix="burncloud-long-cc-owned-") as tmp:
         root = P(tmp)
         model, pin, size = fixture(root,a.sources)
+        piece_bytes=(1<<20) if a.small_pieces else PIECE
+        table_pin=independent_index(model,piece_bytes)
         srcs=[];ids=[];tickets=[]
         rx = worker = None
         result = {}
         try:
             for i in range(a.sources):
-                src=Node(root/f"source-{i}",binary,"direct",a.cc,upload_cap=AGGREGATE_CAP//a.sources)
+                src=Node(root/f"source-{i}",binary,"direct",a.cc,upload_cap=AGGREGATE_CAP//a.sources,small_pieces=a.small_pieces)
                 srcs.append(src)
                 mf=root/f"Modelfile-{i}"
                 mf.write_text("FROM "+str(model)+"\n")
@@ -175,10 +230,10 @@ def child(a):
                 proof=src.api("/api/verify",{"model":"seed"},timeout=60)
                 need(proof.get("verified") is True and proof.get("digest")=="sha256:"+pin and proof.get("size")==size,"source content mismatch")
                 ticket=src.cli("p2p","share","seed")
-                M["rewrite"](ticket,sha=pin,size=size,allow_loopback_ipv6=True)
+                M["rewrite"](ticket,sha=pin,size=size,allow_loopback_ipv6=True,small_pieces=a.small_pieces,expected_index=table_pin)
                 tickets.append(ticket)
                 st=src.status()
-                need(st.get("sender_congestion_control")==a.cc and st.get("upload_limit_bps")==AGGREGATE_CAP//a.sources,"sender algorithm/cap mismatch")
+                need(st.get("sender_congestion_control")==a.cc and st.get("upload_limit_bps")==AGGREGATE_CAP//a.sources and st.get("source_piece_bytes",PIECE)==piece_bytes,"sender algorithm/cap/layout mismatch")
                 ids.append(st["node_id"])
             need(len(set(ids))==a.sources,"source identities not distinct")
             rx = Node(root/"receiver", binary, "receive-direct", parallelism=a.parallel,
@@ -187,7 +242,7 @@ def child(a):
             def fetch():
                 try:
                     result["response"] = rx.api("/api/p2p/fetch",
-                        {"model":"long-cc:latest","tickets":tickets,"stream":False}, DURATION+20)
+                        {"model":"long-cc:latest","tickets":tickets,"stream":False,"expected_digest":"sha256:"+pin,"expected_bytes":size}, DURATION+20)
                 except Exception:
                     result["failed"] = True
             start_ns = time.monotonic_ns()
@@ -237,14 +292,14 @@ def child(a):
             live = worker.is_alive()
             rx.stop()
             worker.join(5)
-            checked = disk_check(rx.root, model, pin, size, peer, full)
+            checked = check_small_piece_disk(rx.root,model,pin,size,peer,table_pin) if a.small_pieces else disk_check(rx.root, model, pin, size, peer, full)
             for src in srcs:
                 src.api("/api/p2p/unshare",{"model":"seed"})
                 need(src.status().get("shares")==[],"grant not revoked")
             first = last.get("phases",{}).get("first_verified_peer_piece_ms")
             atomic_json(a.output/"receiver.json", {
                 "scope":f"{DURATION}s controlled direct loopback, neither actual WAN nor GPU",
-                "profile":a.profile,"source_count":a.sources,"source_upload_cap_bps":AGGREGATE_CAP//a.sources,
+                "profile":a.profile,"piece_bytes":piece_bytes,"piece_table_sha256":table_pin,"source_count":a.sources,"source_upload_cap_bps":AGGREGATE_CAP//a.sources,
                 "aggregate_upload_cap_bps":AGGREGATE_CAP,"distinct_source_identities":len(set(ids))==a.sources,
                 "per_source_verified":row["per_source_verified"],
                 "topology_scope":"separate source identities and QUIC connections, same impaired shared loopback path; not physical path diversity",
@@ -282,6 +337,7 @@ def supervisor(a):
     cmd=["runuser","-u",a.owner,"--","python3",str(P(__file__).resolve()),"--child",
          "--binary",str(a.binary),"--binary-sha256",a.binary_sha256,
          "--cc",a.cc,"--parallel",str(a.parallel),"--sources",str(a.sources),"--output",str(a.output),"--profile",a.profile]
+    if a.small_pieces:cmd.append("--small-pieces")
     proc=subprocess.Popen(cmd)
     intervals=[]
     try:
@@ -313,7 +369,7 @@ def supervisor(a):
                               "qdisc_before":before,"qdisc_after":after})
         need(proc.wait(timeout=90)==0,"unprivileged measurement failed")
         report=json.loads((a.output/"receiver.json").read_text())
-        need(report["binary_sha256"]==a.binary_sha256 and report["profile"]==a.profile and report["source_count"]==a.sources and report["distinct_source_identities"] and report["elapsed_ms"]>=DURATION*1000,
+        need(report["binary_sha256"]==a.binary_sha256 and report["profile"]==a.profile and report["source_count"]==a.sources and report["piece_bytes"]==((1<<20) if a.small_pieces else PIECE) and report["distinct_source_identities"] and report["elapsed_ms"]>=DURATION*1000,
              "candidate or duration mismatch")
         need(report["origin_bytes"]==0 and report["routes"]=={"direct":report["peer_bytes"],"relay":0,"unknown":0}
              and report["disk_verified_bytes"]>=report["peer_bytes"],"strict receiver accounting failed")
@@ -337,7 +393,7 @@ def supervisor(a):
         report["coverage_all_phases"]=coverage
         if a.profile=="outage":
             blackout=next(r for r in intervals if r["phase"]=="blackout")
-            report["outage_recovery"]=outage_evidence(report["samples"],blackout["begin_ms"],blackout["end_ms"])
+            report["outage_recovery"]=outage_evidence(report["samples"],blackout["begin_ms"],blackout["end_ms"],report["piece_bytes"])
             report["blackout_proven"]=blackout["impairment_exercised"]
         report["gate"]=gate(report["samples"],report["peer_bytes"],report["elapsed_ms"],
                             report["first_verified_ms"],report["origin_bytes"],
@@ -351,7 +407,8 @@ def supervisor(a):
             for row in intervals if row["phase"] in ("degraded","recovery"))
         if a.sources>1:
             report["source_contribution_proven"]=report["source_contribution_proven"] and report["all_sources_degraded_and_recovery_contributed"]
-        report["gate"]["pass"]=report["gate"]["pass"] and report["transfer_live_at_observation_end"] and report["source_contribution_proven"]
+        report["rolling_verified_gate"]=rolling_verified_gate(report["samples"])
+        report["gate"]["pass"]=report["gate"]["pass"] and report["transfer_live_at_observation_end"] and report["source_contribution_proven"] and report["rolling_verified_gate"]["pass"]
         report["result"]="measured"
         atomic_json(a.output/"result.json",report)
         print(json.dumps({"algorithm":a.cc,"parallelism_ceiling":a.parallel,
@@ -365,15 +422,16 @@ def supervisor(a):
             except subprocess.TimeoutExpired:proc.kill();proc.wait()
 
 
-def outage_evidence(rows, start, end):
+def outage_evidence(rows, start, end, piece_bytes=PIECE):
     warm=[r for r in rows if r["elapsed_ms"]<=start]
     after=[r for r in rows if r["elapsed_ms"]>=end]
     need(warm and after,"missing outage boundary samples")
     retries=warm[-1]["retries"]
     serial=next((r for r in after if r["retries"]>retries and r["active_requests"]==1),None)
     ramp=next((r for r in after if serial and r["elapsed_ms"]>serial["elapsed_ms"] and
-               r["peer_bytes"]>=serial["peer_bytes"]+4*PIECE and r["active_requests"]>=2),None)
-    return {"initial_parallel_observed":any(r["active_requests"]>=2 and r["peer_bytes"]>=PIECE for r in warm),
+               r["peer_bytes"]>=serial["peer_bytes"]+12*(1<<20)+piece_bytes and r["active_requests"]>=2),None)
+    return {"scope":"aggregate receiver activity only; multiple source identities can each supply one request",
+            "initial_parallel_observed":any(r["active_requests"]>=2 and r["peer_bytes"]>=PIECE for r in warm),
             "post_outage_serial_observed":serial is not None,
             "serial_ms":serial["elapsed_ms"] if serial else None,
             "reramp_observed":ramp is not None,"reramp_ms":ramp["elapsed_ms"] if ramp else None,
@@ -422,7 +480,32 @@ def self_test():
     need(dual["sender_active_path_attempts"]==2 and dual["sender_ack_delta_observed"]==330 and dual["sender_per_source"][1]["median_cwnd_bytes"]==555,"separate source telemetry")
     two[1]["senders"][1]["transport_acked_body_bytes"]=90
     need(phase_metrics(rows,two,1000,2500)["sender_ack_delta_observed"] is None,"one source discontinuity hidden")
-    print("17 long-congestion offline controls passed")
+    stable=[{"elapsed_ms":j*15000,"peer_bytes":j*8388608} for j in range(61)]
+    need(rolling_verified_gate(stable)["pass"],"stable rolling proof")
+    trough=[{"elapsed_ms":j*15000,"peer_bytes":sum(4194304 if 21<=i<=32 else 16777216 for i in range(1,j+1))} for j in range(61)]
+    need(not rolling_verified_gate(trough)["pass"],"mid-transfer bad rolling speed accepted")
+    missing=[x for x in stable if not 450000<=x["elapsed_ms"]<=480000]
+    need(not rolling_verified_gate(missing)["pass"],"missing rolling observation accepted")
+    with tempfile.TemporaryDirectory(prefix="burncloud-layout-control-") as tmp:
+        root=P(tmp);original=root/"original.gguf"
+        original.write_bytes(b"a"*(1<<20)+b"tail")
+        pin=digest(original);index=independent_index(original,1<<20)
+        obj={"addr":{"id":"a"*64,"addrs":[{"Ip":"127.0.0.1:12345"}]},"cap":"b"*64,
+             "content":{"digest":"sha256:"+pin,"size":original.stat().st_size,"layout":"v2-1m","index":"sha256:"+index}}
+        ticket="burncloud2_"+base64.urlsafe_b64encode(json.dumps(obj,separators=(",",":")).encode()).rstrip(b"=").decode()
+        need(M["rewrite"](ticket,sha=pin,size=original.stat().st_size,small_pieces=True,expected_index=index)==("127.0.0.1",12345),"v2 owner-local pin")
+        try:M["rewrite"](ticket,sha=pin,size=original.stat().st_size,small_pieces=True,expected_index="c"*64)
+        except (ValueError,RuntimeError):pass
+        else:raise ValueError("wrong v2 table accepted")
+        b=root/"models"/"blobs"/("sha256-"+pin);b.parent.mkdir(parents=True)
+        b.with_suffix(".swarm.part").write_bytes(original.read_bytes())
+        b.with_suffix(".swarm-v2-1m-"+index+".map").write_bytes(b"\x01\x01")
+        need(check_small_piece_disk(root,original,pin,original.stat().st_size,original.stat().st_size,index)==original.stat().st_size,"v2 exact tail disk")
+        b.with_suffix(".swarm.part").write_bytes(b"x"+original.read_bytes()[1:])
+        try:check_small_piece_disk(root,original,pin,original.stat().st_size,1,index)
+        except ValueError:pass
+        else:raise ValueError("corrupt v2 checkpoint accepted")
+    print("24 long-congestion offline controls passed")
 
 
 def main():
@@ -435,6 +518,7 @@ def main():
     p.add_argument("--cc",choices=("cubic","bbr3"))
     p.add_argument("--parallel",type=int,choices=(1,2,6))
     p.add_argument("--sources",type=int,choices=(1,2),default=1)
+    p.add_argument("--small-pieces",action="store_true")
     p.add_argument("--output",type=P)
     p.add_argument("--profile",choices=("loss","outage"),default="loss")
     a=p.parse_args()
