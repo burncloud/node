@@ -1,5 +1,6 @@
 # Native Windows, owner-authorized isolated GPU pilot. No WSL, compiler, remote
-# downloads, firewall/driver changes, existing model store or shared work.
+# downloads, firewall/driver changes or existing model store. SharedWorkerOnly
+# is an explicitly owner-run, authenticated loopback-only synthetic workload.
 [CmdletBinding()]
 param(
     [Parameter(Mandatory=$true)][string]$Binary,
@@ -14,6 +15,7 @@ param(
     [ValidateSet('cuda13','vulkan')][string]$Backend = 'cuda13',
     [switch]$StartupDiagnosticOnly,
     [switch]$ProductAnswerOnly,
+    [switch]$SharedWorkerOnly,
     [ValidateSet('smollm2-135m','qwen3-4b-q4km')][string]$ChatProfile='smollm2-135m',
     [ValidateRange(0,86400)][int]$EnduranceSeconds=0,
     [switch]$DurabilityEvidence,
@@ -33,7 +35,10 @@ if (($DurabilityEvidence -or $EnduranceSeconds -eq 86400) -and
 if (-not $DurabilityEvidence -and $PSBoundParameters.ContainsKey('ThermalLimitC')) { throw 'ThermalLimitC requires explicit DurabilityEvidence' }
 if ($StartupDiagnosticOnly -and $EnduranceSeconds -gt 0) { throw 'Startup diagnostic is not endurance' }
 if ($ProductAnswerOnly -and ($StartupDiagnosticOnly -or $EnduranceSeconds -gt 0 -or $ChatProfile -ne 'qwen3-4b-q4km')) { throw 'ProductAnswerOnly requires Qwen3-4B and excludes startup diagnostics/endurance' }
-if (-not $ProductAnswerOnly -and [string]::IsNullOrWhiteSpace($Embed)) { throw 'Embed is required for the full pilot' }
+if ($SharedWorkerOnly -and ($ProductAnswerOnly -or $StartupDiagnosticOnly -or $EnduranceSeconds -gt 0 -or $DurabilityEvidence -or $Backend -ne 'cuda13' -or $ChatProfile -ne 'qwen3-4b-q4km' -or $PSBoundParameters.ContainsKey('Embed') -or $PSBoundParameters.ContainsKey('ArchiveDirectory'))) {
+    throw 'SharedWorkerOnly requires pinned Qwen3-4B, installed cuda13, and excludes other modes or import archives'
+}
+if (-not $ProductAnswerOnly -and -not $SharedWorkerOnly -and [string]::IsNullOrWhiteSpace($Embed)) { throw 'Embed is required for the full pilot' }
 function Require([bool]$Condition, [string]$Message) {
     if (-not $Condition) { throw $Message }
 }
@@ -145,7 +150,7 @@ function Format-NodeApiFailure([int]$Status,[string]$Path,[string]$Json) {
 }
 function Json-Api([string]$Path, [object]$Body=$null) {
     Require ($script:base -match '^http://127\.0\.0\.1:[1-9][0-9]{0,4}$') 'Invalid own loopback service address'
-    Require ($Path -match '^/api/[a-z]+$') 'Unexpected pilot API path'
+    Require ($Path -match '^/api/[a-z]+$' -or ((Get-Variable SharedWorkerOnly -Scope Script -ErrorAction SilentlyContinue) -and $script:SharedWorkerOnly -and $Path -ceq '/api/worker/consent')) 'Unexpected pilot API path'
     $content=$null; $response=$null
     try {
         if ($null -eq $Body) {
@@ -580,6 +585,166 @@ function Check-FixedProductAnswer([object]$Response) {
         decode_tokens_per_second=if ($timings) {[Math]::Round(([double]$Response.eval_count*1e9/[double]$Response.eval_duration),3)} else {0}
     }
 }
+# Explicit owner-run synthetic workload, authenticated loopback only.
+# Only numeric terminal evidence leaves this process; never return raw text.
+function Shared-Integer([object]$Value) {
+    Require (($Value -is [int] -or $Value -is [long]) -and $Value -ge 0 -and $Value -le 1000000) 'Invalid small-workload integer counter'
+    [long]$Value
+}
+function Shared-Counters([object]$Consent) {
+    $o=$Consent.shared_usage_observation
+    Require ((Shared-Integer $o.schema) -eq 1 -and $o.available -is [bool] -and $o.available -and $o.reset_on_restart -is [bool] -and $o.reset_on_restart -and $o.scope -ceq 'process-local completed owner-shared engine jobs; not proof of delivery, billing, or payment') 'Invalid owner shared usage observation'
+    Require (@($o.chat.PSObject.Properties).Count -eq 3 -and @($o.embedding.PSObject.Properties).Count -eq 2) 'Unexpected shared counter schema'
+    [ordered]@{jobs=(Shared-Integer $o.chat.completed_jobs);input=(Shared-Integer $o.chat.input_tokens);output=(Shared-Integer $o.chat.output_tokens);embedding_jobs=(Shared-Integer $o.embedding.completed_jobs);embedding_input=(Shared-Integer $o.embedding.input_tokens)}
+}
+function Shared-Usage([object]$Usage) {
+    $inputTokens=Shared-Integer $Usage.prompt_tokens
+    $outputTokens=Shared-Integer $Usage.completion_tokens
+    $total=Shared-Integer $Usage.total_tokens
+    Require ($inputTokens -gt 0 -and $outputTokens -gt 0 -and $outputTokens -le 64 -and $total -eq $inputTokens+$outputTokens) 'Invalid real Worker terminal token totals'
+    $pd=$Usage.prompt_tokens_details;$cd=$Usage.completion_tokens_details
+    Require (@($pd.PSObject.Properties).Count -eq 2 -and @($cd.PSObject.Properties).Count -eq 4) 'Invalid Worker token detail schema'
+    foreach ($name in @('cached_tokens','audio_tokens')) { Require ((Shared-Integer $pd.$name) -eq 0) 'Nonzero unsupported Worker prompt detail' }
+    foreach ($name in @('reasoning_tokens','audio_tokens','accepted_prediction_tokens','rejected_prediction_tokens')) { Require ((Shared-Integer $cd.$name) -eq 0) 'Nonzero unsupported Worker completion detail' }
+    [ordered]@{input=$inputTokens;output=$outputTokens;total=$total}
+}
+function Shared-Delta([object]$Before,[object]$After,[object]$Usage) {
+    Require ($Before.embedding_jobs -eq 0 -and $After.embedding_jobs -eq 0 -and $Before.embedding_input -eq 0 -and $After.embedding_input -eq 0 -and $After.jobs -eq $Before.jobs+1 -and $After.input -eq $Before.input+$Usage.input -and $After.output -eq $Before.output+$Usage.output) 'Owner counters do not reconcile with one actual shared terminal'
+}
+function Shared-Same([object]$A,[object]$B) {
+    foreach ($name in @('jobs','input','output','embedding_jobs','embedding_input')) { Require ($A.$name -eq $B.$name) 'Non-shared or refused work changed owner counters' }
+}
+function Shared-JsonTerminal([object]$Data,[string]$Alias) {
+    Require ($Data.model -ceq $Alias -and @($Data.choices).Count -eq 1 -and $Data.choices[0].finish_reason -in @('stop','length') -and $Data.choices[0].message.content -is [string] -and -not [string]::IsNullOrWhiteSpace($Data.choices[0].message.content)) 'Missing real Worker JSON completion'
+    Shared-Usage $Data.usage
+}
+function Shared-SseTerminal([string]$Raw,[string]$Alias) {
+    $done=$false;$usage=$null;$finish=$false;$textSeen=$false
+    Require ($Raw.Length -le 2000000) 'Unexpected Worker SSE size'
+    foreach ($line in ($Raw -split '\r?\n')) {
+        if ($line -eq '') { continue }
+        Require (-not $done -and $line.StartsWith('data: ')) 'Invalid Worker SSE framing'
+        $payload=$line.Substring(6)
+        if ($payload -ceq '[DONE]') { $done=$true;continue }
+        $f=$payload|ConvertFrom-Json
+        Require ($f.model -ceq $Alias) 'Worker SSE model mismatch'
+        if ($f.PSObject.Properties['usage'] -and $null -ne $f.usage) {
+            Require ($null -eq $usage -and $finish -and @($f.choices).Count -eq 0) 'Duplicate or premature Worker SSE usage'
+            $usage=Shared-Usage $f.usage
+        } else {
+            Require ($null -eq $usage -and -not $finish -and @($f.choices).Count -eq 1) 'Unexpected Worker SSE choice'
+            $ch=$f.choices[0]
+            if ($ch.delta.PSObject.Properties['content'] -and $ch.delta.content -is [string] -and -not [string]::IsNullOrWhiteSpace($ch.delta.content)) { $textSeen=$true }
+            if ($null -ne $ch.finish_reason) { Require ($ch.finish_reason -in @('stop','length')) 'Unexpected Worker SSE terminal';$finish=$true }
+        }
+    }
+    Require ($done -and $finish -and $textSeen -and $null -ne $usage) 'Incomplete real Worker SSE completion'
+    $usage
+}
+function Shared-Request([string]$Path,[object]$Body=$null,[bool]$Authenticated=$true,[string]$Pin='') {
+    Require ($script:workerBase -match '^http://127\.0\.0\.1:[1-9][0-9]{0,4}$' -and $script:workerBase -cne $script:base -and $Path -in @('/v1/models','/v1/chat/completions','/api/worker/consent')) 'Invalid isolated Worker endpoint'
+    $method=if ($null -eq $Body) {[Net.Http.HttpMethod]::Get} else {[Net.Http.HttpMethod]::Post}
+    $request=[Net.Http.HttpRequestMessage]::new($method,$script:workerBase+$Path)
+    $response=$null
+    try {
+        if ($Authenticated) { $request.Headers.Authorization=[Net.Http.Headers.AuthenticationHeaderValue]::new('Bearer',$script:workerFixtureKey) }
+        if ($Pin) { $request.Headers.Add('X-BurnCloud-Model-SHA256','sha256:'+$Pin) }
+        if ($null -ne $Body) { $request.Content=[Net.Http.StringContent]::new(($Body|ConvertTo-Json -Compress -Depth 8),[Text.Encoding]::UTF8,'application/json') }
+        $response=$script:http.SendAsync($request).GetAwaiter().GetResult()
+        $raw=$response.Content.ReadAsStringAsync().GetAwaiter().GetResult()
+        Require ($raw.Length -le 2000000) 'Unexpected Worker response size'
+        [ordered]@{status=[int]$response.StatusCode;raw=$raw}
+    } finally {
+        if ($null -ne $response) { $response.Dispose() }
+        $request.Dispose()
+    }
+}
+function Shared-Catalog([string]$Alias,[bool]$Ready,[string]$Pin) {
+    $r=Shared-Request '/v1/models'
+    Require ($r.status -eq 200) 'Authenticated Worker catalog rejected'
+    $d=$r.raw|ConvertFrom-Json
+    Require ($d.burncloud_readiness_schema -eq 1 -and $d.ready -is [bool] -and $d.ready -eq $Ready) 'Unexpected Worker readiness'
+    if ($Ready) {
+        Require (@($d.data).Count -eq 1 -and $d.data[0].id -ceq $Alias -and $d.data[0].burncloud_model_sha256 -ceq ('sha256:'+$Pin)) 'Worker advertised model pin mismatch'
+    } else { Require (@($d.data).Count -eq 0) 'Closed Worker advertised a model' }
+}
+function Shared-PhysicalChat([string]$Alias,[string]$Pin) {
+    $script:report.shared_worker_phase='closed-default'
+    $wireAlias=$Alias+':latest'
+    $body=@{model=$wireAlias;messages=@(@{role='user';content='Say hello in one short sentence.'});max_tokens=64;temperature=0;seed=0;stream=$false}
+    $zero=[ordered]@{jobs=0;input=0;output=0;embedding_jobs=0;embedding_input=0}
+    $consent=Json-Api '/api/worker/consent'
+    Require ($consent.accepting_shared_work -eq $false -and $consent.ready -eq $false) 'Shared intake must start closed'
+    Shared-Same $zero (Shared-Counters $consent)
+    Shared-Catalog $wireAlias $false $Pin
+    Require ((Shared-Request '/v1/models' $null $false).status -eq 401) 'Unauthenticated Worker catalog accepted'
+    Require ((Shared-Request '/v1/chat/completions' $body $true $Pin).status -eq 503) 'Closed Worker admitted shared work'
+    Require ((Shared-Request '/api/worker/consent').status -eq 404) 'Owner consent exposed on Worker listener'
+    $script:report.shared_worker_phase='verified-activation'
+    $consent=Json-Api '/api/worker/consent' @{accepting_shared_work=$true}
+    Require ($consent.accepting_shared_work -eq $true -and $consent.ready -eq $true) 'Owner did not activate verified Worker'
+    Shared-Catalog $wireAlias $true $Pin
+    Shared-Same $zero (Shared-Counters $consent)
+    $placement=Model-Placement $Alias $Pin @()
+    Require ($placement.gpu_layers -eq 37 -and $placement.total_layers -eq 37) 'Pinned shared Qwen3-4B full 37-layer GPU offload not proven'
+    $pidValue=[int]$placement.process_id
+    $before=Shared-Counters (Json-Api '/api/worker/consent')
+    $script:report.shared_worker_phase='wrong-pin-refusal'
+    $admittedBefore=Shared-Integer (Json-Api '/api/admission').state.accepted
+    $bad=Shared-Request '/v1/chat/completions' $body $true ('0'*64)
+    Require ($bad.status -eq 409 -and ($bad.raw|ConvertFrom-Json).error.code -ceq 'worker_artifact_pin_mismatch') 'Wrong Worker artifact pin not rejected'
+    Require ((Shared-Integer (Json-Api '/api/admission').state.accepted) -eq $admittedBefore) 'Wrong pin changed actual admission count'
+    Shared-Same $before (Shared-Counters (Json-Api '/api/worker/consent'))
+    $script:report.shared_worker_phase='physical-json'
+    $watch=[Diagnostics.Stopwatch]::StartNew()
+    $r=Shared-Request '/v1/chat/completions' $body $true $Pin
+    $watch.Stop()
+    Require ($r.status -eq 200) 'Actual shared JSON request failed'
+    $u1=Shared-JsonTerminal ($r.raw|ConvertFrom-Json) $wireAlias
+    $after1=Shared-Counters (Json-Api '/api/worker/consent')
+    Shared-Delta $before $after1 $u1
+    Check-Resident $Alias $Pin 37
+    Require (@(Children).Count -eq 1 -and $pidValue -in @(Children)) 'Shared JSON GPU residency changed'
+    $jsonGpu=GpuMemory $pidValue
+    $jsonMs=[Math]::Round($watch.Elapsed.TotalMilliseconds,3)
+    $script:report.shared_worker_phase='physical-sse'
+    $body.stream=$true;$body.stream_options=@{include_usage=$true}
+    $watch.Restart()
+    $r=Shared-Request '/v1/chat/completions' $body $true $Pin
+    $watch.Stop()
+    Require ($r.status -eq 200) 'Actual shared SSE request failed'
+    $u2=Shared-SseTerminal $r.raw $wireAlias
+    $after2=Shared-Counters (Json-Api '/api/worker/consent')
+    Shared-Delta $after1 $after2 $u2
+    Check-Resident $Alias $Pin 37
+    Require (@(Children).Count -eq 1 -and $pidValue -in @(Children)) 'Shared SSE GPU residency changed'
+    $sseGpu=GpuMemory $pidValue
+    $sseMs=[Math]::Round($watch.Elapsed.TotalMilliseconds,3)
+    $script:report.shared_worker_phase='owner-pause'
+    $paused=Json-Api '/api/worker/consent' @{accepting_shared_work=$false}
+    Require ($paused.accepting_shared_work -eq $false -and $paused.ready -eq $false) 'Owner pause did not revoke Worker readiness'
+    Shared-Catalog $wireAlias $false $Pin
+    Require ((Shared-Request '/v1/chat/completions' $body $true $Pin).status -eq 503) 'Owner pause did not close shared intake'
+    Shared-Same $after2 (Shared-Counters (Json-Api '/api/worker/consent'))
+    $script:report.shared_worker_phase='complete'
+    [ordered]@{result='pass';scope='same-host authenticated shared chat, no Router, WAN, payment or delivery attestation';closed_by_default=$true;unauthenticated_refused=$true;owner_api_isolated=$true;wrong_pin_refused=$true;wrong_pin_admission_delta=0;owner_pause_refused=$true;warmup_and_refusals_excluded=$true;placement=$placement;json=@{usage=$u1;wall_ms=$jsonMs;gpu_memory=$jsonGpu};sse=@{usage=$u2;wall_ms=$sseMs;gpu_memory=$sseGpu};owner_terminal_counters=$after2;gpu_residency_proven=$true}
+}
+
+function Remove-SharedFixture([string]$Directory) {
+    $dir=Get-Item -LiteralPath $Directory
+    Require ($dir.PSIsContainer -and $dir.Name -ceq 'worker-pilot-fixture' -and -not ($dir.Attributes -band [IO.FileAttributes]::ReparsePoint)) 'Unexpected synthetic key directory'
+    # Validate the entire fresh directory before removing any file. Never
+    # recurse, follow reparse points, or remove any unrelated credential.
+    $owned=@(Get-ChildItem -LiteralPath $dir.FullName -Force)
+    foreach ($item in $owned) {
+        Require ($item.Name -cin @('worker.key','worker.key.commit') -and -not $item.PSIsContainer -and -not ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) 'Unexpected synthetic fixture path'
+    }
+    foreach ($item in $owned) { Remove-Item -LiteralPath $item.FullName -Force }
+    Require (@(Get-ChildItem -LiteralPath $dir.FullName -Force).Count -eq 0) 'Unexpected synthetic fixture directory contents'
+    Remove-Item -LiteralPath $dir.FullName
+    Require (-not (Test-Path -LiteralPath $Directory)) 'Synthetic fixture cleanup failed'
+}
+
 function Install-Model([string]$Name,[string]$File,[string]$Pin) {
     $modelfile=Join-Path $script:work ($Name+'.Modelfile')
     [IO.File]::WriteAllText($modelfile, ("FROM "+($File | ConvertTo-Json -Compress)+"`nPARAMETER num_thread 1`n"), (New-Object Text.UTF8Encoding($false)))
@@ -592,7 +757,7 @@ function Install-Model([string]$Name,[string]$File,[string]$Pin) {
 Require ($env:OS -eq 'Windows_NT' -and [Environment]::Is64BitOperatingSystem) 'Native 64-bit Windows is required'
 $exe=Exact-File $Binary $BinarySha256
 $chatFile=Exact-File $Chat $chatPin
-$embedFile=if (-not $ProductAnswerOnly) { Exact-File $Embed $embedPin } else { $null }
+$embedFile=if (-not $ProductAnswerOnly -and -not $SharedWorkerOnly) { Exact-File $Embed $embedPin } else { $null }
 $parentItem=Get-Item -LiteralPath $WorkParent
 Require ($parentItem.PSIsContainer -and -not ($parentItem.Attributes -band [IO.FileAttributes]::ReparsePoint)) 'Work parent must be an existing non-reparse directory'
 $parent=$parentItem.FullName
@@ -614,13 +779,20 @@ if ($ProductAnswerOnly) {
     $report.product_answer_only=$true
     $report.chat_profile=$ChatProfile
 }
+if ($SharedWorkerOnly) {
+    $report.scope='native Windows authenticated loopback shared chat on physical GPU; not actual Router, WAN, billing, or release'
+    $report.weights=@{chat=$chatPin}
+    $report.shared_worker_only=$true
+    $report.chat_profile=$ChatProfile
+}
+$workerFixtureKey=$null;$workerKeyDir=$null;$workerBase=''
 $stage='engine-package'
 $node=$null
 $http=$null
 $changed=@{}
 try {
     if (-not (Test-Path -LiteralPath $engine)) {
-        Require (-not $ProductAnswerOnly) 'Product-only retest requires the already installed official engine'
+        Require (-not $ProductAnswerOnly -and -not $SharedWorkerOnly) 'Retest requires the already installed official engine'
         Require (-not [string]::IsNullOrWhiteSpace($ArchiveDirectory)) 'Exact offline archive directory required; pilot never downloads'
         $offline=(Get-Item -LiteralPath $ArchiveDirectory).FullName
         $installer=& $exe engine install --backend $Backend --archive-dir $offline --directory $engine | ConvertFrom-Json
@@ -652,7 +824,27 @@ try {
         BURNCLOUD_LLAMA_ENGINE_DIR=$engine;BURNCLOUD_LLAMA_BACKEND=$Backend
         BURNCLOUD_MAX_LOADED_MODELS='2';BURNCLOUD_NUM_THREAD='1'
     }
-    if ($ProductAnswerOnly) { $settings.BURNCLOUD_MAX_LOADED_MODELS='1' }
+    if ($ProductAnswerOnly -or $SharedWorkerOnly) { $settings.BURNCLOUD_MAX_LOADED_MODELS='1' }
+    if ($SharedWorkerOnly) {
+        # Only a newly generated synthetic loopback credential. Never access an
+        # existing owner key, print it or preserve it in evidence.
+        $workerKeyDir=Join-Path $work 'worker-pilot-fixture'
+        Require (-not (Test-Path -LiteralPath $workerKeyDir)) 'Fresh Worker fixture directory required'
+        $keyInit=& $exe worker-key-init --directory $workerKeyDir 2>&1
+        Require ($LASTEXITCODE -eq 0) 'Synthetic Worker key provisioning failed'
+        $keyFile=Join-Path $workerKeyDir 'worker.key'
+        $keyItem=Get-Item -LiteralPath $keyFile
+        Require (-not $keyItem.PSIsContainer -and -not ($keyItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -and $keyItem.Length -eq 65) 'Unexpected synthetic Worker key file'
+        $workerFixtureKey=[IO.File]::ReadAllText($keyItem.FullName).TrimEnd([char]10)
+        Require ($workerFixtureKey -cmatch '^[0-9a-f]{64}$') 'Invalid synthetic Worker fixture format'
+        Require (-not (($keyInit|Out-String).Contains($workerFixtureKey))) 'Synthetic Worker provisioning leaked fixture'
+        $keyInit=$null
+        $settings.BURNCLOUD_WORKER_PORT='0'
+        $settings.BURNCLOUD_WORKER_MODEL='cuda-pilot-chat:latest'
+        $settings.BURNCLOUD_WORKER_SHA256='sha256:'+$chatPin
+        $settings.BURNCLOUD_WORKER_KEY_FILE=$keyItem.FullName
+        $settings.BURNCLOUD_WORKER_MAX_TOKENS='64'
+    }
     foreach ($key in $settings.Keys) {
         $changed[$key]=[Environment]::GetEnvironmentVariable($key,'Process')
         if ($null -eq $settings[$key]) { Remove-Item -LiteralPath ('Env:'+$key) -ErrorAction SilentlyContinue }
@@ -666,10 +858,14 @@ try {
     while ([DateTime]::UtcNow -lt $deadline) {
         Require (-not $node.HasExited) 'Isolated Node stopped before readiness'
         $line=(Read-StartupLog $stdout)+(Read-StartupLog $stderr)
-        if ($line -match 'http://127\.0\.0\.1:[1-9][0-9]{0,4}') { $base=$Matches[0]; break }
+        if ($SharedWorkerOnly) {
+            if ($line -match 'BurnCloud Node [^\r\n]*?(http://127\.0\.0\.1:[1-9][0-9]{0,4})/ui') { $base=$Matches[1] }
+            if ($line -match 'BurnCloud Worker [^\r\n]*?(http://127\.0\.0\.1:[1-9][0-9]{0,4})(?:\r?\n|$)') { $workerBase=$Matches[1] }
+            if ($base -and $workerBase -and $base -cne $workerBase) { break }
+        } elseif ($line -match 'http://127\.0\.0\.1:[1-9][0-9]{0,4}') { $base=$Matches[0]; break }
         Start-Sleep -Milliseconds 200
     }
-    Require ($base.Length -gt 0) 'Isolated Node did not listen'
+    Require ($base.Length -gt 0 -and (-not $SharedWorkerOnly -or ($workerBase.Length -gt 0 -and $base -cne $workerBase))) 'Isolated Node or Worker did not listen'
     $env:BURNCLOUD_HOST=$base
     # Use only the private loopback endpoint: no proxy or redirects, even
     # when the machine has a separately configured system HTTP proxy.
@@ -690,7 +886,10 @@ try {
     $embedAlias=if ($Backend -eq 'cuda13') {'cuda-pilot-embed'} else {'vulkan-pilot-embed'}
     Install-Model $chatAlias $chatFile $chatPin
     $aliases=@($chatAlias)
-    if ($ProductAnswerOnly) {
+    if ($SharedWorkerOnly) {
+        $stage='physical-shared-worker-chat'
+        $report.shared_worker=Shared-PhysicalChat $chatAlias $chatPin
+    } elseif ($ProductAnswerOnly) {
         $stage='visible-answer'
         $report.product_answer=[ordered]@{result='fail';route='/api/generate';stream=$false;non_thinking_requested=$true;hard_thinking_control=$true}
         $clock=[Diagnostics.Stopwatch]::StartNew()
@@ -758,6 +957,7 @@ try {
     }
     $stage='owned-unload'
     $ids=@(Children)
+    if ($SharedWorkerOnly) { $ids=@($ids+@([int]$report.shared_worker.placement.process_id) | Select-Object -Unique) }
     foreach ($alias in $aliases) {
         $null=Json-Api '/api/generate' @{model=$alias;keep_alive=0;stream=$false}
     }
@@ -773,6 +973,11 @@ try {
     }
     $report.device_after=Device
     $report.unload_proven=$true
+    if ($SharedWorkerOnly) {
+        $report.shared_worker.unload_proven=$true
+        Require ($report.device_after.used_mib -le $report.device_before.used_mib+128) 'Shared GPU unload did not return near the original device baseline'
+        $report.shared_worker.device_baseline_restored=$true
+    }
     if ($EnduranceSeconds -gt 0) {
         $report.endurance.unload_pending=$false
         $report.endurance.unload_proven=$true
@@ -783,12 +988,24 @@ try {
 } catch {
     $report.failure_stage=$stage
     $report.failure_type=$_.Exception.GetType().Name
-    [Console]::Error.WriteLine("GPU pilot failed at ${stage}: "+$_.Exception.Message)
+    if ($SharedWorkerOnly) {
+        # A malformed Worker response/HTTP exception can contain its input.
+        # Preserve stage/type only, never untrusted response or fixture key.
+        [Console]::Error.WriteLine("Shared GPU pilot failed at ${stage}: "+$report.failure_type)
+    } else { [Console]::Error.WriteLine("GPU pilot failed at ${stage}: "+$_.Exception.Message) }
 } finally {
     if ($null -ne $http) { $http.Dispose() }
     if ($null -ne $node -and -not $node.HasExited) {
         try { $node.Kill(); Require ($node.WaitForExit(10000)) 'Owned Node cleanup timed out'  } catch { $report.result='fail'; $report.failure_stage='owned-process-cleanup' }
     }
+    if ($SharedWorkerOnly -and $null -ne $workerKeyDir -and (Test-Path -LiteralPath $workerKeyDir)) {
+        # Only known generated files beneath the owned new directory.
+        try {
+            Remove-SharedFixture $workerKeyDir
+            $report.synthetic_fixture_removed=$true
+        } catch { $report.result='fail';$report.failure_stage='synthetic-fixture-cleanup' }
+    }
+    $workerFixtureKey=$null
     foreach ($key in $changed.Keys) {
         if ($null -eq $changed[$key]) { Remove-Item -LiteralPath ('Env:'+$key) -ErrorAction SilentlyContinue }
         else { [Environment]::SetEnvironmentVariable($key,$changed[$key],'Process') }
