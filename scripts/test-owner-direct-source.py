@@ -48,9 +48,10 @@ def stop(proc):
         except subprocess.TimeoutExpired:proc.kill();proc.wait(timeout=10)
 
 
-def receiver(root,binary,ticket,pin,size,expect):
+def receiver(root,binary,ticket,pin,size,expect,parallelism=None):
     root.mkdir()
     e=env(root)
+    if parallelism is not None:e["BURNCLOUD_P2P_PARALLELISM"]=str(parallelism)
     log=root/"receiver.log"
     with log.open("wb") as out:
         p=subprocess.Popen([str(binary),"serve"],cwd=root,env=e,
@@ -70,6 +71,9 @@ def receiver(root,binary,ticket,pin,size,expect):
             time.sleep(.15)
         else:raise ValueError("receiver readiness timeout")
         e["BURNCLOUD_HOST"]=host
+        if parallelism is not None:
+            with opener.open(host+"/api/p2p",timeout=4) as result:initial=json.load(result)
+            need(initial.get("parallelism")==parallelism and initial.get("receive_only") is True,"actual receive parallelism mismatch before ticket")
         with ticket.open("rb") as input:
             q=subprocess.run([str(binary),"p2p","fetch","one-shot-copy","--sha256",pin,
                               "--bytes",str(size),"-"],env=e,cwd=root,stdin=input,
@@ -77,6 +81,7 @@ def receiver(root,binary,ticket,pin,size,expect):
         with opener.open(host+"/api/p2p",timeout=4) as result:s=json.load(result)
         blob=root/"models"/"blobs"/("sha256-"+pin)
         need(s.get("receive_only") is True and not s.get("shares"),"receiver-only policy failure")
+        if parallelism is not None:need(s.get("parallelism")==parallelism,"actual receive parallelism changed")
         if expect:
             last=s.get("last") or {}
             need(q.returncode==0 and blob.is_file() and blob.stat().st_size==size and sha(blob)==pin,
@@ -102,6 +107,7 @@ def sustained_case(owner,a,root,binary,pem,key,pin,size):
     except ValueError:pass
     else:raise ValueError("mixed profiles accepted")
     a.serve_probe=False
+    a.sender_cc="bbr3"
     need(owner["source_profile"](a)==("full-acquisition",7200),"explicit full profile")
     out=root/"full-receipts";a.output_dir=out
     with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as sock:
@@ -124,18 +130,20 @@ def sustained_case(owner,a,root,binary,pem,key,pin,size):
         need(receipt["source_profile"]=="full-acquisition" and receipt["first_probe_stop_ms"] is None and
              10<=receipt["effective_ready_seconds"]<=25 and receipt["requested_full_lease_seconds"]==25 and
              receipt["shutdown_reserve_seconds"]==0,"full ready receipt bounds")
+        need(receipt.get("requested_sender_congestion_control")==receipt.get("confirmed_sender_congestion_control")=="bbr3","explicit actual source CC missing")
         cipher=out/"ticket.cms";opaque=root/"full-synthetic-ticket.private"
         need(sha(cipher)==receipt["cipher_sha256"],"full cipher mismatch")
         subprocess.run(["openssl","cms","-decrypt","-binary","-inform","DER","-recip",str(pem),
                         "-inkey",str(key),"-in",str(cipher),"-out",str(opaque)],check=True,
                        stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
-        receiver(root/"full-receiver",binary,opaque,pin,size,True)
+        receiver(root/"full-receiver",binary,opaque,pin,size,True,parallelism=1)
         opaque.unlink()
         # Prove the full source is still active more than the synthetic
         # one-shot 5 s after first prepared bytes, rather than trusting CLI flags.
         until=time.monotonic()+12;observed=False
         while time.monotonic()<until:
             status=json.loads((out/"status.json").read_text())
+            need(status.get("requested_sender_congestion_control")==status.get("confirmed_sender_congestion_control")=="bbr3","source status CC missing")
             first=status.get("first_prepared_elapsed_ms")
             if status["state"]=="full-transfer-started" and first is not None and status["elapsed_since_ready_ms"]-first>=5500:
                 observed=True;break
@@ -150,7 +158,9 @@ def sustained_case(owner,a,root,binary,pem,key,pin,size):
         stopped=json.loads((out/"stop-receipt.json").read_text())
         need(stopped["reason"]=="full-lease-ended" and stopped["grant_revoked"] and
              stopped["owned_process_stopped"] and not list(root.glob("bc-owner-source-*")),"full source cleanup")
-        return {"full_profile_explicit":True,"full_profile_receipt_no_probe_cutoff":True,
+        need(stopped.get("requested_sender_congestion_control")==stopped.get("confirmed_sender_congestion_control")=="bbr3","stop receipt CC missing")
+        return {"requested_sender_congestion_control":"bbr3","confirmed_sender_congestion_control":"bbr3","confirmed_receiver_parallelism":1,
+                "full_profile_explicit":True,"full_profile_receipt_no_probe_cutoff":True,
                 "full_source_beyond_probe_cutoff":True,"full_fixture_bytes":size,"full_origin_bytes":0,
                 "full_independent_sha":True,"full_lease_revoked":True,"full_owned_process_stopped":True}
     finally:

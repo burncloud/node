@@ -5,7 +5,7 @@ $source=Join-Path $PSScriptRoot 'test-native-pinned-model-p2p.ps1'
 $tokens=$null;$errors=$null
 $ast=[Management.Automation.Language.Parser]::ParseFile($source,[ref]$tokens,[ref]$errors)
 if ($errors.Count -gt 0) { throw ($errors | Out-String) }
-$wanted=@('Require','Check-FollowOnOptIn','Check-TicketEnvelope','Start-NoBomTicketChild','Count-Exact','Expected-RelayPolicy','Decode-OwnedRelayConfig','Check-ReceiverStatus','Local-Directory','Local-File','Resolve-PrivateTicketFile','Resolve-OwnerRelayAuthPath','Read-OwnedRelayConfig','Check-ModelProof','Phase-Observation','Network-Observation','Transport-Observation','Probe-Receipt','Transfer-Totals','Transfer-Receipt','Partial-Observation','Full-Transfer-Sample','Check-ForcedRoute')
+$wanted=@('Require','Check-FollowOnOptIn','Check-TicketEnvelope','Start-NoBomTicketChild','Count-Exact','Expected-RelayPolicy','Decode-OwnedRelayConfig','Requested-DirectParallelism','Check-ReceiverStatus','Local-Directory','Local-File','Resolve-PrivateTicketFile','Resolve-OwnerRelayAuthPath','Read-OwnedRelayConfig','Check-ModelProof','Phase-Observation','Network-Observation','Transport-Observation','Probe-Receipt','Transfer-Totals','Transfer-Receipt','Partial-Observation','Full-Transfer-Sample','Check-ForcedRoute')
 $defs=@($ast.EndBlock.Statements | Where-Object {$_ -is [Management.Automation.Language.FunctionDefinitionAst] -and $_.Name -in $wanted})
 if ($defs.Count -ne $wanted.Count) { throw 'Missing receipt functions' }
 . ([ScriptBlock]::Create(($defs | ForEach-Object {$_.Extent.Text}) -join "`n"))
@@ -463,6 +463,24 @@ $burst=Probe-Receipt $front 300
 Require ($burst.verified_goodput_bps -ge 524288L -and $burst.recent_verified_goodput_bps -lt 524288L -and $burst.result -ceq 'fail') 'Front loaded speed must not pass after sustained slowdown';$passed++
 $probe[-1].origin_bytes=1L
 Expect-Failure {Probe-Receipt $probe 300} 'Invalid monotonic probe accounting'
+# Direct serial experiment is explicit and must be confirmed before any transfer.
+Require ((Requested-DirectParallelism $false 1 $true $true $true) -eq 0) 'Omitted tuning changed existing policy';$passed++
+foreach($width in @(1,2,6)) {
+    Require ((Requested-DirectParallelism $true $width $false $false $false) -eq $width) 'Direct ceiling was altered';$passed++
+}
+Expect-Failure {Requested-DirectParallelism $true 1 $true $false $false} 'direct-only acquisition'
+Expect-Failure {Requested-DirectParallelism $true 1 $false $true $false} 'direct-only acquisition'
+Expect-Failure {Requested-DirectParallelism $true 1 $false $false $true} 'direct-only acquisition'
+Expect-Failure {Requested-DirectParallelism $true 0 $false $false $false} 'Invalid explicit receiver parallelism'
+Expect-Failure {Requested-DirectParallelism $true 7 $false $false $false} 'Invalid explicit receiver parallelism'
+$directStatus=[pscustomobject]@{enabled=$true;receive_only=$true;relay=$false;relay_policy='disabled';source_file=$false;uploaded=0L;shares=@();peers=@();network_observation=$null}
+Check-ReceiverStatus $directStatus $false 'disabled';$passed++
+Expect-Failure {Check-ReceiverStatus $directStatus $false 'disabled' $false $false $false 1} 'Missing actual receiver parallelism'
+$directStatus|Add-Member -NotePropertyName parallelism -NotePropertyValue 1L
+Check-ReceiverStatus $directStatus $false 'disabled' $false $false $false 1;$passed++
+Expect-Failure {Check-ReceiverStatus $directStatus $false 'disabled' $false $false $false 6} 'Actual receiver parallelism differs'
+$directStatus.parallelism='1'
+Expect-Failure {Check-ReceiverStatus $directStatus $false 'disabled' $false $false $false 1} 'Expected integer metric'
 # Force-relay is opt-in and must bind both owner config and actual receiver policy.
 Require ((Expected-RelayPolicy $true $true $true $true) -ceq 'custom') 'Force-relay custom policy mismatch';$passed++
 Expect-Failure {Expected-RelayPolicy $true $false $false $true} 'RelayOnly requires'

@@ -15,6 +15,7 @@ param(
     [switch]$ProbeOnly,
     [ValidateSet('Resume','Cold')][string]$ProbeProfile='Resume',
     [switch]$RequireTwoRelayEndpoints,
+    [ValidateRange(1,6)][int]$ReceiverParallelism=1,
     [ValidateRange(60,14400)][int]$MaxTransferSeconds=7200,
     [switch]$SeedOnceAfterVerified,
     [string]$SeedWorkDirectory,
@@ -122,7 +123,15 @@ function Decode-OwnedRelayConfig([byte[]]$Raw,[string]$Pin) {
     # port, duplicates, allowlist size and transport policy.
     return [Text.Encoding]::ASCII.GetString($Raw)
 }
-function Check-ReceiverStatus([object]$State,[bool]$AllowRelay,[string]$ExpectedPolicy,[bool]$ForceRelay=$false,[bool]$DualLimits=$false,[bool]$ExpectAuth=$false) {
+# Explicit direct-only tuning is confined to this single receiver. Omission
+# preserves the exact candidate default, and never changes a relay fixture.
+function Requested-DirectParallelism([bool]$Explicit,[int]$Value,[bool]$AllowRelay,[bool]$DualLimits,[bool]$FollowOn=$false) {
+    if (-not $Explicit) {return 0}
+    Require (-not $AllowRelay -and -not $DualLimits -and -not $FollowOn) 'Explicit receiver parallelism requires direct-only acquisition without follow-on serving'
+    Require ($Value -ge 1 -and $Value -le 6) 'Invalid explicit receiver parallelism'
+    return $Value
+}
+function Check-ReceiverStatus([object]$State,[bool]$AllowRelay,[string]$ExpectedPolicy,[bool]$ForceRelay=$false,[bool]$DualLimits=$false,[bool]$ExpectAuth=$false,[int]$ExpectedParallelism=0) {
     Require ($State.enabled -is [bool] -and $State.enabled -and $State.receive_only -is [bool] -and $State.receive_only) 'Not receiver-only'
     Require ($State.relay -is [bool] -and $State.relay -eq $AllowRelay) 'Unexpected relay policy'
     Require ($State.relay_policy -is [string] -and $State.relay_policy -ceq $ExpectedPolicy) 'Actual receiver relay policy differs from requested policy'
@@ -150,6 +159,11 @@ function Check-ReceiverStatus([object]$State,[bool]$AllowRelay,[string]$Expected
                  $null -ne $State.PSObject.Properties['download_limit_bps']) 'Missing actual dual-stream limit observation'
         Require ((Count-Exact $State.parallelism) -eq 2L -and
                  (Count-Exact $State.download_limit_bps) -eq 2097152L) 'Actual dual-stream limits differ from controlled fixture'
+    }
+    if ($ExpectedParallelism -ne 0) {
+        Require ($ExpectedParallelism -ge 1 -and $ExpectedParallelism -le 6 -and -not $AllowRelay -and -not $ForceRelay -and -not $DualLimits -and $ExpectedPolicy -ceq 'disabled') 'Explicit receiver parallelism requires direct-only acquisition'
+        Require ($null -ne $State.PSObject.Properties['parallelism']) 'Missing actual receiver parallelism'
+        Require ((Count-Exact $State.parallelism) -eq $ExpectedParallelism) 'Actual receiver parallelism differs from request'
     }
     Require ($State.source_file -is [bool] -and -not $State.source_file) 'Unexpected persisted source configuration'
     Require ((Count-Exact $State.uploaded) -eq 0 -and @($State.shares).Count -eq 0 -and @($State.peers).Count -eq 0) 'Receiver shared data or saved peers'
@@ -662,6 +676,7 @@ Require (-not $ProbeOnly -or ($MaxTransferSeconds -ge 300 -and $MaxTransferSecon
 $ProbeProfile=if ($ProbeProfile -ieq 'Cold') {'Cold'} else {'Resume'}
 Require ($ProbeProfile -ceq 'Resume' -or $ProbeOnly) 'Cold profile is for bounded probes only'
 Require (-not $RequireTwoRelayEndpoints -or ($ProbeOnly -and $RelayOnly)) 'Two relay endpoint proof requires explicit forced-relay bounded probe'
+$explicitParallelism=Requested-DirectParallelism ($PSBoundParameters.ContainsKey('ReceiverParallelism')) $ReceiverParallelism ([bool]$Relay) ([bool]$RequireTwoRelayEndpoints) ([bool]$SeedOnceAfterVerified)
 Require ($env:OS -eq 'Windows_NT' -and [Environment]::Is64BitOperatingSystem) 'Native x64 Windows required'
 $exe=(Local-File $Binary).FullName
 Require ((Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant() -ceq $BinarySha256) 'Binary SHA mismatch'
@@ -707,6 +722,7 @@ New-Item -ItemType Directory -Path $work | Out-Null
 $reportPath=Join-Path $work 'p2p-model-report.json'
 $report=[ordered]@{result='fail';probe_profile=$ProbeProfile;require_two_relay_endpoints=[bool]$RequireTwoRelayEndpoints;scope='native pinned Qwen3-4B model acquisition only; no GPU or production claim';binary_sha256=$BinarySha256;source_sha=$SourceSha;model=$model;sha256=$pin;bytes=$bytes;relay_allowed=[bool]$Relay;requested_relay_policy=$relayPolicy;requested_relay_only=[bool]$RelayOnly;requested_relay_auth_configured=[bool]$expectAuth;relay_only_route_proven=$false;start_utc=[DateTime]::UtcNow.ToString('o')}
 if ($relayPolicy -ceq 'custom') { $report.owned_relay_config_sha256=$OwnedRelaySha256 }
+if ($explicitParallelism -gt 0) { $report.requested_parallelism=[long]$explicitParallelism }
 $stage='isolated-receiver'
 $probeStopped=$false
 $node=$null;$fetch=$null;$http=$null
@@ -723,6 +739,7 @@ try {
     if ($relayPolicy -ceq 'custom') { $settings['BURNCLOUD_P2P_RELAY_URLS']=$relayConfig }
     if ($expectAuth) { $settings['BURNCLOUD_P2P_RELAY_AUTH_FILE']=$relayAuthPath }
     if ($RelayOnly) { $settings['BURNCLOUD_P2P_RELAY_ONLY']='1' }
+    if ($explicitParallelism -gt 0) { $settings['BURNCLOUD_P2P_PARALLELISM']=[string]$explicitParallelism }
     if ($RequireTwoRelayEndpoints) {
         $settings['BURNCLOUD_P2P_PARALLELISM']='2'
         $settings['BURNCLOUD_P2P_DOWNLOAD_BPS']='2097152'
@@ -753,7 +770,8 @@ try {
     $runtime=Local-Json '/api/runtime'
     Require ($runtime.runtime -ceq 'burncloud-node' -and -not $runtime.inference) 'Expected Node without inference engine'
     $initialReceiver=Local-Json '/api/p2p'
-    Check-ReceiverStatus $initialReceiver ([bool]$Relay) $relayPolicy ([bool]$RelayOnly) ([bool]$RequireTwoRelayEndpoints) ([bool]$expectAuth)
+    Check-ReceiverStatus $initialReceiver ([bool]$Relay) $relayPolicy ([bool]$RelayOnly) ([bool]$RequireTwoRelayEndpoints) ([bool]$expectAuth) $explicitParallelism
+    if ($explicitParallelism -gt 0) { $report.confirmed_parallelism=Count-Exact $initialReceiver.parallelism }
     if ($RequireTwoRelayEndpoints) {
         $report.confirmed_parallelism=Count-Exact $initialReceiver.parallelism
         $report.confirmed_download_limit_bps=Count-Exact $initialReceiver.download_limit_bps
@@ -799,7 +817,7 @@ try {
                 $exited=$fetch.WaitForExit([int][Math]::Max(1,[Math]::Min(15000,$remaining)))
                 if ($exited) {break}
                 $state=Local-Json '/api/p2p' $null 3000
-                Check-ReceiverStatus $state ([bool]$Relay) $relayPolicy ([bool]$RelayOnly) ([bool]$RequireTwoRelayEndpoints) ([bool]$expectAuth)
+                Check-ReceiverStatus $state ([bool]$Relay) $relayPolicy ([bool]$RelayOnly) ([bool]$RequireTwoRelayEndpoints) ([bool]$expectAuth) $explicitParallelism
                 if (@($state.active).Count -gt 0 -or $null -ne $state.last) {
                     $ob=Partial-Observation $state $model $pin $bytes ([bool]$Relay) $relayPolicy ([bool]$RelayOnly) $sourceSlots ([bool]$expectAuth)
                     $paths=@();$slots=@()
@@ -842,6 +860,7 @@ try {
                     if ($MaxTransferSeconds*1000L-$timer.ElapsedMilliseconds -lt 3100L) {continue}
                     try {
                         $state=Local-Json '/api/p2p' $null 3000
+                        if ($explicitParallelism -gt 0) { Check-ReceiverStatus $state ([bool]$Relay) $relayPolicy ([bool]$RelayOnly) ([bool]$RequireTwoRelayEndpoints) ([bool]$expectAuth) $explicitParallelism }
                         $row=Full-Transfer-Sample $state $model $pin $bytes ([bool]$Relay) $relayPolicy ([bool]$RelayOnly) ([bool]$expectAuth) ([long]$timer.ElapsedMilliseconds) $prior
                         $prior=$row
                         $report.full_transfer_trace.available_samples++
@@ -863,7 +882,8 @@ try {
             Require $exited 'P2P transfer timed out; rerun the same dedicated cache to resume'
             Require ($fetch.ExitCode -eq 0 -and -not $node.HasExited) 'P2P fetch failed; no origin fallback'
             $state=Local-Json '/api/p2p'
-            Check-ReceiverStatus $state ([bool]$Relay) $relayPolicy ([bool]$RelayOnly) ([bool]$RequireTwoRelayEndpoints) ([bool]$expectAuth)
+            Check-ReceiverStatus $state ([bool]$Relay) $relayPolicy ([bool]$RelayOnly) ([bool]$RequireTwoRelayEndpoints) ([bool]$expectAuth) $explicitParallelism
+            if ($explicitParallelism -gt 0) { $report.final_confirmed_parallelism=Count-Exact $state.parallelism }
             $report.network_observation=Network-Observation $state
             $report.transfer=Transfer-Receipt $state.last $model $pin $bytes
             Require ($Relay -or $report.transfer.relay_bytes -eq 0L) 'Unexpected relay bytes'
@@ -893,7 +913,7 @@ try {
         # probe may still be active; this is read-only and time-bounded.
         try {
             $state=Local-Json '/api/p2p' $null 3000
-            Check-ReceiverStatus $state ([bool]$Relay) $relayPolicy ([bool]$RelayOnly) ([bool]$RequireTwoRelayEndpoints) ([bool]$expectAuth)
+            Check-ReceiverStatus $state ([bool]$Relay) $relayPolicy ([bool]$RelayOnly) ([bool]$RequireTwoRelayEndpoints) ([bool]$expectAuth) $explicitParallelism
             $report.network_observation=Network-Observation $state
             $report.partial_observation=Partial-Observation $state $model $pin $bytes ([bool]$Relay) $relayPolicy ([bool]$RelayOnly) $null ([bool]$expectAuth)
             $report.partial_observation_status='available'
