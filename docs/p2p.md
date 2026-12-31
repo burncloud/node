@@ -371,3 +371,29 @@ CI 对同一模板及候选二进制在可丢弃的托管 Linux VM 中使用唯�
 须等待同所有者 `seed-control status` 成功、确认 digest/bytes/identity、实际新启动无恢复授权。
 源 `uploaded` 是已准备通过授权检查、交给传输层的字节，并非 QUIC ACK 或接收者已验字节；
 端到端验收以接收端完整 SHA/数量、peer/origin/路径为准。
+
+### 官方 CUDA / llama.cpp 原始归档常驻种子（Linux）
+
+与 GGUF 常驻源使用相同的专用非 root、明确绑定/限速、私有 Unix 控制和短期可撤销授权机制，
+但归档清单只能来自客户端内置的官方 `b13799` catalog，不能自行指定可执行文件 SHA、URL 或任意归档。
+以下仅为隔离回环测试配置，实际源端地址和端口须授权：
+
+```sh
+burncloud engine seed-resident --backend cuda13 --target-os windows \
+  --archive-dir /absolute/private/verified-official-archives \
+  --root /absolute/private/archive-resident-state --bind-ip 127.0.0.1 \
+  --port 45832 --upload-bps 2097152
+burncloud seed-control --root /absolute/private/archive-resident-state status
+burncloud seed-control --root /absolute/private/archive-resident-state issue \
+  --seconds 120 --ticket-file /absolute/private/cuda-pair.ticket
+burncloud seed-control --root /absolute/private/archive-resident-state revoke GRANT_ID
+```
+
+Windows CUDA 13.5 选择的两件原始包必须名称、长度及 SHA 全部匹配内置 catalog，所有文件在监听前
+逐一验证并保持只读句柄。不会复制源端大文件，也不会安装、运行或重新编译 llama.cpp/CUDA。每次签发
+返回两个独立 grant ID，将一组私有 ticket 原子写入同一个新 0600 文件（每行一个）。撤销一个 grant
+仅撤销对应归档，整个 bundle 获取需要两件归档的有效授权；该操作不影响模型源或其他 grant。
+既有接收命令 `engine peer-fetch --backend cuda13 --target-os windows --ticket-file <私有文件> --cache-dir <本机目录>`
+可按相同独立 pin 逐片校验并续用已经验证的分片。正式安装及 GPU 测试须在目标 Windows 原生环境单独验收。
+归档源的状态根与模型源隔离，marker pin 和配置固定，重启不恢复授权。归档常驻仍由运维明确批准后运行，
+不覆盖当前模型源端口、状态或已有业务服务。系统测试仅证明归档身份及 P2P，不代表真实 GPU/WAN 性能。

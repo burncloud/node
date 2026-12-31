@@ -525,6 +525,44 @@ jobs:
           path: ${{ runner.temp }}/official-engine-peer-evidence.json
           if-no-files-found: error
           retention-days: 7
+      - name: Actual catalog-only resident CUDA pair and independent grants (no GPU)
+        id: resident_cuda_pair
+        if: matrix.group == 'peer-systemd'
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]] && git rev-parse --verify HEAD^1 >/dev/null 2>&1; then
+            changed="$(git diff --name-only HEAD^1 HEAD)"
+            if ! grep -Eq '^(src/p2p/resident\.rs|src/external_engine/install\.rs|src/external_engine/install/peer\.rs|scripts/test-resident-cuda-pair\.py)$' <<<"$changed"; then
+              echo "Resident archive implementation unchanged"
+              exit 0
+            fi
+          fi
+          root="$RUNNER_TEMP/resident-cuda-originals"
+          mkdir -m 700 "$root"
+          base=https://github.com/ggml-org/llama.cpp/releases/download/b13799
+          for name in llama-b13799-bin-win-cuda-13.5-x64.zip cudart-llama-bin-win-cuda-13.5-x64.zip; do
+            curl -fLsS --retry 1 --max-time 180 "$base/$name" -o "$root/$name"
+          done
+          (cd "$root"
+            printf '%s  %s\n' 571974aa30b8930af61d55cbd591d9906daea97d881cbbf9e3c77eb0d9ddab08 llama-b13799-bin-win-cuda-13.5-x64.zip c2bf4cc202bfbaaa7a0b75f5082457c3811326947bb216059b72839d844e9cba cudart-llama-bin-win-cuda-13.5-x64.zip | sha256sum -c -
+            [[ $(stat -c '%s' llama-b13799-bin-win-cuda-13.5-x64.zip) == 230873930 ]]
+            [[ $(stat -c '%s' cudart-llama-bin-win-cuda-13.5-x64.zip) == 426314199 ]])
+          sudo unshare --net -- bash -c '
+            set -euo pipefail
+            ip link set lo up
+            [[ $(ip -o link show | wc -l) == 1 ]]
+            runuser -u "$1" -- python3 "$2" --binary "$3" --archive-dir "$4" --manifest "$5" --report "$6"
+          ' _ "$(id -un)" "$PWD/scripts/test-resident-cuda-pair.py" "$PWD/target/release/burncloud" "$root" "$PWD/dist/release-candidate.json" "$RUNNER_TEMP/resident-cuda-pair-evidence.json"
+          echo 'resident_cuda_proved=true' >> "$GITHUB_OUTPUT"
+      - name: Publish actual resident CUDA pair evidence when changed
+        if: matrix.group == 'peer-systemd' && steps.resident_cuda_pair.outputs.resident_cuda_proved == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: burncloud-node-resident-cuda-pair-evidence
+          path: ${{ runner.temp }}/resident-cuda-pair-evidence.json
+          if-no-files-found: error
+          retention-days: 7
       - name: Actual metadata-only CUDA mirror qualification (synthetic HEAD, no archive payload)
         if: matrix.group == 'peer-systemd'
         timeout-minutes: 3
