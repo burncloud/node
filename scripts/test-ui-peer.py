@@ -178,6 +178,7 @@ def test(args, manifest, root, out):
                 exported = json.loads(page.locator('#supportReport').input_value())
                 require(exported['engine_install_failure'] == expected_engine_failure,
                         'browser export missing typed no-source diagnostic')
+                capture(page, 'engine-source-unavailable.png')
                 page.locator('#manager .close').click()
                 page.locator('#peerMenu').click()
                 page.locator('#peerContent').wait_for(state='visible')

@@ -2146,6 +2146,30 @@ fn install(selection: Selection, backend: Backend, dest: &Path, archive_dir: &Pa
 mod tests {
     use super::*;
     #[test]
+    fn observed_archive_corruption_is_typed_and_never_overwritten() -> Result<()> {
+        use crate::diagnostics::DeploymentCode;
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("fixture.zip");
+        let asset = Asset {
+            name: "fixture.zip".into(),
+            bytes: 3,
+            sha256: hex::encode(Sha256::digest(b"abc")),
+            url: "https://invalid.example/never-requested".into(),
+        };
+        fs::write(&path, b"abc")?;
+        drop(verified_archive(&path, &asset)?);
+        for wrong in [b"abd".as_slice(), b"a".as_slice()] {
+            fs::write(&path, wrong)?;
+            let error = verified_archive(&path, &asset).expect_err("corrupt original refused");
+            assert_eq!(
+                DeploymentCode::observed(&error, DeploymentCode::InstallFailed),
+                DeploymentCode::Integrity
+            );
+            assert_eq!(fs::read(&path)?, wrong);
+        }
+        Ok(())
+    }
+    #[test]
     fn pinned_selections_and_redirects() -> Result<()> {
         let a = Selection::for_platform("linux", "x86_64", Backend::Cpu)?;
         assert_eq!(a.assets[0].bytes, 24_876_045);
