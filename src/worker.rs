@@ -317,6 +317,7 @@ struct Active {
 }
 struct Inner {
     config: Config,
+    owner_instance_id: String,
     store: Store,
     engine: Engine,
     active: RwLock<Option<Active>>,
@@ -353,8 +354,14 @@ impl Worker {
             .await
             .context("cannot bind Worker loopback port")?;
         let recovery_enabled = config.recovery;
+        // Random public process identity for local stale-snapshot defense,
+        // not an authentication secret, token, or stable device identifier.
+        let mut owner_instance = [0u8; 16];
+        getrandom::fill(&mut owner_instance)
+            .map_err(|_| anyhow::anyhow!("cannot initialize owner consent instance"))?;
         let worker = Self(Arc::new(Inner {
             config,
+            owner_instance_id: hex::encode(owner_instance),
             store,
             engine,
             active: RwLock::new(None),
@@ -475,7 +482,7 @@ impl Worker {
         );
         Ok(a)
     }
-    async fn activate(&self) -> Result<()> {
+    async fn activate(&self, expected_revision: Option<u64>) -> Result<()> {
         let _serial = self
             .0
             .activation
@@ -484,12 +491,16 @@ impl Worker {
         self.verify_key()
             .await
             .context(ActivationStage("credential"))?;
-        let epoch = self
-            .0
-            .engine
-            .admission()
-            .begin_shared_activation()
-            .context(ActivationStage("admission"))?;
+        let gate = self.0.engine.admission();
+        let epoch = match expected_revision {
+            Some(revision) => gate
+                .begin_guarded_shared_activation(revision)
+                .context(ActivationStage("admission"))?
+                .context(ActivationStage("owner_guard_stale"))?,
+            None => gate
+                .begin_shared_activation()
+                .context(ActivationStage("admission"))?,
+        };
         *self.0.active.write().await = None;
         let m = self
             .0
@@ -669,9 +680,24 @@ impl Worker {
     }
     pub async fn owner_status(&self) -> Value {
         let _ = self.verify_key().await;
-        let ready = self.current().await.is_ok();
-        let mut status = json!({"accepting_shared_work":self.0.engine.admission().snapshot().accepting_shared_work,
+        let active = self.current().await.ok();
+        let admission = self.0.engine.admission().snapshot();
+        let ready = active.is_some_and(|a| a.epoch == admission.shared_revision())
+            && admission.accepting_new_work
+            && admission.accepting_shared_work
+            && admission.queued < admission.queue_capacity;
+        let owner_activation_busy = self.0.activation.try_lock().is_err();
+        let owner_guard = if owner_activation_busy {
+            Value::Null
+        } else {
+            json!({"schema":1,"instance_id":self.0.owner_instance_id,
+                "revision":admission.shared_revision().to_string(),
+                "model_sha256":self.0.config.digest})
+        };
+        let mut status = json!({"accepting_shared_work":admission.accepting_shared_work,
                "ready":ready,"model":self.0.config.model,
+               "owner_activation_in_progress":owner_activation_busy,
+               "owner_activation_guard":owner_guard,
                "shared_usage_observation":self.0.engine.shared_usage_observation(),
                "scope":"authenticated loopback Worker only; closed on restart or local owner pause"});
         match &self.0.config.mode {
@@ -689,16 +715,47 @@ impl Worker {
         }
         status
     }
-    pub async fn owner_set(&self, accept: bool) -> Response {
-        if accept {
-            if let Err(error) = self.activate().await {
+    pub async fn owner_set(&self, request: Consent) -> Response {
+        if request.accepting_shared_work {
+            let expected_revision = match request.expected_owner_guard {
+                Some(guard) => {
+                    match guard.validate(&self.0.owner_instance_id, &self.0.config.digest) {
+                        Ok(revision) => Some(revision),
+                        Err(StatusCode::CONFLICT) => return owner_guard_conflict(),
+                        Err(_) => {
+                            return error(
+                                StatusCode::BAD_REQUEST,
+                                "invalid owner activation guard",
+                            );
+                        }
+                    }
+                }
+                None => None, // Existing explicitly invoked owner API remains compatible.
+            };
+            if expected_revision.is_some_and(|revision| {
+                self.0.engine.admission().snapshot().shared_revision() != revision
+            }) {
+                return owner_guard_conflict();
+            }
+            if let Err(error) = self.activate(expected_revision).await {
                 let stage = error
                     .downcast_ref::<ActivationStage>()
                     .map_or("unknown", |stage| stage.0);
+                if stage == "owner_guard_stale" {
+                    return owner_guard_conflict();
+                }
                 eprintln!("worker_activation_failed stage={stage}");
                 return unavailable();
             }
         } else {
+            // Closing consent is deliberately unconditional; a stale snapshot
+            // must never stop the owner from revoking further shared work.
+            if request.expected_owner_guard.is_some() {
+                return error(
+                    StatusCode::BAD_REQUEST,
+                    "pause does not take an activation guard",
+                );
+            }
             self.0.engine.admission().revoke_shared();
         }
         api::json(self.owner_status().await)
@@ -1217,15 +1274,125 @@ async fn embedding(State(worker): State<Worker>, headers: HeaderMap, raw: Bytes)
     }
 }
 
+fn owner_guard_conflict() -> Response {
+    (
+        StatusCode::CONFLICT,
+        Json(json!({"error":{"code":"owner_activation_snapshot_stale",
+            "message":"owner activation snapshot changed or shared intake already open; read current owner state and confirm again",
+            "type":"invalid_request_error"}})),
+    )
+        .into_response()
+}
+
+/// This is an owner-local freshness guard, not an authorization token or
+/// attestation. It is only returned on the same-host management endpoint.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OwnerActivationGuard {
+    schema: u8,
+    instance_id: String,
+    revision: String,
+    model_sha256: String,
+}
+
+impl OwnerActivationGuard {
+    fn validate(&self, instance_id: &str, model_sha256: &str) -> Result<u64, StatusCode> {
+        if self.schema != 1
+            || self.instance_id.len() != 32
+            || !self
+                .instance_id
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+            || !canonical_pin(&self.model_sha256)
+            || self.revision.is_empty()
+            || self.revision.len() > 20
+            || !self.revision.bytes().all(|b| b.is_ascii_digit())
+        {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        let revision = self
+            .revision
+            .parse::<u64>()
+            .map_err(|_| StatusCode::BAD_REQUEST)?;
+        if revision.to_string() != self.revision {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        if self.instance_id != instance_id || self.model_sha256 != model_sha256 {
+            return Err(StatusCode::CONFLICT);
+        }
+        Ok(revision)
+    }
+}
+
+fn deserialize_owner_guard<'de, D>(
+    deserializer: D,
+) -> Result<Option<OwnerActivationGuard>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    // Omission preserves existing explicit owner clients; an explicitly null
+    // guard is malformed, not a silent opt-out of the freshness check.
+    OwnerActivationGuard::deserialize(deserializer).map(Some)
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Consent {
     pub accepting_shared_work: bool,
+    #[serde(default, deserialize_with = "deserialize_owner_guard")]
+    expected_owner_guard: Option<OwnerActivationGuard>,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn owner_activation_guard_is_canonical_instance_and_model_bound() {
+        let id = "ab".repeat(16);
+        let pin = format!("sha256:{}", "a".repeat(64));
+        let mut guard = OwnerActivationGuard {
+            schema: 1,
+            instance_id: id.clone(),
+            revision: "42".into(),
+            model_sha256: pin.clone(),
+        };
+        assert_eq!(guard.validate(&id, &pin), Ok(42));
+        assert_eq!(
+            guard.validate(&"cd".repeat(16), &pin),
+            Err(StatusCode::CONFLICT)
+        );
+        assert_eq!(
+            guard.validate(&id, &format!("sha256:{}", "b".repeat(64))),
+            Err(StatusCode::CONFLICT)
+        );
+        for bad in ["", "01", "+1", "-1", "1 ", "18446744073709551616"] {
+            guard.revision = bad.into();
+            assert_eq!(guard.validate(&id, &pin), Err(StatusCode::BAD_REQUEST));
+        }
+        guard.revision = u64::MAX.to_string();
+        assert_eq!(guard.validate(&id, &pin), Ok(u64::MAX));
+        guard.schema = 2;
+        assert_eq!(guard.validate(&id, &pin), Err(StatusCode::BAD_REQUEST));
+        guard.schema = 1;
+        guard.instance_id = id.to_uppercase();
+        assert_eq!(guard.validate(&id, &pin), Err(StatusCode::BAD_REQUEST));
+        guard.instance_id = id.clone();
+        guard.model_sha256 = pin.to_uppercase();
+        assert_eq!(guard.validate(&id, &pin), Err(StatusCode::BAD_REQUEST));
+        assert!(serde_json::from_value::<Consent>(json!({"accepting_shared_work":true})).is_ok());
+        assert!(
+            serde_json::from_value::<Consent>(
+                json!({"accepting_shared_work":true,"expected_owner_guard":null})
+            )
+            .is_err()
+        );
+        assert!(
+            serde_json::from_value::<Consent>(json!({"accepting_shared_work":true,
+            "expected_owner_guard":{"schema":1,"instance_id":id,"revision":"0"}}))
+            .is_err()
+        );
+    }
 
     #[test]
     fn explicit_embedding_profile_is_bounded_and_strict() {
