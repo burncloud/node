@@ -348,6 +348,166 @@ async fn http_boundaries_and_cli() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn local_starter_preview_is_read_only_and_receive_only_fetch_refuses_before_dial()
+-> Result<()> {
+    use sha2::{Digest, Sha256};
+    let s = Server::start_configured(None, None).await?;
+    let get = || {
+        s.client
+            .get(format!("{}/api/recommendations", s.url))
+            .send()
+    };
+    let report: Value = get().await?.error_for_status()?.json().await?;
+    let profiles = report["profiles"].as_array().context("catalog profiles")?;
+    assert_eq!(profiles.len(), 3);
+    let expected = [
+        (
+            "chat-small",
+            "burncloud-smollm2:135m",
+            270_885_952_u64,
+            "f535f83ec568d040f88ddc04a199fa6da90923bbb41d4dcaed02caa924d6ef57",
+            "58d1e17ffe5109a7ae296caafcadfdbe6a7d176f0bc4ab01e12a689b0499d8bd",
+        ),
+        (
+            "embedding-small",
+            "burncloud-minilm:latest",
+            45_949_216,
+            "797b70c4edf85907fe0a49eb85811256f65fa0f7bf52166b147fd16be2be4662",
+            "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4",
+        ),
+        (
+            "qwen3-4b",
+            "burncloud-qwen3:4b-q4km",
+            2_497_280_256,
+            "7485fe6f11af29433bc51cab58009521f205840f5b4ae3a32fa7f92e8534fdf5",
+            "5de36594c10839788a8c589443a8ef9d8b8d17c65a1b5807206ae037fc36c6bd",
+        ),
+    ];
+    for (id, name, bytes, pin, notice) in expected {
+        let row = profiles
+            .iter()
+            .find(|p| p["id"] == id)
+            .context("pinned profile")?;
+        let v = &row["local_deployment_preview"];
+        assert_eq!(v["model"], name);
+        assert_eq!(v["model_bytes"], bytes);
+        assert_eq!(v["sha256"], pin);
+        assert_eq!(v["license_notice_sha256"], notice);
+        assert_eq!(v["cache_state"], "cold");
+        assert_eq!(v["verified_cache_bytes"], 0);
+        assert!(v["available_bytes"].is_u64());
+        assert_eq!(
+            v["cold_required_bytes"],
+            bytes + 16 * 1024 * 1024 + 33 * bytes.div_ceil(1024 * 1024)
+        );
+        assert_eq!(v["target"], "this-local-node");
+        assert_eq!(v["new_sharing_authorization"], false);
+        assert_eq!(v["shared_intake_open"], false);
+        assert_eq!(v["receive_only_allowed"], false);
+        assert_eq!(v["commercial_price"], Value::Null);
+        assert_eq!(v["price_scope"], "local-only-no-billing-request");
+        let response = s
+            .client
+            .get(format!("{}/api/starter-license/{id}", s.url))
+            .send()
+            .await?
+            .error_for_status()?;
+        assert!(
+            response.headers()["content-type"]
+                .to_str()?
+                .starts_with("text/plain")
+        );
+        assert_eq!(
+            format!("{:x}", Sha256::digest(response.bytes().await?)),
+            notice
+        );
+    }
+    let root = s.root.path().join("models");
+    assert_eq!(std::fs::read_dir(root.join("blobs"))?.count(), 0);
+    assert_eq!(std::fs::read_dir(root.join("manifests"))?.count(), 0);
+    // No real model is downloaded: these isolated sparse test files merely
+    // prove a logical length is not a weight or a verified-cache assertion.
+    let (_, _, size, digest, _) = expected[1];
+    let blob = root.join("blobs").join(format!("sha256-{digest}"));
+    std::fs::File::create(&blob)?.set_len(size)?;
+    let (_, _, _, digest, _) = expected[0];
+    let part = root
+        .join("blobs")
+        .join(format!("sha256-{digest}"))
+        .with_extension("swarm.part");
+    std::fs::write(&part, b"partial fixture")?;
+    let report: Value = get().await?.error_for_status()?.json().await?;
+    let profiles = report["profiles"].as_array().context("catalog profiles")?;
+    for (id, cache) in [
+        ("chat-small", "partial-unverified"),
+        ("embedding-small", "unbound-blob-unverified"),
+    ] {
+        let v = &profiles.iter().find(|p| p["id"] == id).context("profile")?["local_deployment_preview"];
+        assert_eq!(v["cache_state"], cache);
+        assert_eq!(v["verified_cache_bytes"], 0);
+    }
+    assert_eq!(std::fs::metadata(&blob)?.len(), size);
+    assert_eq!(std::fs::read(&part)?, b"partial fixture");
+    assert_eq!(std::fs::read_dir(root.join("manifests"))?.count(), 0);
+    // Direct seeding mode (or Windows off) is not the receive-only starter
+    // path. The dummy ticket must not even be parsed, much less dialed.
+    let (id, name, bytes, pin, _) = expected[1];
+    let req = json!({"starter_profile":id,"model":name,"expected_bytes":bytes,
+        "expected_digest":format!("sha256:{pin}"),"tickets":["not-a-ticket-fixture"],"replace":false,"stream":false});
+    let reply = s
+        .client
+        .post(format!("{}/api/p2p/fetch", s.url))
+        .json(&req)
+        .send()
+        .await?;
+    assert_eq!(reply.status(), 400);
+    let error: Value = reply.json().await?;
+    assert!(
+        error["error"]
+            .as_str()
+            .context("error")?
+            .contains("receive-only transport")
+    );
+    let mut wrong = req;
+    wrong["expected_bytes"] = json!(bytes - 1);
+    let reply = s
+        .client
+        .post(format!("{}/api/p2p/fetch", s.url))
+        .json(&wrong)
+        .send()
+        .await?;
+    assert_eq!(reply.status(), 400);
+    let error: Value = reply.json().await?;
+    assert!(
+        error["error"]
+            .as_str()
+            .context("error")?
+            .contains("exact catalog pin")
+    );
+    let status: Value = s
+        .client
+        .get(format!("{}/api/p2p", s.url))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(status["node_id"], "");
+    assert_eq!(status["shares"], json!([]));
+    assert_eq!(status["uploaded"], 0);
+    assert_eq!(status["downloaded"], 0);
+    assert_eq!(
+        s.client
+            .get(format!("{}/api/starter-license/missing", s.url))
+            .send()
+            .await?
+            .status(),
+        404
+    );
+    Ok(())
+}
+
 // Native HTTP negative cases for the single-file D09 deployment boundary.
 // All files here are synthetic, never an actual model or a public source.
 #[tokio::test]

@@ -1,4 +1,5 @@
 //! Management endpoints and local HTTP boundary.
+mod deployment_preview;
 #[cfg(feature = "inference")]
 mod engine_install;
 #[cfg(feature = "inference")]
@@ -352,7 +353,7 @@ pub fn router(
         )
         .route(
             "/api/recommendations",
-            get(move || {
+            get(move |State(app): State<App>| {
                 #[cfg(feature = "inference")]
                 let running_backend = running_backend.clone();
                 async move {
@@ -366,7 +367,23 @@ pub fn router(
                     #[cfg(not(feature = "inference"))]
                     let plan = json!({"schema":1,"status":"peer_only"});
                     report.official_engine_plan = Some(plan);
+                    for item in &mut report.profiles {
+                        item.local_deployment_preview =
+                            Some(deployment_preview::preview(&app, item.profile).await);
+                    }
                     Json(report)
+                }
+            }),
+        )
+        .route(
+            "/api/starter-license/{profile}",
+            get(|Path(profile): Path<String>| async move {
+                match crate::starter_notice::catalog_notice(&profile) {
+                    Some((notice, _)) => (
+                        [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+                        notice,
+                    ).into_response(),
+                    None => StatusCode::NOT_FOUND.into_response(),
                 }
             }),
         )
@@ -788,6 +805,9 @@ async fn dispatch(app: App, path: &str, b: Value) -> Result<Response> {
             "/api/p2p/add" => s.network.add(&b["tickets"]).await?,
             "/api/p2p/remove" => s.network.remove(field(&b, "id")?).await?,
             "/api/p2p/fetch" => {
+                if !b["starter_profile"].is_null() {
+                    deployment_preview::authorize_fetch(&app, &b).await?;
+                }
                 return transfer(s.clone(), normalize(field(&b, "model")?)?, path, b).await;
             }
             _ => bail!("unknown peer operation"),

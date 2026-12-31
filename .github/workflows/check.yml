@@ -332,6 +332,7 @@ jobs:
           path: |
             ${{ runner.temp }}/burncloud-node-smart-ui-evidence/smart-deploy.png
             ${{ runner.temp }}/burncloud-node-smart-ui-evidence/smart-p2p-first-answer.png
+            ${{ runner.temp }}/burncloud-node-smart-ui-evidence/smart-deploy-preflight.png
             ${{ runner.temp }}/burncloud-node-smart-ui-evidence/smart-ui-evidence.json
           if-no-files-found: error
           retention-days: 7
@@ -965,6 +966,7 @@ jobs:
           path: |
             ${{ runner.temp }}/burncloud-node-smart-ui-evidence/smart-deploy.png
             ${{ runner.temp }}/burncloud-node-smart-ui-evidence/smart-p2p-first-answer.png
+            ${{ runner.temp }}/burncloud-node-smart-ui-evidence/smart-deploy-preflight.png
             ${{ runner.temp }}/burncloud-node-smart-ui-evidence/smart-ui-evidence.json
           if-no-files-found: error
           retention-days: 7

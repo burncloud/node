@@ -1,10 +1,10 @@
 # Starter model notices (third-party weights only)
 
-These records apply to the two exact GGUF weights currently pinned by
+These records apply only to the exact GGUF weights pinned by
 BurnCloud Node's starter catalog, not to BurnCloud's own source code,
 arbitrary models, modified/quantized weights, or NVIDIA libraries.
 
-On 2026-12-29 the public registry tag manifests below were fetched as raw
+For the two original small starters, on 2026-12-29 the public registry tag manifests below were fetched as raw
 bytes. Each declared the exact model layer and a separate license layer.
 The license layers were fetched by their full digest; SHA-256 and length
 matched the manifest. Both contain Apache License 2.0 text. Copies are
@@ -38,3 +38,20 @@ license when no explicit license is stored. A nonempty upstream or
 operator-supplied license is retained unchanged. The resulting metadata does
 not grant permission to redistribute or imply that all legal notices have
 been established; model sharing is still explicit and opt-in.
+
+## Fixed first-edition Qwen3-4B Q4_K_M sample
+
+The exact weight is the official Qwen/Qwen3-4B-GGUF revision
+[`bc640142c66e1fdd12af0bd68f40445458f3869b` model card](https://huggingface.co/Qwen/Qwen3-4B-GGUF/blob/bc640142c66e1fdd12af0bd68f40445458f3869b/README.md),
+which declares Apache-2.0, file `Qwen3-4B-Q4_K_M.gguf`,
+2,497,280,256 bytes, SHA-256
+`7485fe6f11af29433bc51cab58009521f205840f5b4ae3a32fa7f92e8534fdf5`.
+The public [LICENSE at that same fixed revision](https://huggingface.co/Qwen/Qwen3-4B-GGUF/blob/bc640142c66e1fdd12af0bd68f40445458f3869b/LICENSE)
+was observed and retrieved byte-for-byte on 2027-01-01 Beijing time:
+[local original notice](qwen3-4b-q4km.LICENSE.txt), 11,544 bytes,
+SHA-256 `5de36594c10839788a8c589443a8ef9d8b8d17c65a1b5807206ae037fc36c6bd`.
+The observed notice is attached only to that verified weight and never
+overwrites an explicit nonempty notice. The pre-download catalog can
+serve this notice locally before network acquisition; it does not declare
+a local weight verified, authorize redistributing it, choose a BurnCloud
+source-code license, or replace separate commercial and operator approval.

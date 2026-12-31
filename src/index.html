@@ -1136,15 +1136,17 @@ $('ownerRefresh').onclick=()=>refreshOwner();
 // Smart-deploy uses the server's curated starter plan only; the browser
 // neither discovers arbitrary URLs nor treats a requested GPU as measured.
 const starterPins = {
-  'chat-small':{path:'smollm2',model:'burncloud-smollm2:135m',purpose:'chat',bytes:270885952,sha256:'f535f83ec568d040f88ddc04a199fa6da90923bbb41d4dcaed02caa924d6ef57'},
-  'embedding-small':{path:'all-minilm',model:'burncloud-minilm:latest',purpose:'embedding',bytes:45949216,sha256:'797b70c4edf85907fe0a49eb85811256f65fa0f7bf52166b147fd16be2be4662'},
-  'qwen3-4b':{path:null,model:'burncloud-qwen3:4b-q4km',purpose:'chat',bytes:2497280256,sha256:'7485fe6f11af29433bc51cab58009521f205840f5b4ae3a32fa7f92e8534fdf5',revision:'bc640142c66e1fdd12af0bd68f40445458f3869b',file:'Qwen3-4B-Q4_K_M.gguf'}
+  'chat-small':{path:'smollm2',model:'burncloud-smollm2:135m',purpose:'chat',quantization:'F16',parameter_size:'135M',notice:'58d1e17ffe5109a7ae296caafcadfdbe6a7d176f0bc4ab01e12a689b0499d8bd',bytes:270885952,sha256:'f535f83ec568d040f88ddc04a199fa6da90923bbb41d4dcaed02caa924d6ef57'},
+  'embedding-small':{path:'all-minilm',model:'burncloud-minilm:latest',purpose:'embedding',quantization:'F16',parameter_size:'22.57M',notice:'c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4',bytes:45949216,sha256:'797b70c4edf85907fe0a49eb85811256f65fa0f7bf52166b147fd16be2be4662'},
+  'qwen3-4b':{path:null,model:'burncloud-qwen3:4b-q4km',purpose:'chat',quantization:'Q4_K_M',parameter_size:'4B',notice:'5de36594c10839788a8c589443a8ef9d8b8d17c65a1b5807206ae037fc36c6bd',bytes:2497280256,sha256:'7485fe6f11af29433bc51cab58009521f205840f5b4ae3a32fa7f92e8534fdf5',revision:'bc640142c66e1fdd12af0bd68f40445458f3869b',file:'Qwen3-4B-Q4_K_M.gguf'}
 };
 let smartController=null, smartRevision=0, smartPlan=null;
 function validStarter(p) {
   const pin=Object.hasOwn(starterPins,p?.id)?starterPins[p.id]:null;
   return !!pin && p.model===pin.model && p.purpose===pin.purpose && p.sha256===pin.sha256 && p.bytes===pin.bytes &&
+    p.quantization===pin.quantization&&p.parameter_size===pin.parameter_size&&
     (pin.path===null?p.download_url===null&&p.gpu_required===true&&p.source_revision===pin.revision&&p.source_file===pin.file:
+      p.gpu_required===false&&p.source_revision===null&&p.source_file===null&&
       p.download_url==='https://registry.ollama.ai/v2/library/'+pin.path+'/blobs/sha256:'+pin.sha256) &&
     typeof p.cpu_eligible==='boolean' && typeof p.gpu_eligible==='boolean';
 }
@@ -1153,6 +1155,58 @@ function starterEligible(p,plan) {
   return validStarter(p)&&p.cpu_eligible===true&&(!fixedGpuStarter(p)||
     (p.gpu_eligible===true&&plan?.official_engine_plan?.running_backend==='cuda13'));
 }
+const starterCacheLabels={
+ 'matching-manifest-unverified':'本机同名清单与长度匹配；需重新完整校验|Local manifest and length match; full revalidation required',
+ 'unbound-blob-unverified':'有未绑定的缓存文件；需授权来源并重新校验|Unbound local cache; authorized source and revalidation required',
+ 'partial-unverified':'存在部分缓存；续传重校验，预检不计算已验证字节|Partial cache present; resume rehash required, no verified-byte claim in preview',
+ 'cold':'当前未观察到缓存|No cache observed',
+ 'existing-model-conflict':'现有文件或模型与固定身份不符；拒绝覆盖|Existing model or cache differs from the pin; refusing replacement',
+ 'unavailable':'无法观察本机缓存；停止|Local cache state unavailable; stopped'
+};
+function validStarterPreview(p) {
+  const v=p?.local_deployment_preview;
+  return validStarter(p)&&v?.schema===1&&v.target==='this-local-node'&&v.profile===p.id&&v.model===p.model&&
+    v.sha256===p.sha256&&v.model_bytes===p.bytes&&Object.hasOwn(starterCacheLabels,v.cache_state)&&
+    v.verified_cache_bytes===0&&v.space_is_snapshot===true&&
+    (v.available_bytes===null||Number.isSafeInteger(v.available_bytes)&&v.available_bytes>=0)&&
+    Number.isSafeInteger(v.cold_required_bytes)&&v.cold_required_bytes===p.bytes+16*1024*1024+33*Math.ceil(p.bytes/(1024*1024))&&
+    v.license_id==='Apache-2.0'&&v.license_notice_sha256===starterPins[p.id].notice&&v.license_source===(fixedGpuStarter(p)?'pinned-qwen-upstream-model-card':'recorded-pinned-registry-license')&&
+    v.price_scope==='local-only-no-billing-request'&&v.commercial_price===null&&
+    typeof v.receive_only_allowed==='boolean'&&typeof v.shared_intake_open==='boolean'&&v.new_sharing_authorization===false;
+}
+function starterPreviewRefusal(p) {
+  if(!validStarterPreview(p))return t('本机部署预检不完整；请刷新。|Local deployment preview incomplete; refresh.');
+  const v=p.local_deployment_preview;
+  if(v.shared_intake_open)return t('共享接单已开启；请先关闭共享，再部署本机模型。|Shared intake is open; close sharing before local deployment.');
+  if(['existing-model-conflict','unavailable'].includes(v.cache_state))return t(starterCacheLabels[v.cache_state]);
+  if(v.cache_state==='matching-manifest-unverified')return null;
+  if(!v.receive_only_allowed)return t('缺少仅接收 P2P 授权；请先配置所有者允许的仅接收模式。|Receive-only P2P is not configured; select an owner-authorized receive-only mode first.');
+  if(v.available_bytes===null)return t('无法观察磁盘可用空间；下载停止。|Caller-available disk space unknown; download stopped.');
+  if(v.cache_state!=='partial-unverified'&&v.available_bytes<v.cold_required_bytes)
+    return t('可用空间不足；下载停止，保留缓存。|Insufficient caller-available storage; download stopped, cache retained.');
+  return null;
+}
+function starterPreviewLines(p,plan) {
+  if(!validStarterPreview(p))return [t('本机部署预检不完整；请刷新。|Local deployment preview incomplete; refresh.')];
+  const v=p.local_deployment_preview,h=plan?.hardware||{};
+  const device=['windows','linux','macos'].includes(h.os)&&typeof h.architecture==='string'&&/^[a-z0-9_]+$/.test(h.architecture)?' ('+h.os+'/'+h.architecture+')':'';
+  const cache=t(starterCacheLabels[v.cache_state]);
+  const available=v.available_bytes===null?t('未知|Unknown'):size(v.available_bytes);
+  return [
+    t('目标：本机 Node|Target: this local Node')+device,
+    t('文件：|File: ')+(p.source_file||'GGUF blob')+' · '+size(p.bytes)+' ('+p.bytes+' B) · '+p.quantization,
+    t('SHA-256: |SHA-256: ')+p.sha256+(fixedGpuStarter(p)?' · '+p.source_revision:''),
+    t('缓存：|Cache: ')+cache,
+    t('本机磁盘可用：|Caller-available disk: ')+available+' · '+t('冷下载预算：|Cold budget: ')+size(v.cold_required_bytes)+' · '+t('仅快照，非预留空间|Snapshot, not reserved'),
+    t('模型许可：|Model license: ')+v.license_id+' · '+t(v.license_source==='pinned-qwen-upstream-model-card'?'固定上游模型卡|Pinned upstream model card':'固定权重的登记许可|Recorded license for pinned weight'),
+    t('本机试运行不发账务请求；商业价格未提供，电力/网络费用另计。|Local smoke test sends no billing request; commercial price unavailable; electricity/network costs excluded.'),
+    v.shared_intake_open?t('共享接单已开启；先关闭。|Shared intake is open; close it first.'):
+      t('共享接单关闭；本次不会授权共享。|Shared intake closed; this will not authorize sharing.'),
+    v.receive_only_allowed?t('P2P 仅接收，关闭自动做种。|P2P receive-only; automatic seeding off.'):
+      t('P2P 仅接收未配置；缺权重时不会开始下载。|Receive-only P2P not configured; missing weights will not download.')
+  ];
+}
+
 function fixedAnswerCorrect(raw,thinking) {
   // The anchored single literal object rejects duplicates, extra fields and
   // visible thought content without trimming/repairing model output.
@@ -1485,6 +1539,15 @@ function showSmart(plan) {
     } else {
       info.append(el('div','muted details',!eligible?t('资源或推理能力不足/未知|Insufficient or unknown resources'):p.gpu_eligible?t('预计可请求 GPU，实际卸载尚未验证|GPU request estimated; placement not proven'):t('建议 CPU|CPU recommended')));
     }
+    const preview=el('details','');preview.dataset.starterPreview=p.id;
+    preview.append(el('summary','',t('本机部署预检与用途|Local deployment preview and terms')));
+    for(const line of starterPreviewLines(p,plan))preview.append(el('div','muted details',line));
+    if(validStarterPreview(p)) {
+      const notice=el('a','muted',t('查看本机第三方模型许可原文|Read original third-party model notice locally'));
+      notice.href='/api/starter-license/'+p.id;notice.target='_blank';notice.rel='noopener noreferrer';
+      preview.append(notice);
+    }
+    info.append(preview);
     const button=el('button','load',t('一键部署|Deploy starter'));
     button.dataset.starter=p.id;
     button.disabled=!eligible||deploying||!!pulling||!!working||!!importRequest||!!receiving;
@@ -1567,6 +1630,8 @@ async function starterProfile(pin, signal) {
     throw new Error(t('模型身份发生变化，已停止。|Starter identity changed; stopped.'));
   if(!starterEligible(p,report))
     throw new Error(t('资源或固定 GPU 引擎不符合要求；未开始部署或切换后端。|Resources or pinned GPU engine do not qualify; no deployment or backend switch.'));
+  const refusal=starterPreviewRefusal(p);
+  if(refusal)throw new Error(refusal);
   return p;
 }
 async function starterVerify(p, signal) {
@@ -1591,10 +1656,11 @@ function starterTicketList(raw) {
   return list;
 }
 function starterPeerMode(state) {
-  if(state?.enabled!==true||typeof state.relay!=='boolean')
-    throw new Error(t('P2P 未启用；请使用所有者明确配置的仅接收模式或已校验本地模型。|P2P is disabled; use the owner-configured receive-only mode or a verified local model.'));
-  if(state.relay===true&&state.relay_policy!=='custom')
-    throw new Error(t('入门模型仅允许直连或所有者指定的可信中继；不会使用公共开发中继。|Starter model requires direct or owner-configured trusted relay; public development relays are not used.'));
+  if(state?.enabled!==true||state.receive_only!==true||state.auto_seed_enabled!==false||typeof state.relay!=='boolean')
+    throw new Error(t('P2P 仅接收未启用或自动做种已开启；请先使用所有者明确配置的仅接收模式。|Owner-configured receive-only P2P without auto-seeding is required.'));
+  if(!((state.relay===false&&state.relay_policy==='disabled')||
+      (state.relay===true&&state.relay_policy==='custom'&&state.relay_auth_configured===true)))
+    throw new Error(t('入门模型仅允许直连或所有者指定的可信认证中继；不会使用公共开发中继。|Starter model requires direct or owner-configured authenticated relay; public development relays are not used.'));
 }
 function starterTransferProof(state,p) {
   const v=state?.last;
@@ -1621,7 +1687,7 @@ async function starterPeerFetch(p,signal) {
     starterPeerMode(before);
     let complete=false;
     try {
-      await stream('p2p/fetch',{model:p.model,tickets:list,replace:false,expected_digest:'sha256:'+p.sha256,expected_bytes:p.bytes},progress=>{
+      await stream('p2p/fetch',{starter_profile:p.id,model:p.model,tickets:list,replace:false,expected_digest:'sha256:'+p.sha256,expected_bytes:p.bytes},progress=>{
         if(progress.origin_bytes>0||progress.status==='falling back to registry')
           throw new Error('unexpected origin');
         complete=progress.status==='success';
@@ -1645,7 +1711,13 @@ async function starterPeerFetch(p,signal) {
 async function deployStarter(pin) {
   if(smartController||deploying||pulling||working||importRequest||receiving)return;
   if(!starterEligible(pin,smartPlan))return;
-  if(!confirm(t('部署固定入门模型，复用已校验权重；缺少时仅通过授权 P2P 下载，不访问源站：|Deploy pinned starter, reusing verified weights or downloading only via authorized P2P, no origin: ')+pin.model+' · '+size(pin.bytes)))return;
+  const refusal=starterPreviewRefusal(pin);
+  if(refusal){clearSmartPeerTickets();smartText(refusal,'warn');return;}
+  const approved=pin.local_deployment_preview;
+  if(!confirm(t('核对本机固定模型部署方案；确认后才校验/下载/试运行，不访问源站：|Review this pinned local deployment; verification/download/smoke test begins only after confirmation, no origin:')+
+      '\n'+pin.model+'\n'+starterPreviewLines(pin,smartPlan).join('\n'))) {
+    clearSmartPeerTickets();smartText(t('已取消，未开始下载或推理。|Cancelled; no download or inference started.'),'muted');return;
+  }
   const controller=smartController=new AbortController(),signal=controller.signal;
   const deploymentStarted=performance.now();
   let acquisition=null;
@@ -1656,6 +1728,10 @@ async function deployStarter(pin) {
   let resultMessage;
   try{
     const p=await starterProfile(pin,signal),layers=starterCompute(p);
+    const checked=p.local_deployment_preview;
+    if(checked.cache_state!==approved.cache_state||checked.receive_only_allowed!==approved.receive_only_allowed||
+       checked.shared_intake_open!==approved.shared_intake_open)
+       throw new Error(t('本机缓存或共享条件发生变化，请刷新并重新确认。|Local cache or sharing conditions changed; refresh and confirm again.'));
     let v=await starterVerify(p,signal);
     if(!v){
       acquisition=await starterPeerFetch(p,signal);
@@ -1663,6 +1739,7 @@ async function deployStarter(pin) {
     }
     if(!v)throw new Error(t('缺少已校验模型|Missing verified starter'));
     const fresh=await starterProfile(p,signal);
+    if(smartPlan)smartPlan.profiles=smartPlan.profiles.map(item=>item.id===fresh.id?fresh:item);
     if(starterCompute(fresh)!==layers)throw new Error(t('资源已变化，部署停止|Resources changed; deployment stopped'));
     const fixed=fixedGpuStarter(p);
     const options={num_gpu:layers,num_ctx:2048,temperature:0,seed:0,num_predict:fixed?64:16};

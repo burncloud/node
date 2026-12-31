@@ -1,3 +1,5 @@
 # D08 is an exact Git blob, not normalized text. Keep source bytes identical
 # on CRLF-configured Windows checkouts and every other supported platform.
 engines/llama-b13799.json -text
+# Fixed third-party model notices retain their original bytes.
+docs/model-notices/*.LICENSE.txt -text

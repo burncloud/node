@@ -1138,6 +1138,15 @@ async fn receive_native_engine_archive(relay: Option<iroh::RelayUrl>) -> Result<
                 .await?;
             assert_eq!(denied.status(), StatusCode::BAD_REQUEST);
             assert!(!installed.exists());
+            if mode.is_none() {
+                let refusal: Value = denied.json().await?;
+                assert_eq!(refusal["phase"], "failed");
+                assert_eq!(
+                    refusal["failure"],
+                    json!({"job_id":1,"stage":"preflight",
+                    "code":"source-unreachable","next_step":"check-approved-source-online"})
+                );
+            }
             if mode.is_some() {
                 let denied = client
                     .post(&endpoint)
@@ -1206,6 +1215,14 @@ async fn receive_native_engine_archive(relay: Option<iroh::RelayUrl>) -> Result<
                 assert!(!denied.status().is_success());
             }
             assert!(!installed.exists());
+            // Only the owner-confirmed stale-generation request created a
+            // second terminal job. Invalid origin/confirmation cannot
+            // create or overwrite this redacted receipt.
+            let previous: Value = client.get(&install_endpoint).send().await?.json().await?;
+            let stale_failure = json!({"job_id":2,"stage":"preflight",
+                "code":"source-changed","next_step":"check-current-owner-authorization"});
+            assert_eq!(previous["phase"], "failed");
+            assert_eq!(previous["failure"], stale_failure);
             let install = {
                 let client = client.clone();
                 let endpoint = install_endpoint.clone();
@@ -1225,11 +1242,15 @@ async fn receive_native_engine_archive(relay: Option<iroh::RelayUrl>) -> Result<
                 loop {
                     let status: Value = client.get(&install_endpoint).send().await?.json().await?;
                     if status["phase"] == "acquiring" {
+                        ensure!(
+                            status["job_id"] == 3 && status.get("failure").is_none(),
+                            "new authorized job did not clear old failure"
+                        );
                         return status["job_id"].as_u64().context("job id");
                     }
                     ensure!(
-                        status["phase"] == "idle",
-                        "unexpected initial installation phase"
+                        status["phase"] == "failed" && status["failure"] == stale_failure,
+                        "unexpected initial installation phase or prior job receipt"
                     );
                     sleep(Duration::from_millis(25)).await;
                 }
@@ -1273,6 +1294,11 @@ async fn receive_native_engine_archive(relay: Option<iroh::RelayUrl>) -> Result<
             assert!(cancel.status().is_success());
             let cancelled = timeout(TIMEOUT, install).await???;
             assert_eq!(cancelled["phase"], "cancelled");
+            assert_eq!(
+                cancelled["failure"],
+                json!({"job_id":id,"stage":"acquisition",
+                "code":"owner-cancelled","next_step":"refresh-status-before-resuming"})
+            );
             assert!(
                 !installed.exists() && !exported.exists(),
                 "cancelled transfer published install"

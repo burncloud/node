@@ -46,7 +46,7 @@ def main():
                                            args=['--disable-dev-shm-usage'])
                 try:
                     ctx=browser.new_context(viewport={'width':1280,'height':800},locale='en-US',color_scheme='light')
-                    errors=[]; external=[]; pulls=[]; fetches=[]
+                    errors=[]; external=[]; pulls=[]; fetches=[]; inference_calls=[]; confirmations=[]; dismiss_next=[False]
                     def route(r):
                         if not r.request.url.startswith(server.base+'/'):
                             external.append(True);r.abort();return
@@ -55,12 +55,19 @@ def main():
                         if r.request.url==server.base+'/api/p2p/fetch':
                             body=r.request.post_data_json
                             # Record only nonsecret request fields. The owned test ticket is never logged.
-                            fetches.append({k:body.get(k) for k in ('model','expected_digest','expected_bytes','replace','stream')})
+                            fetches.append({k:body.get(k) for k in ('starter_profile','model','expected_digest','expected_bytes','replace','stream')})
+                        if r.request.method=='POST' and r.request.url in (server.base+'/api/generate',server.base+'/api/embed'):
+                            inference_calls.append(True)
                         r.continue_()
                     ctx.route('**/*',route)
                     page=ctx.new_page()
                     page.on('pageerror',lambda _:errors.append(True))
-                    page.on('dialog',lambda d:d.accept())
+                    def confirm_dialog(dialog):
+                        confirmations.append(dialog.message)
+                        if dismiss_next[0]:
+                            dismiss_next[0]=False;dialog.dismiss()
+                        else:dialog.accept()
+                    page.on('dialog',confirm_dialog)
                     page.goto(server.base+'/ui',wait_until='networkidle')
                     if page.locator('html').get_attribute('lang')!='en':
                         page.locator('#lang').click()
@@ -94,6 +101,45 @@ def main():
                     ticket=source.checked('/api/p2p/share',{'model':'owned-starter'})['ticket']
                     shared=True
                     assert ticket.startswith('burncloud1_')
+                    # Inspect the true local preflight before confirmation.
+                    # Capture only before filling the synthetic private ticket.
+                    preview=page.locator('[data-starter-preview="embedding-small"]')
+                    preview.locator('summary').click()
+                    expect(preview).to_contain_text('Target: this local Node')
+                    expect(preview).to_contain_text('45949216 B')
+                    expect(preview).to_contain_text(base['EMBED_SHA'])
+                    expect(preview).to_contain_text('Caller-available disk:')
+                    expect(preview).to_contain_text('No cache observed')
+                    expect(preview).to_contain_text('Apache-2.0')
+                    expect(preview).to_contain_text('commercial price unavailable')
+                    expect(preview).to_contain_text('Shared intake closed')
+                    expect(preview).to_contain_text('receive-only; automatic seeding off')
+                    expect(preview.locator('a')).to_have_attribute('href','/api/starter-license/embedding-small')
+                    preflight_capture=Path(root)/'smart-deploy-preflight.png'
+                    preview.screenshot(path=str(preflight_capture),animations='disabled')
+                    # Decline with a real isolated source already available:
+                    # no fetch API, inference, upload, share, or local model.
+                    before_cancel=server.checked('/api/p2p')
+                    before_tags=server.checked('/api/tags')['models']
+                    before_ps=server.checked('/api/ps')['models']
+                    before_calls=len(inference_calls)
+                    before_fetch=len(fetches)
+                    page.locator('#smartPeerTickets').fill(ticket)
+                    dismiss_next[0]=True
+                    page.locator('[data-starter="embedding-small"]').click()
+                    expect(page.locator('#smartStatus')).to_contain_text('Cancelled; no download or inference started.')
+                    expect(page.locator('#smartPeerTickets')).to_have_value('')
+                    assert len(fetches)==before_fetch and len(inference_calls)==before_calls and not pulls
+                    after_cancel=server.checked('/api/p2p')
+                    assert all(after_cancel[k]==before_cancel[k] for k in ('node_id','uploaded','downloaded','shares'))
+                    assert after_cancel['node_id']=='' and after_cancel['shares']==[]
+                    assert server.checked('/api/tags')['models']==before_tags and server.checked('/api/ps')['models']==before_ps
+                    assert ticket not in confirmations[-1] and 'Apache-2.0' in confirmations[-1] and base['EMBED_SHA'] in confirmations[-1]
+                    cancel_receipt={'new_fetches':len(fetches)-before_fetch,'new_inference':len(inference_calls)-before_calls,
+                                    'new_uploaded':after_cancel['uploaded']-before_cancel['uploaded'],
+                                    'new_downloaded':after_cancel['downloaded']-before_cancel['downloaded'],
+                                    'new_shares':len(after_cancel['shares'])-len(before_cancel['shares']),
+                                    'unchanged_model_list':True,'unchanged_resident_models':True}
                     # A valid different-model ticket is refused before dialing.
                     page.locator('#smartPeerTickets').fill(ticket)
                     page.locator('[data-starter="chat-small"]').click()
@@ -115,7 +161,7 @@ def main():
                     size=args.embed.stat().st_size
                     assert final['status']=='success' and final['model']=='burncloud-minilm:latest'
                     assert final['peer_bytes']==size and final['origin_bytes']==final['reused_bytes']==0
-                    assert len(fetches)==2 and fetches[1]=={'model':'burncloud-minilm:latest',
+                    assert len(fetches)==2 and fetches[1]=={'starter_profile':'embedding-small','model':'burncloud-minilm:latest',
                         'expected_digest':'sha256:'+base['EMBED_SHA'],'expected_bytes':size,'replace':False,'stream':True}
                     server.verify('burncloud-minilm:latest',base['EMBED_SHA'])
                     source.checked('/api/p2p/unshare',{'model':'owned-starter'})
@@ -146,11 +192,15 @@ def main():
                         page.screenshot(path=str(png),animations='disabled')
                         p2p_png=out/'smart-p2p-first-answer.png'
                         p2p_png.write_bytes(cold_capture.read_bytes())
+                        preflight_png=out/'smart-deploy-preflight.png'
+                        preflight_png.write_bytes(preflight_capture.read_bytes())
                         report={'result':'pass','candidate':{k:identity[k] for k in ('source_sha','ci_run_id','version','archive_sha256','binary_sha256')},
                                 'screenshot_sha256':hashlib.sha256(png.read_bytes()).hexdigest(),
                                 'p2p_entry_screenshot_sha256':hashlib.sha256(p2p_png.read_bytes()).hexdigest(),
+                                'preflight_screenshot_sha256':hashlib.sha256(preflight_png.read_bytes()).hexdigest(),
+                                'cancel_before_download':cancel_receipt,
                                 'browser_version':browser.version,'viewport':page.viewport_size,
-                                'checks':['wrong alias refused, not loaded or overwritten','missing source refused before endpoint or pull','wrong independent model pin refused before dial','cold exact peer-only embedding followed by real smoke, grant revoked','pinned text and embedding local reuse','no external browser request or registry pull'],
+                                'checks':['read-only exact local deployment plan including size, cache, disk, notice, commercial-price boundary and sharing status','owner cancellation with actual available source before any fetch, inference or upload','wrong alias refused, not loaded or overwritten','missing source refused before endpoint or pull','wrong independent model pin refused before dial','cold exact peer-only embedding followed by real smoke, grant revoked','pinned text and embedding local reuse','no external browser request or registry pull'],
                                 'peer_acquisition':{'verified_bytes':size,'origin_bytes':0,'reused_bytes':0,'source_revoked':True,'exact_sha256':base['EMBED_SHA']},
                                 'scope':'actual same-host direct P2P and Chromium CPU smart deployment; no WAN, physical GPU or production' }
                         (out/'smart-ui-evidence.json').write_text(json.dumps(report,indent=2)+'\n')

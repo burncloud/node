@@ -147,6 +147,8 @@ pub struct Recommendation {
     pub gpu_eligible: bool,
     pub download_url: Option<String>,
     pub reason: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub local_deployment_preview: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Serialize)]
@@ -445,6 +447,7 @@ fn recommend(hardware: &Hardware, profile: Profile) -> Recommendation {
         gpu_eligible,
         download_url: profile.url(),
         reason,
+        local_deployment_preview: None,
     }
 }
 
