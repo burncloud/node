@@ -972,7 +972,12 @@ impl Peer {
         let Ok(connection) = self.0.connection.try_lock() else {
             return "unknown".to_owned();
         };
-        match connection.connection.paths().iter().find(|p| p.is_selected()) {
+        match connection
+            .connection
+            .paths()
+            .iter()
+            .find(|p| p.is_selected())
+        {
             Some(p) if p.is_ip() => "direct",
             Some(p) if p.is_relay() => "relay",
             _ => "unknown",
@@ -1520,7 +1525,9 @@ mod tests {
             observer.sample().context("initial sample")?["reconnect"]["attempts"],
             0
         );
-        peer.connection().await?.close(0u32.into(), b"synthetic close");
+        peer.connection()
+            .await?
+            .close(0u32.into(), b"synthetic close");
         drop(incoming);
 
         let cap = "a".repeat(CAP_LEN);
