@@ -853,6 +853,93 @@ pub(super) fn save_startup_selection(root: &Path, label: &str) -> Result<u64> {
     Ok(generation)
 }
 
+// Model receive-only startup preference: separate immutable owner-local
+// record, never a bearer grant or an engine/backend selection.
+#[cfg(any(windows, test))]
+fn receive_selection_bytes(label: &str) -> Vec<u8> {
+    format!(
+        "burncloud-model-receive-startup-v1\n{}\n{}\n{label}\n",
+        std::env::consts::OS,
+        std::env::consts::ARCH
+    )
+    .into_bytes()
+}
+
+#[cfg(any(windows, test))]
+fn receive_selection_from_guard(guard: &PrivateDir) -> Result<Option<(u64, String)>> {
+    let (_, Some(generation)) = committed_generations(&guard.path, "choice-", "record")? else {
+        return Ok(None);
+    };
+    let mut bytes = Vec::new();
+    open_private_file(&selection_path(&guard.path, generation, "record"))?
+        .take(257)
+        .read_to_end(&mut bytes)?;
+    let label = ["default", "receive-direct"]
+        .into_iter()
+        .find(|label| receive_selection_bytes(label) == bytes)
+        .context("invalid model receive startup selection")?;
+    let mut marker = String::new();
+    open_private_file(&selection_path(&guard.path, generation, "commit"))?
+        .take(66)
+        .read_to_string(&mut marker)?;
+    ensure!(
+        marker == format!("{:x}\n", Sha256::digest(&bytes)),
+        "model receive startup selection integrity mismatch"
+    );
+    Ok(Some((generation, label.to_owned())))
+}
+
+#[cfg(any(windows, test))]
+pub(super) fn receive_startup_selection(root: &Path) -> Result<Option<(u64, String)>> {
+    match fs::symlink_metadata(root) {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    }
+    receive_selection_from_guard(&open_private_dir(root, false)?)
+}
+
+#[cfg(any(windows, test))]
+pub(super) fn save_receive_startup_selection(root: &Path, label: &str) -> Result<u64> {
+    ensure!(
+        matches!(label, "default" | "receive-direct"),
+        "unknown model receive startup selection"
+    );
+    let guard = private_dir(root)?;
+    let (highest, _) = committed_generations(&guard.path, "choice-", "record")?;
+    match receive_selection_from_guard(&guard) {
+        Ok(Some((generation, current))) if current == label => return Ok(generation),
+        Ok(_) => {}
+        Err(_) if label == "default" => {}
+        Err(error) => return Err(error),
+    }
+    ensure!(
+        highest < 1024,
+        "model receive selection generation limit reached"
+    );
+    let generation = highest + 1;
+    let bytes = receive_selection_bytes(label);
+    let record = selection_path(&guard.path, generation, "record");
+    write_private_new(&record, &bytes)?;
+    let mut reloaded = Vec::new();
+    open_private_file(&record)?
+        .take(257)
+        .read_to_end(&mut reloaded)?;
+    ensure!(
+        reloaded == bytes,
+        "model receive selection readback mismatch"
+    );
+    write_private_new(
+        &selection_path(&guard.path, generation, "commit"),
+        format!("{:x}\n", Sha256::digest(&bytes)).as_bytes(),
+    )?;
+    ensure!(
+        receive_selection_from_guard(&guard)? == Some((generation, label.to_owned())),
+        "concurrent model receive selection changed; inspect status"
+    );
+    Ok(generation)
+}
+
 /// A standalone native source for the exact embedded catalog only. The
 /// existing persistent/auto Linux sender guard remains unchanged. No download,
 /// installation or management server is started by this command.
@@ -1339,6 +1426,46 @@ pub(super) async fn receive_links_observed(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn model_receive_selection_is_separate_and_fail_closed() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?.join("receive-startup");
+        assert_eq!(receive_startup_selection(&root)?, None);
+        assert!(save_receive_startup_selection(&root, "relay").is_err());
+        assert!(save_receive_startup_selection(&root, "direct").is_err());
+        assert_eq!(save_receive_startup_selection(&root, "receive-direct")?, 1);
+        assert_eq!(
+            receive_startup_selection(&root)?,
+            Some((1, "receive-direct".into()))
+        );
+        assert_eq!(save_receive_startup_selection(&root, "receive-direct")?, 1);
+        assert!(
+            startup_selection(&root).is_err(),
+            "engine choice cannot interpret receive record"
+        );
+        assert_eq!(save_receive_startup_selection(&root, "default")?, 2);
+        assert_eq!(
+            receive_startup_selection(&root)?,
+            Some((2, "default".into()))
+        );
+        let guard = open_private_dir(&root, false)?;
+        let record = selection_path(&guard.path, 3, "record");
+        write_private_new(&record, &selection_bytes("cpu"))?;
+        write_private_new(
+            &selection_path(&guard.path, 3, "commit"),
+            format!("{:x}\n", Sha256::digest(selection_bytes("cpu"))).as_bytes(),
+        )?;
+        drop(guard);
+        assert!(receive_startup_selection(&root).is_err());
+        assert!(save_receive_startup_selection(&root, "receive-direct").is_err());
+        assert_eq!(save_receive_startup_selection(&root, "default")?, 4);
+        assert_eq!(
+            receive_startup_selection(&root)?,
+            Some((4, "default".into()))
+        );
+        Ok(())
+    }
 
     #[test]
     fn cold_archive_capacity_is_checked_by_actual_filesystem_without_allocation() -> Result<()> {

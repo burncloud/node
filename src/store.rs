@@ -112,6 +112,11 @@ fn digest_hex(value: &str) -> Result<&str> {
 }
 
 impl Store {
+    #[cfg(feature = "inference")]
+    pub(crate) fn model_store_root(&self) -> &Path {
+        &self.root
+    }
+
     pub fn registry_enabled(&self) -> bool {
         self.registry.is_some()
     }

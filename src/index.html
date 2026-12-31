@@ -348,6 +348,13 @@ dialog footer{margin-top:20px}
    <div class="row between"><p id="engineInstallState" role="status" aria-live="polite" class="muted"></p>
     <button id="engineInstallCancel" hidden type="button" data-t="取消引擎下载|Cancel engine download"></button></div>
   </details>
+  <div id="smartReceiveStartup" hidden>
+   <p id="smartReceiveStartupStatus" class="muted" role="status" aria-live="polite"></p>
+   <div class="row">
+    <button id="smartReceiveEnable" type="button" hidden data-t="下次启动仅接收 P2P|Enable receive-only P2P next start"></button>
+    <button id="smartReceiveDefault" type="button" hidden data-t="恢复默认关闭|Restore default off"></button>
+   </div>
+  </div>
   <details id="smartPeerSource">
    <summary data-t="入门模型 · 授权 P2P 来源|Starter model · authorized P2P source"></summary>
    <p class="muted" data-t="已校验本地模型直接复用；缺少模型时只使用此处的授权凭证，不回退仓库或源站。初始镜像导入是单独的所有者操作。|Reuse verified local models. Missing weights use only authorized tickets entered here; no registry or origin fallback. Initial mirror import is a separate owner action."></p>
@@ -1161,6 +1168,50 @@ function showSmart(plan) {
     row.append(info,button);rows.append(row);
   }
 }
+let receiveStartupRevision=0,receiveStartupBusy=false;
+function renderReceiveStartup(state) {
+  const panel=$('smartReceiveStartup'),status=$('smartReceiveStartupStatus'),enable=$('smartReceiveEnable'),reset=$('smartReceiveDefault');
+  panel.hidden=state?.supported!==true||typeof state.allowed!=='boolean'||typeof state.can_enable!=='boolean'||typeof state.invalid!=='boolean'||
+    !['default','receive-direct'].includes(state.selection)||
+    !(state.generation===null||Number.isSafeInteger(state.generation)&&state.generation>=1);
+  enable.hidden=reset.hidden=true;
+  if(panel.hidden)return;
+  if(state.allowed!==true) {
+    status.textContent=t('遵循所有者传输设置；不在此改变下次启动。|Owner transport settings take precedence; next start is not changed here.');return;
+  }
+  if(state.invalid===true)status.textContent=t('接收启动记录无效，安全保持关闭。可显式恢复默认。|Receive startup record invalid; safely off. Explicitly restore default.');
+  else if(state.selection==='receive-direct')status.textContent=t('下次普通启动：仅直连接收，不共享、不启用中继。先退出当前 Node，再从普通入口启动。|Next ordinary launch: direct receive-only, no sharing or relay. Stop the current Node and start it normally.');
+  else if(state.selection==='default')status.textContent=t('下次普通启动：默认关闭模型 P2P。安装并校验官方引擎后，可明确启用仅直连接收。|Next ordinary launch: model P2P off by default. After the official engine is verified, explicitly enable direct receive-only.');
+  else {panel.hidden=true;return;}
+  enable.hidden=!(state.can_enable===true&&state.selection==='default'&&state.invalid!==true);
+  reset.hidden=!(state.selection==='receive-direct'||state.invalid===true);
+  enable.disabled=reset.disabled=receiveStartupBusy;
+}
+async function refreshReceiveStartup() {
+  const rev=++receiveStartupRevision;
+  try {
+    const state=await (await api('p2p/startup')).json();
+    if(rev===receiveStartupRevision&&$('manager').open)renderReceiveStartup(state);
+  } catch {if(rev===receiveStartupRevision)$('smartReceiveStartup').hidden=true;}
+}
+async function saveReceiveStartup(selection) {
+  if(receiveStartupBusy||!['default','receive-direct'].includes(selection))return;
+  if(!confirm(selection==='receive-direct'?
+      t('确认下次普通启动仅直连接收模型？不启动当前网络、不共享、不启用中继。须退出当前 Node 后重新启动。|Enable direct receive-only model P2P on next ordinary start? No current network, sharing or relay. Stop Node and start normally.'):
+      t('确认恢复下次普通启动的默认关闭状态？当前服务不变。|Restore default off on next ordinary start? Current service stays unchanged.')))return;
+  receiveStartupBusy=true;$('smartReceiveEnable').disabled=$('smartReceiveDefault').disabled=true;
+  try {
+    const receipt=await (await api('p2p/startup',{selection,owner_confirmed:true})).json();
+    if(receipt.saved!==true||receipt.selection!==selection||!Number.isSafeInteger(receipt.generation)||receipt.generation<1)throw new Error('invalid receipt');
+    await refreshReceiveStartup();
+  } catch {
+    $('smartReceiveStartupStatus').textContent=t('启动设置被拒绝或结果不明；请刷新核对，勿盲目重试。|Startup selection refused or uncertain; refresh to verify before retrying.');
+  } finally {
+    receiveStartupBusy=false;$('smartReceiveEnable').disabled=$('smartReceiveDefault').disabled=false;
+  }
+}
+$('smartReceiveEnable').onclick=()=>saveReceiveStartup('receive-direct');
+$('smartReceiveDefault').onclick=()=>saveReceiveStartup('default');
 async function refreshSmart() {
   if(smartController) return;
   const version=++smartRevision;
@@ -1170,10 +1221,12 @@ async function refreshSmart() {
     const report=await (await api('recommendations')).json();
     if(version!==smartRevision) return;
     showSmart(report);
+    void refreshReceiveStartup();
     smartText(t('保守估算，不代表显存占用或模型必然适配。|Conservative estimate; not measured placement or guaranteed fit.'));
   } catch(e) {
     if(version!==smartRevision)return;
     smartPlan=null;$('smartRows').replaceChildren();showEnginePlan(null);
+    ++receiveStartupRevision;$('smartReceiveStartup').hidden=true;
     $('smartHardware').textContent='';
     smartText(t('智能部署信息不可用|Smart deployment unavailable')+' · '+e.message,'warn');
   } finally {if(version===smartRevision)$('smartRefresh').disabled=false;}
@@ -1405,6 +1458,7 @@ function manager() {
 $('manager').onclose = () => {
   clearEngineSourceInputs();
   clearSmartPeerTickets();
+  ++receiveStartupRevision;$('smartReceiveStartup').hidden=true;
   clearTimeout(engineInstallTimer);engineInstallTimer=null;
   clearSupport();
   stopOwner();

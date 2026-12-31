@@ -13,11 +13,23 @@ relay, secret persistence in the browser, or arbitrary model download.
 The explicit owner-configured node transport still controls connectivity.
 A direct or owner-configured trusted relay is permitted; a disabled transport,
 public development relay, missing/malformed ticket or mismatched exact
-starter pin stops before payload. On Windows ordinary P2P remains off unless
-the owner explicitly selects a permitted receive-only mode, for example
-in a new native session with BURNCLOUD_P2P=receive-direct; no WSL or public
-listener/share enabled by this UI. An actual reachable approved source is
-still required. Do not share real ticket contents with support.
+starter pin stops before payload. On Windows ordinary model P2P remains off unless the owner explicitly
+selects a permitted receive-only mode. Once the installed official engine
+is verified, the smart panel can save **Enable receive-only P2P next start**.
+It is an owner-only, per-model-store protected preference: current network is
+unchanged, next ordinary launch uses direct receive-only, no persistent peer
+identity, saved model source, sharing, relay or automatic download. Stop Node
+and launch normally to apply; **Restore default off** likewise applies only
+next start. Existing explicit environment transport/Worker policies take
+precedence (including legacy aliases); a corrupt committed preference leaves
+P2P off without returning to an older grant/default-on choice. No WSL or
+public listener/share enabled. An actual reachable approved source remains
+required; the preference does not grant access or resolve foreign networks.
+Engine-source registry permissions are intentionally unchanged: if another
+backend needs a newly registered official archive source, restore default off
+and restart first, then explicitly register/verify the engine before enabling
+model receiving again. Owners can still use an explicitly configured native
+receive-direct session instead. Do not share real ticket contents with support.
 
 The same local P2P fetch endpoint verifies each piece and whole model, and
 the UI requires the exact independent completion and zero origin plus verified

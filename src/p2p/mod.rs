@@ -505,8 +505,26 @@ fn receiver_relay_only(
 
 impl Network {
     pub fn new(root: PathBuf) -> Result<Self> {
-        let mode = crate::config::var("BURNCLOUD_P2P")
-            .unwrap_or_else(|_| if cfg!(windows) { "off" } else { "direct" }.into());
+        let mode = match crate::config::var("BURNCLOUD_P2P") {
+            Ok(mode) => mode,
+            Err(std::env::VarError::NotPresent) => {
+                #[cfg(feature = "inference")]
+                let receive = crate::external_engine::install::preferred_model_receive(&root);
+                #[cfg(not(feature = "inference"))]
+                let receive = false;
+                if receive {
+                    "receive-direct"
+                } else if cfg!(windows) {
+                    "off"
+                } else {
+                    "direct"
+                }
+                .into()
+            }
+            Err(std::env::VarError::NotUnicode(_)) => {
+                anyhow::bail!("BURNCLOUD_P2P must be UTF-8");
+            }
+        };
         Self::with_mode(root, mode, false)
     }
 

@@ -222,6 +222,149 @@ pub(crate) fn save_preferred_backend(label: &str) -> Result<serde_json::Value> {
     )
 }
 
+// The ordinary Windows application starts with model P2P off. An owner
+// can persist just a direct receive-only preference for this exact model
+// store. It is not a general network configuration, source identity, grant,
+// relay choice, or permission to alter owner-supplied settings.
+fn model_receive_preference_allowed_with(windows: bool, present: impl Fn(&str) -> bool) -> bool {
+    windows
+        && [
+            "BURNCLOUD_P2P",
+            "BURNCLOUD_P2P_PORT",
+            "BURNCLOUD_P2P_SOURCES",
+            "BURNCLOUD_P2P_RELAY_URLS",
+            "BURNCLOUD_P2P_RELAY_AUTH_FILE",
+            "BURNCLOUD_P2P_RELAY_ONLY",
+            "BURNCLOUD_P2P_AUTO_SEED_DIGESTS",
+            "BURNCLOUD_P2P_EXPERIMENTAL_LAYOUT",
+        ]
+        .iter()
+        .all(|key| !present(key))
+        && [
+            "PORT",
+            "MODEL",
+            "SHA256",
+            "KEY_FILE",
+            "MAX_TOKENS",
+            "MODE",
+            "EMBED_DIMENSIONS",
+            "EMBED_PROFILE_SHA256",
+            "EMBED_RECOVERY",
+        ]
+        .iter()
+        .all(|suffix| !present(&format!("BURNCLOUD_WORKER_{suffix}")))
+}
+
+fn model_receive_preference_allowed(root: &Path) -> bool {
+    root.is_absolute()
+        && model_receive_preference_allowed_with(cfg!(windows), |key| {
+            crate::config::var_os(key).is_some()
+        })
+}
+
+#[cfg(windows)]
+fn model_receive_preference_root(root: &Path) -> PathBuf {
+    root.join(".model-receive-startup")
+}
+
+#[cfg(windows)]
+pub(crate) fn preferred_model_receive(root: &Path) -> bool {
+    if !model_receive_preference_allowed(root) {
+        return false;
+    }
+    match peer::receive_startup_selection(&model_receive_preference_root(root)) {
+        Ok(Some((_, label))) => label == "receive-direct",
+        Ok(None) => false,
+        Err(_) => {
+            // Invalid committed selection never revives an older choice.
+            // Start safely with P2P off so the owner may explicitly reset.
+            eprintln!("Model receive startup selection invalid; P2P remains off.");
+            false
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub(crate) fn preferred_model_receive(_root: &Path) -> bool {
+    false
+}
+
+pub(crate) fn model_receive_startup_status(
+    root: &Path,
+    engine_ready: bool,
+    worker: bool,
+) -> serde_json::Value {
+    let allowed = !worker && model_receive_preference_allowed(root);
+    #[cfg(windows)]
+    let observed = if allowed {
+        peer::receive_startup_selection(&model_receive_preference_root(root))
+    } else {
+        Ok(None)
+    };
+    #[cfg(not(windows))]
+    let observed: Result<Option<(u64, String)>> = Ok(None);
+    let invalid = observed.is_err();
+    let selection = observed.ok().flatten();
+    json!({
+        "supported": cfg!(windows),
+        "allowed": allowed,
+        "can_enable": allowed && engine_ready && !invalid,
+        "invalid": invalid,
+        "selection": selection.as_ref().map(|(_, label)| label.as_str()).unwrap_or("default"),
+        "generation": selection.as_ref().map(|(generation, _)| *generation),
+        "scope": "next ordinary local Windows start only; no connection, grant, relay or sharing"
+    })
+}
+
+pub(crate) fn save_model_receive_startup(
+    root: &Path,
+    label: &str,
+    engine_ready: bool,
+    worker: bool,
+) -> Result<serde_json::Value> {
+    ensure!(
+        !worker && model_receive_preference_allowed(root),
+        "explicit owner or Worker configuration prevents model receive startup selection"
+    );
+    ensure!(
+        label == "default" || (label == "receive-direct" && engine_ready),
+        "a verified installed engine is required before selecting receive-only model startup"
+    );
+    #[cfg(windows)]
+    {
+        let generation =
+            peer::save_receive_startup_selection(&model_receive_preference_root(root), label)?;
+        Ok(
+            json!({"saved":true,"selection":label,"generation":generation,
+            "scope":"next ordinary local start only; no connection, grant, relay or sharing"}),
+        )
+    }
+    #[cfg(not(windows))]
+    anyhow::bail!("model receive startup preference is supported only on native Windows")
+}
+
+#[cfg(test)]
+#[test]
+fn model_receive_startup_owner_policy() {
+    assert!(model_receive_preference_allowed_with(true, |_| false));
+    assert!(!model_receive_preference_allowed_with(false, |_| false));
+    for key in [
+        "BURNCLOUD_P2P",
+        "BURNCLOUD_P2P_PORT",
+        "BURNCLOUD_P2P_SOURCES",
+        "BURNCLOUD_P2P_RELAY_URLS",
+        "BURNCLOUD_P2P_RELAY_AUTH_FILE",
+        "BURNCLOUD_P2P_RELAY_ONLY",
+        "BURNCLOUD_P2P_AUTO_SEED_DIGESTS",
+        "BURNCLOUD_P2P_EXPERIMENTAL_LAYOUT",
+        "BURNCLOUD_WORKER_PORT",
+        "BURNCLOUD_WORKER_KEY_FILE",
+    ] {
+        assert!(!model_receive_preference_allowed_with(true, |k| k == key));
+    }
+    assert!(model_receive_preference_allowed_with(true, |k| k == "BURNCLOUD_P2P_DOWNLOAD_BPS"));
+}
+
 fn archive_rows(selection: &Selection) -> Vec<serde_json::Value> {
     selection
         .assets
