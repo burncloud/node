@@ -1,0 +1,298 @@
+#!/usr/bin/env python3
+"""915s evolving-loss direct comparator on a disposable loopback namespace.
+
+One pinned executable, one synthetic source, no public route or user data.
+The root supervisor only changes private netem; both Node processes run as
+the unprivileged CI owner. An acceptance miss is reported, not hidden.
+"""
+import argparse
+import hashlib
+import json
+import os
+import pathlib
+import pwd
+import runpy
+import shutil
+import statistics
+import struct
+import subprocess
+import tempfile
+import threading
+import time
+
+P = pathlib.Path
+H = runpy.run_path(str(P(__file__).with_name("test-wan-hostile-matrix.py")))
+K = runpy.run_path(str(P(__file__).with_name("test-wan-kernel-congestion.py")))
+Node, M, disk_check, digest = H["Node"], H["M"], H["disk_check"], H["digest"]
+candidate_counts, verified_route_health = H["candidate_counts"], H["verified_route_health"]
+netem = K["netem"]
+from hostile_network_profiles import PIECE, AGGREGATE_CAP, gate
+
+PHASES = (("initial", 0.77), ("degraded", 6.0), ("recovery", 0.77))
+PHASE_S = 305
+DURATION = len(PHASES) * PHASE_S
+RTT = 175
+PIECES = 512
+
+
+def need(ok, reason):
+    if not ok:
+        raise ValueError(reason)
+
+
+def fixture(root):
+    p = root / "synthetic-2g.gguf"
+    def txt(s):
+        b = s.encode()
+        return struct.pack("<Q", len(b)) + b
+    v = b"GGUF" + struct.pack("<IQQ", 3, 1, 1)
+    v += txt("general.architecture") + struct.pack("<I", 8) + txt("llama")
+    v += txt("test.weight") + struct.pack("<IQIQ", 1, PIECES * PIECE // 4, 0, 0)
+    v += b"\0" * ((-len(v)) % 32)
+    need(shutil.disk_usage(root).free >= 9 * 1024**3, "insufficient isolated fixture disk")
+    with p.open("xb") as f:
+        f.write(v)
+        for j in range(PIECES):
+            f.write(bytes([j % 251 + 1]) * PIECE)
+    need(p.stat().st_size > AGGREGATE_CAP * DURATION, "fixture could finish early")
+    return p, digest(p), p.stat().st_size
+
+
+def atomic_json(path, value):
+    tmp = path.with_suffix(".tmp")
+    with tmp.open("x") as f:
+        json.dump(value, f, indent=2)
+    tmp.replace(path)
+
+
+def phase_metrics(samples, timeline, begin, end):
+    # Choose actual samples at or before each boundary, preserving their
+    # elapsed timestamps. No interpolation of newly verified piece bytes.
+    a = max((s for s in samples if s["elapsed_ms"] <= begin), key=lambda s:s["elapsed_ms"], default=samples[0])
+    b = max((s for s in samples if s["elapsed_ms"] <= end), key=lambda s:s["elapsed_ms"], default=a)
+    delta = b["elapsed_ms"] - a["elapsed_ms"]
+    peer = b["peer_bytes"] - a["peer_bytes"]
+    need(delta > 0 and peer >= 0, "invalid phase interval")
+    phase_rows=[x for x in samples if a["elapsed_ms"]<=x["elapsed_ms"]<=b["elapsed_ms"]]
+    progress=[a["elapsed_ms"]]+[r["elapsed_ms"] for i,r in enumerate(phase_rows) if i and r["peer_bytes"]>phase_rows[i-1]["peer_bytes"]]+[b["elapsed_ms"]]
+    gap=max(y-x for x,y in zip(progress,progress[1:]))
+    rows = [t["sender"] for t in timeline if begin <= t["elapsed_ms"] <= end]
+    paths = [s["path"] for s in rows if s.get("path")]
+    ack = rows[-1]["transport_acked_body_bytes"] - rows[0]["transport_acked_body_bytes"] if len(rows) >= 2 else None
+    if ack is not None and ack < 0:
+        ack = None
+    return {"sample_start_ms":a["elapsed_ms"],"sample_end_ms":b["elapsed_ms"],
+            "peer_bytes":peer,"verified_bps":round(peer*1000/delta),"sampled_max_gap_ms":gap,
+            "sender_ack_delta_observed":ack,
+            "sender_path_samples":len(paths),
+            "median_cwnd_bytes":statistics.median([p["cwnd_bytes"] for p in paths]) if paths else None,
+            "median_rtt_ms":statistics.median([p["rtt_ms"] for p in paths]) if paths else None}
+
+
+def child(a):
+    need(os.geteuid() != 0, "Node must be unprivileged")
+    netem()
+    binary = a.binary.resolve(strict=True)
+    need(digest(binary) == a.binary_sha256, "candidate pin mismatch")
+    with tempfile.TemporaryDirectory(prefix="burncloud-long-cc-owned-") as tmp:
+        root = P(tmp)
+        model, pin, size = fixture(root)
+        src = rx = worker = None
+        result = {}
+        try:
+            src = Node(root/"source", binary, "direct", a.cc)
+            mf = root/"Modelfile"
+            mf.write_text("FROM "+str(model)+"\n")
+            src.cli("create", "seed", "-f", str(mf))
+            proof = src.api("/api/verify", {"model":"seed"}, timeout=60)
+            need(proof.get("verified") is True and proof.get("digest") == "sha256:"+pin
+                 and proof.get("size") == size, "seed content mismatch")
+            ticket = src.cli("p2p", "share", "seed")
+            M["rewrite"](ticket, sha=pin, size=size, allow_loopback_ipv6=True)
+            st = src.status()
+            need(st.get("sender_congestion_control") == a.cc, "sender algorithm mismatch")
+            node = st["node_id"]
+            rx = Node(root/"receiver", binary, "receive-direct", parallelism=a.parallel,
+                      download_cap=AGGREGATE_CAP)
+            M["BASE"]["B"]["verify_status"](rx.status())
+            def fetch():
+                try:
+                    result["response"] = rx.api("/api/p2p/fetch",
+                        {"model":"long-cc:latest","tickets":[ticket],"stream":False}, DURATION+20)
+                except Exception:
+                    result["failed"] = True
+            start_ns = time.monotonic_ns()
+            atomic_json(a.output/"start.json", {"monotonic_ns":start_ns})
+            worker = threading.Thread(target=fetch, daemon=True)
+            worker.start()
+            samples, timeline, last = [], [], {}
+            next_sample = 0
+            def sample():
+                nonlocal last
+                st = rx.status()
+                frame = (st.get("active") or [st.get("last")])[0]
+                if frame:
+                    last = frame
+                now = (time.monotonic_ns()-start_ns)//1_000_000
+                return {"elapsed_ms":now,"peer_bytes":int(last.get("peer_bytes",0)),
+                        "origin_bytes":int(last.get("origin_bytes",0)),
+                        "per_source_verified":candidate_counts(last,[node]),
+                        "verified_route_health":verified_route_health(last),
+                        "retries":last.get("retries",0)}
+            # Even after a terminal receiver failure, observe the complete
+            # window. Do not initiate any new transfer or conceal failure.
+            while (time.monotonic_ns()-start_ns) < DURATION*1_000_000_000:
+                row = sample()
+                samples.append(row)
+                if row["elapsed_ms"] >= next_sample:
+                    timeline.append({"elapsed_ms":row["elapsed_ms"],
+                                     "sender":M["sender_counts"](src.status())})
+                    next_sample = row["elapsed_ms"] + 5000
+                time.sleep(min(1,max(0,DURATION-(time.monotonic_ns()-start_ns)/1e9)))
+            row = sample()
+            samples.append(row)
+            sender = M["sender_counts"](src.status())
+            timeline.append({"elapsed_ms":row["elapsed_ms"],"sender":sender})
+            peer, origin, elapsed = row["peer_bytes"], row["origin_bytes"], row["elapsed_ms"]
+            need(row["per_source_verified"] == [peer] and origin == 0 and last.get("reused_bytes",0)==0,
+                 "non-peer byte accounting")
+            routes = {k:sum(s.get("sampled_route_bytes",{}).get(k,0) for s in last.get("sources",[]))
+                      for k in ("direct","relay","unknown")}
+            need(routes == {"direct":peer,"relay":0,"unknown":0}, "non-direct route")
+            full = result.get("response",{}).get("status")=="success" and peer==size
+            need(not full and elapsed>=DURATION*1000, "short observation or early complete")
+            rx.stop()
+            worker.join(5)
+            checked = disk_check(rx.root, model, pin, size, peer, full)
+            src.api("/api/p2p/unshare", {"model":"seed"})
+            need(src.status().get("shares")==[], "grant not revoked")
+            first = last.get("phases",{}).get("first_verified_peer_piece_ms")
+            atomic_json(a.output/"receiver.json", {
+                "scope":"915s controlled direct loopback, neither actual WAN nor GPU",
+                "algorithm":a.cc,"receiver_parallelism_ceiling":a.parallel,"binary_sha256":digest(binary),
+                "fixture_sha256":pin,"fixture_bytes":size,"elapsed_ms":elapsed,
+                "peer_bytes":peer,"origin_bytes":origin,"reused_bytes":0,"routes":routes,
+                "first_verified_ms":first,"disk_verified_bytes":checked,"full_hash_verified":False,
+                "receiver_terminal_result":last.get("status"),"retries":row["retries"],
+                "grant_revoked":True,"samples":samples,"timeline":timeline})
+        finally:
+            if rx:rx.stop()
+            if worker:worker.join(5)
+            if src:
+                if src.proc.poll() is None:
+                    try:src.api("/api/p2p/unshare",{"model":"seed"})
+                    except Exception:pass
+                src.stop()
+
+
+def config_loss(row, expected):
+    opt = row.get("options",{})
+    return (abs(opt.get("delay",{}).get("delay",-1) - RTT/2000) < .001
+            and abs(opt.get("loss-random",{}).get("loss",-1) - expected/100) < .001)
+
+
+def supervisor(a):
+    need(os.geteuid()==0 and a.owner and pwd.getpwnam(a.owner).pw_uid!=0,
+         "isolated supervisor requires explicit nonroot owner")
+    links=json.loads(subprocess.check_output(["ip","-j","link","show"]))
+    need([l["ifname"] for l in links]==["lo"], "not a private loopback namespace")
+    # The workflow creates direct-only UDP filters and the initial qdisc.
+    initial=netem()
+    need(config_loss(initial, PHASES[0][1]), "initial qdisc mismatch")
+    cmd=["runuser","-u",a.owner,"--","python3",str(P(__file__).resolve()),"--child",
+         "--binary",str(a.binary),"--binary-sha256",a.binary_sha256,
+         "--cc",a.cc,"--parallel",str(a.parallel),"--output",str(a.output)]
+    proc=subprocess.Popen(cmd)
+    intervals=[]
+    try:
+        deadline=time.monotonic()+180
+        start_file=a.output/"start.json"
+        while not start_file.exists():
+            need(proc.poll() is None and time.monotonic()<deadline, "child startup failed")
+            time.sleep(.1)
+        start_ns=json.loads(start_file.read_text())["monotonic_ns"]
+        need(abs(time.monotonic_ns()-start_ns)<5_000_000_000, "invalid start marker")
+        for i,(name,loss) in enumerate(PHASES):
+            if i:
+                subprocess.run(["tc","qdisc","change","dev","lo","parent","1:3",
+                                "handle","30:","netem","limit","20000","delay","87500us","loss",f"{loss}%"],check=True)
+            begin=(time.monotonic_ns()-start_ns)//1_000_000
+            before=netem()
+            need(config_loss(before,loss), "qdisc configuration mismatch")
+            target=start_ns+(i+1)*PHASE_S*1_000_000_000
+            while time.monotonic_ns()<target:
+                need(proc.poll() is None,"child exited during observation")
+                time.sleep(min(.2,max(0,(target-time.monotonic_ns())/1e9)))
+            after=netem()
+            end=(time.monotonic_ns()-start_ns)//1_000_000
+            need(config_loss(after,loss),"qdisc changed unexpectedly")
+            need(end-begin>=300000,"phase shorter than 300 seconds")
+            intervals.append({"phase":name,"configured_loss_percent":loss,"begin_ms":begin,"end_ms":end,
+                              "qdisc_before":before,"qdisc_after":after})
+        need(proc.wait(timeout=90)==0,"unprivileged measurement failed")
+        report=json.loads((a.output/"receiver.json").read_text())
+        need(report["binary_sha256"]==a.binary_sha256 and report["elapsed_ms"]>=DURATION*1000,
+             "candidate or duration mismatch")
+        need(report["origin_bytes"]==0 and report["routes"]=={"direct":report["peer_bytes"],"relay":0,"unknown":0}
+             and report["disk_verified_bytes"]>=report["peer_bytes"],"strict receiver accounting failed")
+        for row in intervals:
+            row.update(phase_metrics(report["samples"],report["timeline"],row["begin_ms"],row["end_ms"]))
+            b,c=row["qdisc_before"],row["qdisc_after"]
+            row["impairment_exercised"]=(c.get("packets",0)>b.get("packets",0) and
+                c.get("drops",0)>b.get("drops",0) and c.get("bytes",0)>b.get("bytes",0)
+                and row["sender_path_samples"]>0 and row["median_rtt_ms"] is not None and row["median_rtt_ms"]>=140)
+        need(intervals[0]["impairment_exercised"],"initial direct impairment not proven")
+        report["phases"]=intervals
+        wire_bytes=sum(max(0,row["qdisc_after"].get("bytes",0)-row["qdisc_before"].get("bytes",0)) for row in intervals)
+        report["observed_netem_bytes"]=wire_bytes
+        coverage=all(row["impairment_exercised"] for row in intervals) and wire_bytes>=report["peer_bytes"]
+        report["coverage_all_phases"]=coverage
+        report["gate"]=gate(report["samples"],report["peer_bytes"],report["elapsed_ms"],
+                            report["first_verified_ms"],report["origin_bytes"],
+                            report["disk_verified_bytes"],coverage,False)
+        report["result"]="measured"
+        atomic_json(a.output/"result.json",report)
+        print(json.dumps({"algorithm":a.cc,"parallelism_ceiling":a.parallel,
+                         "gate":report["gate"],"coverage_all_phases":coverage,
+                         "phase_bps":[r["verified_bps"] for r in intervals]}))
+    finally:
+        if proc.poll() is None:
+            proc.terminate()
+            try:proc.wait(timeout=20)
+            except subprocess.TimeoutExpired:proc.kill();proc.wait()
+
+
+def self_test():
+    rows=[{"elapsed_ms":n,"peer_bytes":p} for n,p in [(0,0),(999,100),(2000,300),(3001,400)]]
+    frame={"transport_acked_body_bytes":100,"path":{"cwnd_bytes":12345,"rtt_ms":175}}
+    ts=[{"elapsed_ms":1000,"sender":frame},{"elapsed_ms":2000,"sender":dict(frame,transport_acked_body_bytes=350)}]
+    m=phase_metrics(rows,ts,1000,2500)
+    need(m["peer_bytes"]==200 and m["verified_bps"]==200 and m["sender_ack_delta_observed"]==250,
+         "interval calculation failed")
+    need(m["median_cwnd_bytes"]==12345 and m["median_rtt_ms"]==175,"sender summary")
+    need(config_loss({"options":{"delay":{"delay":.0875},"loss-random":{"loss":.06}}},6),"valid qdisc")
+    need(not config_loss({"options":{"delay":{"delay":.0875},"loss-random":{"loss":.0077}}},6),"wrong loss accepted")
+    need(PIECES*PIECE>AGGREGATE_CAP*DURATION,"fixture cap")
+    print("5 long-congestion offline controls passed")
+
+
+def main():
+    p=argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--self-test",action="store_true")
+    p.add_argument("--child",action="store_true")
+    p.add_argument("--owner")
+    p.add_argument("--binary",type=P)
+    p.add_argument("--binary-sha256")
+    p.add_argument("--cc",choices=("cubic","bbr3"))
+    p.add_argument("--parallel",type=int,choices=(1,6))
+    p.add_argument("--output",type=P)
+    a=p.parse_args()
+    if a.self_test:self_test();return
+    need(a.binary and a.binary_sha256 and a.cc and a.parallel and a.output,"exact fixture parameters required")
+    if a.child:child(a)
+    else:supervisor(a)
+
+
+if __name__=="__main__":
+    try:main()
+    except Exception as e:raise SystemExit("long congestion fixture failed: "+type(e).__name__) from None
