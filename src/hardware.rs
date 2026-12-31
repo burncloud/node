@@ -59,14 +59,17 @@ pub struct Profile {
     pub sha256: &'static str,
     pub min_host_headroom_bytes: u64,
     pub min_gpu_headroom_bytes: u64,
+    pub gpu_required: bool,
+    pub source_revision: Option<&'static str>,
+    pub source_file: Option<&'static str>,
     #[serde(skip)]
-    pub registry_path: &'static str,
+    pub registry_path: Option<&'static str>,
 }
 
 // The initial catalog is intentionally small: these exact GGUF weights are
 // the existing real chat and embedding acceptance fixtures. No arbitrary
 // registry/model metadata is used to guess what fits or to fetch anything.
-pub const PROFILES: [Profile; 2] = [
+pub const PROFILES: [Profile; 3] = [
     Profile {
         id: "chat-small",
         model: "burncloud-smollm2:135m",
@@ -77,7 +80,10 @@ pub const PROFILES: [Profile; 2] = [
         sha256: "f535f83ec568d040f88ddc04a199fa6da90923bbb41d4dcaed02caa924d6ef57",
         min_host_headroom_bytes: 2 * GIB,
         min_gpu_headroom_bytes: 2 * GIB,
-        registry_path: "smollm2",
+        gpu_required: false,
+        source_revision: None,
+        source_file: None,
+        registry_path: Some("smollm2"),
     },
     Profile {
         id: "embedding-small",
@@ -89,7 +95,28 @@ pub const PROFILES: [Profile; 2] = [
         sha256: "797b70c4edf85907fe0a49eb85811256f65fa0f7bf52166b147fd16be2be4662",
         min_host_headroom_bytes: GIB,
         min_gpu_headroom_bytes: GIB,
-        registry_path: "all-minilm",
+        gpu_required: false,
+        source_revision: None,
+        source_file: None,
+        registry_path: Some("all-minilm"),
+    },
+    // v1.5 fixed physical sample. Its source revision is descriptive
+    // identity, NOT an executable download URL. Cold acquisition requires an
+    // explicitly authorized P2P path, never a hidden upstream fallback.
+    Profile {
+        id: "qwen3-4b",
+        model: "burncloud-qwen3:4b-q4km",
+        purpose: "chat",
+        parameter_size: "4B",
+        quantization: "Q4_K_M",
+        bytes: 2_497_280_256,
+        sha256: "7485fe6f11af29433bc51cab58009521f205840f5b4ae3a32fa7f92e8534fdf5",
+        min_host_headroom_bytes: 4 * GIB,
+        min_gpu_headroom_bytes: 6 * GIB,
+        gpu_required: true,
+        source_revision: Some("bc640142c66e1fdd12af0bd68f40445458f3869b"),
+        source_file: Some("Qwen3-4B-Q4_K_M.gguf"),
+        registry_path: None,
     },
 ];
 
@@ -101,11 +128,13 @@ impl Profile {
     pub fn digest(self) -> String {
         format!("sha256:{}", self.sha256)
     }
-    pub fn url(self) -> String {
-        format!(
-            "https://registry.ollama.ai/v2/library/{}/blobs/sha256:{}",
-            self.registry_path, self.sha256
-        )
+    pub fn url(self) -> Option<String> {
+        self.registry_path.map(|path| {
+            format!(
+                "https://registry.ollama.ai/v2/library/{path}/blobs/sha256:{}",
+                self.sha256
+            )
+        })
     }
 }
 
@@ -116,7 +145,7 @@ pub struct Recommendation {
     pub compute: Compute,
     pub cpu_eligible: bool,
     pub gpu_eligible: bool,
-    pub download_url: String,
+    pub download_url: Option<String>,
     pub reason: &'static str,
 }
 
@@ -393,6 +422,11 @@ fn recommend(hardware: &Hardware, profile: Profile) -> Recommendation {
             Compute::GpuEstimate,
             "single observed supported NVIDIA GPU has estimated headroom; actual offload still unverified",
         )
+    } else if profile.gpu_required {
+        (
+            Compute::None,
+            "fixed physical sample requires observed GPU eligibility; no automatic CPU fallback",
+        )
     } else if cpu_eligible {
         (
             Compute::Cpu,
@@ -594,7 +628,16 @@ mod tests {
         };
         let profile = PROFILES[0];
         assert_eq!(recommend(&hw, profile).compute, Compute::GpuEstimate);
+        let fixed = PROFILES[2];
+        assert_eq!(fixed.bytes, 2_497_280_256);
+        assert!(fixed.gpu_required && fixed.url().is_none());
+        assert_eq!(
+            fixed.source_revision,
+            Some("bc640142c66e1fdd12af0bd68f40445458f3869b")
+        );
+        assert_eq!(recommend(&hw, fixed).compute, Compute::GpuEstimate);
         hw.gpu_offload_supported = Some(false);
+        assert_eq!(recommend(&hw, fixed).compute, Compute::None);
         assert_eq!(recommend(&hw, profile).compute, Compute::Cpu);
         hw.gpu_offload_supported = Some(true);
         hw.gpus = parse_gpus("0, NVIDIA RTX 3060, 12288, 10000, 8.6, 580.95.05, [N/A]").unwrap();
