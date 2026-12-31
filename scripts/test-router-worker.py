@@ -139,6 +139,61 @@ def ready(worker, key, expected=True):
     return data
 
 
+def owner_guard(server):
+    status = server.checked("/api/worker/consent")
+    guard = status["owner_activation_guard"]
+    require(status.get("owner_activation_in_progress") is False
+            and set(guard) == {"schema", "instance_id", "revision", "model_sha256"}
+            and guard["schema"] == 1
+            and re.fullmatch(r"[0-9a-f]{32}", guard["instance_id"])
+            and re.fullmatch(r"0|[1-9][0-9]{0,19}", guard["revision"])
+            and int(guard["revision"]) <= 2**64 - 1
+            and guard["model_sha256"] == "sha256:" + CHAT_SHA,
+            "invalid owner-local consent snapshot")
+    return guard
+
+
+def guarded_denied(server, worker, key, guard, want, ready_after=False):
+    before = wait_state(server, lambda s: s["state"]["active"] == 0 and s["state"]["queued"] == 0)
+    usage = shared_usage(server)
+    status, error_body = server.request("/api/worker/consent", {
+        "accepting_shared_work": True, "expected_owner_guard": guard,
+    })
+    require(status == want, "malformed or stale owner guard not refused")
+    if want == 409:
+        require(error_body.get("error", {}).get("code") == "owner_activation_snapshot_stale",
+                "missing fixed owner guard conflict code")
+    require(server.checked("/api/admission") == before and shared_usage(server) == usage,
+            "rejected owner guard changed admission or shared usage")
+    ready(worker, key, ready_after)
+
+
+def altered_first(value):
+    return ("1" if value[0] == "0" else "0") + value[1:]
+
+
+def activate_with_fresh_guard(server, worker, key, *, exercise_invalid=False):
+    guard = owner_guard(server)
+    if exercise_invalid:
+        guarded_denied(server, worker, key, {**guard, "revision": "01"}, 400)
+        guarded_denied(server, worker, key,
+                      {**guard, "instance_id": altered_first(guard["instance_id"])}, 409)
+        guarded_denied(server, worker, key,
+                      {**guard, "model_sha256": "sha256:" + altered_first(CHAT_SHA)}, 409)
+    status = server.checked("/api/worker/consent", {
+        "accepting_shared_work": True, "expected_owner_guard": guard,
+    })
+    require(status["accepting_shared_work"] is True and status["ready"] is True,
+            "fresh guarded owner activation did not reach verified readiness")
+    newer = owner_guard(server)
+    require(newer["instance_id"] == guard["instance_id"]
+            and int(newer["revision"]) == int(guard["revision"]) + 1,
+            "owner activation did not consume the displayed revision")
+    guarded_denied(server, worker, key, guard, 409, ready_after=True)
+    guarded_denied(server, worker, key, newer, 409, ready_after=True)
+    return newer
+
+
 def payload(tokens=16, stream=False):
     return {"model": ALIAS, "messages": [{"role":"user","content":"What is the capital of France?"}],
             "max_tokens":tokens,"stream":stream}
@@ -707,12 +762,22 @@ def main():
                 usage_after=shared_usage(server)
                 assert_shared_chat_delta(usage_before,usage_after,usage_frames[0])
                 report['shared_usage_observation']['actual_sse_terminal_delta']={k:usage_after['chat'][k]-usage_before['chat'][k] for k in usage_after['chat']}
+                guard_before_local_pause = owner_guard(server)
                 tokens+=queue_drain_probe(server,worker,key,report)
                 server.checked("/api/admission",{"accepting_new_work":True})
                 ready(worker,key,False)
                 require(send(worker,PATH,payload(),key=key)[0] == 503,
                         "local resume silently re-enabled shared work")
-                server.checked("/api/worker/consent",{"accepting_shared_work":True})
+                guarded_denied(server, worker, key, guard_before_local_pause, 409)
+                activate_with_fresh_guard(server, worker, key, exercise_invalid=True)
+                report["owner_activation_guard"] = {
+                    "scope": "same-host owner freshness only; not a credential or attestation",
+                    "stale_after_local_pause_and_resume_refused": True,
+                    "wrong_instance_model_and_malformed_refused": True,
+                    "fresh_activation_and_replay_refusal": True,
+                    "already_open_guard_does_not_warm_up": True,
+                    "rejections_do_not_change_admission_or_shared_usage": True,
+                }
                 ready(worker,key)
                 tokens+=assert_real(send(worker,PATH,payload(),key=key))
                 # Reboot while explicitly paused. Existing local API reopens as
@@ -725,6 +790,7 @@ def main():
                         'ordinary local generation did not exercise actual input tokens')
                 require(shared_usage(server)==before_local,'ordinary local inference counted as shared work')
                 report['shared_usage_observation']['ordinary_local_excluded']=True
+                old_process_guard = owner_guard(server)
                 server.stop()
                 server.start()
                 worker=locate_worker(server)
@@ -737,7 +803,11 @@ def main():
                         "shared consent did not fail closed on reboot")
                 require_zero_shared_usage(server)
                 report['shared_usage_observation']['restart_reset']=True
-                server.checked("/api/worker/consent",{"accepting_shared_work":True})
+                require(owner_guard(server)["instance_id"] != old_process_guard["instance_id"],
+                        "owner consent instance did not change on restart")
+                guarded_denied(server, worker, key, old_process_guard, 409)
+                activate_with_fresh_guard(server, worker, key)
+                report["owner_activation_guard"]["old_process_snapshot_refused"] = True
                 ready(worker,key)
                 tokens+=assert_real(send(worker,PATH,payload(),key=key))
                 server.checked("/api/generate",{"model":ALIAS,"keep_alive":0,"stream":False})
@@ -808,6 +878,7 @@ def main():
                                       "no management routes","bounded input","Router default tier real JSON/SSE with exact meter details; non-default rejected",
                                       "actual owner-local completed shared terminal token counters agree with JSON and SSE; exclude warmup and refusals; reset after restart",
                                       "actual active+queued owner pause/drain/resume","explicit shared consent",
+                                      "actual local owner activation guarded by exact instance, revision and model pin; stale/malformed/refused requests do not warm up, reopen or count work",
                                       "paused restart stays unavailable","explicit unload revokes, local preload cannot reopen",
                                       "manifest drift revokes consent; exact byte restoration requires explicit reactivation",
                                       "verified readiness artifact digest and optional exact admission pin; mismatched/malformed/duplicate rejected before admission; matching actual inference"])
