@@ -1,5 +1,5 @@
 {
   "schema": 1,
-  "request": "p2p-owner-relay-auth-protected-file-native-receiver",
-  "reason": "Explicit owner-only relay token file must compile and behave on native Windows through the existing protected credential handle. One exact PR-native validation only; no CUDA or unrelated recurring compilation."
+  "request": "v1-5-d19-fixed-qwen-native-deployment",
+  "reason": "Changes to the fixed Qwen3-4B local deployment entry require one exact native Windows pilot; retain existing archive lifecycle and GPU-refusal controls. No CUDA build or unrelated recurring compilation."
 }
