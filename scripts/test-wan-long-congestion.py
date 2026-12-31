@@ -47,7 +47,7 @@ def need(ok, reason):
         raise ValueError(reason)
 
 
-def fixture(root):
+def fixture(root, source_count=1):
     p = root / "synthetic-2g.gguf"
     def txt(s):
         b = s.encode()
@@ -56,7 +56,7 @@ def fixture(root):
     v += txt("general.architecture") + struct.pack("<I", 8) + txt("llama")
     v += txt("test.weight") + struct.pack("<IQIQ", 1, PIECES * PIECE // 4, 0, 0)
     v += b"\0" * ((-len(v)) % 32)
-    need(shutil.disk_usage(root).free >= 9 * 1024**3, "insufficient isolated fixture disk")
+    need(shutil.disk_usage(root).free >= (9+2*(source_count-1)) * 1024**3, "insufficient isolated fixture disk")
     with p.open("xb") as f:
         f.write(v)
         for j in range(PIECES):
@@ -72,6 +72,41 @@ def atomic_json(path, value):
     tmp.replace(path)
 
 
+def raw_payload_interval(rows):
+    """Report sampled raw progress over the actual verified gap, never count it as proof."""
+    if len(rows)<2 or any(r.get("raw_body_bytes") is None for r in rows):
+        return {"observation":"unavailable","raw_body_delta":None,"retry_delta":None,
+                "body_deadline_delta":None,"raw_progress_while_unverified":None}
+    keys=("raw_body_bytes","retries","body_deadlines")
+    if any(r.get(k) is None for r in rows for k in keys) or any(
+            a[k]>b[k] for a,b in zip(rows,rows[1:]) for k in keys):
+        return {"observation":"discontinuous","raw_body_delta":None,"retry_delta":None,
+                "body_deadline_delta":None,"raw_progress_while_unverified":None}
+    raw=rows[-1]["raw_body_bytes"]-rows[0]["raw_body_bytes"]
+    # The ending sample can include the verified piece itself. The interior
+    # alone proves raw progress before the subsequent verified sample.
+    interior=max(0,rows[-2]["raw_body_bytes"]-rows[0]["raw_body_bytes"])
+    return {"observation":"sampled","raw_body_delta":raw,
+            "retry_delta":rows[-1]["retries"]-rows[0]["retries"],
+            "body_deadline_delta":rows[-1]["body_deadlines"]-rows[0]["body_deadlines"],
+            "raw_progress_while_unverified":interior}
+
+
+def longest_verified_gap(rows):
+    if not rows:
+        return None
+    boundaries=[0]+[i for i in range(1,len(rows)) if rows[i]["peer_bytes"]>rows[i-1]["peer_bytes"]]
+    if boundaries[-1]!=len(rows)-1:
+        boundaries.append(len(rows)-1)
+    if len(boundaries)<2:
+        return None
+    a,b=max(zip(boundaries,boundaries[1:]),key=lambda x:rows[x[1]]["elapsed_ms"]-rows[x[0]]["elapsed_ms"])
+    span=rows[a:b+1]
+    return {"begin_ms":span[0]["elapsed_ms"],"end_ms":span[-1]["elapsed_ms"],
+            "gap_ms":span[-1]["elapsed_ms"]-span[0]["elapsed_ms"],
+            **raw_payload_interval(span)}
+
+
 def phase_metrics(samples, timeline, begin, end):
     # Choose actual samples at or before each boundary, preserving their
     # elapsed timestamps. No interpolation of newly verified piece bytes.
@@ -83,21 +118,37 @@ def phase_metrics(samples, timeline, begin, end):
     phase_rows=[x for x in samples if a["elapsed_ms"]<=x["elapsed_ms"]<=b["elapsed_ms"]]
     progress=[a["elapsed_ms"]]+[r["elapsed_ms"] for i,r in enumerate(phase_rows) if i and r["peer_bytes"]>phase_rows[i-1]["peer_bytes"]]+[b["elapsed_ms"]]
     gap=max(y-x for x,y in zip(progress,progress[1:]))
-    rows = [t["sender"] for t in timeline if begin <= t["elapsed_ms"] <= end]
+    ts = [t for t in timeline if begin <= t["elapsed_ms"] <= end]
+    groups = [t.get("senders",[t.get("sender")]) for t in ts]
+    width=len(groups[0]) if groups else 0
+    need(all(len(g)==width and all(isinstance(x,dict) for x in g) for g in groups),"sender sample width changed")
+    rows = [x for g in groups for x in g]
+    per_source=[]
+    for i in range(width):
+        own=[g[i] for g in groups]
+        live=[x["path"] for x in own if x.get("path_scope")=="active-payload" and x.get("path")]
+        ack=[x["transport_acked_body_bytes"] for x in own]
+        delta_ack=ack[-1]-ack[0] if len(ack)>=2 and all(x<=y for x,y in zip(ack,ack[1:])) else None
+        per_source.append({"slot":i,"active_samples":len(live),"ack_delta":delta_ack,
+                           "median_cwnd_bytes":statistics.median(x["cwnd_bytes"] for x in live) if live else None,
+                           "median_rtt_ms":statistics.median(x["rtt_ms"] for x in live) if live else None})
     # Only an unambiguous live payload connection can substantiate phase
     # congestion metrics; closed-session snapshots remain cumulative history.
     paths = [s["path"] for s in rows if s.get("path") and s.get("path_scope")=="active-payload"]
-    path_attempts={s["path_attempt"] for s in rows if s.get("path_scope")=="active-payload" and s.get("path")}
+    path_attempts={(i,x["path_attempt"]) for g in groups for i,x in enumerate(g) if x.get("path_scope")=="active-payload" and x.get("path")}
     scopes={}
     for s in rows:
         scope=s.get("path_scope","unavailable");scopes[scope]=scopes.get(scope,0)+1
-    acks=[s["transport_acked_body_bytes"] for s in rows]
-    # A bounded recent history may evict a session. Do not turn a counter
-    # discontinuity into a rate by comparing only the endpoints.
-    ack=acks[-1]-acks[0] if len(acks)>=2 and all(a<=b for a,b in zip(acks,acks[1:])) else None
-    return {"sample_start_ms":a["elapsed_ms"],"sample_end_ms":b["elapsed_ms"],
-            "peer_bytes":peer,"verified_bps":round(peer*1000/delta),"sampled_max_gap_ms":gap,
-            "sender_ack_delta_observed":ack,
+    # Sum only individually continuous source counters, not alternating rows.
+    ack=sum(x["ack_delta"] for x in per_source) if per_source and all(x["ack_delta"] is not None for x in per_source) else None
+    per_verified=None
+    if "per_source_verified" in a and "per_source_verified" in b:
+        need(len(a["per_source_verified"])==len(b["per_source_verified"]),"receiver source width changed")
+        per_verified=[y-x for x,y in zip(a["per_source_verified"],b["per_source_verified"])]
+        need(all(x>=0 for x in per_verified) and sum(per_verified)==peer,"per-source phase accounting mismatch")
+    return {"sample_start_ms":a["elapsed_ms"],"sample_end_ms":b["elapsed_ms"],"per_source_verified_delta":per_verified,
+            "peer_bytes":peer,"verified_bps":round(peer*1000/delta),"sampled_max_gap_ms":gap,"longest_verified_gap_payload":longest_verified_gap(phase_rows),
+            "sender_ack_delta_observed":ack,"sender_per_source":per_source,
             "sender_path_samples":len(paths),"sender_active_path_attempts":len(path_attempts),"sender_path_scope_counts":scopes,
             "median_cwnd_bytes":statistics.median([p["cwnd_bytes"] for p in paths]) if paths else None,
             "median_rtt_ms":statistics.median([p["rtt_ms"] for p in paths]) if paths else None}
@@ -110,29 +161,33 @@ def child(a):
     need(digest(binary) == a.binary_sha256, "candidate pin mismatch")
     with tempfile.TemporaryDirectory(prefix="burncloud-long-cc-owned-") as tmp:
         root = P(tmp)
-        model, pin, size = fixture(root)
-        src = rx = worker = None
+        model, pin, size = fixture(root,a.sources)
+        srcs=[];ids=[];tickets=[]
+        rx = worker = None
         result = {}
         try:
-            src = Node(root/"source", binary, "direct", a.cc)
-            mf = root/"Modelfile"
-            mf.write_text("FROM "+str(model)+"\n")
-            src.cli("create", "seed", "-f", str(mf))
-            proof = src.api("/api/verify", {"model":"seed"}, timeout=60)
-            need(proof.get("verified") is True and proof.get("digest") == "sha256:"+pin
-                 and proof.get("size") == size, "seed content mismatch")
-            ticket = src.cli("p2p", "share", "seed")
-            M["rewrite"](ticket, sha=pin, size=size, allow_loopback_ipv6=True)
-            st = src.status()
-            need(st.get("sender_congestion_control") == a.cc, "sender algorithm mismatch")
-            node = st["node_id"]
+            for i in range(a.sources):
+                src=Node(root/f"source-{i}",binary,"direct",a.cc,upload_cap=AGGREGATE_CAP//a.sources)
+                srcs.append(src)
+                mf=root/f"Modelfile-{i}"
+                mf.write_text("FROM "+str(model)+"\n")
+                src.cli("create","seed","-f",str(mf))
+                proof=src.api("/api/verify",{"model":"seed"},timeout=60)
+                need(proof.get("verified") is True and proof.get("digest")=="sha256:"+pin and proof.get("size")==size,"source content mismatch")
+                ticket=src.cli("p2p","share","seed")
+                M["rewrite"](ticket,sha=pin,size=size,allow_loopback_ipv6=True)
+                tickets.append(ticket)
+                st=src.status()
+                need(st.get("sender_congestion_control")==a.cc and st.get("upload_limit_bps")==AGGREGATE_CAP//a.sources,"sender algorithm/cap mismatch")
+                ids.append(st["node_id"])
+            need(len(set(ids))==a.sources,"source identities not distinct")
             rx = Node(root/"receiver", binary, "receive-direct", parallelism=a.parallel,
                       download_cap=AGGREGATE_CAP)
             M["BASE"]["B"]["verify_status"](rx.status())
             def fetch():
                 try:
                     result["response"] = rx.api("/api/p2p/fetch",
-                        {"model":"long-cc:latest","tickets":[ticket],"stream":False}, DURATION+20)
+                        {"model":"long-cc:latest","tickets":tickets,"stream":False}, DURATION+20)
                 except Exception:
                     result["failed"] = True
             start_ns = time.monotonic_ns()
@@ -148,9 +203,12 @@ def child(a):
                 if frame:
                     last = frame
                 now = (time.monotonic_ns()-start_ns)//1_000_000
+                raw=last.get("phases",{}).get("peer_payload_observation",{})
                 return {"elapsed_ms":now,"peer_bytes":int(last.get("peer_bytes",0)),
+                        "raw_body_bytes":raw.get("raw_body_bytes"),"last_payload_ms":raw.get("last_payload_ms"),
+                        "body_deadlines":raw.get("body_deadlines"),
                         "origin_bytes":int(last.get("origin_bytes",0)),
-                        "per_source_verified":candidate_counts(last,[node]),
+                        "per_source_verified":candidate_counts(last,ids),
                         "verified_route_health":verified_route_health(last),
                         "retries":last.get("retries",0),
                         "active_requests":int(last.get("phases",{}).get("peer_payload_observation",{}).get("active_piece_requests",0)),
@@ -162,15 +220,14 @@ def child(a):
                 samples.append(row)
                 if row["elapsed_ms"] >= next_sample:
                     timeline.append({"elapsed_ms":row["elapsed_ms"],
-                                     "sender":M["sender_counts"](src.status())})
+                                     "senders":[M["sender_counts"](src.status()) for src in srcs]})
                     next_sample = row["elapsed_ms"] + 5000
                 time.sleep(min(1,max(0,DURATION-(time.monotonic_ns()-start_ns)/1e9)))
             row = sample()
             samples.append(row)
-            sender = M["sender_counts"](src.status())
-            timeline.append({"elapsed_ms":row["elapsed_ms"],"sender":sender})
+            timeline.append({"elapsed_ms":row["elapsed_ms"],"senders":[M["sender_counts"](src.status()) for src in srcs]})
             peer, origin, elapsed = row["peer_bytes"], row["origin_bytes"], row["elapsed_ms"]
-            need(row["per_source_verified"] == [peer] and origin == 0 and last.get("reused_bytes",0)==0,
+            need(sum(row["per_source_verified"]) == peer and origin == 0 and last.get("reused_bytes",0)==0,
                  "non-peer byte accounting")
             routes = {k:sum(s.get("sampled_route_bytes",{}).get(k,0) for s in last.get("sources",[]))
                       for k in ("direct","relay","unknown")}
@@ -181,12 +238,16 @@ def child(a):
             rx.stop()
             worker.join(5)
             checked = disk_check(rx.root, model, pin, size, peer, full)
-            src.api("/api/p2p/unshare", {"model":"seed"})
-            need(src.status().get("shares")==[], "grant not revoked")
+            for src in srcs:
+                src.api("/api/p2p/unshare",{"model":"seed"})
+                need(src.status().get("shares")==[],"grant not revoked")
             first = last.get("phases",{}).get("first_verified_peer_piece_ms")
             atomic_json(a.output/"receiver.json", {
                 "scope":f"{DURATION}s controlled direct loopback, neither actual WAN nor GPU",
-                "profile":a.profile,
+                "profile":a.profile,"source_count":a.sources,"source_upload_cap_bps":AGGREGATE_CAP//a.sources,
+                "aggregate_upload_cap_bps":AGGREGATE_CAP,"distinct_source_identities":len(set(ids))==a.sources,
+                "per_source_verified":row["per_source_verified"],
+                "topology_scope":"separate source identities and QUIC connections, same impaired shared loopback path; not physical path diversity",
                 "algorithm":a.cc,"receiver_parallelism_ceiling":a.parallel,"binary_sha256":digest(binary),
                 "fixture_sha256":pin,"fixture_bytes":size,"elapsed_ms":elapsed,
                 "peer_bytes":peer,"origin_bytes":origin,"reused_bytes":0,"routes":routes,
@@ -197,7 +258,7 @@ def child(a):
         finally:
             if rx:rx.stop()
             if worker:worker.join(5)
-            if src:
+            for src in srcs:
                 if src.proc.poll() is None:
                     try:src.api("/api/p2p/unshare",{"model":"seed"})
                     except Exception:pass
@@ -220,7 +281,7 @@ def supervisor(a):
     need(config_loss(initial, PHASES[0][1]), "initial qdisc mismatch")
     cmd=["runuser","-u",a.owner,"--","python3",str(P(__file__).resolve()),"--child",
          "--binary",str(a.binary),"--binary-sha256",a.binary_sha256,
-         "--cc",a.cc,"--parallel",str(a.parallel),"--output",str(a.output),"--profile",a.profile]
+         "--cc",a.cc,"--parallel",str(a.parallel),"--sources",str(a.sources),"--output",str(a.output),"--profile",a.profile]
     proc=subprocess.Popen(cmd)
     intervals=[]
     try:
@@ -252,7 +313,7 @@ def supervisor(a):
                               "qdisc_before":before,"qdisc_after":after})
         need(proc.wait(timeout=90)==0,"unprivileged measurement failed")
         report=json.loads((a.output/"receiver.json").read_text())
-        need(report["binary_sha256"]==a.binary_sha256 and report["profile"]==a.profile and report["elapsed_ms"]>=DURATION*1000,
+        need(report["binary_sha256"]==a.binary_sha256 and report["profile"]==a.profile and report["source_count"]==a.sources and report["distinct_source_identities"] and report["elapsed_ms"]>=DURATION*1000,
              "candidate or duration mismatch")
         need(report["origin_bytes"]==0 and report["routes"]=={"direct":report["peer_bytes"],"relay":0,"unknown":0}
              and report["disk_verified_bytes"]>=report["peer_bytes"],"strict receiver accounting failed")
@@ -282,7 +343,15 @@ def supervisor(a):
                             report["first_verified_ms"],report["origin_bytes"],
                             report["disk_verified_bytes"],coverage,False)
         report["gate"]["transfer_live_at_end"]=report["transfer_live_at_observation_end"]
-        report["gate"]["pass"]=report["gate"]["pass"] and report["transfer_live_at_observation_end"]
+        report["source_contribution_proven"]=all(x>0 for x in report["per_source_verified"])
+        report["all_sources_degraded_and_recovery_contributed"]=all(
+            len(row["sender_per_source"])==a.sources and
+            all(x["active_samples"]>0 for x in row["sender_per_source"]) and
+            row["per_source_verified_delta"] is not None and all(x>0 for x in row["per_source_verified_delta"])
+            for row in intervals if row["phase"] in ("degraded","recovery"))
+        if a.sources>1:
+            report["source_contribution_proven"]=report["source_contribution_proven"] and report["all_sources_degraded_and_recovery_contributed"]
+        report["gate"]["pass"]=report["gate"]["pass"] and report["transfer_live_at_observation_end"] and report["source_contribution_proven"]
         report["result"]="measured"
         atomic_json(a.output/"result.json",report)
         print(json.dumps({"algorithm":a.cc,"parallelism_ceiling":a.parallel,
@@ -337,7 +406,23 @@ def self_test():
     need(o["initial_parallel_observed"] and o["post_outage_serial_observed"] and o["reramp_observed"] and
         o["reramp_ms"]==400 and o["post_outage_retry_delta"]==2,"recovery proof controls")
     need(not outage_evidence(sample[:-1],100,200)["reramp_observed"],"false reramp proof")
-    print("11 long-congestion offline controls passed")
+    diag=[{"elapsed_ms":n,"peer_bytes":v,"raw_body_bytes":raw,"retries":r,"body_deadlines":d}
+          for n,v,raw,r,d in [(0,0,0,0,0),(100,0,30,0,0),(200,0,50,0,0),(300,100,100,0,0)]]
+    gap=longest_verified_gap(diag)
+    need(gap["gap_ms"]==300 and gap["raw_progress_while_unverified"]==50 and gap["raw_body_delta"]==100,"raw progress within verified gap")
+    need(raw_payload_interval(diag[:2])["raw_progress_while_unverified"]==0,"ending sample must not establish interior raw progress")
+    missing=[dict(x) for x in diag];missing[1]["raw_body_bytes"]=None
+    need(longest_verified_gap(missing)["observation"]=="unavailable","missing raw evidence fabricated")
+    reset=[dict(x) for x in diag];reset[2]["raw_body_bytes"]=1
+    need(longest_verified_gap(reset)["observation"]=="discontinuous","reset raw counter credited")
+    second=dict(frame,path={"cwnd_bytes":555,"rtt_ms":176},path_attempt=2)
+    two=[{"elapsed_ms":1000,"senders":[frame,second]},
+         {"elapsed_ms":2000,"senders":[dict(frame,transport_acked_body_bytes=350),dict(second,transport_acked_body_bytes=180)]}]
+    dual=phase_metrics(rows,two,1000,2500)
+    need(dual["sender_active_path_attempts"]==2 and dual["sender_ack_delta_observed"]==330 and dual["sender_per_source"][1]["median_cwnd_bytes"]==555,"separate source telemetry")
+    two[1]["senders"][1]["transport_acked_body_bytes"]=90
+    need(phase_metrics(rows,two,1000,2500)["sender_ack_delta_observed"] is None,"one source discontinuity hidden")
+    print("17 long-congestion offline controls passed")
 
 
 def main():
@@ -348,13 +433,15 @@ def main():
     p.add_argument("--binary",type=P)
     p.add_argument("--binary-sha256")
     p.add_argument("--cc",choices=("cubic","bbr3"))
-    p.add_argument("--parallel",type=int,choices=(1,6))
+    p.add_argument("--parallel",type=int,choices=(1,2,6))
+    p.add_argument("--sources",type=int,choices=(1,2),default=1)
     p.add_argument("--output",type=P)
     p.add_argument("--profile",choices=("loss","outage"),default="loss")
     a=p.parse_args()
     select_profile(a.profile)
     if a.self_test:self_test();return
     need(a.binary and a.binary_sha256 and a.cc and a.parallel and a.output,"exact fixture parameters required")
+    need(a.parallel>=a.sources,"receiver width below source count")
     if a.child:child(a)
     else:supervisor(a)
 
