@@ -207,7 +207,7 @@ def late_source(binary, fixture):
             def fetch():
                 try:
                     outcome["response"] = receiver.api(
-                        "/api/p2p/fetch", {"model": name, "tickets": [ta, tb], "stream": False}, 120)
+                        "/api/p2p/fetch", {"model": name, "tickets": [tb, ta], "stream": False}, 120)
                 except (OSError, urllib.error.URLError):
                     outcome["interrupted"] = True
                 finally:
@@ -230,6 +230,10 @@ def late_source(binary, fixture):
                 time.sleep(.05)
             assert first and rid and first["completed"] < SIZE - PIECE
             assert set(contributions(first)) == {ai}
+            # Ticket 0 was suspended; ticket 1 won the first verified table.
+            # Its dial ordinal must not become scheduler position zero.
+            assert first["sources"][0]["attempt"] == 1
+            assert 1 in {o["attempt"] for o in first["phases"]["transport_observation"]["peers"]}
             assert first["origin_bytes"] == first["reused_bytes"] == 0
             restore_ms = round((time.monotonic() - start) * 1000)
             assert restore_ms > 750, "late source did not outlast legacy gathering interval"
@@ -241,6 +245,8 @@ def late_source(binary, fixture):
             assert not worker.is_alive() and outcome.get("response", {}).get("status") == "success"
             last, counts = complete(receiver, name, no_restart_pid=pid, node_id=rid)
             assert set(counts) == {ai, bi} and counts[bi] > 0
+            assert {row["node_id"]: row["attempt"] for row in last["sources"]} == {ai: 1, bi: 0}
+            assert {o["attempt"] for o in last["phases"]["transport_observation"]["peers"]} == {0, 1}
             assert counts[ai] >= first["completed"]
             dimensions = BASE["verify_embedding"](receiver.api(
                 "/api/embed", {"model": name, "input": "verified late peer contribution"}, 120))
@@ -250,6 +256,7 @@ def late_source(binary, fixture):
             return {"result": "pass", "same_receiver_pid_and_identity": True,
                     "first_verified_bytes_before_restore": first["completed"], "restore_after_ms": restore_ms,
                     "early_verified_bytes": counts[ai], "late_verified_bytes": counts[bi],
+                    "early_transport_attempt": 1, "late_transport_attempt": 0, "stable_attempt_attribution": True,
                     "total_verified_bytes": SIZE, "origin_bytes": 0, "reused_bytes": 0,
                     "retries": last["retries"], "exact_final_sha": True, "embedding_dimensions": dimensions,
                     "receiver_no_capability_or_identity_persisted": True,
@@ -266,6 +273,7 @@ def main():
     for name in ("binary", "fixture", "manifest", "report"):
         cli.add_argument("--" + name, type=Path, required=True)
     cli.add_argument("--source-sha", required=True)
+    cli.add_argument("--late-source-only", action="store_true", help="Target only out-of-order peer admission and attribution")
     args = cli.parse_args()
     assert sys.platform == "linux" and __debug__, "native Linux with assertions required"
     assert not args.report.exists() and not args.report.is_symlink(), "report exists"
@@ -278,9 +286,12 @@ def main():
     assert m["binary_sha256"] == digest(binary) and m["packaging_tree"] == "clean"
     assert digest(fixture) == SHA and fixture.stat().st_size == SIZE
     result = {"scope": "same-host independent real GGUF peers; app-level sender caps; not WAN, GPU or speed superiority",
-              "candidate": m, "weight_sha256": SHA, "weight_bytes": SIZE,
-              "source_loss": live_loss(binary, fixture), "slow_tail": slow_tail(binary, fixture),
-              "late_source": late_source(binary, fixture), "result": "pass"}
+              "candidate": m, "weight_sha256": SHA, "weight_bytes": SIZE}
+    if not args.late_source_only:
+        result["source_loss"] = live_loss(binary, fixture)
+        result["slow_tail"] = slow_tail(binary, fixture)
+    result["late_source"] = late_source(binary, fixture)
+    result["result"] = "pass"
     with args.report.open("x") as f:
         json.dump(result, f, indent=2)
     print(json.dumps(result, indent=2))
