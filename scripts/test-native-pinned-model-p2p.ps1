@@ -728,6 +728,7 @@ $probeStopped=$false
 $node=$null;$fetch=$null;$http=$null
 $changed=@{}
 try {
+    $report.receiver_startup_step='environment-isolation'
     # Do not inherit aliases, Worker credentials, prior sources or engine settings.
     foreach ($key in [Environment]::GetEnvironmentVariables('Process').Keys) {
         if ([string]$key -match '^(BURNCLOUD|OLAMA|OLLAMA)_') {
@@ -751,7 +752,9 @@ try {
         [Environment]::SetEnvironmentVariable($key,$settings[$key],'Process')
     }
     $stdout=Join-Path $work 'node-stdout.log';$stderr=Join-Path $work 'node-stderr.log'
+    $report.receiver_startup_step='process-launch'
     $node=Start-Process -FilePath $exe -ArgumentList 'serve' -WorkingDirectory $work -NoNewWindow -RedirectStandardOutput $stdout -RedirectStandardError $stderr -PassThru
+    $report.receiver_startup_step='startup-log'
     $deadline=[DateTime]::UtcNow.AddSeconds(45)
     $base=''
     while ([DateTime]::UtcNow -lt $deadline) {
@@ -761,14 +764,29 @@ try {
         Start-Sleep -Milliseconds 200
     }
     Require ($base.Length -gt 0 -and -not $node.HasExited) 'Owned Node not ready'
+    $report.receiver_startup_step='local-http-setup'
     $env:BURNCLOUD_HOST=$base
     Add-Type -AssemblyName System.Net.Http
     $handler=New-Object System.Net.Http.HttpClientHandler
     $handler.UseProxy=$false;$handler.AllowAutoRedirect=$false
     $http=New-Object System.Net.Http.HttpClient($handler)
     $http.Timeout=[TimeSpan]::FromSeconds(180)
-    $runtime=Local-Json '/api/runtime'
-    Require ($runtime.runtime -ceq 'burncloud-node' -and -not $runtime.inference) 'Expected Node without inference engine'
+    $report.receiver_startup_step='runtime-readiness'
+    # The startup log can precede the initial HTTP connection, especially on
+    # faster shells. Retry only local connect/cancel errors within the existing
+    # readiness budget; a wrong runtime or policy remains a hard failure.
+    $runtime=$null
+    while ([DateTime]::UtcNow -lt $deadline) {
+        Require (-not $node.HasExited) 'Owned Node exited before HTTP readiness'
+        try { $runtime=Local-Json '/api/runtime' $null 3000;break } catch {
+            $cause=$_.Exception
+            while ($null -ne $cause.InnerException) { $cause=$cause.InnerException }
+            if ($cause -isnot [Net.Sockets.SocketException] -and $cause -isnot [Net.Http.HttpRequestException] -and $cause -isnot [OperationCanceledException]) {throw}
+            Start-Sleep -Milliseconds 100
+        }
+    }
+    Require ($null -ne $runtime -and $runtime.runtime -ceq 'burncloud-node' -and -not $runtime.inference) 'Expected Node without inference engine'
+    $report.receiver_startup_step='receiver-policy'
     $initialReceiver=Local-Json '/api/p2p'
     Check-ReceiverStatus $initialReceiver ([bool]$Relay) $relayPolicy ([bool]$RelayOnly) ([bool]$RequireTwoRelayEndpoints) ([bool]$expectAuth) $explicitParallelism
     if ($explicitParallelism -gt 0) { $report.confirmed_parallelism=Count-Exact $initialReceiver.parallelism }
@@ -779,6 +797,7 @@ try {
     $report.confirmed_relay_policy=$relayPolicy
     $report.confirmed_relay_only=[bool]$RelayOnly
     $report.confirmed_relay_auth_configured=if ($null -ne $initialReceiver.PSObject.Properties['relay_auth_configured']) { [bool]$initialReceiver.relay_auth_configured } else { $null }
+    $report.receiver_startup_step='confirmed'
     $stage='model-acquisition'
     $tags=Local-Json '/api/tags'
     $existing=@($tags.models | Where-Object {$_.name -ceq $model})
@@ -908,6 +927,11 @@ try {
     $report.relay_only_route_proven=$false
     $report.failure_stage=$stage
     $report.failure_type=$_.Exception.GetType().Name
+    if ($stage -ceq 'isolated-receiver') {
+        $cause=$_.Exception
+        while ($null -ne $cause.InnerException) { $cause=$cause.InnerException }
+        $report.receiver_startup_failure_cause=$cause.GetType().Name
+    }
     if ($stage -ceq 'model-acquisition' -and $null -ne $http -and $null -ne $node -and -not $node.HasExited) {
         # Snapshot only the isolated Node while it is still alive. A timed
         # probe may still be active; this is read-only and time-bounded.

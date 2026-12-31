@@ -37,7 +37,15 @@ try {
         $files=@(Get-ChildItem -LiteralPath $work -Filter p2p-model-report.json -Recurse -File)
         Need ($files.Count -eq 1) 'Missing unique actual startup receipt'
         $r=Get-Content -LiteralPath $files[0].FullName -Raw | ConvertFrom-Json
-        Need ($r.result -ceq 'fail' -and $r.failure_stage -ceq 'ticket-path-preflight') 'Unexpected acquisition or earlier startup failure'
+        if ($r.result -cne 'fail' -or $r.failure_stage -cne 'ticket-path-preflight') {
+            # Retain redacted startup diagnosis only, not console logs or paths.
+            $diag=[ordered]@{result='fail';scope='native exact startup diagnosis only';width=$width;powershell=$PSVersionTable.PSVersion.ToString();failure_stage=$r.failure_stage;failure_type=$r.failure_type}
+            foreach($field in @('receiver_startup_step','receiver_startup_failure_cause')) {if ($null -ne $r.PSObject.Properties[$field]) {$diag[$field]=$r.$field}}
+            [IO.File]::WriteAllText($Report,($diag|ConvertTo-Json -Depth 3),(New-Object Text.UTF8Encoding($false)))
+            Write-Output ($diag|ConvertTo-Json -Compress)
+            throw 'Unexpected acquisition or earlier startup failure'
+        }
+        Need ($r.receiver_startup_step -ceq 'confirmed') 'Actual startup confirmation missing'
         Need ($r.binary_sha256 -ceq $sha -and $r.source_sha -ceq $source -and $r.confirmed_relay_policy -ceq 'disabled' -and -not $r.confirmed_relay_only) 'Actual direct receiver identity/policy differs'
         Need ($null -eq $r.PSObject.Properties['ticket_path_validated'] -and $null -eq $r.PSObject.Properties['transfer'] -and $null -eq $r.PSObject.Properties['acquisition']) 'Unexpected ticket or transfer operation'
         if ($width -gt 0) {
