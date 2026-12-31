@@ -5,7 +5,7 @@ transfer: approximately 175 ms RTT, sustained late congestion-window
 collapse and an observed timeout. It is not a claim that the physical
 network has the same loss distribution or that a new default is better.
 
-Four independent jobs, all using the **same already verified #198 ELF**:
+The original #199 comparison used four independent jobs, all using the **same already verified #198 ELF**:
 CUBIC and BBR3, each with receiver adaptive parallelism ceilings of 1
 and 6 on a single authenticated QUIC connection. A ceiling of 6 is not
 a promise of six simultaneously active streams. Upload and download
@@ -37,6 +37,34 @@ Keep 3060's existing cache and source authorization unchanged while this
 controlled test runs. The real cross-border gate remains 0.5 MiB/s
 overall and recent, first verified piece and maximum stall ≤60 seconds,
 full SHA and zero origin. No CUDA compilation or candidate rebuild.
-This independent test-only workflow triggers only for the comparator
+The independent test-only workflow triggers only for the comparator
 script/workflow, never ordinary client PRs. Subsequent use requires a
 new explicitly pinned still-available original candidate artifact.
+
+## Mixed outage and sustained loss (post-#209 candidate)
+
+The original 915-second `--profile loss` remains available and its source,
+artifact and measured evidence remain intact in history. The new
+`--profile outage` uses the independently verified #209 ELF (artifact
+18326877044, run 52956423371, ELF SHA-256
+`e9ab8c21a4c306a9fdc825f89e32c91e4b1ef9f34c9a31ea1d37c171bbbe702e`).
+It exercises recovery **into continuing packet loss**, not just a clean
+network after blackout. CUBIC ceiling 1 is the control; BBR3 ceilings 1 and 6
+compare the previously strongest candidate and the new re-ramp behavior.
+No CUBIC ceiling-6 repetition. All use the same artifact and existing caps.
+
+| Phase | Nominal duration | RTT | UDP loss |
+| --- | --- | --- | --- |
+| Initial | 305 s | 175 ms | 0.77% |
+| Blackout | 42 s | 175 ms | 100% |
+| Degraded after blackout | 305 s | 175 ms | 6% |
+| Recovery | 305 s | 175 ms | 0.77% |
+
+957 seconds total. The blackout must show actual kernel drops; forwarding or
+selected-path samples are not required when all UDP is dropped. Each other
+phase retains the original traffic, loss, RTT and duration coverage checks.
+Responses publish live-at-end status, observed serial/retry/re-ramp evidence,
+and verified byte counts. A ceiling of 1 cannot prove parallel re-ramp; a
+ceiling of 6 must earn it from observed verified pieces, not mere elapsed time.
+Performance results and coverage misses are reported honestly; no real WAN
+acceptance, no algorithm or parallelism default change and no deployed host.
