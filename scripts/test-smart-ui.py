@@ -66,6 +66,11 @@ def main():
                         page.locator('#lang').click()
                     page.locator('#manage').click()
                     expect(page.locator('#smartHardware')).to_contain_text('Observed RAM free',timeout=15000)
+                    # Actual CPU-only service must expose the fixed v1.5
+                    # sample but never allow it to run on CPU or fetch origin.
+                    expect(page.locator('[data-starter="qwen3-4b"]')).to_be_disabled()
+                    expect(page.locator('[data-starter="qwen3-4b"]').locator('..')).to_contain_text('no CPU fallback.',timeout=15000)
+                    assert not pulls and not fetches
                     expect(page.locator('[data-starter="chat-small"]')).to_be_enabled()
                     page.locator('[data-starter="chat-small"]').click()
                     expect(page.locator('#smartStatus')).to_contain_text('refusing replacement',timeout=15000)

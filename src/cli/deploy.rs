@@ -332,6 +332,8 @@ impl Deploy {
 enum Starter {
     ChatSmall,
     EmbeddingSmall,
+    #[value(name = "qwen3-4b")]
+    Qwen3FourB,
 }
 
 impl Starter {
@@ -339,6 +341,7 @@ impl Starter {
         let id = match self {
             Self::ChatSmall => "chat-small",
             Self::EmbeddingSmall => "embedding-small",
+            Self::Qwen3FourB => "qwen3-4b",
         };
         crate::hardware::profile(id).expect("fixed starter profile")
     }
@@ -390,6 +393,22 @@ async fn choose_compute(
     );
     let cpu = candidate["cpu_eligible"] == true;
     let gpu = candidate["gpu_eligible"] == true;
+    if profile.gpu_required {
+        ensure!(
+            !matches!(requested, RequestedCompute::Cpu)
+                && cpu
+                && gpu
+                && candidate["gpu_required"] == true
+                && candidate.get("download_url") == Some(&Value::Null)
+                && candidate["source_revision"].as_str() == profile.source_revision
+                && candidate["source_file"].as_str() == profile.source_file
+                && report["official_engine_plan"]["running_backend"] == "cuda13",
+            "fixed Qwen3-4B CUDA13 sample requires the exact GPU profile and verified CUDA engine; no CPU or origin fallback"
+        );
+        // A positive full-layer request also refuses any unexpected CPU-only
+        // engine on the subsequent actual load, unlike an implicit auto mode.
+        return Ok(10000);
+    }
     match requested {
         RequestedCompute::Auto if gpu && cpu => Ok(10000),
         RequestedCompute::Auto | RequestedCompute::Cpu if cpu => Ok(0),
@@ -398,6 +417,16 @@ async fn choose_compute(
             "requested backend lacks conservative observed headroom or capability; run burncloud hardware and check the server"
         ),
     }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FixedMathAnswer {
+    answer: u64,
+}
+
+fn fixed_answer_valid(raw: &str) -> bool {
+    serde_json::from_str::<FixedMathAnswer>(raw).is_ok_and(|answer| answer.answer == 56)
 }
 
 impl QuickDeploy {
@@ -410,7 +439,10 @@ impl QuickDeploy {
         } else if let Some(local) = verify(client, profile.model).await? {
             (local, "local")
         } else {
-            let request = super::direct_request(profile.model, &profile.url(), profile.sha256)?;
+            let source = profile.url().context(
+                "fixed model missing: acquire from an authorized P2P source first; origin fallback is disabled"
+            )?;
+            let request = super::direct_request(profile.model, &source, profile.sha256)?;
             transfer(client, "pull", request).await?;
             (
                 verify(client, profile.model)
@@ -429,9 +461,45 @@ impl QuickDeploy {
             choose_compute(client, profile, self.compute).await? == layers,
             "recommended compute placement changed during installation"
         );
-        preload(client, profile.model, &digest, json!("5m"), Some(layers)).await?;
-        let options = json!({"num_gpu":layers,"num_ctx":2048,"temperature":0,"num_predict":16});
-        let inference = if profile.purpose == "chat" {
+        let options = json!({"num_gpu":layers,"num_ctx":2048,"temperature":0,"seed":0,
+            "num_predict":if profile.gpu_required {64} else {16}});
+        // The fixed profile uses identical load/inference options to avoid a
+        // second model load and guarantee the same requested GPU residency.
+        if profile.gpu_required {
+            let loaded = send_json(client.post(url("generate")).json(&json!({
+                "model":profile.model,"expected_digest":digest,"prompt":"","think":false,
+                "stream":false,"keep_alive":"5m","options":options
+            })))
+            .await?;
+            ensure!(
+                loaded["model"] == profile.model
+                    && loaded["done"] == true
+                    && loaded["done_reason"] == "load",
+                "fixed sample load was not confirmed"
+            );
+        } else {
+            preload(client, profile.model, &digest, json!("5m"), Some(layers)).await?;
+        }
+        let inference = if profile.gpu_required {
+            let result = send_json(client.post(url("generate")).json(&json!({
+                "model":profile.model,"expected_digest":digest,
+                "prompt":"What is 7 times 8? Respond only with one JSON object having the numeric key \"answer\". No explanation.",
+                "think":false,"stream":false,"keep_alive":"5m","options":options
+            }))).await?;
+            ensure!(
+                result["done"] == true
+                    && result["model"] == profile.model
+                    && result["eval_count"]
+                        .as_u64()
+                        .is_some_and(|n| n > 0 && n <= 64)
+                    && result["response"].as_str().is_some_and(fixed_answer_valid)
+                    && result["thinking"].as_str().is_none_or(str::is_empty)
+                    && (result["thinking"].is_null() || result["thinking"].is_string()),
+                "fixed sample raw non-thinking JSON answer check failed"
+            );
+            json!({"kind":"text","generated_tokens":result["eval_count"],"real_result":true,
+                "raw_json_correct":true,"non_thinking_observed":true})
+        } else if profile.purpose == "chat" {
             let result=send_json(client.post(url("generate")).json(&json!({
                 "model":profile.model,"expected_digest":digest,"prompt":"What is the capital of France?",
                 "stream":false,"keep_alive":"5m","options":options
@@ -466,10 +534,26 @@ impl QuickDeploy {
             json!({"kind":"embedding","dimensions":vector.len(),"real_result":true})
         };
         let expiry = resident_expiry(client, profile.model, &digest).await?;
+        if profile.gpu_required {
+            let state = send_json(client.get(url("ps"))).await?;
+            let resident = state["models"]
+                .as_array()
+                .context("missing resident models")?
+                .iter()
+                .find(|m| m["name"] == profile.model && m["digest"] == profile.sha256)
+                .context("fixed model is not resident")?;
+            ensure!(
+                resident["engine_gpu_layers"]
+                    .as_u64()
+                    .is_some_and(|n| n > 0 && resident["engine_total_layers"].as_u64() == Some(n)),
+                "fixed sample full GPU layer evidence not established"
+            );
+        }
         let result = json!({
             "profile":profile.id,"model":profile.model,"digest":digest,"size":verified.size,
             "source":source,"status":"ready","verified":true,"real_inference":inference,
             "compute_requested":if layers==0 {"cpu"} else {"gpu"},"num_gpu_requested":layers,
+            "engine_full_gpu_offload_observed":profile.gpu_required,
             "actual_gpu_placement_verified":false,"expires_at":expiry
         });
         if self.json {
@@ -496,6 +580,22 @@ impl QuickDeploy {
 mod lifetime_tests {
     use super::lifetime;
     use serde_json::json;
+
+    #[test]
+    fn fixed_math_answer_never_strips_extra_thinking_or_duplicate_fields() {
+        assert!(super::fixed_answer_valid(r#"{"answer":56}"#));
+        for raw in [
+            r#"{"answer":"56"}"#,
+            r#"{"answer":56,"answer":56}"#,
+            r#"{"answer":56,"extra":0}"#,
+            r#"<think>x</think>{"answer":56}"#,
+            r#"{"answer":56.0}"#,
+            r#"{"answer":true}"#,
+            r#"{"answer":56} trailing"#,
+        ] {
+            assert!(!super::fixed_answer_valid(raw), "{raw}");
+        }
+    }
 
     #[test]
     fn cli_lifetime_preserves_seconds_and_duration_policy() {
