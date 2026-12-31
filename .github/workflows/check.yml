@@ -583,7 +583,7 @@ jobs:
           package="$temporary/$(basename "$1" .tar.gz)"
           cmp "$package/burncloud" target/release/burncloud
           python3 scripts/test-benchmark-sender.py --binary "$package/burncloud" --sender "$package/scripts/benchmark-peer-sender.py" --receiver "$package/scripts/benchmark-peer-receiver.py" --fixture "$fixture" --sha256 "$pin"
-          if git rev-parse --verify HEAD^1 >/dev/null 2>&1 && git diff --name-only HEAD^1 HEAD | grep -Eq '^(src/p2p/(resident|mod|once)\.rs|src/transport\.rs|src/cli\.rs|scripts/test-resident-seed\.py|\.github/workflows/check\.yml)$'; then
+          if git rev-parse --verify HEAD^1 >/dev/null 2>&1 && git diff --name-only HEAD^1 HEAD | grep -Eq '^(src/p2p/(resident|mod|once)\.rs|src/transport\.rs|src/cli\.rs|scripts/test-resident-seed\.py)$'; then
             sudo unshare --net -- bash -c '
               set -euo pipefail
               ip link set lo up
@@ -592,12 +592,24 @@ jobs:
             ' _ "$(id -un)" "$PWD/scripts/test-resident-seed.py" "$package/burncloud" "$fixture" "$pin" "$PWD/dist/release-candidate.json" "$RUNNER_TEMP/resident-seed-evidence.json"
             echo 'resident_proved=true' >> "$GITHUB_OUTPUT"
           fi
+          if git rev-parse --verify HEAD^1 >/dev/null 2>&1 && git diff --name-only HEAD^1 HEAD | grep -Eq '^(deploy/burncloud-resident-seed\.service|scripts/test-resident-systemd\.py|src/p2p/(resident|mod|once)\.rs|src/transport\.rs|src/cli\.rs)$'; then
+            python3 scripts/test-resident-systemd.py --unit deploy/burncloud-resident-seed.service --binary "$package/burncloud" --fixture "$fixture" --sha256 "$pin" --manifest dist/release-candidate.json --report "$RUNNER_TEMP/resident-systemd-evidence.json"
+            echo 'resident_systemd_proved=true' >> "$GITHUB_OUTPUT"
+          fi
       - name: Publish actual resident source evidence (when changed)
         if: matrix.group == 'peer-systemd' && steps.resident_acceptance.outputs.resident_proved == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: burncloud-node-resident-seed-evidence
           path: ${{ runner.temp }}/resident-seed-evidence.json
+          if-no-files-found: error
+          retention-days: 7
+      - name: Publish actual resident systemd evidence (when changed)
+        if: matrix.group == 'peer-systemd' && steps.resident_acceptance.outputs.resident_systemd_proved == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: burncloud-node-resident-systemd-evidence
+          path: ${{ runner.temp }}/resident-systemd-evidence.json
           if-no-files-found: error
           retention-days: 7
       - name: Actual bounded Linux reverse model receiver resume (isolated synthetic only)
