@@ -563,6 +563,42 @@ jobs:
           path: ${{ runner.temp }}/resident-cuda-pair-evidence.json
           if-no-files-found: error
           retention-days: 7
+      - name: Actual dual resident systemd ownership and configured payload allocation
+        id: resident_dual_systemd
+        if: matrix.group == 'peer-systemd'
+        timeout-minutes: 12
+        run: |
+          set -euo pipefail
+          if git rev-parse --verify HEAD^1 >/dev/null 2>&1; then
+            changed="$(git diff --name-only HEAD^1 HEAD)"
+            if ! grep -Eq '^(deploy/burncloud-resident-(seed|archives)\.(service|env\.example)|scripts/(test-resident-dual-systemd|plan-resident-host)\.py|src/p2p/(resident|mod|once)\.rs|src/external_engine/install(\.rs|/peer\.rs))$' <<<"$changed"; then
+              echo 'Dual resident systemd contract unchanged'
+              exit 0
+            fi
+          fi
+          python3 scripts/plan-resident-host.py --self-test
+          root="$RUNNER_TEMP/resident-cuda-originals"
+          if [[ ! -d "$root" ]]; then
+            mkdir -m 700 "$root"
+            base=https://github.com/ggml-org/llama.cpp/releases/download/b13799
+            for name in llama-b13799-bin-win-cuda-13.5-x64.zip cudart-llama-bin-win-cuda-13.5-x64.zip; do
+              curl -fLsS --retry 1 --max-time 180 "$base/$name" -o "$root/$name"
+            done
+          fi
+          (cd "$root"
+            printf '%s  %s\n' 571974aa30b8930af61d55cbd591d9906daea97d881cbbf9e3c77eb0d9ddab08 llama-b13799-bin-win-cuda-13.5-x64.zip c2bf4cc202bfbaaa7a0b75f5082457c3811326947bb216059b72839d844e9cba cudart-llama-bin-win-cuda-13.5-x64.zip | sha256sum -c -
+            [[ $(stat -c '%s' llama-b13799-bin-win-cuda-13.5-x64.zip) == 230873930 ]]
+            [[ $(stat -c '%s' cudart-llama-bin-win-cuda-13.5-x64.zip) == 426314199 ]])
+          python3 scripts/test-resident-dual-systemd.py --binary target/release/burncloud --manifest dist/release-candidate.json --archive-dir "$root" --model-unit deploy/burncloud-resident-seed.service --archive-unit deploy/burncloud-resident-archives.service --report "$RUNNER_TEMP/resident-dual-systemd-evidence.json"
+          echo 'dual_proved=true' >> "$GITHUB_OUTPUT"
+      - name: Publish actual dual resident systemd evidence when changed
+        if: matrix.group == 'peer-systemd' && steps.resident_dual_systemd.outputs.dual_proved == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: burncloud-node-resident-dual-systemd-evidence
+          path: ${{ runner.temp }}/resident-dual-systemd-evidence.json
+          if-no-files-found: error
+          retention-days: 7
       - name: Actual metadata-only CUDA mirror qualification (synthetic HEAD, no archive payload)
         if: matrix.group == 'peer-systemd'
         timeout-minutes: 3
