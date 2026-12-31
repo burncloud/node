@@ -757,10 +757,12 @@ fn project_upload_session(row: &Value, state: &str) -> Value {
                 "quic_tx_bytes",
             ],
         );
-        path["kind"] = json!(match selected["kind"].as_str() {
-            Some(kind @ ("direct_ipv4" | "direct_ipv6" | "relay")) => kind,
-            _ => "unknown",
-        });
+        path["kind"] = json!(
+            selected["kind"]
+                .as_str()
+                .filter(|kind| matches!(*kind, "direct_ipv4" | "direct_ipv6" | "relay"))
+                .unwrap_or("unknown")
+        );
         path
     } else {
         Value::Null
