@@ -10,7 +10,7 @@ import unittest
 SCRIPT=Path(__file__).with_name("ci-runtime-acceptance.sh").resolve()
 GROUPS={
  "core":["test-cpu-isa.py","test-sdk-acceptance.py"],
- "browser":["test-peer-error-ui.py","test-ui.py","test-ui-peer.py","test-smart-ui.py","test-owner-ui.py"],
+ "browser":["test-peer-error-ui.py","test-ui.py","test-ui-peer.py","test-owner-consent-controls.js","test-smart-ui.py","test-owner-ui.py"],
  "resilience":["test-runtime-resilience.py","verify-continuity-journal.py","test-smart-deploy.py","test-owner-admission.py","test-router-worker.py","test-worker-embedding-recovery.py","test-rust-pilot.py"],
 }
 ALL=[*GROUPS["core"],*GROUPS["browser"][:3],*GROUPS["resilience"],*GROUPS["browser"][3:]]
@@ -35,6 +35,9 @@ elif name in ("python","python3"):
     elif a and (Path(a[0]).name.startswith("test-") or Path(a[0]).name=="verify-continuity-journal.py"):
         record(Path(a[0]).name)
     if a==["-"]:sys.stdin.read()
+elif name=="node":
+    if a!=["scripts/test-owner-consent-controls.js"]:raise SystemExit("unexpected synthetic Node command")
+    record(Path(a[0]).name)
 elif name=="docker":
     if "infer" in a:record("synthetic-docker-infer")
 elif name=="burncloud":
@@ -45,7 +48,7 @@ class TestGroups(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="synthetic-ci-group-") as tmp:
             r=Path(tmp);bin=r/"bin";bin.mkdir()
             code=("#!"+sys.executable+"\n"+STUB)
-            for name in ("curl","sha256sum","tar","cmp","python3","docker","google-chrome","qemu-x86_64-static"):
+            for name in ("curl","sha256sum","tar","cmp","python3","node","docker","google-chrome","qemu-x86_64-static"):
                 p=bin/name;p.write_text(code);p.chmod(0o755)
             b=r/"target"/"release";b.mkdir(parents=True);p=b/"burncloud";p.write_text(code);p.chmod(0o755)
             (r/"dist").mkdir();(r/"dist"/"burncloud-node-0.3.2-linux-x86_64.tar.gz").touch()

@@ -167,7 +167,7 @@ dialog footer{margin-top:20px}
 #smartStatus.ready{color:var(--online)}
 #ownerPanel{margin:12px 0;padding:12px;border:1px solid var(--line);border-radius:12px;background:var(--side)}
 #ownerPanel h3{margin:0;font-size:14px}
-#ownerState,#ownerCounts,#ownerNote,#sharedUsageState,#sharedUsageChat,#sharedUsageEmbed,#sharedUsageNote{font-size:12px;line-height:1.6;overflow-wrap:anywhere}
+#ownerState,#ownerCounts,#ownerNote,#sharedUsageState,#sharedUsageChat,#sharedUsageEmbed,#sharedUsageNote,#sharedConsentTarget,#sharedConsentState{font-size:12px;line-height:1.6;overflow-wrap:anywhere}
 #ownerState.ready{color:var(--online)}
 #ownerButtons{display:flex;gap:8px;flex-wrap:wrap}
 #ownerButtons button{padding:7px 10px;border:1px solid var(--line);border-radius:8px;font-size:13px}
@@ -344,6 +344,15 @@ dialog footer{margin-top:20px}
   <div id="sharedUsageResult" hidden>
    <p id="sharedUsageChat"></p>
    <p id="sharedUsageEmbed"></p>
+  </div>
+  <div id="sharedConsentControls" hidden>
+   <p id="sharedConsentTarget" class="muted"></p>
+   <div class="row">
+    <button id="sharedConsentEnable" type="button" disabled data-t="授权共享接单|Authorize shared intake"></button>
+    <button id="sharedConsentPause" type="button" disabled data-t="关闭共享接单|Close shared intake"></button>
+   </div>
+   <p class="muted" data-t="仅针对已配置、经认证的本机回环 Worker。不代表公网接入或收益。关闭窗口不会保证取消已发出的授权；不确定时请关闭共享接单。|Only the configured, authenticated local loopback Worker. Not public access or earnings. Closing this window does not guarantee cancellation of a sent activation; close shared intake if uncertain."></p>
+   <p id="sharedConsentState" role="status" aria-live="polite" class="muted"></p>
   </div>
  </div>
  <div id="smartPanel">
@@ -813,9 +822,124 @@ async function manageModel(m, task) {
 // Owner intake is local-only and opt-in. Display only confirmed worker state;
 // never infer GPU utilization from drain counters or automatically change intake.
 let ownerSnapshot=null, ownerEpoch=0, ownerTimer=null, ownerBusy=false, ownerRead=null,ownerMessage=null;
-// Explicit, read-only same-origin snapshot; never starts a Worker or changes
-// consent. No polling, browser persistence, credential, model name or money.
+// The observation itself is read-only. Separate explicit, guarded owner
+// controls may change local consent; never poll, persist credentials or infer money.
 let sharedUsageSnapshot=null, sharedUsageState='idle', sharedUsageReader=null;
+// A local snapshot is not consent. Keep an uncertain activation closable
+// within this page, without storing guards or granting anything automatically.
+let sharedConsentSnapshot=null, sharedConsentAction=null, sharedConsentMayBeOpen=false, sharedConsentState='idle';
+function validSharedConsent(report) {
+  if(report?.scope!=='authenticated loopback Worker only; closed on restart or local owner pause'||
+     typeof report.accepting_shared_work!=='boolean'||typeof report.ready!=='boolean'||
+     (report.ready&&!report.accepting_shared_work)||typeof report.owner_activation_in_progress!=='boolean'||
+     typeof report.model!=='string'||
+     !/^(?:[a-z0-9][a-z0-9._-]{0,127}\/)?[a-z0-9][a-z0-9._-]{0,127}:[a-z0-9][a-z0-9._-]{0,127}$/.test(report.model)||
+     report.model.startsWith('library/')||report.model.startsWith('registry.ollama.ai/')||
+     !['chat','embedding'].includes(report.modality))return null;
+  let profile=null;
+  if(report.modality==='embedding'){
+    const dims=report.embedding_dimensions,cap=report.embedding_input_token_cap,digest=report.serving_profile_sha256;
+    if(!Number.isSafeInteger(dims)||dims<1||dims>4096||!Number.isSafeInteger(cap)||cap<16||cap>4096||
+       typeof digest!=='string'||!/^sha256:[0-9a-f]{64}$/.test(digest)||
+       typeof report.embedding_recovery_enabled!=='boolean')return null;
+    profile={dims,cap,digest,recovery:report.embedding_recovery_enabled};
+  }
+  const busy=report.owner_activation_in_progress,g=report.owner_activation_guard;
+  if(busy) {
+    if(g!==null)return null;
+    return {accepting:report.accepting_shared_work,ready:report.ready,busy,model:report.model,modality:report.modality,profile,guard:null};
+  }
+  if(!g||typeof g!=='object'||Object.keys(g).length!==4||g.schema!==1||
+     typeof g.instance_id!=='string'||!/^[0-9a-f]{32}$/.test(g.instance_id)||
+     typeof g.model_sha256!=='string'||!/^sha256:[0-9a-f]{64}$/.test(g.model_sha256)||
+     typeof g.revision!=='string'||!/^(0|[1-9][0-9]{0,19})$/.test(g.revision)||
+     (g.revision.length===20&&g.revision>'18446744073709551615'))return null;
+  return {accepting:report.accepting_shared_work,ready:report.ready,busy,model:report.model,modality:report.modality,profile,
+    guard:{schema:1,instance_id:g.instance_id,revision:g.revision,model_sha256:g.model_sha256}};
+}
+function mayEnableShared() {
+  const s=sharedConsentSnapshot;
+  return !!(s?.guard&&!s.accepting&&!s.busy&&!sharedConsentAction&&!sharedUsageReader&&
+    !ownerBusy&&ownerSnapshot?.state?.accepting_new_work===true&&$('manager').open);
+}
+function mayPauseShared() {
+  const s=sharedConsentSnapshot;
+  return $('manager').open&&sharedConsentAction?.kind!=='pause'&&
+    !!(sharedConsentMayBeOpen||s?.accepting||s?.busy||sharedConsentAction?.kind==='enable');
+}
+function renderSharedConsent() {
+  const s=sharedConsentSnapshot, active=sharedConsentAction;
+  $('sharedConsentControls').hidden=!(s||active||sharedConsentMayBeOpen);
+  $('sharedConsentEnable').disabled=!mayEnableShared();
+  $('sharedConsentPause').disabled=!mayPauseShared();
+  $('sharedConsentTarget').textContent=s?(t('已配置模型|Configured model')+': '+s.model+
+    ' · '+(s.modality==='chat'?t('对话|Chat'):t('向量|Embedding'))+
+    (s.guard?' · '+s.guard.model_sha256:'')+
+    (s.profile?' · '+t('维数|Dimensions')+' '+s.profile.dims+' · '+t('输入上限|Input cap')+' '+s.profile.cap+
+      ' · '+t('服务配置摘要|Serving profile')+' '+s.profile.digest+
+      ' · '+t('恢复读取|Recovery')+' '+(s.profile.recovery?t('开启|On'):t('关闭|Off')):'')):'';
+  const message=active?.kind==='enable'?t('正在验证授权与模型；可关闭共享接单。|Verifying consent and model; shared intake can be closed.'):
+    active?.kind==='pause'?t('正在关闭共享接单…|Closing shared intake…'):
+    sharedConsentState==='conflict'?t('接单状态已变化；请读取当前状态并重新确认。|Intake changed; read the current state and confirm again.'):
+    sharedConsentState==='unknown'?t('操作结果未确认；请读取状态或关闭共享接单。|Action outcome unconfirmed; read state or close shared intake.'):
+    sharedConsentState==='paused'?t('已确认共享接单关闭；已接任务可能仍在运行。|Shared intake confirmed closed; admitted work may still run.'):
+    sharedConsentState==='enabled'?t('本机认证共享接单已确认就绪。|Authenticated local shared intake confirmed ready.'):
+    s?.busy?t('后台正在验证模型；可关闭共享接单。|Model verification is in progress; shared intake can be closed.'):
+    '';
+  if($('sharedConsentState').textContent!==message)$('sharedConsentState').textContent=message;
+}
+function applySharedConsent(report) {
+  sharedConsentSnapshot=validSharedConsent(report);
+  if(sharedConsentSnapshot)sharedConsentMayBeOpen=sharedConsentSnapshot.accepting||sharedConsentSnapshot.busy;
+}
+async function setSharedConsent(accepting) {
+  if(accepting?!mayEnableShared():!mayPauseShared())return;
+  const s=sharedConsentSnapshot;
+  const prompt=accepting?
+    t('确认授权本机认证 Worker 接收共享任务？这将校验并预热已配置模型，不代表公网接入或收益。|Authorize this authenticated local Worker to accept shared jobs? This verifies and warms the configured model, not public access or earnings.')+'\n'+s.model+'\n'+s.guard.model_sha256+
+      (s.profile?'\n'+t('服务配置摘要|Serving profile')+' '+s.profile.digest+'\n'+t('维数|Dimensions')+' '+s.profile.dims+' · '+t('输入上限|Input cap')+' '+s.profile.cap+
+        ' · '+t('恢复读取|Recovery')+' '+(s.profile.recovery?t('开启|On'):t('关闭|Off')):''):
+    t('确认关闭共享接单？已接任务可继续，不代表释放显存。|Close shared intake? Admitted jobs may continue; this does not prove GPU memory release.');
+  if(!confirm(prompt))return;
+  // A guarded enable can be superseded by an explicit unconditional pause.
+  // If pause arrives first it advances the backend revision and makes the
+  // old enable stale. A superseded HTTP response must never restore the UI.
+  const body=accepting?{accepting_shared_work:true,expected_owner_guard:s.guard}:{accepting_shared_work:false};
+  const prior=sharedConsentAction,controller=new AbortController(),epoch=ownerEpoch;
+  const action={kind:accepting?'enable':'pause',controller};sharedConsentAction=action;
+  prior?.controller.abort();
+  sharedConsentMayBeOpen=true;sharedConsentState='idle';
+  resetSharedUsage();renderSharedConsent();
+  const timeout=setTimeout(()=>controller.abort(),accepting?180000:8000);
+  try {
+    const response=await fetch('/api/worker/consent',{method:'POST',headers:{'Content-Type':'application/json'},cache:'no-store',body:JSON.stringify(body),signal:controller.signal});
+    if(sharedConsentAction!==action||epoch!==ownerEpoch)return;
+    if(response.status===409){sharedConsentState='conflict';return;}
+    if(!response.ok)throw new Error('unconfirmed action');
+    const report=await response.json();
+    if(sharedConsentAction!==action||epoch!==ownerEpoch)return;
+    const usage=validSharedUsage(report),consent=validSharedConsent(report);
+    if(!usage||!consent||consent.accepting!==accepting||
+       (accepting&&(!consent.ready||consent.busy))||(!accepting&&consent.ready))throw new Error('unconfirmed action');
+    sharedUsageSnapshot={...usage,observed:new Date().toISOString()};sharedUsageState='ready';
+    applySharedConsent(report);sharedConsentState=accepting?'enabled':'paused';
+  } catch(_) {
+    if(sharedConsentAction!==action||epoch!==ownerEpoch)return;
+    sharedConsentState='unknown';
+  } finally {
+    clearTimeout(timeout);
+    if(sharedConsentAction===action){
+      sharedConsentAction=null;
+      if(epoch!==ownerEpoch){
+        // The dialog or local intake changed. Do not apply a late result.
+        sharedConsentSnapshot=null;sharedUsageSnapshot=null;sharedUsageState='idle';sharedConsentState='unknown';
+      }
+      renderSharedUsage();
+    }
+  }
+}
+$('sharedConsentEnable').onclick=()=>setSharedConsent(true);
+$('sharedConsentPause').onclick=()=>setSharedConsent(false);
 function validSharedUsage(report) {
   const u=report?.shared_usage_observation,c=u?.chat,e=u?.embedding;
   if(typeof report?.accepting_shared_work!=='boolean'||typeof report?.ready!=='boolean'||
@@ -832,7 +956,7 @@ function validSharedUsage(report) {
 }
 function renderSharedUsage() {
   const s=sharedUsageSnapshot;
-  $('sharedUsageRead').disabled=!!sharedUsageReader;
+  $('sharedUsageRead').disabled=!!sharedUsageReader||!!sharedConsentAction;
   $('sharedUsageResult').hidden=!s;
   $('sharedUsageChat').textContent=s?t('对话完成数|Chat completed')+' '+s.chat.jobs+' · '+t('输入 Token|Input tokens')+' '+s.chat.input+' · '+t('输出 Token|Output tokens')+' '+s.chat.output:'';
   $('sharedUsageEmbed').textContent=s?t('向量任务完成数|Embedding completed')+' '+s.embed.jobs+' · '+t('输入 Token|Input tokens')+' '+s.embed.input:'';
@@ -844,28 +968,31 @@ function renderSharedUsage() {
       t('共享接单未开启|Shared intake closed'))):
     t('点击读取当前进程统计。|Read the current process observation.');
   $('sharedUsageState').textContent=message;
+  renderSharedConsent();
 }
 function resetSharedUsage() {
   const previous=sharedUsageReader;sharedUsageReader=null;previous?.abort();
-  sharedUsageSnapshot=null;sharedUsageState='idle';renderSharedUsage();
+  sharedUsageSnapshot=null;sharedConsentSnapshot=null;sharedUsageState='idle';
+  if(!sharedConsentAction&&sharedConsentState!=='conflict'&&sharedConsentState!=='unknown')sharedConsentState='idle';
+  renderSharedUsage();
 }
 async function readSharedUsage() {
-  if(sharedUsageReader||!$('manager').open)return;
+  if(sharedUsageReader||sharedConsentAction||!$('manager').open)return;
   const reader=new AbortController();sharedUsageReader=reader;
   const epoch=ownerEpoch, timeout=setTimeout(()=>reader.abort(),5000);
-  sharedUsageSnapshot=null;sharedUsageState='loading';renderSharedUsage();
+  sharedUsageSnapshot=null;sharedConsentSnapshot=null;sharedUsageState='loading';sharedConsentState='idle';renderSharedUsage();
   try {
     const response=await fetch('/api/worker/consent',{method:'GET',cache:'no-store',signal:reader.signal});
     if(sharedUsageReader!==reader||epoch!==ownerEpoch)return;
     if(response.status===404){sharedUsageState='absent';return;}
     if(!response.ok)throw new Error('unavailable');
-    const value=validSharedUsage(await response.json());
+    const report=await response.json();const value=validSharedUsage(report);
     if(sharedUsageReader!==reader||epoch!==ownerEpoch)return;
     if(!value)throw new Error('invalid');
-    sharedUsageSnapshot={...value,observed:new Date().toISOString()};sharedUsageState='ready';
+    sharedUsageSnapshot={...value,observed:new Date().toISOString()};sharedUsageState='ready';applySharedConsent(report);
   } catch(_) {
     if(sharedUsageReader!==reader||epoch!==ownerEpoch)return;
-    sharedUsageSnapshot=null;sharedUsageState='unavailable';
+    sharedUsageSnapshot=null;sharedConsentSnapshot=null;sharedUsageState='unavailable';
   } finally {
     clearTimeout(timeout);
     if(sharedUsageReader===reader){sharedUsageReader=null;renderSharedUsage();}
@@ -880,6 +1007,7 @@ function validOwnerReport(report) {
   return report.drained===(!st.accepting_new_work&&st.queued===0&&st.active===0);
 }
 function renderOwner() {
+  renderSharedConsent();
   const st=ownerSnapshot?.state;
   $('ownerPause').disabled=ownerBusy||!st||!st.accepting_new_work;
   $('ownerResume').disabled=ownerBusy||!st||st.accepting_new_work;

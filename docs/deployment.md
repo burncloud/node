@@ -304,3 +304,26 @@ The existing explicit owner API without a guard remains supported for
 existing operator scripts. Remote Worker clients still have no access to
 this management endpoint. No Router routing, GPU attestation, billing,
 settlement or earnings follow from the guard.
+
+
+#### Graphical owner control
+
+Open the local manager and explicitly read the shared job observation first.
+Only a current, valid guard for the configured model and open local intake
+enables **Authorize shared intake**. The confirmation shows the configured
+model alias and full weight digest. For embedding, it also identifies the
+verified serving profile digest, dimensions, input cap and recovery choice.
+Canceling performs no mutation. After
+a conflict or ambiguous response, the interface never retries activation
+or polls the Worker; read a fresh snapshot and explicitly confirm again.
+
+**Close shared intake** is independent of the local pause/resume switch.
+It is available for an active or possibly active Worker, including when an
+activation request is in flight. An explicit close sends an unconditional
+revocation; the server's guarded revision prevents a delayed stale activation
+from reopening intake. Closing the dialog or timing out a browser request
+is not a guarantee that an already-sent request was cancelled. If uncertain,
+use the explicit close or local intake pause, then read the current state.
+Neither close proves that admitted jobs were cancelled or that GPU memory
+was released. The interface does not persist the guard or display its
+process instance/revision; it is not a remote registration or payment control.
