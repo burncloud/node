@@ -70,6 +70,99 @@ def validate_captures(report, directory):
 
 
 
+def receive_startup_ui(a, base, root):
+    """Actual ordinary Windows start -> explicit next-start receive -> reset.
+    No peer ticket, external request, model fetch, public socket or sharing."""
+    from playwright.sync_api import expect, sync_playwright
+    root.mkdir()
+    server = base['Server'](a.binary, root, 2)
+    server.env.pop('BURNCLOUD_P2P', None)
+    external, errors, transfers = [], [], []
+
+    def idle_state(enabled):
+        state = server.checked('/api/p2p')
+        require(state['enabled'] is enabled and state.get('node_id','') == ''
+                and not state.get('active') and not state.get('shares')
+                and not state.get('peers') and state['relay'] is False,
+                'unexpected model receiver side effect')
+        if enabled:
+            require(state['receive_only'] is True, 'ordinary preference did not select receiver-only')
+
+    def restart():
+        server.stop()
+        server.start()
+
+    def visit(browser):
+        ctx = browser.new_context(viewport={'width':1280,'height':800}, locale='en-US', color_scheme='light')
+        def local_only(route):
+            if not route.request.url.startswith(server.base+'/'):
+                external.append(True);route.abort();return
+            if route.request.url in (server.base+'/api/pull',server.base+'/api/p2p/fetch'):
+                transfers.append(True);route.abort();return
+            route.continue_()
+        ctx.route('**/*',local_only)
+        page=ctx.new_page()
+        page.on('pageerror',lambda _:errors.append(True))
+        page.on('dialog',lambda d:d.accept())
+        page.goto(server.base+'/ui',wait_until='networkidle')
+        if page.locator('html').get_attribute('lang')!='en':
+            page.locator('#lang').click()
+        page.locator('#manage').click()
+        expect(page.locator('#smartReceiveStartup')).to_be_visible(timeout=15000)
+        return ctx,page
+
+    try:
+        server.start()
+        idle_state(False)
+        initial=server.checked('/api/p2p/startup')
+        require(initial['supported'] and initial['allowed'] and initial['can_enable']
+                and initial['selection']=='default', 'ordinary startup preference unavailable')
+        with sync_playwright() as pw:
+            browser=pw.chromium.launch(executable_path=str(a.browser),headless=True,args=['--disable-dev-shm-usage'])
+            try:
+                ctx,page=visit(browser)
+                try:
+                    enable=page.locator('#smartReceiveEnable')
+                    expect(enable).to_be_visible(timeout=15000)
+                    with page.expect_response(lambda r:r.url==server.base+'/api/p2p/startup' and r.request.method=='POST') as response:
+                        enable.click()
+                    require(response.value.status==200,'explicit receive preference not saved')
+                    expect(page.locator('#smartReceiveStartupStatus')).to_contain_text('direct receive-only')
+                    idle_state(False)  # no current service change
+                    require(server.checked('/api/p2p/startup')['selection']=='receive-direct','preference not recorded')
+                finally:
+                    ctx.close()
+                restart()
+                idle_state(True)
+                # An explicit owner off always wins, without erasing preference.
+                server.env['BURNCLOUD_P2P']='off'
+                restart()
+                idle_state(False)
+                require(server.checked('/api/p2p/startup')['allowed'] is False,'explicit off not locked')
+                del server.env['BURNCLOUD_P2P']
+                restart()
+                idle_state(True)
+                ctx,page=visit(browser)
+                try:
+                    reset=page.locator('#smartReceiveDefault')
+                    expect(reset).to_be_visible(timeout=15000)
+                    with page.expect_response(lambda r:r.url==server.base+'/api/p2p/startup' and r.request.method=='POST') as response:
+                        reset.click()
+                    require(response.value.status==200,'default receive restore failed')
+                    expect(page.locator('#smartReceiveStartupStatus')).to_contain_text('off by default')
+                    idle_state(True)  # reset only affects next start
+                finally:
+                    ctx.close()
+                restart()
+                idle_state(False)
+                require(server.checked('/api/p2p/startup')['selection']=='default','default not persisted')
+                require(not external and not errors and not transfers, 'unexpected browser/network activity')
+                require(not (root/'models/p2p').exists(),'receiver preference created persistent peer state')
+            finally:
+                browser.close()
+    finally:
+        server.stop()
+
 def receive_only_ui(a, base, root, capture_dir, mode="receive-direct"):
     """Actual native browser on an explicitly enabled, fresh receiver-only daemon."""
     from playwright.sync_api import expect, sync_playwright
@@ -189,6 +282,8 @@ def main():
                     'native browser result identity differs')
             server.verify('ui-chat', CHAT_SHA)
             server.verify('ui-embed', EMBED_SHA)
+        receive_startup_ui(a, base, Path(tmp)/'receiver-startup-ui')
+        report['checks'].append('ordinary native Windows owner receive preference applies only next start, explicit off wins, reset persists, no peer state or transfer')
         report['screenshots'].append(receive_only_ui(a, base, Path(tmp)/'receiver-ui', capture_dir))
         report['checks'].append('receiver-only UI shows just Receive; cold smart starter without ticket fails before any transfer; no sharing/saved source, endpoint or peer-state creation')
         report['screenshots'].append(receive_only_ui(a, base, Path(tmp)/'receiver-relay-idle-ui', capture_dir, 'receive-relay'))
