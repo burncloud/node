@@ -8,6 +8,7 @@ use crate::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
+use sha2::Digest;
 use std::{
     path::PathBuf,
     sync::{
@@ -44,6 +45,11 @@ struct VerifiedResidency {
     name: String,
     digest: String,
     epoch: u64,
+    gpu_layers: Option<(u32, u32)>,
+    context: u32,
+    threads: i32,
+    batch: u32,
+    requested_gpu: i32,
 }
 #[derive(Default)]
 struct CacheState {
@@ -171,6 +177,7 @@ struct Cache {
     entries: Vec<Resident>,
     limit: usize,
     snapshot: Snapshot,
+    gate: Admission,
 }
 impl Cache {
     fn publish(&self) {
@@ -184,10 +191,24 @@ impl Cache {
                         name: r.name.clone(),
                         digest: r.digest.clone(),
                         epoch,
+                        gpu_layers: r.process.gpu_layers(),
+                        context: r.context,
+                        threads: r.threads,
+                        batch: r.batch,
+                        requested_gpu: r.gpu,
                     })
                 })
                 .collect(),
         };
+    }
+    fn stop_at(&mut self, runtime: &tokio::runtime::Runtime, index: usize) {
+        let resident = self.entries.remove(index);
+        // Lose intake eligibility before blocking on child shutdown. An old
+        // mapping must not revoke a newer activation epoch.
+        if let Some(epoch) = resident.verified_epoch {
+            self.gate.revoke_shared_epoch(epoch);
+        }
+        resident.stop(runtime);
     }
     fn remove_where(
         &mut self,
@@ -197,7 +218,7 @@ impl Cache {
         let mut i = 0;
         while i < self.entries.len() {
             if remove(&mut self.entries[i]) {
-                self.entries.remove(i).stop(runtime);
+                self.stop_at(runtime, i);
             } else {
                 i += 1;
             }
@@ -259,13 +280,20 @@ impl Cache {
         });
         let entry = if let Some(pos) = self.entries.iter().position(|r| r.matches(j)) {
             let mut hit = self.entries.remove(pos);
+            if hit.name != j.model.name {
+                // A local alias can reuse the same underlying weights, but
+                // never inherit the previous alias's verified owner mapping.
+                if let Some(epoch) = hit.verified_epoch.take() {
+                    self.gate.revoke_shared_epoch(epoch);
+                }
+            }
             hit.name.clone_from(&j.model.name);
             hit.info = report(j, hit.process.gpu_layers());
             hit
         } else {
             ensure!(j.path.is_file(), "model file is missing");
             if self.entries.len() >= self.limit {
-                self.entries.remove(0).stop(runtime);
+                self.stop_at(runtime, 0);
             }
             self.publish();
             let embedding = j.embed || prompt::embedding_only(&j.model);
@@ -346,6 +374,7 @@ pub struct Engine {
     gpu_offload_supported: bool,
     available: bool,
     backend: Option<&'static str>,
+    engine_executable_sha256: Option<String>,
     admission: Admission,
     shared_usage: Arc<Mutex<SharedUsageTotals>>,
     control: Arc<WorkerControl>,
@@ -358,6 +387,10 @@ impl Engine {
     pub(crate) fn with_bundle(bundle: Option<VerifiedBundle>) -> Result<Self> {
         let available = bundle.is_some();
         let backend = bundle.as_ref().map(VerifiedBundle::backend_label);
+        let engine_executable_sha256 = bundle
+            .as_ref()
+            .map(VerifiedBundle::executable_sha256)
+            .transpose()?;
         if let Some(engine) = &bundle {
             engine.prepare_process()?;
         }
@@ -388,6 +421,7 @@ impl Engine {
                     entries: Vec::new(),
                     limit: slots,
                     snapshot: info,
+                    gate: worker_gate.clone(),
                 };
                 while !signal.load(Ordering::Acquire) {
                     let wait = cache.expire(&runtime);
@@ -458,6 +492,7 @@ impl Engine {
             gpu_offload_supported,
             available,
             backend,
+            engine_executable_sha256,
             admission,
             shared_usage,
             control: Arc::new(WorkerControl {
@@ -471,7 +506,8 @@ impl Engine {
         self.backend.map_or(Value::Null, |backend| {
             json!({
                 "kind":"official-llama.cpp", "tag":"b13799", "backend":backend,
-                "bundle_verified":true, "gpu_device_enumerated":self.gpu_offload_supported
+                "bundle_verified":true, "gpu_device_enumerated":self.gpu_offload_supported,
+                "executable_sha256":self.engine_executable_sha256
             })
         })
     }
@@ -520,6 +556,52 @@ impl Engine {
             .verified
             .iter()
             .any(|r| r.name == model.name && r.digest == model.digest && r.epoch == epoch)
+    }
+
+    /// Readiness evidence from the exact warmed resident epoch. This is the
+    /// official loader's confirmed full-layer offload, not a physical VRAM
+    /// measurement. A device probe alone is insufficient.
+    pub(crate) fn verified_full_gpu_resident(&self, model: &Model, epoch: u64) -> bool {
+        self.snapshot.lock().unwrap().verified.iter().any(|r| {
+            r.name == model.name
+                && r.digest == model.digest
+                && r.epoch == epoch
+                && full_gpu_layers(r.gpu_layers)
+        })
+    }
+
+    /// Technical serving identity bound to the actual verified resident.
+    /// No raw owner prompt, template override, local path, ticket or key is
+    /// exposed. GGUF byte identity pins the embedded tokenizer/default template.
+    /// This observation is not an independent physical GPU or price attestation.
+    pub(crate) fn verified_serving_profile(&self, model: &Model, epoch: u64) -> Option<Value> {
+        let r = self
+            .snapshot
+            .lock()
+            .unwrap()
+            .verified
+            .iter()
+            .find(|r| r.name == model.name && r.digest == model.digest && r.epoch == epoch)?
+            .clone();
+        let owner_config = json!({"system":model.system,"preset_messages":model.messages,"template":model.template,"parameters":model.parameters});
+        let config_hash = format!(
+            "sha256:{:x}",
+            sha2::Sha256::digest(serde_json::to_vec(&owner_config).ok()?)
+        );
+        let profile = json!({"schema":1,"model":model.name,"weight_sha256":model.digest,"weight_bytes":model.size,
+            "quantization":model.details["quantization_level"],"tokenizer_source":"embedded-gguf","tokenizer_binding_sha256":model.digest,
+            "template_source":if model.template.is_empty() {"embedded-gguf"} else {"owner-override"},
+            "template_binding_sha256":if model.template.is_empty() {model.digest.clone()} else {format!("sha256:{:x}",sha2::Sha256::digest(model.template.as_bytes()))},
+            "owner_configuration_sha256":config_hash,"context_length":r.context,"threads":r.threads,"batch":r.batch,
+            "gpu_layers_requested":r.requested_gpu,"gpu_layers_observed":r.gpu_layers.map(|(n,_)|n),"total_layers_observed":r.gpu_layers.map(|(_,n)|n),
+            "full_gpu_offload_observed":full_gpu_layers(r.gpu_layers),"engine":self.descriptor()});
+        let profile_sha256 = format!(
+            "sha256:{:x}",
+            sha2::Sha256::digest(serde_json::to_vec(&profile).ok()?)
+        );
+        Some(
+            json!({"profile":profile,"profile_sha256":profile_sha256,"scope":"verified local resident technical identity only; not independent GPU, routing or price attestation"}),
+        )
     }
 
     pub fn submit(&self, model: Model, path: PathBuf, body: Value, embed: bool) -> Result<Output> {
@@ -899,13 +981,29 @@ fn duration_from_ms(v: &Value) -> Result<u64> {
     Ok((n * 1_000_000.) as u64)
 }
 
+fn full_gpu_layers(layers: Option<(u32, u32)>) -> bool {
+    layers.is_some_and(|(n, total)| n > 0 && n == total)
+}
+
+fn require_shared_context(tokens: usize, max: usize, shared: bool) -> Result<()> {
+    if shared && tokens >= max {
+        return Err(InputRejected("input exceeds context length").into());
+    }
+    Ok(())
+}
+
 async fn generate(engine: &mut ExternalProcess, j: &Job) -> Result<Value> {
     let b = &j.body;
     let o = &j.options;
     let prompt = match prompt::build_external(&j.model, b)? {
         prompt::ExternalPrompt::Text(s) => s,
         prompt::ExternalPrompt::Messages(messages) => {
-            engine.template(messages, b["think"].as_bool()).await?
+            let think = if j.shared.is_some() {
+                Some(false)
+            } else {
+                b["think"].as_bool()
+            };
+            engine.template(messages, think).await?
         }
     };
     let mut tokens = Vec::new();
@@ -923,6 +1021,7 @@ async fn generate(engine: &mut ExternalProcess, j: &Job) -> Result<Value> {
     tokens.extend(engine.tokenize(&prompt, special, true).await?);
     ensure!(!tokens.is_empty(), "empty prompt after tokenization");
     let max = o.num_ctx as usize;
+    require_shared_context(tokens.len(), max, j.shared.is_some())?;
     if tokens.len() >= max {
         ensure!(b["truncate"] != false, "input exceeds context length");
         let keep = if o.num_keep < 0 {
@@ -1085,5 +1184,28 @@ mod tests {
         assert_eq!(duration_from_ms(&json!(1.25)).unwrap(), 1250000);
         assert!(duration_from_ms(&json!(-1)).is_err());
         assert!(duration_from_ms(&json!(null)).is_err());
+    }
+    #[test]
+    fn shared_context_refusal_is_typed_without_truncation_or_engine_loss() {
+        assert!(require_shared_context(1023, 1024, true).is_ok());
+        assert!(
+            require_shared_context(1024, 1024, true)
+                .unwrap_err()
+                .is::<InputRejected>()
+        );
+        assert!(
+            require_shared_context(1025, 1024, true)
+                .unwrap_err()
+                .is::<InputRejected>()
+        );
+        assert!(require_shared_context(1025, 1024, false).is_ok());
+    }
+    #[test]
+    fn verified_gpu_profile_requires_full_nonzero_offload_evidence() {
+        assert!(!full_gpu_layers(None));
+        assert!(!full_gpu_layers(Some((0, 0))));
+        assert!(!full_gpu_layers(Some((0, 37))));
+        assert!(!full_gpu_layers(Some((36, 37))));
+        assert!(full_gpu_layers(Some((37, 37))));
     }
 }

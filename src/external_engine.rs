@@ -250,6 +250,15 @@ impl VerifiedBundle {
     pub(crate) fn backend_label(&self) -> &'static str {
         self.backend.label()
     }
+    /// The pinned executable digest from the fully verified official bundle.
+    pub(crate) fn executable_sha256(&self) -> Result<String> {
+        self.record
+            .entries
+            .iter()
+            .find(|entry| entry.path == self.record.executable)
+            .and_then(|entry| entry.sha256.clone())
+            .context("verified executable digest missing")
+    }
     fn gpu_device(&self) -> Option<&'static str> {
         self.backend.device()
     }

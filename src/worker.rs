@@ -63,6 +63,8 @@ struct Config {
     mode: Mode,
     recovery: bool,
     require_model_pin: bool,
+    require_full_gpu: bool,
+    serving_profile_sha256: Option<String>,
 }
 
 fn config_value(name: &str) -> Result<Option<String>> {
@@ -153,6 +155,36 @@ fn model_pin_policy(mode: &Mode, value: Option<&str>) -> Result<bool> {
     }
 }
 
+fn gpu_policy(value: Option<&str>, require_model_pin: bool) -> Result<bool> {
+    match value {
+        None | Some("false") => Ok(false),
+        Some("true") if require_model_pin => Ok(true),
+        Some("true") => bail!("GPU-required Worker must require an exact model pin"),
+        _ => bail!("invalid Worker GPU requirement"),
+    }
+}
+fn require_gpu_model_options(parameters: &Value) -> Result<()> {
+    let options = crate::options::Options::parse(parameters, &Value::Null)?;
+    ensure!(
+        options.num_gpu == -1,
+        "GPU-required Worker needs full automatic layer offload, not CPU or partial"
+    );
+    Ok(())
+}
+
+fn serving_profile_policy(
+    value: Option<String>,
+    require_model_pin: bool,
+) -> Result<Option<String>> {
+    if let Some(pin) = &value {
+        ensure!(
+            require_model_pin && canonical_pin(pin),
+            "serving profile requires a canonical SHA-256 and exact model pin"
+        );
+    }
+    Ok(value)
+}
+
 impl Config {
     fn read() -> Result<Option<Self>> {
         let port = config_value("BURNCLOUD_WORKER_PORT")?;
@@ -165,6 +197,8 @@ impl Config {
         let profile = config_value("BURNCLOUD_WORKER_EMBED_PROFILE_SHA256")?;
         let recovery = config_value("BURNCLOUD_WORKER_EMBED_RECOVERY")?;
         let require_model_pin = config_value("BURNCLOUD_WORKER_REQUIRE_MODEL_PIN")?;
+        let require_full_gpu = config_value("BURNCLOUD_WORKER_REQUIRE_FULL_GPU")?;
+        let serving_profile = config_value("BURNCLOUD_WORKER_SERVING_PROFILE_SHA256")?;
         if port.is_none()
             && model.is_none()
             && digest.is_none()
@@ -175,6 +209,8 @@ impl Config {
             && profile.is_none()
             && recovery.is_none()
             && require_model_pin.is_none()
+            && require_full_gpu.is_none()
+            && serving_profile.is_none()
         {
             return Ok(None);
         }
@@ -219,6 +255,12 @@ impl Config {
             _ => bail!("unsupported Worker mode"),
         };
         let require_model_pin = model_pin_policy(&mode, require_model_pin.as_deref())?;
+        let require_full_gpu = gpu_policy(require_full_gpu.as_deref(), require_model_pin)?;
+        let serving_profile_sha256 = serving_profile_policy(serving_profile, require_model_pin)?;
+        ensure!(
+            !require_full_gpu || serving_profile_sha256.is_some(),
+            "GPU-required Worker needs an independently authorized serving profile pin"
+        );
         #[cfg(not(any(target_os = "linux", windows)))]
         ensure!(
             matches!(&mode, Mode::Chat),
@@ -272,6 +314,8 @@ impl Config {
             mode,
             recovery,
             require_model_pin,
+            require_full_gpu,
+            serving_profile_sha256,
         }))
     }
 }
@@ -381,6 +425,10 @@ impl Worker {
             engine.available(),
             "Worker requires a verified official external engine"
         );
+        ensure!(
+            !config.require_full_gpu || engine.supports_gpu_offload(),
+            "GPU-required Worker has no verified external GPU capability"
+        );
         let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, config.port))
             .await
             .context("cannot bind Worker loopback port")?;
@@ -470,6 +518,18 @@ impl Worker {
         );
         Ok(())
     }
+    fn profile_matches(&self, model: &Model, epoch: u64) -> bool {
+        self.0
+            .config
+            .serving_profile_sha256
+            .as_ref()
+            .is_none_or(|expected| {
+                self.0
+                    .engine
+                    .verified_serving_profile(model, epoch)
+                    .is_some_and(|value| value["profile_sha256"].as_str() == Some(expected))
+            })
+    }
     async fn current(&self) -> Result<Active> {
         let a = self
             .0
@@ -496,6 +556,15 @@ impl Worker {
             ensure!(
                 self.0.engine.verified_resident(&m, a.epoch),
                 "Worker verified resident model lost"
+            );
+            ensure!(
+                !self.0.config.require_full_gpu
+                    || self.0.engine.verified_full_gpu_resident(&m, a.epoch),
+                "Worker full GPU residency evidence lost"
+            );
+            ensure!(
+                self.profile_matches(&m, a.epoch),
+                "Worker verified serving profile differs"
             );
             Ok(())
         }
@@ -557,6 +626,18 @@ impl Worker {
             m.digest == self.0.config.digest,
             ActivationStage("model_pin")
         );
+        if self.0.config.require_full_gpu {
+            require_gpu_model_options(&m.parameters).context(ActivationStage("gpu_policy"))?;
+            ensure!(
+                m.template.is_empty()
+                    && m.messages.is_empty()
+                    && m.system.is_empty()
+                    && m.details["quantization_level"]
+                        .as_str()
+                        .is_some_and(|s| !s.is_empty()),
+                ActivationStage("gpu_profile_template")
+            );
+        }
         let path = self
             .0
             .store
@@ -708,6 +789,14 @@ impl Worker {
                 && self.0.engine.verified_resident(&m, epoch),
             ActivationStage("model_recheck_drift")
         );
+        ensure!(
+            !self.0.config.require_full_gpu || self.0.engine.verified_full_gpu_resident(&m, epoch),
+            ActivationStage("gpu_residency")
+        );
+        ensure!(
+            self.profile_matches(&m, epoch),
+            ActivationStage("serving_profile_pin")
+        );
         // Recheck after a potentially long warm-up, before publishing readiness.
         self.verify_key()
             .await
@@ -727,6 +816,9 @@ impl Worker {
         let _ = self.verify_key().await;
         let active = self.current().await.ok();
         let admission = self.0.engine.admission().snapshot();
+        let serving_profile = active
+            .as_ref()
+            .and_then(|a| self.0.engine.verified_serving_profile(&a.model, a.epoch));
         let ready = active.is_some_and(|a| a.epoch == admission.shared_revision())
             && admission.accepting_new_work
             && admission.accepting_shared_work
@@ -745,6 +837,9 @@ impl Worker {
                "owner_activation_guard":owner_guard,
                "owner_shared_lease":admission.shared_lease_observation(),
                "model_pin_required":self.0.config.require_model_pin,
+               "gpu_required":self.0.config.require_full_gpu,
+               "verified_serving_profile":serving_profile,
+               "expected_serving_profile_sha256":self.0.config.serving_profile_sha256,
                "shared_usage_observation":self.0.engine.shared_usage_observation(),
                "scope":"authenticated loopback Worker only; closed on restart or local owner pause"});
         match &self.0.config.mode {
@@ -888,6 +983,9 @@ fn verified_vector(v: &Value, dimensions: u64) -> bool {
 async fn models(State(worker): State<Worker>) -> Json<Value> {
     let active = worker.current().await.ok();
     let ready = active.is_some();
+    let profile = active
+        .as_ref()
+        .and_then(|a| worker.0.engine.verified_serving_profile(&a.model, a.epoch));
     let (schema, data) = match &worker.0.config.mode {
         Mode::Chat => (1, active.map_or_else(|| json!([]), |a| json!([{
             "id":a.model.name,"object":"model","burncloud_model_sha256":a.model.digest
@@ -900,7 +998,8 @@ async fn models(State(worker): State<Worker>) -> Json<Value> {
     };
     Json(
         json!({"object":"list","ready":ready,"burncloud_readiness_schema":schema,
-        "burncloud_model_pin_required":worker.0.config.require_model_pin,"data":data}),
+        "burncloud_model_pin_required":worker.0.config.require_model_pin,"burncloud_gpu_required":worker.0.config.require_full_gpu,
+        "burncloud_verified_serving_profile_sha256":profile.as_ref().and_then(|v|v["profile_sha256"].as_str()),"data":data}),
     )
 }
 fn checked_request(mut b: Value, model: &str, cap: u64) -> Result<Value> {
@@ -923,10 +1022,28 @@ fn checked_request(mut b: Value, model: &str, cap: u64) -> Result<Value> {
                     | "presence_penalty"
                     | "frequency_penalty"
                     | "n"
+                    | "think"
+                    | "response_format"
             ),
             "unsupported Worker chat field"
         );
     }
+    // Shared first-edition chat is always hard non-thinking and must not
+    // silently truncate input. Accept only the explicit, bounded response
+    // formats that can be enforced by the same local engine.
+    ensure!(
+        obj.get("think").is_none_or(|v| v.as_bool() == Some(false)),
+        "shared Worker requires non-thinking mode"
+    );
+    ensure!(
+        obj.get("response_format")
+            .is_none_or(|v| v.as_object().is_some_and(|o| o.len() == 1
+                && matches!(
+                    o.get("type").and_then(Value::as_str),
+                    Some("text" | "json_object")
+                ))),
+        "unsupported or malformed shared response format"
+    );
     // Router's OpenAI adapter unconditionally forwards the default tier.
     // It has no effect on shared Worker scheduling; never accept privileged tiers.
     ensure!(
@@ -949,7 +1066,7 @@ fn checked_request(mut b: Value, model: &str, cap: u64) -> Result<Value> {
         ensure!(
             m.as_object().is_some_and(|o| o.len() == 2)
                 && matches!(m["role"].as_str(), Some("system" | "user" | "assistant"))
-                && m["content"].as_str().is_some_and(|s| !s.is_empty()),
+                && m["content"].as_str().is_some_and(|s| !s.trim().is_empty()),
             "Worker supports plain text messages only"
         );
     }
@@ -985,6 +1102,8 @@ fn checked_request(mut b: Value, model: &str, cap: u64) -> Result<Value> {
     b.as_object_mut().unwrap().remove("service_tier");
     b.as_object_mut().unwrap().remove("max_completion_tokens");
     b["max_tokens"] = json!(n);
+    b["think"] = json!(false);
+    b["truncate"] = json!(false);
     Ok(b)
 }
 async fn chat(State(worker): State<Worker>, headers: HeaderMap, raw: Bytes) -> Response {
@@ -1767,5 +1886,58 @@ mod tests {
         std::fs::remove_file(&key)?;
         assert!(read_key(&key).is_err());
         Ok(())
+    }
+    #[test]
+    fn shared_chat_forces_no_thinking_no_truncation_and_strict_format() {
+        let m = "worker-chat:latest";
+        let base =
+            json!({"model":m,"messages":[{"role":"user","content":"7 times 8"}],"max_tokens":16});
+        let got = checked_request(base.clone(), m, 32).unwrap();
+        assert_eq!(got["think"], false);
+        assert_eq!(got["truncate"], false);
+        let mut good = base.clone();
+        good["think"] = json!(false);
+        good["response_format"] = json!({"type":"json_object"});
+        let got = checked_request(good, m, 32).unwrap();
+        assert_eq!(got["response_format"], json!({"type":"json_object"}));
+        for value in [json!(true), json!(null), json!("false")] {
+            let mut bad = base.clone();
+            bad["think"] = value;
+            assert!(checked_request(bad, m, 32).is_err());
+        }
+        for value in [
+            json!(null),
+            json!({"type":"bogus"}),
+            json!({"type":"json_object","extra":1}),
+            json!({"type":"json_schema","json_schema":{}}),
+        ] {
+            let mut bad = base.clone();
+            bad["response_format"] = value;
+            assert!(checked_request(bad, m, 32).is_err());
+        }
+        let mut truncated = base.clone();
+        truncated["truncate"] = json!(true);
+        assert!(checked_request(truncated, m, 32).is_err());
+        let mut empty = base;
+        empty["messages"][0]["content"] = json!("   ");
+        assert!(checked_request(empty, m, 32).is_err());
+    }
+    #[test]
+    fn gpu_only_worker_policy_requires_exact_pin_and_full_layer_model_options() {
+        assert!(!gpu_policy(None, false).unwrap());
+        assert!(gpu_policy(Some("true"), true).unwrap());
+        assert!(gpu_policy(Some("true"), false).is_err());
+        assert!(gpu_policy(Some("yes"), true).is_err());
+        assert!(require_gpu_model_options(&json!({"num_gpu":-1})).is_ok());
+        assert!(require_gpu_model_options(&json!({"num_gpu":0})).is_err());
+        assert!(require_gpu_model_options(&json!({"num_gpu":4})).is_err());
+        let pin = format!("sha256:{}", "a".repeat(64));
+        assert!(serving_profile_policy(None, false).unwrap().is_none());
+        assert!(serving_profile_policy(Some(pin.clone()), false).is_err());
+        assert_eq!(
+            serving_profile_policy(Some(pin.clone()), true).unwrap(),
+            Some(pin)
+        );
+        assert!(serving_profile_policy(Some("not-a-pin".into()), true).is_err());
     }
 }

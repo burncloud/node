@@ -512,8 +512,14 @@ async fn diagnostic_status(State(app): State<App>) -> Json<Value> {
 
 #[cfg(feature = "inference")]
 fn admission_json(state: crate::admission::State) -> Value {
+    // Local-owner diagnostic, not externally advertised Worker readiness.
+    // It observes consent directly without triggering a Worker health probe.
+    let shared_intake_open = state.accepting_shared_work;
+    let shared_revision = state.shared_revision().to_string();
     json!({
         "state": state,
+        "shared_intake_open": shared_intake_open,
+        "shared_intake_revision": shared_revision,
         "drained": !state.accepting_new_work && state.queued == 0 && state.active == 0,
         "scope": "worker inference and preload only; not GPU memory release or physical utilization"
     })
