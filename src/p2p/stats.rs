@@ -132,6 +132,8 @@ impl Stats {
             retries: 0,
             hedges: 0,
             preferred_source_choices: 0,
+            serial_source_handoffs: 0,
+            last_serial_handoff_ms: None,
             finished: false,
         };
         progress.update("finding peers");
@@ -290,6 +292,8 @@ pub(super) struct Progress {
     pub retries: u32,
     pub hedges: u32,
     pub preferred_source_choices: u32,
+    pub serial_source_handoffs: u32,
+    last_serial_handoff_ms: Option<u64>,
     pub finished: bool,
 }
 /// Relative monotonic observations, independent of verified-byte accounting.
@@ -716,6 +720,13 @@ impl VerifiedRouteWindow {
 }
 
 impl Progress {
+    /// A deliberate single-stream change to a separately table-verified
+    /// peer. This is not a claim that the previous peer was offline, nor
+    /// a completed piece or transport-error retry.
+    pub fn record_serial_handoff(&mut self) {
+        self.serial_source_handoffs = self.serial_source_handoffs.saturating_add(1);
+        self.last_serial_handoff_ms = Some(self.start.elapsed().as_millis() as u64);
+    }
     /// Record only a successfully verified, newly written piece.
     pub fn record_peer(&mut self, node: String, attempt: usize, route: &str, bytes: u64) {
         let (ordinal, samples) = self
@@ -749,7 +760,8 @@ impl Progress {
         let v = json!({"model":self.model,"digest":self.digest,"total":self.size,"completed":transfer+self.reused,
             "local_resource_task_id":self.resource_task_id,
             "peer_bytes":peer_bytes,"origin_bytes":self.origin,"reused_bytes":self.reused,
-            "retries":self.retries,"hedges":self.hedges,"preferred_source_choices":self.preferred_source_choices,"sources":sources,"peers":sources.len(),"speed_bps":(transfer as f64/elapsed) as u64,
+            "retries":self.retries,"hedges":self.hedges,"preferred_source_choices":self.preferred_source_choices,
+            "serial_source_handoffs":self.serial_source_handoffs,"last_serial_handoff_ms":self.last_serial_handoff_ms,"sources":sources,"peers":sources.len(),"speed_bps":(transfer as f64/elapsed) as u64,
             "elapsed_ms":elapsed_ms,"status":status,"phases":self.phases.snapshot(),
             "verified_route_health":self.verified.snapshot(elapsed_ms)});
         self.history.lock().unwrap().active.insert(

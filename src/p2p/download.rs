@@ -716,6 +716,16 @@ impl PieceJob<'_> {
             .await?;
         let mut last_error = None;
         let mut next_observation = Instant::now() + Duration::from_secs(4);
+        // With parallelism=1 the ordinary tail hedge cannot run. A peer
+        // emitting PENDING or slow raw payload can otherwise occupy the one
+        // stream for minutes even though another authorized peer has already
+        // proved the same piece table. Keep the cap strictly at one, cancel
+        // the old read before requesting the same piece on a verified alternate.
+        let serial_handoff_enabled =
+            self.report_stall && parallel == 1 && self.shared.down.rate == 0;
+        let mut handed_off = HashSet::new();
+        let mut serial_preferred: Option<usize> = None;
+        const MAX_SERIAL_HANDOFFS: u32 = 8;
         loop {
             while inflight.len() < parallel && !tasks.is_empty() {
                 let allow_extra = !discovering || Instant::now() >= spare_grace;
@@ -724,9 +734,17 @@ impl PieceJob<'_> {
                         slot.observe_route(&peer.route());
                     }
                 }
-                let Some((src, preferred)) =
-                    ranked_next_source(&mut slots, cursor, allow_extra, Instant::now())
-                else {
+                let selected = serial_preferred
+                    .filter(|&i| {
+                        slots
+                            .get(i)
+                            .is_some_and(|s| s.seed && !s.bad && s.active == 0)
+                    })
+                    .map(|i| (i, false))
+                    .or_else(|| {
+                        ranked_next_source(&mut slots, cursor, allow_extra, Instant::now())
+                    });
+                let Some((src, preferred)) = selected else {
                     break;
                 };
                 if let Some(i) = tasks.pop_front() {
@@ -767,6 +785,42 @@ impl PieceJob<'_> {
                 } else {
                     None
                 };
+            // Each missing piece may be strategically switched once, at
+            // most eight times per acquisition. This avoids livelock if both
+            // sources are slow; the normal failure/timeout budgets remain.
+            // No switch without an already authenticated and table-verified
+            // idle alternate; no new peer discovery/relay/origin permission.
+            let serial_handoff = if serial_handoff_enabled
+                && inflight.len() == 1
+                && pending.len() == 1
+                && p.serial_source_handoffs < MAX_SERIAL_HANDOFFS
+            {
+                pending
+                    .iter()
+                    .next()
+                    .and_then(|(&piece, &(source, deadline, attempts))| {
+                        let when = deadline? + Duration::from_secs(27);
+                        if attempts != 1
+                            || handed_off.contains(&piece)
+                            || !slots[source].seed
+                            || slots[source].active != 1
+                        {
+                            return None;
+                        }
+                        slots
+                            .iter()
+                            .enumerate()
+                            .filter(|(i, slot)| {
+                                *i != source && slot.seed && !slot.bad && slot.active == 0
+                            })
+                            .min_by_key(|(_, slot)| {
+                                slot.fresh_cost(Instant::now()).unwrap_or(u64::MAX)
+                            })
+                            .map(|(other, _)| (when, piece, source, other))
+                    })
+            } else {
+                None
+            };
             let waiting_for_spare = !tasks.is_empty()
                 && inflight.len() < parallel
                 && discovering
@@ -800,6 +854,33 @@ impl PieceJob<'_> {
                     continue;
                 }
                 () = sleep_until(spare_grace), if waiting_for_spare => continue,
+                () = async {
+                    if let Some((when, _, _, _)) = serial_handoff {
+                        sleep_until(when).await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {
+                    let (_, piece, source, other) = serial_handoff.context("lost serial alternate decision")?;
+                    // Dropping the single in-flight future terminates its
+                    // pending receive. Do not count unfinished raw bytes,
+                    // mutate the partial map, or represent a deliberate
+                    // switch as an observed remote transport failure.
+                    ensure!(inflight.len()==1 && slots[source].active==1, "invalid single-stream handoff");
+                    inflight = FuturesUnordered::new();
+                    slots[source].active = 0;
+                    slots[source].reset_capacity();
+                    slots[source].reset_score();
+                    pending.remove(&piece).context("lost serial handoff piece")?;
+                    handed_off.insert(piece);
+                    tasks.push_front(piece);
+                    serial_preferred = Some(other);
+                    cursor = other;
+                    p.retries += 1;
+                    p.record_serial_handoff();
+                    self.tx.send(p.update("switching stalled serial peer to verified alternate")).await?;
+                    continue;
+                }
                 () = async {
                     if let Some((when, _, _)) = hedge {
                         sleep_until(when).await;
@@ -870,6 +951,9 @@ impl PieceJob<'_> {
                         .await?;
                 }
                 Err(e) => {
+                    if serial_preferred == Some(src) {
+                        serial_preferred = None;
+                    }
                     let retryable = e.downcast_ref::<RecoverablePeerStream>().is_some();
                     let disposition = slots[src].failure(epoch, retryable);
                     if let Source::Seed { attempt, .. } = sources[src].as_ref() {

@@ -154,6 +154,27 @@ impl Daemon {
         relays: Option<&str>,
         layout: Option<&str>,
     ) -> Result<Self> {
+        Self::with_layout_and_parallelism(
+            root,
+            registry,
+            download,
+            upload,
+            mode,
+            relays,
+            (layout, 2),
+        )
+        .await
+    }
+
+    async fn with_layout_and_parallelism(
+        root: &Path,
+        registry: Option<&str>,
+        download: Option<usize>,
+        upload: Option<usize>,
+        mode: Option<&str>,
+        relays: Option<&str>,
+        (layout, parallelism): (Option<&str>, usize),
+    ) -> Result<Self> {
         let mut cmd = Self::command();
         if let Some(layout) = layout {
             cmd.env("BURNCLOUD_P2P_EXPERIMENTAL_LAYOUT", layout);
@@ -161,7 +182,7 @@ impl Daemon {
         cmd.arg("serve")
             .env("BURNCLOUD_HOST", "127.0.0.1:0")
             .env("BURNCLOUD_MODELS", root)
-            .env("BURNCLOUD_P2P_PARALLELISM", "2")
+            .env("BURNCLOUD_P2P_PARALLELISM", parallelism.to_string())
             .env(
                 "BURNCLOUD_REGISTRY",
                 registry.unwrap_or("http://127.0.0.1:0"),
@@ -397,6 +418,8 @@ enum SeedFault {
     ColdProbe,
     SlowCapacityProbe,
     PendingAfterFirst,
+    DelayedTable,
+    DelayedTablePaced,
 }
 async fn native_seed(
     data: Bytes,
@@ -511,6 +534,11 @@ async fn native_seed_fault_counted(
                                             i.checked_mul(PIECE).filter(|&start|start<data.len()).map(|start|data.slice(start..(start+PIECE).min(data.len())))
                                         } else {None};
                                         if let Some(b)=body {
+                                            if request.len()==64 && matches!(fault, SeedFault::DelayedTable | SeedFault::DelayedTablePaced) {
+                                                // Give the initial source time to deliver its
+                                                // first piece and enter PENDING on the next.
+                                                sleep(Duration::from_secs(3)).await;
+                                            }
                                             if request.len()==68 && matches!(fault, SeedFault::PendingAfterFirst) &&
                                                 request[64..]!=[0,0,0,0] {
                                                 // A legitimate protocol heartbeat says that the
@@ -522,6 +550,11 @@ async fn native_seed_fault_counted(
                                                 }
                                             }
                                             send.write_all(&[0]).await?;
+                                            if request.len()==68 && matches!(fault, SeedFault::DelayedTablePaced) {
+                                                // Owner-controlled slow source preparation, not
+                                                // emulated real ISP bandwidth or packet loss.
+                                                sleep(Duration::from_millis(5_500)).await;
+                                            }
                                             // The cold-probe fixture holds the first body past the
                                             // former 750ms spare grace. Counter states 1 (first
                                             // request) and 2 (body prepared); 100+ records an
@@ -786,6 +819,271 @@ async fn pinned_receive_stream_reports_stall_and_cancel_resume_retains_local_tas
     receiver.kill().await?;
     assert_no_test_capability(tmp.path(), &new_ticket, &new_cap)?;
     new_sessions.abort_all();
+    Ok(())
+}
+
+#[tokio::test]
+async fn serial_pinned_fetch_switches_stalled_peer_without_expanding_streams() -> Result<()> {
+    let data = weights(13);
+    let hash = digest(&data);
+    let primary_bytes = Arc::new(AtomicU64::new(0));
+    let alternate_bytes = Arc::new(AtomicU64::new(0));
+    let (_primary, first, cap1, mut first_sessions) = native_seed_fault_counted(
+        data.clone(),
+        None,
+        SeedFault::PendingAfterFirst,
+        Arc::new(AtomicU64::new(0)),
+        Some(primary_bytes.clone()),
+    )
+    .await?;
+    let (_alternate, second, cap2, mut second_sessions) = native_seed_fault_counted(
+        data.clone(),
+        None,
+        SeedFault::DelayedTable,
+        Arc::new(AtomicU64::new(0)),
+        Some(alternate_bytes.clone()),
+    )
+    .await?;
+    let root = tempdir()?;
+    let receiver = Daemon::with_layout_and_parallelism(
+        root.path(),
+        None,
+        None,
+        None,
+        Some("receive-direct"),
+        None,
+        (None, 1),
+    )
+    .await?;
+    let start = Instant::now();
+    let result = receiver
+        .post(
+            "p2p/fetch",
+            json!({"model":"serial-alternate","tickets":[first,second],
+        "expected_digest":hash,"expected_bytes":data.len(),"stream":false}),
+        )
+        .await?;
+    assert_eq!(result["status"], "success");
+    assert_eq!(result["independent_pin_verified"], true);
+    let status = receiver.status().await?;
+    let last = &status["last"];
+    assert_eq!(status["parallelism"], 1);
+    assert_eq!(last["serial_source_handoffs"], 1);
+    let handoff = last["last_serial_handoff_ms"]
+        .as_u64()
+        .context("missing serial handoff time")?;
+    ensure!(
+        (30_000..=45_000).contains(&handoff),
+        "handed over outside bounded observation: {handoff}"
+    );
+    assert_eq!(last["peer_bytes"], data.len() as u64);
+    assert_eq!(last["origin_bytes"], 0);
+    assert_eq!(last["reused_bytes"], 0);
+    assert_eq!(last["hedges"], 0);
+    assert_eq!(last["retries"], 1);
+    assert_eq!(last["peers"], 2);
+    assert_eq!(last["phases"]["verified_table_sources"], 2);
+    assert_eq!(
+        last["phases"]["peer_payload_observation"]["peak_piece_requests"],
+        1
+    );
+    assert_eq!(
+        last["phases"]["peer_payload_observation"]["active_piece_requests"],
+        0
+    );
+    assert_eq!(primary_bytes.load(Ordering::Relaxed), 4 * MIB as u64);
+    assert_eq!(
+        alternate_bytes.load(Ordering::Relaxed),
+        data.len() as u64 - 4 * MIB as u64
+    );
+    let max_gap = last["verified_route_health"]["max_gap_ms"]
+        .as_u64()
+        .context("missing verified progress gap")?;
+    ensure!(
+        max_gap <= 60_000,
+        "automatic alternate exceeded verified progress gap: {max_gap}"
+    );
+    receiver.verify("serial-alternate", &hash).await?;
+    assert_eq!(
+        tokio::fs::read(receiver.blob(&hash)).await?.as_slice(),
+        data.as_ref()
+    );
+    eprintln!(
+        "controlled serial handoff at {handoff}ms, maximum verified gap {max_gap}ms, peak streams 1, exact {} bytes, zero origin, total {:.2}s",
+        data.len(),
+        start.elapsed().as_secs_f64()
+    );
+    receiver.kill().await?;
+    assert_no_test_capability(root.path(), &first, &cap1)?;
+    assert_no_test_capability(root.path(), &second, &cap2)?;
+    first_sessions.abort_all();
+    second_sessions.abort_all();
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "explicit 300+ second controlled serial-handoff profile; run by exact name, not every ordinary build"]
+async fn serial_pinned_handoff_long_paced_alternate_profile() -> Result<()> {
+    // A bounded same-host long run, not real carrier/WAN or GPU acceptance.
+    // 216 MiB + tail: the first source serves 4 MiB then PENDING;
+    // the alternate supplies the remaining pieces, paced at 5.5s each.
+    let data = weights(216);
+    let hash = digest(&data);
+    let primary_bytes = Arc::new(AtomicU64::new(0));
+    let alternate_bytes = Arc::new(AtomicU64::new(0));
+    let (_primary, first, cap1, mut first_sessions) = native_seed_fault_counted(
+        data.clone(),
+        None,
+        SeedFault::PendingAfterFirst,
+        Arc::new(AtomicU64::new(0)),
+        Some(primary_bytes.clone()),
+    )
+    .await?;
+    let (_alternate, second, cap2, mut second_sessions) = native_seed_fault_counted(
+        data.clone(),
+        None,
+        SeedFault::DelayedTablePaced,
+        Arc::new(AtomicU64::new(0)),
+        Some(alternate_bytes.clone()),
+    )
+    .await?;
+    let root = tempdir()?;
+    let receiver = Daemon::with_layout_and_parallelism(
+        root.path(),
+        None,
+        None,
+        None,
+        Some("receive-direct"),
+        None,
+        (None, 1),
+    )
+    .await?;
+    let start = Instant::now();
+    let request = receiver
+        .client
+        .post(format!("{}/api/p2p/fetch", receiver.url))
+        .timeout(Duration::from_secs(420))
+        .json(
+            &json!({"model":"serial-long-alternate","tickets":[first,second],"expected_digest":hash,
+            "expected_bytes":data.len(),"stream":false}),
+        );
+    let run = tokio::spawn(async move { request.send().await });
+    let mut samples = Vec::<(u64, u64)>::new();
+    while !run.is_finished() {
+        let p = receiver.status().await?;
+        let f = &p["active"][0];
+        if let (Some(ms), Some(peer)) = (
+            f["verified_route_health"]["observed_elapsed_ms"].as_u64(),
+            f["peer_bytes"].as_u64(),
+        ) && samples.last().is_none_or(|(previous, _)| ms > *previous)
+        {
+            samples.push((ms, peer));
+            assert_eq!(f["origin_bytes"], 0);
+            assert!(
+                f["phases"]["peer_payload_observation"]["peak_piece_requests"]
+                    .as_u64()
+                    .unwrap_or(0)
+                    <= 1
+            );
+            if ms >= 300_000 {
+                assert!(f["verified_route_health"]["recent_bps"].as_u64().unwrap() >= 524_288);
+            }
+        }
+        ensure!(
+            start.elapsed() < Duration::from_secs(415),
+            "controlled long transfer exceeded bound"
+        );
+        sleep(Duration::from_secs(10)).await;
+    }
+    let response = run.await??.error_for_status()?;
+    let result: Value = response.json().await?;
+    assert_eq!(result["status"], "success");
+    let status = receiver.status().await?;
+    let last = &status["last"];
+    let elapsed = last["elapsed_ms"]
+        .as_u64()
+        .context("missing actual duration")?;
+    ensure!(
+        (300_000..=420_000).contains(&elapsed),
+        "long profile duration mismatch: {elapsed}"
+    );
+    assert_eq!(last["serial_source_handoffs"], 1);
+    assert_eq!(last["retries"], 1);
+    assert_eq!(last["hedges"], 0);
+    assert_eq!(last["peer_bytes"], data.len() as u64);
+    assert_eq!(last["origin_bytes"], 0);
+    assert_eq!(last["reused_bytes"], 0);
+    assert_eq!(
+        last["phases"]["peer_payload_observation"]["peak_piece_requests"],
+        1
+    );
+    assert_eq!(
+        last["phases"]["peer_payload_observation"]["active_piece_requests"],
+        0
+    );
+    let h = &last["verified_route_health"];
+    let max_gap = h["max_gap_ms"]
+        .as_u64()
+        .context("missing max verified gap")?;
+    let rate = (data.len() as u64) * 1000 / elapsed;
+    ensure!(
+        rate >= 524_288 && max_gap <= 60_000 && h["recent_bps"].as_u64().unwrap() >= 524_288,
+        "strict controlled rate/gap not met"
+    );
+    samples.push((elapsed, data.len() as u64));
+    let mut min_rolling = u64::MAX;
+    let mut windows = 0;
+    for i in 0..samples.len() {
+        let (end, bytes) = samples[i];
+        if end < 300_000 {
+            continue;
+        }
+        if let Some(&(begin, previous)) = samples[..i]
+            .iter()
+            .rev()
+            .find(|(t, _)| end.saturating_sub(*t) >= 120_000)
+        {
+            let duration = end - begin;
+            ensure!(
+                duration <= 145_000 && bytes >= previous,
+                "invalid independent rolling sample"
+            );
+            let speed = (bytes - previous) * 1000 / duration;
+            min_rolling = min_rolling.min(speed);
+            windows += 1;
+            ensure!(
+                speed >= 524_288,
+                "independent 120s controlled rate below threshold: {speed}"
+            );
+        }
+    }
+    ensure!(
+        windows >= 2,
+        "too few independently recomputed long-window observations"
+    );
+    assert_eq!(primary_bytes.load(Ordering::Relaxed), 4 * MIB as u64);
+    assert_eq!(
+        alternate_bytes.load(Ordering::Relaxed),
+        data.len() as u64 - 4 * MIB as u64
+    );
+    receiver.verify("serial-long-alternate", &hash).await?;
+    eprintln!(
+        "controlled paced serial handoff: elapsed_ms={elapsed} overall_bps={rate} min_independent_rolling_bps={min_rolling} windows={windows} max_gap_ms={max_gap} peer_bytes={} origin=0 peak_streams=1",
+        data.len()
+    );
+    receiver.kill().await?;
+    for file in std::fs::read_dir(root.path().join("blobs"))? {
+        let entry = file?;
+        if entry.metadata()?.len() <= 128 * MIB as u64 {
+            let bytes = std::fs::read(entry.path())?;
+            assert!(!bytes.windows(first.len()).any(|x| x == first.as_bytes()));
+            assert!(!bytes.windows(second.len()).any(|x| x == second.as_bytes()));
+            assert!(!bytes.windows(cap1.len()).any(|x| x == cap1.as_bytes()));
+            assert!(!bytes.windows(cap2.len()).any(|x| x == cap2.as_bytes()));
+        }
+    }
+    first_sessions.abort_all();
+    second_sessions.abort_all();
     Ok(())
 }
 

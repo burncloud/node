@@ -72,3 +72,41 @@ path. The UI advises retaining verified pieces and freeing space before an
 explicit retry. No automatic deletion, origin fallback or replacement.
 Actual native volume exhaustion and the pinned physical 4B test remain
 part of D14 acceptance.
+
+## Single-stream automatic alternate
+
+A pinned explicit receive with a configured single stream and no receiver
+rate cap can otherwise be monopolized by a PENDING or slow peer despite a
+second independently authorized peer having supplied the exact same
+verified piece table. After 30 seconds with an unfinished piece, when a
+distinct table-verified nonretired idle peer is available, the scheduler
+cancels the existing read before requesting that piece on the alternate.
+The stream cap stays one. A deliberate switch is not classified as a
+transport failure or physical route outage. Unfinished bytes do not set
+the bitmap or increase verified bytes; the complete alternate piece
+must hash against the same table. The alternate is preferred serially
+until it fails, at most one strategic switch per piece and at most eight
+per acquisition. Existing actual transport retry budgets still apply.
+No change for unpinned/hybrid/engine transfers, a receiver rate cap,
+multiple configured streams, or a single reachable source; no origin,
+new rendezvous or unauthorized relay is introduced.
+
+The new `serial_source_handoffs` and `last_serial_handoff_ms` report
+observed scheduling decisions, not corroborated remote failures.
+The controlled 13 MiB two-source native loopback test reports the same
+task, first source's 4 MiB, automatic alternate progress at about 30s,
+full SHA and zero origin, peak one active piece stream. An explicit
+extended synthetic 216 MiB paced alternate profile can be invoked as:
+
+```sh
+cargo test --locked --no-default-features --test peer_transfer serial_pinned_handoff_long_paced_alternate_profile -- --ignored --exact --nocapture
+```
+
+The long profile uses a distinct source's intentionally paced piece
+preparation, not actual cross-border congestion or independent ISP
+failure domains. It requires at least 300 seconds, independently
+recomputed 120s rolling windows after 300s, >=524288 B/s both overall
+and recent, <=60s progress gap, exact SHA, one stream and zero origin.
+It is an explicit long engineering profile rather than an additional
+300s in every ordinary build; the shorter real loopback switch is
+required in native CPU CI. Field D13/D15/D16 remain open.

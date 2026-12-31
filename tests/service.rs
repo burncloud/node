@@ -37,6 +37,14 @@ impl Server {
         bundle: Option<std::ffi::OsString>,
         combined: bool,
     ) -> Result<Self> {
+        Self::start_with_command_mode(state, bundle, combined, None).await
+    }
+    async fn start_with_command_mode(
+        state: Option<&[u8]>,
+        bundle: Option<std::ffi::OsString>,
+        combined: bool,
+        peer_mode: Option<&str>,
+    ) -> Result<Self> {
         #[cfg(not(feature = "inference"))]
         let _ = &bundle;
         let root = tempfile::tempdir()?;
@@ -75,6 +83,13 @@ impl Server {
         cmd.env("HOME", root.path());
         #[cfg(windows)]
         cmd.env("USERPROFILE", root.path());
+        // Receive-only requires an absent port environment variable, not
+        // even an explicit zero. Keep the existing test port for other modes.
+        if peer_mode.is_some_and(|mode| mode.starts_with("receive-")) {
+            cmd.env_remove("BURNCLOUD_P2P_PORT");
+        } else {
+            cmd.env("BURNCLOUD_P2P_PORT", "0");
+        }
         let mut child = cmd
             .env("BURNCLOUD_HOST", "127.0.0.1:0")
             .env("BURNCLOUD_MODELS", root.path().join("models"))
@@ -82,13 +97,12 @@ impl Server {
             .env_remove("BURNCLOUD_REGISTRY_TOKEN")
             .env(
                 "BURNCLOUD_P2P",
-                if cfg!(windows) || combined {
+                peer_mode.unwrap_or(if cfg!(windows) || combined {
                     "off"
                 } else {
                     "direct"
-                },
+                }),
             )
-            .env("BURNCLOUD_P2P_PORT", "0")
             .env("BURNCLOUD_P2P_PARALLELISM", "4")
             .env("TOKIO_WORKER_THREADS", "2")
             .env_remove("BURNCLOUD_P2P_SOURCES")
@@ -534,6 +548,7 @@ async fn local_starter_preview_is_read_only_and_receive_only_fetch_refuses_befor
         assert_eq!(v["new_sharing_authorization"], false);
         assert_eq!(v["shared_intake_open"], false);
         assert_eq!(v["receive_only_allowed"], false);
+        assert_eq!(v["receive_policy_reason"], "receive-only-required");
         assert_eq!(v["commercial_price"], Value::Null);
         assert_eq!(v["price_scope"], "local-only-no-billing-request");
         let response = s
@@ -1192,5 +1207,62 @@ async fn diagnostic_report_reads_only_safe_local_service_status() -> Result<()> 
         .send()
         .await?;
     assert!(!unsupported.status().is_success());
+    Ok(())
+}
+
+#[tokio::test]
+async fn starter_preview_distinguishes_public_relay_refusal_without_dial() -> Result<()> {
+    let server = Server::start_with_command_mode(None, None, false, Some("receive-relay")).await?;
+    let report: Value = server
+        .client
+        .get(format!("{}/api/recommendations", server.url))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let profiles = report["profiles"].as_array().context("catalog profiles")?;
+    for row in profiles {
+        assert_eq!(
+            row["local_deployment_preview"]["receive_only_allowed"],
+            false
+        );
+        assert_eq!(
+            row["local_deployment_preview"]["receive_policy_reason"],
+            "public-relay-forbidden"
+        );
+    }
+    let p2p: Value = server
+        .client
+        .get(format!("{}/api/p2p", server.url))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(p2p["relay_policy"], "public");
+    assert_eq!(p2p["receive_only"], true);
+    let response=server.client.post(format!("{}/api/p2p/fetch",server.url))
+        .json(&json!({"starter_profile":"embedding-small","model":"burncloud-minilm:latest",
+            "expected_digest":"sha256:797b70c4edf85907fe0a49eb85811256f65fa0f7bf52166b147fd16be2be4662",
+            "expected_bytes":45949216,"tickets":["synthetic-not-a-real-ticket"],"replace":false,"stream":false})).send().await?;
+    assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
+    let now: Value = server
+        .client
+        .get(format!("{}/api/p2p", server.url))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(now["node_id"], "");
+    assert_eq!(now["active"], json!([]));
+    assert_eq!(now["uploaded"], 0);
+    assert_eq!(now["downloaded"], 0);
+    assert_eq!(now["shares"], json!([]));
+    assert_eq!(
+        std::fs::read_dir(server.root.path().join("models/blobs"))?.count(),
+        0
+    );
     Ok(())
 }
