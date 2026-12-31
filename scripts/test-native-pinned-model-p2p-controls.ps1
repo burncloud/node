@@ -5,7 +5,7 @@ $source=Join-Path $PSScriptRoot 'test-native-pinned-model-p2p.ps1'
 $tokens=$null;$errors=$null
 $ast=[Management.Automation.Language.Parser]::ParseFile($source,[ref]$tokens,[ref]$errors)
 if ($errors.Count -gt 0) { throw ($errors | Out-String) }
-$wanted=@('Require','Check-FollowOnOptIn','Check-TicketEnvelope','Start-NoBomTicketChild','Count-Exact','Expected-RelayPolicy','Decode-OwnedRelayConfig','Check-ReceiverStatus','Local-Directory','Local-File','Resolve-PrivateTicketFile','Resolve-OwnerRelayAuthPath','Read-OwnedRelayConfig','Check-ModelProof','Phase-Observation','Network-Observation','Transport-Observation','Probe-Receipt','Transfer-Totals','Transfer-Receipt','Partial-Observation','Check-ForcedRoute')
+$wanted=@('Require','Check-FollowOnOptIn','Check-TicketEnvelope','Start-NoBomTicketChild','Count-Exact','Expected-RelayPolicy','Decode-OwnedRelayConfig','Check-ReceiverStatus','Local-Directory','Local-File','Resolve-PrivateTicketFile','Resolve-OwnerRelayAuthPath','Read-OwnedRelayConfig','Check-ModelProof','Phase-Observation','Network-Observation','Transport-Observation','Probe-Receipt','Transfer-Totals','Transfer-Receipt','Partial-Observation','Full-Transfer-Sample','Check-ForcedRoute')
 $defs=@($ast.EndBlock.Statements | Where-Object {$_ -is [Management.Automation.Language.FunctionDefinitionAst] -and $_.Name -in $wanted})
 if ($defs.Count -ne $wanted.Count) { throw 'Missing receipt functions' }
 . ([ScriptBlock]::Create(($defs | ForEach-Object {$_.Extent.Text}) -join "`n"))
@@ -203,6 +203,22 @@ Expect-Failure {Partial-Observation $state $name $pin $len $true 'public'} 'No t
 $state.active=@($partial);$state.last=$partial;$partial.peer_bytes='600'
 Expect-Failure {Partial-Observation $state $name $pin $len $true 'public'} 'Expected integer'
 $partial.peer_bytes=600L
+# Full acquisition telemetry: distinguish wall-interval goodput, lifetime
+# counters and unobserved samples. No route or identity checks are bypassed.
+$t0=Full-Transfer-Sample $state $name $pin $len $true 'public' $false $false 1000L $null
+Require ($null -eq $t0.interval_goodput_bps -and $t0.peer_bytes -eq 600L -and $t0.sample_lifetime_speed_bps -eq 300L -and $null -eq $t0.raw_body_bytes) 'First full sample fabricated interval or raw data';$passed++
+$t1=Full-Transfer-Sample $state $name $pin $len $true 'public' $false $false 31000L $t0
+Require ($t1.interval_elapsed_ms -eq 30000L -and $t1.interval_peer_bytes -eq 0L -and $t1.interval_goodput_bps -eq 0L) 'Stalled interval was not zero goodput';$passed++
+$partial.peer_bytes=900L;$partial.completed=1000L;$sourceA.bytes=700L;$sourceA.sampled_route_bytes.direct=600L
+$t2=Full-Transfer-Sample $state $name $pin $len $true 'public' $false $false 91000L $t1
+Require ($t2.interval_elapsed_ms -eq 60000L -and $t2.interval_peer_bytes -eq 300L -and $t2.interval_goodput_bps -eq 5L -and $t2.reused_bytes -eq 100L) 'Interval must use only fresh verified bytes and actual elapsed time';$passed++
+Require (($t2 | ConvertTo-Json -Compress -Depth 8) -notmatch 'private-node|second-private|ticket|sha256:') 'Private full sample field leaked';$passed++
+Expect-Failure {Full-Transfer-Sample $state $name $pin $len $true 'public' $false $false 91000L $t2} 'Non-monotonic full-transfer wall time'
+$partial.peer_bytes=600L;$partial.completed=700L;$sourceA.bytes=400L;$sourceA.sampled_route_bytes.direct=300L
+Expect-Failure {Full-Transfer-Sample $state $name $pin $len $true 'public' $false $false 121000L $t2} 'Non-monotonic full-transfer byte accounting'
+$partial.origin_bytes=1L
+Expect-Failure {Full-Transfer-Sample $state $name $pin $len $true 'public' $false $false 121000L $t0} 'Non-peer origin'
+$partial.origin_bytes=0L
 # The public/custom policy flag does not assert the observed route. It
 # binds the runtime's actual allowlist selection to owner-supplied exact bytes.
 Require ((Expected-RelayPolicy $false $false $false) -ceq 'disabled') 'Direct policy mismatch';$passed++
@@ -313,6 +329,18 @@ Expect-Failure {Transport-Observation $transport 1000L} 'Invalid sampled path ki
 $selected.kind='relay'
 $transport.peers[0].sample_elapsed_ms=1001L
 Expect-Failure {Transport-Observation $transport 1000L} 'Invalid transport sample time'
+# Verify full samples retain raw and receiver-side counters without copying
+# private transport fields, and never present a stale path as current.
+$transport.peers[0].sample_elapsed_ms=500L
+$rawObservation.raw_body_bytes=700L
+$phases | Add-Member -NotePropertyName transport_observation -NotePropertyValue $transport
+$traced=Full-Transfer-Sample $state $name $pin $len $true 'custom' $false $false 2000L $null
+Require ($traced.raw_body_bytes -eq 700L -and $traced.peer_bytes -eq 600L -and $traced.active_piece_requests -eq 1L -and
+    $traced.receiver_transport.Count -eq 1 -and $traced.receiver_transport[0].receiver_cwnd_bytes -eq 100000L -and
+    (($traced | ConvertTo-Json -Compress -Depth 8) -notmatch 'private-example|private-phase-fixture|private-raw-fixture')) 'Full transport trace leaked or misclassified diagnostics';$passed++
+$transport.peers[0].fresh=$false
+$stale=Full-Transfer-Sample $state $name $pin $len $true 'custom' $false $false 32000L $traced
+Require ($stale.receiver_transport.Count -eq 0 -and $stale.interval_goodput_bps -eq 0L) 'Stale receiver path treated as current';$passed++
 Write-Output "Redacted WAN telemetry synthetic controls including legacy cases: $passed PASS"
 
 $probe=@()
