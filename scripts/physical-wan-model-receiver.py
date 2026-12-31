@@ -28,6 +28,7 @@ PIN = "7485fe6f11af29433bc51cab58009521f205840f5b4ae3a32fa7f92e8534fdf5"
 SIZE = 2_497_280_256
 MIN_RATE = 524288
 MIN_REUSE = 64 * 1024**2
+MAX_OBSERVATION_GAP_MS = 30000
 OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
@@ -166,12 +167,28 @@ def sample(status, elapsed_ms, pin, size, relay, force):
             "origin_bytes":origin, **{k+"_bytes":v for k,v in routes.items()}}
 
 
-def probe_gate(samples, profile, size=SIZE):
+def route_proven(sample, relay, force):
+    """A complete piece can verify without a known selected path.
+    Preserve these bytes in diagnostic reports, but do not accept them as
+    proof of either bidirectional route. Mixed direct/owned-relay is a
+    distinct, explicitly authorized mode.
+    """
+    if sample["unknown_bytes"] != 0:
+        return False
+    if force:
+        return relay and sample["direct_bytes"] == 0 and sample["relay_bytes"] == sample["peer_bytes"]
+    if not relay:
+        return sample["relay_bytes"] == 0 and sample["direct_bytes"] == sample["peer_bytes"]
+    return sample["direct_bytes"] + sample["relay_bytes"] == sample["peer_bytes"]
+
+
+def probe_gate(samples, profile, size=SIZE, *, relay=False, force=False):
     need(profile in ("cold", "resume") and 2 <= len(samples) <= 40, "invalid-probe")
     prev = {"elapsed_ms":-1,"peer_bytes":0,"reused_bytes":0,
             "direct_bytes":0,"relay_bytes":0,"unknown_bytes":0}
     first = last = None
-    gap = 0
+    gap = observation_gap = 0
+    route_is_proven = not force or relay
     for s in samples:
         ms, peer, reuse = (integer(s[k]) for k in ("elapsed_ms","peer_bytes","reused_bytes"))
         need(ms > prev["elapsed_ms"] and peer >= prev["peer_bytes"] and
@@ -180,6 +197,10 @@ def probe_gate(samples, profile, size=SIZE):
         route = ("direct_bytes","relay_bytes","unknown_bytes")
         need(all(integer(s[k]) >= prev[k] for k in route) and sum(s[k] for k in route) == peer,
              "invalid-probe-routes")
+        # Include startup-to-first-sample; later gaps cannot be hidden by
+        # having good end-point throughput or a single recent window.
+        observation_gap = max(observation_gap, ms - max(0, prev["elapsed_ms"]))
+        route_is_proven = route_is_proven and route_proven(s, relay, force)
         if peer > prev["peer_bytes"]:
             first = ms if first is None else first
             if last is not None:
@@ -199,12 +220,89 @@ def probe_gate(samples, profile, size=SIZE):
     recent = (prev["peer_bytes"]-base["peer_bytes"]) * 1000 // recent_ms
     remaining = size - prev["peer_bytes"] - prev["reused_bytes"]
     passed = (rate >= MIN_RATE and recent >= MIN_RATE and first <= 60000 and gap <= 60000 and remaining > 0 and
+              observation_gap <= MAX_OBSERVATION_GAP_MS and route_is_proven and
               (prev["reused_bytes"] == 0 if profile == "cold" else prev["reused_bytes"] >= MIN_REUSE))
     return {**prev,"result":"pass" if passed else "fail","profile":profile,
             "verified":False,"verified_goodput_bps":rate,"recent_verified_goodput_bps":recent,
             "recent_window_ms":recent_ms,"first_verified_progress_ms":first,
-            "max_sampled_progress_gap_ms":gap,"remaining_bytes":remaining,
+            "max_sampled_progress_gap_ms":gap,"max_observation_gap_ms":observation_gap,
+            "route_proven":route_is_proven,"remaining_bytes":remaining,
             "verified_cache_bytes":size-remaining,"samples":samples}
+
+
+FULL_COUNTERS = ("peer_bytes", "reused_bytes", "origin_bytes",
+                 "direct_bytes", "relay_bytes", "unknown_bytes")
+
+
+def append_full_sample(rows, row):
+    # Capture at most one snapshot per monotonic millisecond. An immediate
+    # completion can update the initial frame; verified totals may not
+    # regress, even across two reads in the same millisecond.
+    if rows:
+        old = rows[-1]
+        need(row["elapsed_ms"] >= old["elapsed_ms"] and
+             all(row[k] >= old[k] for k in FULL_COUNTERS),
+             "full-observation-regressed")
+        if row["elapsed_ms"] == old["elapsed_ms"]:
+            rows[-1] = row
+            return
+    rows.append(row)
+
+
+def full_progress(rows, relay=False, force=False):
+    """Independent full-transfer timing; the 300s probe is never reused as
+    evidence of the following acquisition's throughput. A fast completion
+    that takes <120s can pass the short gate but cannot prove a long window.
+    """
+    need(bool(rows) and len(rows) <= 500, "full-observation-missing")
+    previous = {"elapsed_ms": 0, **dict.fromkeys(FULL_COUNTERS, 0)}
+    first_progress = last_progress = None
+    max_observation_gap = max_progress_gap = 0
+    route_is_proven = not force or relay
+    windows = []
+    baseline = -1
+    for i, row in enumerate(rows):
+        ms = integer(row["elapsed_ms"])
+        need((i == 0 or ms > previous["elapsed_ms"]) and
+             all(integer(row[k]) >= previous[k] for k in FULL_COUNTERS) and
+             row["origin_bytes"] == 0 and
+             row["direct_bytes"]+row["relay_bytes"]+row["unknown_bytes"] == row["peer_bytes"],
+             "full-observation-accounting")
+        max_observation_gap = max(max_observation_gap, ms - previous["elapsed_ms"])
+        route_is_proven = route_is_proven and route_proven(row, relay, force)
+        if row["peer_bytes"] > previous["peer_bytes"]:
+            if first_progress is None:
+                first_progress = ms
+            if last_progress is not None:
+                max_progress_gap = max(max_progress_gap, ms-last_progress)
+            last_progress = ms
+        # Every eligible 120–150s rolling window is evaluated. With dense
+        # sampling, no endpoint in the measured long segment can be omitted.
+        while baseline+1 < i and rows[baseline+1]["elapsed_ms"] <= ms-120000:
+            baseline += 1
+        if baseline >= 0:
+            elapsed = ms-rows[baseline]["elapsed_ms"]
+            speed = (row["peer_bytes"]-rows[baseline]["peer_bytes"])*1000//elapsed
+            windows.append(speed if elapsed <= 150000 else 0)
+        previous = row
+    ms = previous["elapsed_ms"]
+    if last_progress is not None:
+        max_progress_gap = max(max_progress_gap, ms-last_progress)
+    rate = previous["peer_bytes"]*1000//max(1,ms)
+    window_min = min(windows) if windows else None
+    long_window_proven = (bool(windows) and window_min >= MIN_RATE and
+                          max_observation_gap <= MAX_OBSERVATION_GAP_MS)
+    passed = (route_is_proven and max_observation_gap <= MAX_OBSERVATION_GAP_MS and
+              first_progress is not None and first_progress <= 60000 and max_progress_gap <= 60000 and
+              rate >= MIN_RATE and (not windows or long_window_proven) and
+              (ms < 150000 or bool(windows)))
+    return {"result": "pass" if passed else "fail",
+            "scope": "sampled full-acquisition goodput, not source ACKs or geographic proof",
+            "verified_goodput_bps":rate, "first_verified_progress_ms":first_progress,
+            "max_sampled_progress_gap_ms":max_progress_gap,
+            "max_observation_gap_ms":max_observation_gap,
+            "rolling_windows":len(windows),"minimum_rolling_verified_goodput_bps":window_min,
+            "long_window_proven":long_window_proven,"route_proven":route_is_proven}
 
 
 def lease_plan(report, lease, elapsed, max_wait):
@@ -292,18 +390,35 @@ def attempt(binary, env, fd, fingerprint, relay, force, seconds, pin=PIN, size=S
                 if rows[-1]["elapsed_ms"] >= seconds*1000:
                     return {"result":"observed","samples":rows}
                 time.sleep(max(0,min(15,seconds-(time.monotonic()-start))))
-        try:
-            rc=fetch.wait(timeout=seconds)
-        except subprocess.TimeoutExpired:
-            state=request(host,"/api/p2p")
-            receiver_status(state,relay,force)
-            return {"result":"fail","reason":"transfer-timeout","partial":sample(state,round((time.monotonic()-start)*1000),pin,size,relay,force)}
-        elapsed=round((time.monotonic()-start)*1000)
-        state=request(host,"/api/p2p")
-        receiver_status(state,relay,force)
-        final=sample(state,elapsed,pin,size,relay,force)
+        # Keep valid samples through the full acquisition, not just the
+        # successful short probe. The wait is capped by the original
+        # authorization; no automatic retry, new grant or change of route.
+        while True:
+            rc=fetch.poll()
+            try:
+                state=request(host,"/api/p2p")
+                receiver_status(state,relay,force)
+                final=sample(state,round((time.monotonic()-start)*1000),pin,size,relay,force)
+                append_full_sample(rows,final)
+            except Refused as exc:
+                return {"result":"fail","reason":str(exc),"samples":rows}
+            except Exception:
+                return {"result":"fail","reason":"local-full-observation-failed","samples":rows}
+            if rc is not None:
+                break
+            remaining=seconds-(time.monotonic()-start)
+            if remaining <= 0:
+                # Stop owned fetch/daemon in finally and leave verified cache.
+                return {"result":"fail","reason":"transfer-timeout","partial":final,
+                        "samples":rows,"performance":full_progress(rows,relay,force)}
+            try:
+                fetch.wait(timeout=min(15,remaining))
+            except subprocess.TimeoutExpired:
+                pass
+        performance=full_progress(rows,relay,force)
         if rc != 0:
-            return {"result":"fail","reason":"peer-fetch-failed","partial":final}
+            return {"result":"fail","reason":"peer-fetch-failed","partial":final,
+                    "samples":rows,"performance":performance}
         need(final["peer_bytes"]>0 and final["peer_bytes"]+final["reused_bytes"]==size,
              "incomplete-peer-only-transfer")
         result=request(host,"/api/verify",timeout=120,data={"model":MODEL})
@@ -311,7 +426,13 @@ def attempt(binary, env, fd, fingerprint, relay, force, seconds, pin=PIN, size=S
         need(result.get("verified") is True and result.get("model")==MODEL and result.get("digest")=="sha256:"+pin and integer(result["size"])==size and
              blob.is_file() and not blob.is_symlink() and blob.stat().st_size==size and sha(blob)==pin,
              "full-independent-weight-proof-missing")
-        return {"result":"pass","verified":True,"sha256":pin,"bytes":size,**final}
+        # Hash acceptance, route attribution and transfer timing are
+        # independent. If either observation gate fails, retain the fully
+        # verified model but do not report a reverse acquisition pass.
+        proven = performance["route_proven"] and route_proven(final, relay, force)
+        passed = proven and performance["result"] == "pass"
+        return {"result":"pass" if passed else "fail","verified":True,"sha256":pin,
+                "bytes":size,"route_proven":proven,"samples":rows,"performance":performance,**final}
     finally:
         stop(fetch)
         stop(node)
@@ -371,7 +492,7 @@ def main():
         observation=attempt(binary,env,fd,fingerprint,relay,a.relay_only,300,probe=True)
         report["probe_observation"]=observation
         need(observation["result"]=="observed","probe-ended-without-full-window")
-        report["probe"]=probe_gate(observation["samples"],a.profile)
+        report["probe"]=probe_gate(observation["samples"],a.profile,relay=relay,force=a.relay_only)
         need(report["probe"]["result"]=="pass","probe-gate-failed")
         if a.probe_only:
             report["result"]="probe-pass"
