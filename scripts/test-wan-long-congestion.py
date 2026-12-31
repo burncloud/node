@@ -84,14 +84,21 @@ def phase_metrics(samples, timeline, begin, end):
     progress=[a["elapsed_ms"]]+[r["elapsed_ms"] for i,r in enumerate(phase_rows) if i and r["peer_bytes"]>phase_rows[i-1]["peer_bytes"]]+[b["elapsed_ms"]]
     gap=max(y-x for x,y in zip(progress,progress[1:]))
     rows = [t["sender"] for t in timeline if begin <= t["elapsed_ms"] <= end]
-    paths = [s["path"] for s in rows if s.get("path")]
-    ack = rows[-1]["transport_acked_body_bytes"] - rows[0]["transport_acked_body_bytes"] if len(rows) >= 2 else None
-    if ack is not None and ack < 0:
-        ack = None
+    # Only an unambiguous live payload connection can substantiate phase
+    # congestion metrics; closed-session snapshots remain cumulative history.
+    paths = [s["path"] for s in rows if s.get("path") and s.get("path_scope")=="active-payload"]
+    path_attempts={s["path_attempt"] for s in rows if s.get("path_scope")=="active-payload" and s.get("path")}
+    scopes={}
+    for s in rows:
+        scope=s.get("path_scope","unavailable");scopes[scope]=scopes.get(scope,0)+1
+    acks=[s["transport_acked_body_bytes"] for s in rows]
+    # A bounded recent history may evict a session. Do not turn a counter
+    # discontinuity into a rate by comparing only the endpoints.
+    ack=acks[-1]-acks[0] if len(acks)>=2 and all(a<=b for a,b in zip(acks,acks[1:])) else None
     return {"sample_start_ms":a["elapsed_ms"],"sample_end_ms":b["elapsed_ms"],
             "peer_bytes":peer,"verified_bps":round(peer*1000/delta),"sampled_max_gap_ms":gap,
             "sender_ack_delta_observed":ack,
-            "sender_path_samples":len(paths),
+            "sender_path_samples":len(paths),"sender_active_path_attempts":len(path_attempts),"sender_path_scope_counts":scopes,
             "median_cwnd_bytes":statistics.median([p["cwnd_bytes"] for p in paths]) if paths else None,
             "median_rtt_ms":statistics.median([p["rtt_ms"] for p in paths]) if paths else None}
 
@@ -307,12 +314,18 @@ def outage_evidence(rows, start, end):
 
 def self_test():
     rows=[{"elapsed_ms":n,"peer_bytes":p} for n,p in [(0,0),(999,100),(2000,300),(3001,400)]]
-    frame={"transport_acked_body_bytes":100,"path":{"cwnd_bytes":12345,"rtt_ms":175}}
+    frame={"transport_acked_body_bytes":100,"path_scope":"active-payload","path_attempt":2,"path":{"cwnd_bytes":12345,"rtt_ms":175}}
     ts=[{"elapsed_ms":1000,"sender":frame},{"elapsed_ms":2000,"sender":dict(frame,transport_acked_body_bytes=350)}]
     m=phase_metrics(rows,ts,1000,2500)
     need(m["peer_bytes"]==200 and m["verified_bps"]==200 and m["sender_ack_delta_observed"]==250,
          "interval calculation failed")
-    need(m["median_cwnd_bytes"]==12345 and m["median_rtt_ms"]==175,"sender summary")
+    need(m["median_cwnd_bytes"]==12345 and m["median_rtt_ms"]==175 and m["sender_active_path_attempts"]==1,"sender summary")
+    stale={"transport_acked_body_bytes":200,"path_scope":"closed-history","path_attempt":1,"path":{"cwnd_bytes":1,"rtt_ms":1}}
+    ts2=[ts[0],{"elapsed_ms":1500,"sender":stale},ts[1]]
+    m=phase_metrics(rows,ts2,1000,2500)
+    need(m["median_cwnd_bytes"]==12345 and m["sender_path_samples"]==2 and m["sender_path_scope_counts"]["closed-history"]==1,"closed history polluted phase telemetry")
+    ts3=[ts[0],{"elapsed_ms":1500,"sender":dict(stale,transport_acked_body_bytes=90)},ts[1]]
+    need(phase_metrics(rows,ts3,1000,2500)["sender_ack_delta_observed"] is None,"discontinuous ACK history credited")
     need(config_loss({"options":{"delay":{"delay":.0875},"loss-random":{"loss":.06}}},6),"valid qdisc")
     need(not config_loss({"options":{"delay":{"delay":.0875},"loss-random":{"loss":.0077}}},6),"wrong loss accepted")
     need(PIECES*PIECE>AGGREGATE_CAP*DURATION,"fixture cap")
@@ -324,7 +337,7 @@ def self_test():
     need(o["initial_parallel_observed"] and o["post_outage_serial_observed"] and o["reramp_observed"] and
         o["reramp_ms"]==400 and o["post_outage_retry_delta"]==2,"recovery proof controls")
     need(not outage_evidence(sample[:-1],100,200)["reramp_observed"],"false reramp proof")
-    print("9 long-congestion offline controls passed")
+    print("11 long-congestion offline controls passed")
 
 
 def main():
