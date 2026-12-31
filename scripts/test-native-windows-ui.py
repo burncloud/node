@@ -89,9 +89,11 @@ def receive_only_ui(a, base, root, capture_dir, mode="receive-direct"):
                                          args=['--disable-dev-shm-usage'])
             try:
                 ctx = browser.new_context(viewport={'width':1280,'height':800}, locale='en-US', color_scheme='light')
-                external, errors = [], []
+                external, errors, transfers = [], [], []
                 def local_only(route):
-                    if route.request.url.startswith(server.base + '/'):
+                    if route.request.url in (server.base+'/api/pull',server.base+'/api/p2p/fetch'):
+                        transfers.append(True);route.abort()
+                    elif route.request.url.startswith(server.base + '/'):
                         route.continue_()
                     else:
                         external.append(True)
@@ -103,6 +105,23 @@ def receive_only_ui(a, base, root, capture_dir, mode="receive-direct"):
                 expect(page).to_have_title('BurnCloud Node')
                 if page.locator('html').get_attribute('lang') != 'en':
                     page.locator('#lang').click()
+                # Cold smart deploy under native receive-only mode must not
+                # silently use a model registry or a public developer relay.
+                page.on('dialog',lambda d:d.accept())
+                page.locator('#manage').click()
+                starter=page.locator('[data-starter="embedding-small"]')
+                expect(starter).to_be_enabled(timeout=15000)
+                if relay_allowed:
+                    page.locator('#smartPeerSource summary').click()
+                    page.locator('#smartPeerTickets').fill('burncloud1_'+'A'*64)
+                starter.click()
+                expected=('public development relays are not used' if relay_allowed
+                          else 'provide authorized P2P model tickets')
+                expect(page.locator('#smartStatus')).to_contain_text(expected,timeout=15000)
+                expect(page.locator('#smartPeerTickets')).to_have_value('')
+                require(not transfers and server.checked('/api/p2p')['node_id']=='',
+                        'cold starter initiated transfer without authorized route')
+                page.locator('#manager .close').click()
                 page.locator('#peerMenu').click()
                 expect(page.locator('#peerStatus')).to_contain_text('Receive only')
                 if relay_allowed:
@@ -171,9 +190,9 @@ def main():
             server.verify('ui-chat', CHAT_SHA)
             server.verify('ui-embed', EMBED_SHA)
         report['screenshots'].append(receive_only_ui(a, base, Path(tmp)/'receiver-ui', capture_dir))
-        report['checks'].append('receiver-only UI shows just Receive; no sharing/saved source, no endpoint or peer-state creation')
+        report['checks'].append('receiver-only UI shows just Receive; cold smart starter without ticket fails before any transfer; no sharing/saved source, endpoint or peer-state creation')
         report['screenshots'].append(receive_only_ui(a, base, Path(tmp)/'receiver-relay-idle-ui', capture_dir, 'receive-relay'))
-        report['checks'].append('explicit relay-allowed receiver UI is distinct, idle, with no endpoint or peer-state creation')
+        report['checks'].append('explicit relay-allowed receiver UI is distinct; smart starter refuses public relay before any transfer; no endpoint or peer-state creation')
         require(sha(a.binary) == a.sha256 and sha(a.browser) == browser_sha and
                 sha(a.pilot_report) == native['pilot_report_sha256'],
                 'native executable, browser or prerequisite changed')
