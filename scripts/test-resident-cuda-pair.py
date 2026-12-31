@@ -71,6 +71,35 @@ def main():
             assert result.returncode != 0
             return None
 
+        def observe(pid, expected, expect_empty=True):
+            deadline = time.monotonic() + 8
+            while time.monotonic() < deadline:
+                reply = control("observe")
+                assert reply["schema"] == 1 and reply["source_pid"] == pid
+                assert reply["source_uptime_ms"] >= 0 and reply["snapshot_utc_unix_ms"] > 0
+                assert reply["sender_congestion_control"] == "cubic"
+                assert reply["upload_limit_bps"] == 64 * 1024 * 1024
+                assert reply["active_omitted"] == reply["recent_closed_omitted"] == 0
+                assert "grants" not in reply and "node_id" not in reply and "ticket" not in reply
+                rows = reply["active"] + reply["recent_closed"]
+                assert all(row["state"] in ("active", "closed") for row in rows)
+                acknowledged = sum(row["transport_acked_body_bytes"] for row in rows)
+                submitted = sum(row["quic_submitted_body_bytes"] for row in rows)
+                prepared = sum(row["prepared_bytes"] for row in rows)
+                if acknowledged == expected:
+                    assert submitted == prepared == reply["prepared_lifetime_bytes"] == expected
+                    assert all("transport" in row for row in rows)
+                    if expected:
+                        assert any(row["authorized_tables"] > 0 for row in rows)
+                    elif expect_empty:
+                        assert not rows
+                    return {"transport_acked_body_bytes":acknowledged,
+                            "prepared_body_bytes":prepared,"quic_submitted_body_bytes":submitted,
+                            "sender_congestion_control":reply["sender_congestion_control"],
+                            "source_uptime_ms":reply["source_uptime_ms"]}
+                time.sleep(0.1)
+            raise AssertionError("resident sender ACK did not match independently verified receiver")
+
         def start(name):
             log = root / (name + ".log")
             logs.append(log)
@@ -138,9 +167,11 @@ def main():
             fail = subprocess.run(wrong, env=env, capture_output=True, text=True, timeout=30)
             assert fail.returncode != 0 and not state.exists()
             proc, first = start("first")
+            observe(proc.pid, 0)
             ticket_a, ids_a = issue("a")
             cache = root / "cache"
             fetch("whole-pair", ticket_a, cache)
+            first_observation = observe(proc.pid, sum(s for s, _ in PINS.values()))
             assert control("revoke", ids_a[0])["revoked"] is True
             assert {g["grant_id"] for g in control("status")["grants"]} == {ids_a[1]}
             fetch("revoked-pair", ticket_a, root / "revoked", expected=False)
@@ -149,10 +180,12 @@ def main():
             proc.kill()
             assert proc.wait(timeout=10) != 0
             restarted, second = start("restart")
+            observe(restarted.pid, 0)
             assert first["node_id"] == second["node_id"]
             fetch("old-after-restart", ticket_b, root / "stale", expected=False)
             ticket_c, _ = issue("c")
             fetch("verified-offline-reuse", ticket_c, cache, reused=True)
+            observe(restarted.pid, 0, expect_empty=False)
             restarted.terminate()
             assert restarted.wait(timeout=15) == 0
             assert not (state / "control.sock").exists()
@@ -172,6 +205,8 @@ def main():
                 "revoked_pair_refused": True, "old_grants_refused_after_restart": True,
                 "stable_identity": True, "verified_cache_reuse": True, "no_extra_source_copy": True,
                 "explicit_stop": True, "private_outputs_and_redacted_logs": True, "no_persisted_grants": True,
+                "sender_observe_matches_receiver": True, "observe_reset_and_offline_reuse_zero": True,
+                "first_observation": first_observation,
             }
             with args.report.open("x") as out:
                 json.dump(proof, out, sort_keys=True)
