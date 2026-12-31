@@ -8,7 +8,7 @@ $ast=[Management.Automation.Language.Parser]::ParseFile($pilot,[ref]$tokens,[ref
 if ($errors.Count -ne 0) { throw ($errors | Out-String) }
 # Load only the known top-level functions from our own test script; never run
 # its Windows/physical entry point. Substitute read-only synthetic observations.
-$wanted=@('Require','Exact-File','Device','Format-NodeApiFailure','Json-Api','Canonical-ChildPath','Classify-Child','Children','GpuMemory','Model-Placement','Vulkan-Identity','Probe-CudaStartup','Check-EmbeddingResult','P95','Check-ContinuousWindow','Check-Resident','Check-FixedProductAnswer')
+$wanted=@('Require','Exact-File','Device','Format-NodeApiFailure','Json-Api','Canonical-ChildPath','Classify-Child','Children','GpuMemory','Model-Placement','Vulkan-Identity','Probe-CudaStartup','Check-EmbeddingResult','P95','Check-ContinuousWindow','Check-Resident','New-FixedProductRequest','Check-FixedProductAnswer')
 $defs=@($ast.EndBlock.Statements | Where-Object {$_ -is [Management.Automation.Language.FunctionDefinitionAst] -and $_.Name -in $wanted})
 if ($defs.Count -ne $wanted.Count) { throw 'Pilot control function missing' }
 . ([ScriptBlock]::Create(($defs | ForEach-Object {$_.Extent.Text}) -join "`n"))
@@ -170,6 +170,14 @@ try {
     Expect-Failure { Check-Resident 'pilot' $hash 3 } 'placement drift'
     # Separate, objectively checkable product-answer evidence. The controls
     # are synthetic, not proof of Qwen behavior.
+    $request=New-FixedProductRequest 'pilot'
+    $encoded=$request | ConvertTo-Json -Compress -Depth 8 | ConvertFrom-Json
+    Require ($encoded.think -is [bool] -and $encoded.think -eq $false -and
+             $encoded.prompt -notmatch '/no_think' -and $encoded.stream -eq $false -and
+             $encoded.options.num_gpu -eq -1) 'Hard non-thinking Boolean or GPU request not emitted'
+    $passes++
+    Require (@($ast.ParamBlock.Parameters | Where-Object {$_.Name.VariablePath.UserPath -eq 'ProductAnswerOnly'}).Count -eq 1) 'Product-only entry point missing'
+    $passes++
     $fixed=[pscustomobject]@{response='{"answer":56}';done=$true;eval_count=8;eval_duration=100000000;prompt_eval_count=10}
     $visible=Check-FixedProductAnswer $fixed
     Require ($visible.result -eq 'pass' -and $visible.raw_json_correct -and $visible.non_thinking_observed) 'Valid fixed product answer rejected'
