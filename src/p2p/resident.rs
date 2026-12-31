@@ -12,7 +12,9 @@ use std::{
     fs,
     io::{Read, Write},
     net::Ipv4Addr,
-    os::unix::fs::{DirBuilderExt, FileExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt},
+    os::unix::fs::{
+        DirBuilderExt, FileExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt,
+    },
     path::{Path, PathBuf},
     sync::{Arc, Mutex, RwLock, atomic::Ordering},
     time::{Duration, Instant},
@@ -69,8 +71,7 @@ impl LeaseBook {
         let id = random_hex::<16>()?;
         let cap = random_hex::<32>()?;
         ensure!(
-            !self.grants.contains_key(&id)
-                && !self.grants.values().any(|g| g.cap == cap),
+            !self.grants.contains_key(&id) && !self.grants.values().any(|g| g.cap == cap),
             "resident grant collision"
         );
         self.grants.insert(
@@ -88,8 +89,7 @@ impl LeaseBook {
     fn authorize(&self, cap: &str, now: Instant) -> Result<()> {
         ensure!(
             self.grants.values().any(|grant| {
-                now < grant.deadline
-                    && bool::from(grant.cap.as_bytes().ct_eq(cap.as_bytes()))
+                now < grant.deadline && bool::from(grant.cap.as_bytes().ct_eq(cap.as_bytes()))
             }),
             "resident grant unavailable"
         );
@@ -198,7 +198,9 @@ impl ResidentState {
         }
         self.authorize(cap)?;
         if piece.is_some() {
-            stats.uploaded.fetch_add(data.len() as u64, Ordering::Relaxed);
+            stats
+                .uploaded
+                .fetch_add(data.len() as u64, Ordering::Relaxed);
         }
         Ok(data)
     }
@@ -339,7 +341,10 @@ fn prepare_root(root: &Path, marker: &Marker) -> Result<fs::File> {
         fs::File::open(root)?.sync_all()?;
     }
     private_file(&fs::symlink_metadata(&path)?)?;
-    ensure!(fs::metadata(&path)?.len() <= 4096, "invalid resident marker");
+    ensure!(
+        fs::metadata(&path)?.len() <= 4096,
+        "invalid resident marker"
+    );
     let existing: Marker = serde_json::from_slice(&fs::read(path)?)?;
     ensure!(existing == *marker, "resident source configuration differs");
     let lock = fs::OpenOptions::new()
@@ -351,7 +356,8 @@ fn prepare_root(root: &Path, marker: &Marker) -> Result<fs::File> {
         .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
         .open(root.join("resident.lock"))?;
     private_file(&lock.metadata()?)?;
-    lock.try_lock().map_err(|_| anyhow::anyhow!("resident source already owns this root"))?;
+    lock.try_lock()
+        .map_err(|_| anyhow::anyhow!("resident source already owns this root"))?;
     let p2p = root.join("p2p");
     ensure_subdir(&p2p)?;
     let identity = p2p.join("identity.key");
@@ -378,7 +384,10 @@ struct SocketOwner {
 impl Drop for SocketOwner {
     fn drop(&mut self) {
         if fs::symlink_metadata(&self.path).is_ok_and(|m| {
-            m.file_type().is_socket() && m.uid() == uid() && m.dev() == self.dev && m.ino() == self.ino
+            m.file_type().is_socket()
+                && m.uid() == uid()
+                && m.dev() == self.dev
+                && m.ino() == self.ino
         }) {
             let _ = fs::remove_file(&self.path);
         }
@@ -389,7 +398,10 @@ async fn control_socket(root: &Path) -> Result<(UnixListener, SocketOwner)> {
     let path = root.join("control.sock");
     match fs::symlink_metadata(&path) {
         Ok(m) => {
-            ensure!(m.file_type().is_socket() && m.uid() == uid(), "unexpected control path");
+            ensure!(
+                m.file_type().is_socket() && m.uid() == uid(),
+                "unexpected control path"
+            );
             let error = timeout(CONTROL_TIMEOUT, UnixStream::connect(&path))
                 .await?
                 .err()
@@ -402,8 +414,10 @@ async fn control_socket(root: &Path) -> Result<(UnixListener, SocketOwner)> {
             // exact owned, disconnected socket left by its earlier crash.
             let now = fs::symlink_metadata(&path)?;
             ensure!(
-                now.file_type().is_socket() && now.uid() == uid()
-                    && now.dev() == m.dev() && now.ino() == m.ino(),
+                now.file_type().is_socket()
+                    && now.uid() == uid()
+                    && now.dev() == m.dev()
+                    && now.ino() == m.ino(),
                 "resident control socket changed"
             );
             fs::remove_file(&path)?;
@@ -460,7 +474,9 @@ enum Control {
         #[arg(long)]
         ticket_file: PathBuf,
     },
-    Revoke { grant_id: String },
+    Revoke {
+        grant_id: String,
+    },
     Status,
 }
 
@@ -474,7 +490,10 @@ pub(crate) struct SeedControl {
 
 async fn read_control(stream: &mut UnixStream) -> Result<Vec<u8>> {
     let mut body = Vec::new();
-    stream.take(CONTROL_LIMIT + 1).read_to_end(&mut body).await?;
+    stream
+        .take(CONTROL_LIMIT + 1)
+        .read_to_end(&mut body)
+        .await?;
     ensure!(
         !body.is_empty() && body.len() as u64 <= CONTROL_LIMIT,
         "invalid resident control frame"
@@ -483,7 +502,10 @@ async fn read_control(stream: &mut UnixStream) -> Result<Vec<u8>> {
 }
 
 fn check_peer(stream: &UnixStream) -> Result<()> {
-    ensure!(stream.peer_cred()?.uid() == uid(), "resident control owner mismatch");
+    ensure!(
+        stream.peer_cred()?.uid() == uid(),
+        "resident control owner mismatch"
+    );
     Ok(())
 }
 
@@ -532,7 +554,10 @@ impl SeedResident {
                 && !self.bind_ip.is_link_local(),
             "resident source requires an explicit unicast IPv4 and nonprivileged port"
         );
-        let digest = format!("sha256:{}",self.sha256.strip_prefix("sha256:").unwrap_or(&self.sha256));
+        let digest = format!(
+            "sha256:{}",
+            self.sha256.strip_prefix("sha256:").unwrap_or(&self.sha256)
+        );
         let marker = Marker {
             schema: 1,
             digest: digest.clone(),
@@ -543,16 +568,26 @@ impl SeedResident {
         };
         let file = self.file;
         let bytes = self.bytes;
-        let payload = Arc::new(tokio::task::spawn_blocking(move || {
-            ResidentState::open(&file, &digest, bytes)
-        }).await??);
+        let payload = Arc::new(
+            tokio::task::spawn_blocking(move || ResidentState::open(&file, &digest, bytes))
+                .await??,
+        );
         let _lock = prepare_root(&self.root, &marker)?;
-        let network = network(self.root.clone(), payload.clone(), self.bind_ip, self.port, self.upload_bps)?;
+        let network = network(
+            self.root.clone(),
+            payload.clone(),
+            self.bind_ip,
+            self.port,
+            self.upload_bps,
+        )?;
         let address = network.node().await?.address();
         let (listener, _socket) = control_socket(&self.root).await?;
-        println!("{}", json!({"seed_ready":true,"node_id":address.id.to_string(),
+        println!(
+            "{}",
+            json!({"seed_ready":true,"node_id":address.id.to_string(),
             "digest":payload.content.digest,"bytes":payload.content.size,"live_grants":0,
-            "upload_limit_bps":self.upload_bps,"scope":"resident direct source; no grants restored"}));
+            "upload_limit_bps":self.upload_bps,"scope":"resident direct source; no grants restored"})
+        );
         std::io::stdout().flush()?;
         let stop = crate::shutdown_signal();
         tokio::pin!(stop);
@@ -580,7 +615,10 @@ async fn transact(root: &Path, request: &Request) -> Result<Value> {
     stream.write_all(&serde_json::to_vec(request)?).await?;
     stream.shutdown().await?;
     let response: Value = serde_json::from_slice(&read_control(&mut stream).await?)?;
-    ensure!(response["result"] == "ok", "resident control operation rejected");
+    ensure!(
+        response["result"] == "ok",
+        "resident control operation rejected"
+    );
     Ok(response)
 }
 
@@ -588,13 +626,29 @@ impl SeedControl {
     pub(crate) async fn run(self) -> Result<()> {
         owner()?;
         private_dir(&self.root)?;
-        if let Control::Issue { seconds, ticket_file } = self.action {
+        if let Control::Issue {
+            seconds,
+            ticket_file,
+        } = self.action
+        {
             super::once::local_absolute(&ticket_file)?;
             private_dir(ticket_file.parent().context("ticket parent missing")?)?;
-            ensure!(!ticket_file.try_exists()?, "resident ticket output already exists");
-            let response = timeout(CONTROL_TIMEOUT, transact(&self.root, &Request::Issue { seconds })).await??;
-            let id = response["grant_id"].as_str().filter(|id| valid_id(id)).context("missing grant ID")?;
-            let ticket = response["ticket"].as_str().context("missing resident ticket")?;
+            ensure!(
+                !ticket_file.try_exists()?,
+                "resident ticket output already exists"
+            );
+            let response = timeout(
+                CONTROL_TIMEOUT,
+                transact(&self.root, &Request::Issue { seconds }),
+            )
+            .await??;
+            let id = response["grant_id"]
+                .as_str()
+                .filter(|id| valid_id(id))
+                .context("missing grant ID")?;
+            let ticket = response["ticket"]
+                .as_str()
+                .context("missing resident ticket")?;
             let result = (|| -> Result<()> {
                 let parent = ticket_file.parent().context("ticket parent missing")?;
                 let mut temp = tempfile::NamedTempFile::new_in(parent)?;
@@ -605,11 +659,23 @@ impl SeedControl {
                 Ok(())
             })();
             if let Err(error) = result {
-                let _ = timeout(CONTROL_TIMEOUT, transact(&self.root, &Request::Revoke { grant_id:id.to_owned() })).await;
+                let _ = timeout(
+                    CONTROL_TIMEOUT,
+                    transact(
+                        &self.root,
+                        &Request::Revoke {
+                            grant_id: id.to_owned(),
+                        },
+                    ),
+                )
+                .await;
                 return Err(error);
             }
-            println!("{}", json!({"result":"ok","grant_id":id,"lease_seconds":seconds,
-                "ticket_file":ticket_file,"expires_at_utc":response["expires_at_utc"]}));
+            println!(
+                "{}",
+                json!({"result":"ok","grant_id":id,"lease_seconds":seconds,
+                "ticket_file":ticket_file,"expires_at_utc":response["expires_at_utc"]})
+            );
             return Ok(());
         }
         let request = match self.action {
@@ -638,8 +704,14 @@ mod tests {
         let (b, cap_b) = book.issue(120, now)?;
         assert_ne!(a, b);
         assert!(cap_a != cap_b);
-        assert!(book.authorize(&cap_a, now + Duration::from_secs(60)).is_err());
-        assert!(book.authorize(&cap_b, now + Duration::from_secs(60)).is_ok());
+        assert!(
+            book.authorize(&cap_a, now + Duration::from_secs(60))
+                .is_err()
+        );
+        assert!(
+            book.authorize(&cap_b, now + Duration::from_secs(60))
+                .is_ok()
+        );
         assert!(!book.status(now).to_string().contains(&cap_b));
         assert!(book.revoke(&b)?);
         assert!(book.authorize(&cap_b, now).is_err());
@@ -668,10 +740,25 @@ mod tests {
         let table = state.prepare(None).await?;
         let piece = state.prepare(Some(0)).await?;
         state.book.lock().unwrap().revoke(&a)?;
-        assert!(state.publish(&cap_a, None, table, &limit, &stats).await.is_err());
-        assert!(state.publish(&cap_a, Some(0), piece, &limit, &stats).await.is_err());
-        state.content.check_index(&state.serve(&cap_b, None, &limit, &stats).await?)?;
-        assert_eq!(hash(&state.serve(&cap_b, Some(0), &limit, &stats).await?), hash(&data));
+        assert!(
+            state
+                .publish(&cap_a, None, table, &limit, &stats)
+                .await
+                .is_err()
+        );
+        assert!(
+            state
+                .publish(&cap_a, Some(0), piece, &limit, &stats)
+                .await
+                .is_err()
+        );
+        state
+            .content
+            .check_index(&state.serve(&cap_b, None, &limit, &stats).await?)?;
+        assert_eq!(
+            hash(&state.serve(&cap_b, Some(0), &limit, &stats).await?),
+            hash(&data)
+        );
         assert_eq!(stats.uploaded.load(Ordering::Relaxed), data.len() as u64);
         // A changed on-disk piece must never be delivered under a live grant.
         let mut writer = fs::OpenOptions::new().write(true).open(&file)?;
@@ -736,7 +823,13 @@ mod tests {
         let temporary = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
         let port = temporary.local_addr()?.port();
         drop(temporary);
-        let source = network(root.path().to_path_buf(), state.clone(), Ipv4Addr::LOCALHOST, port, 2 * 1024 * 1024)?;
+        let source = network(
+            root.path().to_path_buf(),
+            state.clone(),
+            Ipv4Addr::LOCALHOST,
+            port,
+            2 * 1024 * 1024,
+        )?;
         let address = source.node().await?.address();
         let stable_id = address.id;
         let (id_a, a) = state.issue(60, address.clone())?;
@@ -757,10 +850,18 @@ mod tests {
         drop(state);
 
         let fresh = Arc::new(ResidentState::open(&file, &digest, data.len() as u64)?);
-        let source = network(root.path().to_path_buf(), fresh.clone(), Ipv4Addr::LOCALHOST, port, 2 * 1024 * 1024)?;
+        let source = network(
+            root.path().to_path_buf(),
+            fresh.clone(),
+            Ipv4Addr::LOCALHOST,
+            port,
+            2 * 1024 * 1024,
+        )?;
         // The aborted accept task releases the old socket asynchronously.
         for _ in 0..20 {
-            if source.node().await.is_ok() { break; }
+            if source.node().await.is_ok() {
+                break;
+            }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         let address = source.node().await?.address();
