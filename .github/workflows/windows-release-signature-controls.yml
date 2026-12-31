@@ -6,6 +6,8 @@ on:
       - 'scripts/test-windows-release-signature.ps1'
       - 'scripts/verify-windows-release-set.ps1'
       - 'scripts/test-windows-release-set.ps1'
+      - 'scripts/verify-windows-clean-download.ps1'
+      - 'scripts/test-windows-clean-download.ps1'
       - '.github/workflows/windows-release-signature-controls.yml'
   push:
     branches: [main]
@@ -14,6 +16,8 @@ on:
       - 'scripts/test-windows-release-signature.ps1'
       - 'scripts/verify-windows-release-set.ps1'
       - 'scripts/test-windows-release-set.ps1'
+      - 'scripts/verify-windows-clean-download.ps1'
+      - 'scripts/test-windows-clean-download.ps1'
       - '.github/workflows/windows-release-signature-controls.yml'
 permissions:
   contents: read
@@ -31,8 +35,10 @@ jobs:
           $ErrorActionPreference = 'Stop'
           & ./scripts/test-windows-release-signature.ps1
           & ./scripts/test-windows-release-set.ps1
+          & ./scripts/test-windows-clean-download.ps1
       - name: Native Windows PowerShell 5.1 release-set controls
         shell: powershell
         run: |
           $ErrorActionPreference = 'Stop'
           & ./scripts/test-windows-release-set.ps1
+          & ./scripts/test-windows-clean-download.ps1
