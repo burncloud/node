@@ -24,6 +24,8 @@ from playwright.sync_api import sync_playwright
 
 EMBED_SHA = '797b70c4edf85907fe0a49eb85811256f65fa0f7bf52166b147fd16be2be4662'
 MODEL = 'ui-peer-embedding'
+# Keep both explicit workflow upload allowlists in sync with this exact set.
+SCREENSHOTS = ('engine-source-unavailable.png', 'p2p-receive.png', 'p2p-inference.png')
 
 
 def digest(path):
@@ -178,6 +180,7 @@ def test(args, manifest, root, out):
                 exported = json.loads(page.locator('#supportReport').input_value())
                 require(exported['engine_install_failure'] == expected_engine_failure,
                         'browser export missing typed no-source diagnostic')
+                capture(page, 'engine-source-unavailable.png')
                 page.locator('#manager .close').click()
                 page.locator('#peerMenu').click()
                 page.locator('#peerContent').wait_for(state='visible')
@@ -365,6 +368,11 @@ def test(args, manifest, root, out):
             require(ticket not in receiver_log.read_text(errors='replace'), 'receiver leaked ticket')
             source_reports.append(data)
         require({x['local_node_id'] for x in source_reports} == {x['node_id'] for x in sources}, 'source contributors do not match the two sender processes')
+        # Never issue a passing evidence manifest with missing promised
+        # screenshots. The workflow publishes exactly this safe allowlist.
+        require(tuple(x['file'] for x in captures) == SCREENSHOTS, 'incomplete UI evidence set')
+        for record in captures:
+            require(digest(out / record['file']) == record['sha256'], 'UI evidence digest changed')
         # No raw network identifiers, URLs or tickets are included.
         report = {'result':'pass', 'candidate':{k: manifest[k] for k in ('source_sha', 'ci_run_id', 'version', 'archive_sha256', 'binary_sha256')},
                   'browser_version': browser_version, 'model_sha256': EMBED_SHA, 'bytes': fixture_size,
