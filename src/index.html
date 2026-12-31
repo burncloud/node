@@ -167,7 +167,7 @@ dialog footer{margin-top:20px}
 #smartStatus.ready{color:var(--online)}
 #ownerPanel{margin:12px 0;padding:12px;border:1px solid var(--line);border-radius:12px;background:var(--side)}
 #ownerPanel h3{margin:0;font-size:14px}
-#ownerState,#ownerCounts,#ownerNote{font-size:12px;line-height:1.6;overflow-wrap:anywhere}
+#ownerState,#ownerCounts,#ownerNote,#sharedUsageState,#sharedUsageChat,#sharedUsageEmbed,#sharedUsageNote{font-size:12px;line-height:1.6;overflow-wrap:anywhere}
 #ownerState.ready{color:var(--online)}
 #ownerButtons{display:flex;gap:8px;flex-wrap:wrap}
 #ownerButtons button{padding:7px 10px;border:1px solid var(--line);border-radius:8px;font-size:13px}
@@ -335,7 +335,16 @@ dialog footer{margin-top:20px}
    <button id="ownerResume" type="button" disabled data-t="恢复接单|Resume intake"></button>
    <button id="ownerRefresh" type="button" data-t="刷新状态|Refresh status"></button>
   </div>
-  <p id="ownerNote" class="muted" data-t="仅控制本机推理及预加载；已接单的任务继续，不代表已释放显存。|Controls local inference and preloads only. Admitted work continues; drained does not prove GPU memory release."></p>
+  <p id="ownerNote" class="muted" data-t="暂停接单也关闭共享接单；恢复本机接单不会重新授权共享。已接任务继续，不代表已释放显存。|Pausing intake also closes shared intake. Resuming local intake does not reauthorize sharing. Admitted work continues; draining does not prove GPU memory release."></p>
+  <hr>
+  <div class="row between"><h3 data-t="共享任务 Token 统计|Shared job token observation"></h3>
+   <button id="sharedUsageRead" type="button" data-t="读取统计|Read observation"></button></div>
+  <p id="sharedUsageNote" class="muted" data-t="仅统计本次节点进程完成的共享引擎任务；重启清零。不代表客户收到结果、计费或收益。|Completed shared engine jobs in this Node process only; resets on restart. Not customer delivery, billing, or earnings."></p>
+  <p id="sharedUsageState" role="status" aria-live="polite"></p>
+  <div id="sharedUsageResult" hidden>
+   <p id="sharedUsageChat"></p>
+   <p id="sharedUsageEmbed"></p>
+  </div>
  </div>
  <div id="smartPanel">
   <div class="row between"><h3 data-t="智能部署 · 入门模型|Smart deploy · starter models"></h3>
@@ -605,6 +614,7 @@ function language() {
   renderHistory();
   if (!working) renderThread();
   renderOwner();
+  renderSharedUsage();
   if(smartPlan)showEnginePlan(smartPlan.official_engine_plan);
 }
 $('lang').onclick = () => { english = !english; write('english',english); language(); };
@@ -803,6 +813,65 @@ async function manageModel(m, task) {
 // Owner intake is local-only and opt-in. Display only confirmed worker state;
 // never infer GPU utilization from drain counters or automatically change intake.
 let ownerSnapshot=null, ownerEpoch=0, ownerTimer=null, ownerBusy=false, ownerRead=null,ownerMessage=null;
+// Explicit, read-only same-origin snapshot; never starts a Worker or changes
+// consent. No polling, browser persistence, credential, model name or money.
+let sharedUsageSnapshot=null, sharedUsageState='idle', sharedUsageReader=null;
+function validSharedUsage(report) {
+  const u=report?.shared_usage_observation,c=u?.chat,e=u?.embedding;
+  if(typeof report?.accepting_shared_work!=='boolean'||typeof report?.ready!=='boolean'||
+     (report.ready&&!report.accepting_shared_work)||u?.schema!==1||u.available!==true||
+     u.reset_on_restart!==true||u.scope!=='process-local completed owner-shared engine jobs; not proof of delivery, billing, or payment')return null;
+  const ints=[c?.completed_jobs,c?.input_tokens,c?.output_tokens,e?.completed_jobs,e?.input_tokens];
+  if(!ints.every(n=>Number.isSafeInteger(n)&&n>=0))return null;
+  if((c.completed_jobs===0&&(c.input_tokens!==0||c.output_tokens!==0))||
+     (e.completed_jobs===0&&e.input_tokens!==0)||
+     c.input_tokens<c.completed_jobs||e.input_tokens<e.completed_jobs)return null;
+  return {accepting:report.accepting_shared_work,ready:report.ready,
+    chat:{jobs:c.completed_jobs,input:c.input_tokens,output:c.output_tokens},
+    embed:{jobs:e.completed_jobs,input:e.input_tokens}};
+}
+function renderSharedUsage() {
+  const s=sharedUsageSnapshot;
+  $('sharedUsageRead').disabled=!!sharedUsageReader;
+  $('sharedUsageResult').hidden=!s;
+  $('sharedUsageChat').textContent=s?t('对话完成数|Chat completed')+' '+s.chat.jobs+' · '+t('输入 Token|Input tokens')+' '+s.chat.input+' · '+t('输出 Token|Output tokens')+' '+s.chat.output:'';
+  $('sharedUsageEmbed').textContent=s?t('向量任务完成数|Embedding completed')+' '+s.embed.jobs+' · '+t('输入 Token|Input tokens')+' '+s.embed.input:'';
+  const message=sharedUsageState==='loading'?t('正在读取本机统计…|Reading local observation…'):
+    sharedUsageState==='absent'?t('此节点未提供共享任务统计。|Shared job observation is not available on this node.'):
+    sharedUsageState==='unavailable'?t('统计未确认；请重新读取。|Observation unconfirmed; read again.'):
+    s?(t('快照时间|Snapshot at')+' '+s.observed+' · '+(s.ready?t('本机共享接单就绪|Local shared intake ready'):
+      s.accepting?t('共享接单已开启，当前未就绪|Shared intake open, not ready'):
+      t('共享接单未开启|Shared intake closed'))):
+    t('点击读取当前进程统计。|Read the current process observation.');
+  $('sharedUsageState').textContent=message;
+}
+function resetSharedUsage() {
+  const previous=sharedUsageReader;sharedUsageReader=null;previous?.abort();
+  sharedUsageSnapshot=null;sharedUsageState='idle';renderSharedUsage();
+}
+async function readSharedUsage() {
+  if(sharedUsageReader||!$('manager').open)return;
+  const reader=new AbortController();sharedUsageReader=reader;
+  const epoch=ownerEpoch, timeout=setTimeout(()=>reader.abort(),5000);
+  sharedUsageSnapshot=null;sharedUsageState='loading';renderSharedUsage();
+  try {
+    const response=await fetch('/api/worker/consent',{method:'GET',cache:'no-store',signal:reader.signal});
+    if(sharedUsageReader!==reader||epoch!==ownerEpoch)return;
+    if(response.status===404){sharedUsageState='absent';return;}
+    if(!response.ok)throw new Error('unavailable');
+    const value=validSharedUsage(await response.json());
+    if(sharedUsageReader!==reader||epoch!==ownerEpoch)return;
+    if(!value)throw new Error('invalid');
+    sharedUsageSnapshot={...value,observed:new Date().toISOString()};sharedUsageState='ready';
+  } catch(_) {
+    if(sharedUsageReader!==reader||epoch!==ownerEpoch)return;
+    sharedUsageSnapshot=null;sharedUsageState='unavailable';
+  } finally {
+    clearTimeout(timeout);
+    if(sharedUsageReader===reader){sharedUsageReader=null;renderSharedUsage();}
+  }
+}
+$('sharedUsageRead').onclick=readSharedUsage;
 function validOwnerReport(report) {
   const st=report?.state;
   if(!st||typeof st.accepting_new_work!=='boolean'||typeof report.drained!=='boolean')return false;
@@ -858,13 +927,13 @@ async function refreshOwner(epoch=ownerEpoch) {
 }
 async function setOwnerIntake(accepting) {
   if(ownerBusy||!ownerSnapshot||!$('manager').open||ownerSnapshot.state.accepting_new_work===accepting)return;
-  if(!confirm(accepting?t('恢复接收本机新任务？|Resume accepting new local work?'):
-      t('暂停接受新任务？已接单任务会继续完成。|Pause new work? Admitted tasks will finish.')))return;
+  if(!confirm(accepting?t('恢复接收本机新任务？不会重新授权共享。|Resume accepting new local work? This does not reauthorize sharing.'):
+      t('暂停接受新任务并关闭共享接单？已接单任务会继续完成。|Pause new work and close shared intake? Admitted tasks will finish.')))return;
   clearTimeout(ownerTimer);ownerTimer=null;
   const existing=ownerRead;ownerRead=null;existing?.abort();
   const epoch=ownerEpoch, controller=new AbortController();
   const timeout=setTimeout(()=>controller.abort(),8000);
-  ownerBusy=true;ownerSnapshot=null;ownerMessage=null;renderOwner();
+  ownerBusy=true;ownerSnapshot=null;ownerMessage=null;resetSharedUsage();renderOwner();
   try {
     const report=await (await api('admission',{accepting_new_work:accepting},'POST',controller.signal)).json();
     if(epoch!==ownerEpoch)return;
@@ -884,11 +953,11 @@ async function setOwnerIntake(accepting) {
 function startOwner() {
   ++ownerEpoch;clearTimeout(ownerTimer);ownerTimer=null;
   const existing=ownerRead;ownerRead=null;existing?.abort();ownerSnapshot=null;ownerMessage=null;
-  renderOwner();refreshOwner();
+  resetSharedUsage();renderOwner();refreshOwner();
 }
 function stopOwner() {
   ++ownerEpoch;clearTimeout(ownerTimer);ownerTimer=null;
-  const existing=ownerRead;ownerRead=null;existing?.abort();ownerSnapshot=null;ownerMessage=null;renderOwner();
+  const existing=ownerRead;ownerRead=null;existing?.abort();ownerSnapshot=null;ownerMessage=null;resetSharedUsage();renderOwner();
 }
 $('ownerPause').onclick=()=>setOwnerIntake(false);
 $('ownerResume').onclick=()=>setOwnerIntake(true);
