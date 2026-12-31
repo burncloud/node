@@ -16,6 +16,8 @@ from pathlib import Path
 import re
 import runpy
 import secrets
+import select
+import signal
 import shutil
 import subprocess
 import sys
@@ -170,6 +172,77 @@ def guarded_denied(server, worker, key, guard, want, ready_after=False):
     require(server.checked("/api/admission") == before and shared_usage(server) == usage,
             "rejected owner guard changed admission or shared usage")
     ready(worker, key, ready_after)
+
+
+def idle_child_crash_probe(server, worker, key, report):
+    # Only the exact separately verified child of this test-owned daemon.
+    # A Linux pidfd binds the signal to its process identity, not a reused PID.
+    require(sys.platform.startswith("linux") and hasattr(os,"pidfd_open")
+            and hasattr(signal,"pidfd_send_signal"), "safe Linux pidfd unavailable")
+    require(server.proc.poll() is None, "fixture daemon not live")
+    resident=server.checked("/api/ps")["models"]
+    require(len(resident)==1 and resident[0].get("digest")==CHAT_SHA,
+            "fixture does not have exactly the pinned resident")
+    guard=owner_guard(server)
+    usage=shared_usage(server)
+    admission=server.checked("/api/admission")
+    require(admission["shared_intake_open"] is True and
+            admission["shared_intake_revision"]==guard["revision"],
+            "pre-crash owner admission not open")
+    children=server.engine_processes()
+    require(len(children)==1,"fixture does not have exactly one owned engine child")
+    fd=os.pidfd_open(children[0],0)
+    try:
+        require(server.engine_processes()==children and server.proc.poll() is None,
+                "owned child identity changed before fault injection")
+        signal.pidfd_send_signal(fd,signal.SIGKILL)
+        poller=select.poll();poller.register(fd,select.POLLIN)
+        require(bool(poller.poll(5000)),"owned engine child did not exit")
+    finally:
+        os.close(fd)
+    # Do not query Worker health or owner consent until the actor itself
+    # has revoked intake. The admission diagnostic is a passive snapshot.
+    closed=wait_state(server,lambda s: s["shared_intake_open"] is False,seconds=5)
+    require(int(closed["shared_intake_revision"])>int(guard["revision"]),
+            "actor did not invalidate stale consent after child exit")
+    require(server.proc.poll() is None,"Node daemon exited with owned engine")
+    require(closed["state"]["accepting_new_work"] is True,"engine loss closed normal local use")
+    require(closed["state"]["accepted"]==admission["state"]["accepted"],
+            "idle engine exit fabricated accepted work")
+    ready(worker,key,False)
+    require(send(worker,PATH,payload(),key=key)[0]==503,"crashed resident accepted new shared work")
+    guarded_denied(server,worker,key,guard,409)
+    require(shared_usage(server)==usage,"crash/refusals were counted as shared inference")
+    server.checked("/api/generate",{"model":ALIAS,"keep_alive":"5m","stream":False})
+    ready(worker,key,False)
+    require(send(worker,PATH,payload(),key=key)[0]==503,"local prewarm reopened sharing")
+    activate_with_fresh_guard(server,worker,key)
+    require(shared_usage(server)==usage,"verified rewarm was counted as shared work")
+    completed=assert_real(send(worker,PATH,payload(),key=key))
+    # A same-digest local alias is allowed, but must not inherit the old
+    # owner's verified residency mapping or keep shared admission open.
+    local_alias="worker-local-rebind:latest"
+    server.checked("/api/copy",{"source":ALIAS,"destination":local_alias})
+    guard=owner_guard(server)
+    before_alias=shared_usage(server)
+    pinned_children=server.engine_processes()
+    require(len(pinned_children)==1,"expected one resident before local alias rebind")
+    server.checked("/api/generate",{"model":local_alias,"keep_alive":"5m","stream":False})
+    require(server.engine_processes()==pinned_children,"local same-weight alias did not rebind the owned resident")
+    after_alias=server.checked("/api/admission")
+    require(after_alias["shared_intake_open"] is False and
+            int(after_alias["shared_intake_revision"])>int(guard["revision"]),"alias rebind kept old sharing open")
+    ready(worker,key,False)
+    require(send(worker,PATH,payload(),key=key)[0]==503,"local alias rebind admitted old Worker")
+    guarded_denied(server,worker,key,guard,409)
+    activate_with_fresh_guard(server,worker,key)
+    require(shared_usage(server)==before_alias,"local rebind/warmup was counted as shared work")
+    report["idle_engine_crash"]={"scope":"actual controlled Linux CPU child crash, not GPU or Router",
+        "owned_child_identity_checked":True,"actor_revoked_before_health_poll":True,
+        "stale_guard_refused":True,"worker_503_until_fresh_rewarm":True,
+        "local_prewarm_did_not_reopen":True,"actual_shared_inference_after_rewarm":True,
+        "same_weight_local_alias_rebind_revoked":True}
+    return completed
 
 
 def altered_first(value):
@@ -574,6 +647,34 @@ def main():
                 saved=server.env.pop("BURNCLOUD_WORKER_KEY_FILE")
                 rejected_start(server)
                 server.env["BURNCLOUD_WORKER_KEY_FILE"]=saved
+                # A strict production GPU policy must fail closed before
+                # exposing a listener on this deliberately CPU-only candidate.
+                server.env["BURNCLOUD_WORKER_REQUIRE_FULL_GPU"]="true"
+                server.env["BURNCLOUD_WORKER_REQUIRE_MODEL_PIN"]="true"
+                try:
+                    rejected_start(server)  # no independent serving profile pin
+                    server.env["BURNCLOUD_WORKER_SERVING_PROFILE_SHA256"]="sha256:"+"0"*64
+                    rejected_start(server)  # pinned profile, but CPU-only backend
+                finally:
+                    server.env.pop("BURNCLOUD_WORKER_REQUIRE_FULL_GPU",None)
+                    server.env.pop("BURNCLOUD_WORKER_REQUIRE_MODEL_PIN",None)
+                    server.env.pop("BURNCLOUD_WORKER_SERVING_PROFILE_SHA256",None)
+                report["gpu_required_policy_cpu_refused"]=True
+                # A known-wrong independently pinned local serving profile
+                # may not be advertised as ready, even after real warmup.
+                server.env["BURNCLOUD_WORKER_SERVING_PROFILE_SHA256"]="sha256:"+"0"*64
+                server.env["BURNCLOUD_WORKER_REQUIRE_MODEL_PIN"]="true"
+                try:
+                    server.start(); wrong_worker=locate_worker(server)
+                    status,_=server.request("/api/worker/consent",{"accepting_shared_work":True})
+                    require(status==503,"wrong serving profile activated Worker")
+                    ready(wrong_worker,key,False)
+                    require_zero_shared_usage(server)
+                finally:
+                    server.stop()
+                    server.env.pop("BURNCLOUD_WORKER_SERVING_PROFILE_SHA256",None)
+                    server.env.pop("BURNCLOUD_WORKER_REQUIRE_MODEL_PIN",None)
+                report["wrong_serving_profile_refused_after_warmup"]=True
                 if os.name=="posix":
                     key_file.chmod(0o644)
                     rejected_start(server)
@@ -695,6 +796,21 @@ def main():
                 assert_shared_chat_delta(usage_before,usage_after,first[1]['usage'])
                 report['shared_usage_observation']={'warmup_local_and_refused_excluded':True,
                     'actual_json_terminal':usage_after['chat']}
+                technical=server.checked("/api/worker/consent")["verified_serving_profile"]
+                record=technical["profile"]
+                report["verified_local_serving_profile"]={"profile_sha256":technical["profile_sha256"],
+                    "model_pin_verified":record["weight_sha256"]=="sha256:"+CHAT_SHA,
+                    "tokenizer_binding_verified":record["tokenizer_binding_sha256"]=="sha256:"+CHAT_SHA,
+                    "template_binding_verified":record["template_binding_sha256"]=="sha256:"+CHAT_SHA,
+                    "engine_executable_sha256":record["engine"]["executable_sha256"],
+                    "actual_full_gpu_offload_observed":record["full_gpu_offload_observed"],
+                    "context_length":record["context_length"]}
+                encoded=json.dumps(record,sort_keys=True,separators=(",",":"),ensure_ascii=False).encode()
+                require(technical["profile_sha256"]=="sha256:"+hashlib.sha256(encoded).hexdigest() and
+                        record["weight_sha256"]==record["tokenizer_binding_sha256"]==record["template_binding_sha256"]=="sha256:"+CHAT_SHA and
+                        record["engine"]["executable_sha256"]==server.external_engine["executable_sha256"] and
+                        record["full_gpu_offload_observed"] is False and record["context_length"]>0,
+                        "verified local technical profile evidence differs")
                 report["artifact_pin"]={"schema":1,"verified_ready_digest":"sha256:"+CHAT_SHA,
                                         "mismatch_http":409,"mismatch_code":"worker_artifact_pin_mismatch",
                                         "invalid_and_duplicate_http":400,"invalid_code":"worker_artifact_pin_invalid",
@@ -862,6 +978,8 @@ def main():
                 tokens+=assert_real(send(worker,PATH,payload(),key=key))
                 report["strict_model_pin"].update({"strict_readiness_advertised":True,
                     "missing_pin_refused_before_admission":True,"matching_pin_inference":True})
+                if sys.platform.startswith("linux"):
+                    tokens+=idle_child_crash_probe(server,worker,key,report)
                 server.checked("/api/generate",{"model":ALIAS,"keep_alive":0,"stream":False})
                 ready(worker,key,False)
                 require(server.checked("/api/worker/consent")["accepting_shared_work"] is False,

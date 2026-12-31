@@ -2,7 +2,7 @@
 """Actual pinned Qwen3-4B product answer on the official CPU engine.
 
 Independent isolated CPU semantic acceptance only. No GPU, WAN, performance,
-durability, or release claim. Never log generated text or thinking content.
+durability, or release claim. Retain only locked synthetic accepted input/output; never log failed response contents or thinking text.
 """
 import argparse
 import hashlib
@@ -10,6 +10,10 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
+import sys
+import urllib.error
+import urllib.request
 import runpy
 import tempfile
 import time
@@ -26,7 +30,139 @@ def sha(path):
         return hashlib.file_digest(f, "sha256").hexdigest()
 
 
+def shared_request(base, key, name, body):
+    request=urllib.request.Request(base+"/v1/chat/completions",data=json.dumps(body).encode(),
+        headers={"Content-Type":"application/json","Authorization":"Bearer "+key,
+                 "X-BurnCloud-Model-SHA256":"sha256:"+MODEL_SHA})
+    opener=urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(request,timeout=180) as response:
+            return response.status,json.load(response)
+    except urllib.error.HTTPError as error:
+        with error:
+            return error.code,json.load(error)
+
+
+def locked_reply(status,reply,name,expected,cap):
+    require(status==200 and type(reply) is dict and reply.get("model")==name,
+            "synthetic Worker reply incomplete")
+    require(type(reply.get("choices")) is list and len(reply["choices"])==1,"invalid choice count")
+    choice=reply["choices"][0];message=choice["message"];raw=message["content"]
+    require(message.get("role")=="assistant" and type(raw) is str and not re.search(r"</?think>",raw,re.I)
+            and not message.get("reasoning_content") and not message.get("thinking"),
+            "visible or separate thinking in shared reply")
+    def unique_fields(pairs):
+        result=dict(pairs)
+        if len(result)!=len(pairs):
+            raise ValueError("duplicate synthetic JSON field")
+        return result
+    def reject_nonfinite(_):
+        raise ValueError("non-finite synthetic JSON field")
+    try:
+        parsed=json.loads(raw,object_pairs_hook=unique_fields,parse_constant=reject_nonfinite)
+    except (TypeError,ValueError):
+        require(False,"shared raw response was not a JSON object")
+    require(type(parsed) is dict and parsed==expected and all(type(parsed[k]) is type(expected[k]) for k in expected),
+            "synthetic shared JSON answer differs from locked assertion")
+    usage=reply["usage"];used=usage["completion_tokens"];inputs=usage["prompt_tokens"]
+    require(type(used) is int and 0<used<=cap and type(inputs) is int and inputs>0
+            and usage["total_tokens"]==inputs+used and choice["finish_reason"]=="stop"
+            and usage.get("completion_tokens_details",{}).get("reasoning_tokens")==0
+            and usage.get("prompt_tokens_details",{}).get("cached_tokens")==0,
+            "shared token accounting, limit or finish reason differs")
+    return raw,used
+
+
+def synthetic_controls():
+    name="synthetic:4b";expected={"answer":56};count=0
+    def response(raw='{"answer":56}', *, model=name, finish="stop", tokens=5, thinking=None):
+        return {"model":model,"choices":[{"message":{"role":"assistant","content":raw,"reasoning_content":thinking},"finish_reason":finish}],
+                "usage":{"prompt_tokens":12,"completion_tokens":tokens,"total_tokens":12+tokens,
+                         "prompt_tokens_details":{"cached_tokens":0},"completion_tokens_details":{"reasoning_tokens":0}}}
+    require(locked_reply(200,response(),name,expected,16)==('{"answer":56}',5),"valid synthetic control refused");count+=1
+    invalid=[response('{"answer":"56"}'),response('{"answer":56,"answer":56}'),response('{"answer":56,"extra":0}'),
+        response('<think>synthetic</think>{"answer":56}'),response(thinking="synthetic"),response(model="wrong"),
+        response(tokens=17),response(finish="length"),response('{"answer":true}'),response('{"answer":56} trailing'),response('{"answer":NaN}')]
+    for reply in invalid:
+        try:
+            locked_reply(200,reply,name,expected,16)
+        except AssertionError:
+            count+=1
+        else:
+            raise AssertionError("invalid synthetic response passed")
+    print(f"{count} synthetic locked-answer controls passed; no inference")
+
+
+def shared_corpus(server, key, name):
+    # The key is a single synthetic per-fixture value; no real customer or
+    # remote Router account. Only synthetic input/output below is retained.
+    deadline=time.monotonic()+5
+    worker=None
+    log=server.root/f"server-{server.generation}.log"
+    while time.monotonic()<deadline:
+        require(server.proc.poll() is None,"fixture daemon stopped")
+        match=re.search(r"BurnCloud Worker [^\n]*?(http://127\.0\.0\.1:[0-9]+)",log.read_text(errors="replace"))
+        if match:
+            worker=match.group(1);break
+        time.sleep(.1)
+    require(worker and worker!=server.base,"authenticated fixture worker unavailable")
+    activate=server.checked("/api/worker/consent",{"accepting_shared_work":True})
+    require(activate.get("ready") is True and activate.get("accepting_shared_work") is True,"verified shared warmup incomplete")
+    def body(messages,tokens=64,**extra):
+        return {"model":name,"messages":messages,"temperature":0,"seed":0,"top_p":1,
+                "stream":False,"max_tokens":tokens,"response_format":{"type":"json_object"},
+                **extra}
+    def ask(label,messages,expected,**extra):
+        request=body(messages,**extra)
+        status,reply=shared_request(worker,key,name,request)
+        raw,used=locked_reply(status,reply,name,expected,request["max_tokens"])
+        return {"case":label,"input":messages,"output":raw,"output_tokens":used,
+                "max_tokens":request["max_tokens"],"finish_reason":"stop","pass":True}
+    a=[{"role":"user","content":"只输出一个 JSON 对象，键 code 的值是字符串 AMBER731。不要解释。"}]
+    b=[{"role":"user","content":"Return only a JSON object with key code and string value BLUE582. No explanation."}]
+    cases=[ask("math56",[{"role":"user","content":PROMPT}],{"answer":56},think=False)]
+    cases.append(ask("A-zh-first",a,{"code":"AMBER731"}))
+    cases.append(ask("B-en-first",b,{"code":"BLUE582"}))
+    a2=[*a,{"role":"assistant","content":cases[1]["output"]},{"role":"user","content":"只输出一个 JSON 对象，键 code 的值仍然是刚才提供的代码。"}]
+    b2=[*b,{"role":"assistant","content":cases[2]["output"]},{"role":"user","content":"Return only a JSON object with key code and the same code I gave in the previous turn."}]
+    cases.append(ask("A-zh-followup",a2,{"code":"AMBER731"}))
+    cases.append(ask("B-en-followup",b2,{"code":"BLUE582"}))
+    require(all("BLUE582" not in c["output"] for c in (cases[1],cases[3]))
+            and all("AMBER731" not in c["output"] for c in (cases[2],cases[4])),
+            "synthetic alternating conversation isolation failed")
+    before=server.checked("/api/worker/consent")["shared_usage_observation"]
+    invalid=[
+        ("empty",body([{"role":"user","content":""}])),
+        ("wrong-model",body(a,model="not-the-pinned-model:latest")),
+        ("wrong-format",body(a,response_format={"type":"bogus"})),
+        ("thinking",body(a,think=True)),
+        ("excess-output",body(a,tokens=129)),
+        ("excess-context",body([{"role":"user","content":"unrelated word "*40000}],tokens=1)),
+    ]
+    refused=[]
+    for label,request in invalid:
+        status,reply=shared_request(worker,key,name,request)
+        require(status==400 and isinstance(reply,dict) and "error" in reply,"invalid Worker case accepted")
+        if label=="excess-context":
+            require("input exceeds context length" in reply["error"]["message"],"context was not explicitly refused")
+        refused.append({"case":label,"http_status":status,"error":True})
+    after=server.checked("/api/worker/consent")
+    require(after.get("ready") is True and after["shared_usage_observation"]==before,
+            "invalid requests changed shared usage or lost resident readiness")
+    limit=body([{"role":"user","content":"Return a JSON object with key code and a long value containing the numbers 1 to 100 in words."}],tokens=1)
+    status,reply=shared_request(worker,key,name,limit)
+    require(status==200 and reply["usage"]["completion_tokens"]==1
+            and reply["choices"][0]["finish_reason"]=="length","output truncation was not reported as length")
+    truncated=reply["choices"][0]["message"]["content"]
+    require(type(truncated) is str and not re.search(r"</?think>",truncated,re.I),"unexpected thinking in truncated output")
+    return {"scope":"actual same-host pinned CPU shared Worker; synthetic A/B request histories only, not independent tenants, GPU or Router",
+            "cases":cases,"refusals":refused,"invalid_requests_not_counted":True,"ready_preserved":True,
+            "hard_thinking_disabled":True,"alternate_contexts_independent":True,
+            "truncation":{"input":limit["messages"],"output":truncated,"output_tokens":1,"finish_reason":"length"}}
+
+
 def main():
+    synthetic_controls()
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--binary", required=True, type=Path)
     p.add_argument("--manifest", required=True, type=Path)
@@ -46,10 +182,18 @@ def main():
     with tempfile.TemporaryDirectory(prefix="qwen3-product-answer-", dir=os.environ.get("RUNNER_TEMP")) as td:
         server = Server(binary, Path(td), 1)
         try:
+            name = "qwen3-product:4b"
+            key=secrets.token_hex(32)
+            key_path=Path(td)/"worker.key"
+            fd=os.open(key_path,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
+            with os.fdopen(fd,"w") as file:
+                file.write(key+"\\n")
+            server.env.update(BURNCLOUD_WORKER_PORT="0",BURNCLOUD_WORKER_MODEL=name,
+                BURNCLOUD_WORKER_SHA256="sha256:"+MODEL_SHA,BURNCLOUD_WORKER_KEY_FILE=str(key_path),
+                BURNCLOUD_WORKER_REQUIRE_MODEL_PIN="true",BURNCLOUD_WORKER_MAX_TOKENS="128")
             server.start()
             require(server.external_engine is not None and server.external_engine["backend"] == "cpu",
                     "official CPU engine not verified")
-            name = "qwen3-product:4b"
             server.install(name, model, MODEL_SHA)
             status, answer = server.request("/api/generate", {
                 "model": name, "prompt": PROMPT, "think": False,
@@ -73,6 +217,7 @@ def main():
             require(len(resident) == 1 and resident[0]["digest"] == MODEL_SHA
                     and resident[0]["size_vram"] == 0 and len(server.engine_processes()) == 1,
                     "actual CPU model placement or process identity differs")
+            corpus=shared_corpus(server,key,name)
             server.checked("/api/generate", {"model":name, "keep_alive":0, "stream":False})
             deadline = time.monotonic() + 15
             while time.monotonic() < deadline:
@@ -81,7 +226,7 @@ def main():
                 time.sleep(0.2)
             else:
                 require(False, "owned CPU engine unload not demonstrated")
-            proof = {"result":"pass", "scope":"actual pinned Qwen3-4B CPU product answer only; not GPU or WAN",
+            proof = {"result":"pass", "scope":"actual pinned Qwen3-4B CPU product answer and synthetic shared Worker corpus; not GPU, Router or WAN",
                      "source_sha":manifest["source_sha"], "binary_sha256":manifest["binary_sha256"],
                      "weight_sha256":MODEL_SHA,"weight_bytes":MODEL_BYTES,
                      "engine_tag":server.external_engine["tag"],"engine_backend":"cpu",
@@ -89,7 +234,7 @@ def main():
                      "think_false_requested":True,"raw_json_correct":correct,
                      "thinking_marker_visible":marker,"separate_thinking_present":separate,
                      "output_tokens":answer["eval_count"],"actual_cpu_process_verified":True,
-                     "unload_proven":True}
+                     "unload_proven":True,"shared_corpus":corpus}
             with a.report.open("x") as f:
                 json.dump(proof, f, sort_keys=True)
                 f.write("\n")
@@ -99,4 +244,7 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    if sys.argv[1:]==["--self-test"]:
+        synthetic_controls()
+    else:
+        main()
