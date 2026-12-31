@@ -101,6 +101,7 @@ def main():
                     assert status["digest"] == "sha256:" + args.sha256
                     assert status["bytes"] == size
                     assert status["grants"] == []
+                    assert control("observe")["sender_congestion_control"] == "bbr3"
                     exe_hash = sudo("sha256sum", f"/proc/{main_pid}/exe").stdout.split()[0]
                     assert exe_hash == manifest["binary_sha256"]
                     assert show("User") == owner
@@ -154,6 +155,7 @@ def main():
                 "BURNCLOUD_RESIDENT_IPV4=127.0.0.1\n"
                 f"BURNCLOUD_RESIDENT_PORT={port}\n"
                 f"BURNCLOUD_RESIDENT_UPLOAD_BPS={rate}\n"
+                "BURNCLOUD_P2P_SENDER_CC=bbr3\n"
             )
             sudo("install", "-m", "0600", env, env_file)
             created.append(env_file)
@@ -244,6 +246,28 @@ def main():
                 raise AssertionError("changed configuration did not fail against existing marker")
             systemctl("stop", unit)
             assert show("MainPID") == "0"
+            # Even though both are valid direct algorithms, a bound root
+            # must not silently change its congestion-control policy.
+            changed_cc = original_env.replace("BURNCLOUD_P2P_SENDER_CC=bbr3\n",
+                                              "BURNCLOUD_P2P_SENDER_CC=cubic\n")
+            assert changed_cc != original_env
+            env.write_text(changed_cc)
+            sudo("install", "-m", "0600", env, env_file)
+            systemctl("reset-failed", unit, success=False)
+            before_cc_errors = sudo("journalctl", "-u", unit, "--no-pager", "-o", "cat").stdout.count("resident source configuration differs")
+            systemctl("start", unit, success=False)
+            deadline = time.monotonic() + 15
+            while time.monotonic() < deadline:
+                journal = sudo("journalctl", "-u", unit, "--no-pager", "-o", "cat")
+                assert_redacted(journal)
+                if journal.stdout.count("resident source configuration differs") > before_cc_errors:
+                    assert control("status", success=False).returncode != 0
+                    break
+                time.sleep(0.2)
+            else:
+                raise AssertionError("changed sender policy unexpectedly opened a control socket")
+            systemctl("stop", unit)
+            assert show("MainPID") == "0"
             env.write_text(original_env)
             sudo("install", "-m", "0600", env, env_file)
             systemctl("reset-failed", unit, success=False)
@@ -273,7 +297,8 @@ def main():
                 "automatic_restart": True, "pid_changed": True, "stable_identity": True,
                 "startup_ready_ms": first_readiness_ms, "restart_ready_ms": restart_readiness_ms,
                 "restored_ready_ms": restored_readiness_ms,
-                "changed_config_refused": True, "restored_config_same_identity": True,
+                "changed_config_refused": True, "changed_sender_policy_refused": True,
+                "sender_congestion_control": "bbr3", "restored_config_same_identity": True,
                 "restored_config_new_grant_full_sha": True,
                 "old_grant_denied": True, "new_grant_full_sha": True, "origin_bytes": 0,
                 "explicit_stop_stayed_stopped": True, "unit_hardening_verified": True,

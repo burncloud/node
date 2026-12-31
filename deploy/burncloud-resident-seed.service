@@ -10,10 +10,11 @@ User=burncloud-resident
 Group=burncloud-resident
 StateDirectory=burncloud-resident-seed
 StateDirectoryMode=0700
+Environment=BURNCLOUD_P2P_SENDER_CC=cubic
 EnvironmentFile=/etc/burncloud-resident-seed.env
 ExecStart=/opt/burncloud-resident/burncloud seed-resident --root /var/lib/burncloud-resident-seed/state --file ${BURNCLOUD_RESIDENT_FILE} --sha256 ${BURNCLOUD_RESIDENT_SHA256} --bytes ${BURNCLOUD_RESIDENT_BYTES} --bind-ip ${BURNCLOUD_RESIDENT_IPV4} --port ${BURNCLOUD_RESIDENT_PORT} --upload-bps ${BURNCLOUD_RESIDENT_UPLOAD_BPS}
-# Keep the same explicitly tested sender control; no inherited relay settings.
-UnsetEnvironment=BURNCLOUD_P2P_SENDER_CC BURNCLOUD_P2P_RELAY_URLS BURNCLOUD_P2P_RELAY_AUTH_FILE
+# Explicit direct-only sender control; CUBIC default, BBR3 opt-in in EnvironmentFile.
+UnsetEnvironment=OLAMA_P2P_SENDER_CC BURNCLOUD_P2P_RELAY_URLS BURNCLOUD_P2P_RELAY_AUTH_FILE OLAMA_P2P_RELAY_URLS OLAMA_P2P_RELAY_AUTH_FILE
 UMask=0077
 NoNewPrivileges=true
 CapabilityBoundingSet=

@@ -125,7 +125,7 @@ class Resident:
             prefix = "BURNCLOUD_ARCHIVES"
             original_id = original_state = "burncloud-resident-archives"
             env = {prefix + "_BACKEND": "cuda13", prefix + "_TARGET_OS": "windows",
-                   prefix + "_ORIGINALS": self.srv}
+                   prefix + "_ORIGINALS": self.srv, "BURNCLOUD_P2P_SENDER_CC": "bbr3"}
         env.update({prefix + "_IPV4": "127.0.0.1", prefix + "_PORT": self.port,
                     prefix + "_UPLOAD_BPS": self.cap})
         env_local = self.work / (self.ident + ".env")
@@ -197,6 +197,7 @@ class Resident:
         data = self.control("observe")
         assert data["schema"] == 1 and data["source_pid"] == self.pid
         assert data["upload_limit_bps"] == self.cap
+        assert data["sender_congestion_control"] == ("cubic" if self.model else "bbr3")
         assert data["active_omitted"] == data["recent_closed_omitted"] == 0
         assert "node_id" not in data and "grants" not in data
         rows = data["active"] + data["recent_closed"]
@@ -381,6 +382,7 @@ def main():
             proof = {"result": "pass", "scope": "two actual private-loopback hosted Linux systemd units; no live deployment, WAN, install or GPU",
                      "source_sha": manifest["source_sha"], "binary_sha256": manifest["binary_sha256"],
                      "allocation": allocation, "separate_owners": True, "cross_owner_control_denied": True,
+                     "model_sender_cc": "cubic", "archives_sender_cc": "bbr3",
                      "same_private_network": True, "independent_stop_preserved_model_grant": True,
                      "overlap_ms": round((last_overlap-first_overlap)*1000), "model_sha256": digest,
                      "model_peer_bytes": size, "archive_peer_bytes": sum(s for s, _ in PINS.values()),

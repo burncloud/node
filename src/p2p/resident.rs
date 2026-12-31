@@ -1,7 +1,7 @@
 //! Linux-only owner-operated direct source. The process and pinned file
 //! outlive individual grants; capabilities are never restored on restart.
 use super::{Config, Content, Network, PIECE, Service, Shared, Ticket, hash, piece_len, raw};
-use crate::transport::SeedTransport;
+use crate::transport::{SeedTransport, SenderCc};
 use anyhow::{Context, Result, ensure};
 use clap::{Args, Subcommand};
 use serde::{Deserialize, Serialize};
@@ -412,6 +412,7 @@ fn network(
     ip: Ipv4Addr,
     port: u16,
     rate: u64,
+    sender_cc: SenderCc,
 ) -> Result<Network> {
     ensure!(
         (16384..=(1 << 40)).contains(&rate),
@@ -429,7 +430,7 @@ fn network(
         relay_only: false,
         receive_only: false,
         isolated_engine: true,
-        ephemeral_seed: Some(SeedTransport::ResidentIpv4(ip, port)),
+        ephemeral_seed: Some(SeedTransport::ResidentIpv4(ip, port, sender_cc)),
         resident: Some(state),
         sources: None,
         parallelism: 1,
@@ -456,6 +457,9 @@ struct Marker {
     ip: Ipv4Addr,
     port: u16,
     upload_bps: u64,
+    // Missing means the historical default; do not rewrite old CUBIC roots.
+    #[serde(default, skip_serializing_if = "SenderCc::is_cubic")]
+    sender_cc: SenderCc,
 }
 
 fn uid() -> u32 {
@@ -876,6 +880,7 @@ impl SeedResident {
             "sha256:{}",
             self.sha256.strip_prefix("sha256:").unwrap_or(&self.sha256)
         );
+        let sender_cc = SenderCc::selected(false)?;
         let marker = Marker {
             schema: 1,
             digest: digest.clone(),
@@ -883,6 +888,7 @@ impl SeedResident {
             ip: self.bind_ip,
             port: self.port,
             upload_bps: self.upload_bps,
+            sender_cc,
         };
         let file = self.file;
         let bytes = self.bytes;
@@ -897,6 +903,7 @@ impl SeedResident {
             self.bind_ip,
             self.port,
             self.upload_bps,
+            sender_cc,
         )
         .await
     }
@@ -918,6 +925,8 @@ struct ArchiveMarker {
     ip: Ipv4Addr,
     port: u16,
     upload_bps: u64,
+    #[serde(default, skip_serializing_if = "SenderCc::is_cubic")]
+    sender_cc: SenderCc,
 }
 
 /// Caller is the official catalog selector, not an arbitrary archive hash
@@ -942,6 +951,7 @@ pub(crate) async fn run_archive_bundle(
         !pins.is_empty() && pins.len() <= 2,
         "invalid official archive bundle"
     );
+    let sender_cc = SenderCc::selected(false)?;
     let (resources, marker) = tokio::task::spawn_blocking(move || {
         let mut resources = Vec::new();
         let mut archives = Vec::new();
@@ -973,12 +983,13 @@ pub(crate) async fn run_archive_bundle(
                 ip,
                 port,
                 upload_bps,
+                sender_cc,
             },
         ))
     })
     .await??;
     let _lock = prepare_root_marker(&root, &marker, "resident-archives-v1.json")?;
-    run_pool(root, Arc::new(resources), ip, port, upload_bps).await
+    run_pool(root, Arc::new(resources), ip, port, upload_bps, sender_cc).await
 }
 
 async fn run_pool(
@@ -987,15 +998,22 @@ async fn run_pool(
     ip: Ipv4Addr,
     port: u16,
     rate: u64,
+    sender_cc: SenderCc,
 ) -> Result<()> {
-    let network = network(root.clone(), payload.clone(), ip, port, rate)?;
-    let address = network.node().await?.address();
+    let network = network(root.clone(), payload.clone(), ip, port, rate, sender_cc)?;
+    let node = network.node().await?;
+    ensure!(
+        node.sender_congestion_control() == Some(sender_cc.label()),
+        "resident sender congestion control differs"
+    );
+    let address = node.address();
     let (listener, _socket) = control_socket(&root).await?;
     let mut receipt = payload.describe();
     receipt["seed_ready"] = json!(true);
     receipt["node_id"] = json!(address.id.to_string());
     receipt["live_grants"] = json!(0);
     receipt["upload_limit_bps"] = json!(rate);
+    receipt["sender_congestion_control"] = json!(sender_cc.label());
     receipt["scope"] = json!("resident direct source; no grants restored");
     println!("{receipt}");
     std::io::stdout().flush()?;
@@ -1284,16 +1302,63 @@ mod tests {
             ip: Ipv4Addr::LOCALHOST,
             port: 45831,
             upload_bps: 2 * 1024 * 1024,
+            sender_cc: SenderCc::Cubic,
         };
         let lock = prepare_root(&root, &marker)?;
         assert!(prepare_root(&root, &marker).is_err());
         drop(lock);
-        let _lock = prepare_root(&root, &marker)?;
+        let reopened = prepare_root(&root, &marker)?;
+        drop(reopened);
+        let original = fs::read(root.join("resident-v1.json"))?;
+        let mut changed: Marker = serde_json::from_slice(&original)?;
+        assert_eq!(changed.sender_cc, SenderCc::Cubic);
+        assert!(!String::from_utf8_lossy(&original).contains("sender_cc"));
+        changed.sender_cc = SenderCc::Bbr3;
+        assert!(prepare_root(&root, &changed).is_err());
+        assert_eq!(fs::read(root.join("resident-v1.json"))?, original);
+        let bbr_root = parent.path().join("bbr");
+        let bbr_lock = prepare_root(&bbr_root, &changed)?;
+        drop(bbr_lock);
+        assert!(prepare_root(&bbr_root, &marker).is_err());
+        let _bbr_lock = prepare_root(&bbr_root, &changed)?;
         let other = parent.path().join("legacy");
         fs::DirBuilder::new().mode(0o700).create(&other)?;
         fs::write(other.join("preserve"), b"legacy")?;
         assert!(prepare_root(&other, &marker).is_err());
         assert_eq!(fs::read(other.join("preserve"))?, b"legacy");
+        Ok(())
+    }
+
+    #[test]
+    fn archive_marker_binds_sender_policy_and_keeps_cubic_v1_compatible() -> Result<()> {
+        let parent = tempfile::tempdir()?;
+        let root = parent.path().join("archive");
+        let marker = ArchiveMarker {
+            schema: 1,
+            archives: vec![ArchivePin {
+                name: "fixture.zip".into(),
+                digest: hash(b"fixture"),
+                bytes: 4096,
+            }],
+            ip: Ipv4Addr::LOCALHOST,
+            port: 45832,
+            upload_bps: 2 * 1024 * 1024,
+            sender_cc: SenderCc::Cubic,
+        };
+        let lock = prepare_root_marker(&root, &marker, "resident-archives-v1.json")?;
+        drop(lock);
+        let file = root.join("resident-archives-v1.json");
+        let original = fs::read(&file)?;
+        assert!(!String::from_utf8_lossy(&original).contains("sender_cc"));
+        let mut decoded: ArchiveMarker = serde_json::from_slice(&original)?;
+        assert_eq!(decoded.sender_cc, SenderCc::Cubic);
+        decoded.sender_cc = SenderCc::Bbr3;
+        assert!(prepare_root_marker(&root, &decoded, "resident-archives-v1.json").is_err());
+        assert_eq!(fs::read(file)?, original);
+        let next = parent.path().join("bbr-archive");
+        let lock = prepare_root_marker(&next, &decoded, "resident-archives-v1.json")?;
+        drop(lock);
+        assert!(prepare_root_marker(&next, &marker, "resident-archives-v1.json").is_err());
         Ok(())
     }
 
@@ -1335,8 +1400,13 @@ mod tests {
             Ipv4Addr::LOCALHOST,
             port,
             2 * 1024 * 1024,
+            SenderCc::Bbr3,
         )?;
         let address = source.node().await?.address();
+        assert_eq!(
+            source.node().await?.sender_congestion_control(),
+            Some("bbr3")
+        );
         let stable_id = address.id;
         let (id_a, a) = state.issue(60, address.clone())?;
         let (_, b) = state.issue(120, address)?;
@@ -1362,6 +1432,7 @@ mod tests {
             Ipv4Addr::LOCALHOST,
             port,
             2 * 1024 * 1024,
+            SenderCc::Bbr3,
         )?;
         // The aborted accept task releases the old socket asynchronously.
         for _ in 0..20 {
@@ -1371,6 +1442,10 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         let address = source.node().await?.address();
+        assert_eq!(
+            source.node().await?.sender_congestion_control(),
+            Some("bbr3")
+        );
         assert_eq!(address.id, stable_id);
         let receiver = crate::transport::Node::bind_receive_only(iroh::RelayMode::Disabled).await?;
         let peer = receiver.connect(address.clone()).await?;
@@ -1436,6 +1511,7 @@ mod tests {
             Ipv4Addr::LOCALHOST,
             port,
             2 * 1024 * 1024,
+            SenderCc::Cubic,
         )?;
         let address = source.node().await?.address();
         let reply = pool.issue(120, address.clone())?;
