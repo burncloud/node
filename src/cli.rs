@@ -53,6 +53,10 @@ enum Command {
     #[cfg(feature = "inference")]
     #[command(subcommand)]
     Engine(crate::external_engine::install::EngineCommand),
+    /// Transfer a reviewed, fixed non-executable file; never execute repository content.
+    #[cfg(feature = "inference")]
+    #[command(subcommand)]
+    Artifact(crate::external_engine::install::artifact::ArtifactCommand),
     /// Serve one independently verified local GGUF with a bounded private seed.
     #[cfg(feature = "inference")]
     SeedOnce(crate::p2p::once::SeedOnce),
@@ -303,6 +307,10 @@ pub async fn run() -> Result<()> {
         return args.run().await;
     }
     #[cfg(feature = "inference")]
+    if let Command::Artifact(args) = command {
+        return args.run().await;
+    }
+    #[cfg(feature = "inference")]
     if let Command::SeedOnce(args) = command {
         return args.run().await;
     }
@@ -429,7 +437,9 @@ async fn dispatch(client: &Client, command: Command) -> Result<()> {
     );
     match command {
         #[cfg(feature = "inference")]
-        Command::Infer(_) | Command::Engine(_) | Command::SeedOnce(_) => unreachable!(),
+        Command::Infer(_) | Command::Engine(_) | Command::Artifact(_) | Command::SeedOnce(_) => {
+            unreachable!()
+        }
         #[cfg(all(target_os = "linux", feature = "inference"))]
         Command::SeedResident(_) | Command::SeedControl(_) => unreachable!(),
         #[cfg(all(windows, feature = "inference"))]

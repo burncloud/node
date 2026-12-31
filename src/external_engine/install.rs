@@ -1,5 +1,6 @@
 //! Install only immutable official packages. No compilation, remote commands,
 //! shell extraction, implicit update, unverified executable or silent fallback.
+pub(crate) mod artifact;
 mod peer;
 use super::{Asset, BundleRecord, CATALOG, Catalog, Entry, VerifiedBundle, leaf};
 use anyhow::{Context, Result, ensure};

@@ -49,6 +49,7 @@ on:
       - 'src/transport.rs'
       - 'scripts/test-native-engine-one-shot-source.py'
       - 'scripts/test-native-one-shot-seed.py'
+      - 'scripts/test-approved-file-p2p.py'
       - 'src/p2p/download.rs'
       - 'src/store/download.rs'
       - 'src/store/download/**'
@@ -227,6 +228,32 @@ jobs:
         with:
           name: burncloud-node-native-one-shot-seed-evidence
           path: ${{ runner.temp }}/native-one-shot-seed.json
+          if-no-files-found: error
+          retention-days: 7
+      - name: Detect D08 approved-file receiver changes
+        id: approved_file_changed
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_EVENT_NAME -ne 'pull_request') { 'yes=true' >> $env:GITHUB_OUTPUT; exit 0 }
+          $changed = @(git diff --name-only HEAD^1 HEAD)
+          if ($LASTEXITCODE -ne 0) { throw 'cannot check approved file changed paths' }
+          if (@($changed | Where-Object { $_ -match '^(src/external_engine/install/(artifact|peer)\.rs|src/cli\.rs|scripts/test-approved-file-p2p\.py|engines/llama-b13799\.json|\.github/workflows/native-windows-cpu\.yml)$' }).Count -gt 0) { 'yes=true' >> $env:GITHUB_OUTPUT } else { 'yes=false' >> $env:GITHUB_OUTPUT }
+      - name: D08 actual native approved file P2P (loopback only, no installation)
+        if: steps.approved_file_changed.outputs.yes == 'true'
+        shell: pwsh
+        timeout-minutes: 3
+        run: |
+          $binary = Join-Path $env:RUNNER_TEMP 'BurnCloud Native 模型 Runtime\burncloud.exe'
+          $receipt = Join-Path $env:RUNNER_TEMP 'native-windows-runtime\runtime-verification.json'
+          $report = Join-Path $env:RUNNER_TEMP 'native-approved-file-p2p.json'
+          python scripts/test-approved-file-p2p.py --binary $binary --original engines/llama-b13799.json --candidate $receipt --report $report
+          if ($LASTEXITCODE -ne 0) { throw 'native approved-file P2P test failed' }
+      - name: Publish native D08 fixed-file receipt
+        if: steps.approved_file_changed.outputs.yes == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: burncloud-node-native-approved-file-p2p-evidence
+          path: ${{ runner.temp }}/native-approved-file-p2p.json
           if-no-files-found: error
           retention-days: 7
       - name: Regress the physical Windows archive sharing violation before delivery
