@@ -43,6 +43,9 @@ pub(super) struct Resource {
     pub(super) digest: String,
     pub(super) bytes: u64,
     pub(super) legacy_only: bool,
+    // Opaque upstream object version from the independently approved
+    // artifact. A ticket or transport-generation number cannot supply it.
+    pub(super) source_version: String,
 }
 
 /// Constructed only after verifying an authenticated provider response,
@@ -53,6 +56,8 @@ pub(super) struct VerifiedGrant {
     pub(super) previous: Option<u64>,
     pub(super) expires: Instant,
     pub(super) receive_only: bool,
+    // Exact ordered resource/version identity from the verified authority.
+    pub(super) resources: Vec<Resource>,
     pub(super) links: Vec<String>,
 }
 
@@ -150,7 +155,12 @@ impl Session {
         for r in &resources {
             raw(&r.digest)?;
             ensure!(
-                r.bytes > 0 && r.bytes <= 1 << 40 && pins.insert(r.digest.clone()),
+                r.bytes > 0
+                    && r.bytes <= 1 << 40
+                    && pins.insert(r.digest.clone())
+                    && !r.source_version.is_empty()
+                    && r.source_version.len() <= 256
+                    && !r.source_version.chars().any(char::is_control),
                 "invalid or duplicate resource pin"
             );
         }
@@ -176,8 +186,10 @@ impl Session {
             "lease not available"
         );
         ensure!(
-            grant.binding == self.binding && grant.receive_only,
-            "grant binding or scope mismatch"
+            grant.binding == self.binding
+                && grant.receive_only
+                && grant.resources == self.resources,
+            "grant binding, scope or resource version mismatch"
         );
         let ttl = grant.expires.checked_duration_since(now);
         ensure!(
@@ -450,6 +462,7 @@ mod tests {
             digest: format!("sha256:{digest}"),
             bytes,
             legacy_only,
+            source_version: format!("synthetic-object-version-{digest}"),
         })
         .collect()
     }
@@ -509,6 +522,7 @@ mod tests {
             previous,
             expires: now + Duration::from_secs(60),
             receive_only: true,
+            resources: resources.to_vec(),
             links,
         })
     }
@@ -558,7 +572,7 @@ mod tests {
 
     #[test]
     fn missing_runtime_or_changed_binding_or_scope_refuses_every_resource() -> Result<()> {
-        for mutation in 0..11 {
+        for mutation in 0..14 {
             let now = Instant::now();
             let mut s = session()?;
             let mut g = grant(&s, now, 1, None)?;
@@ -576,6 +590,11 @@ mod tests {
                 8 => g.binding.scope.deployment_generation += 1,
                 9 => g.binding.scope.artifact_manifest = [9; 32],
                 10 => g.binding.challenge = [9; 32],
+                11 => g.resources[0].source_version = "different-version-same-bytes".into(),
+                12 => {
+                    g.resources.remove(1);
+                }
+                13 => g.resources.swap(0, 1),
                 _ => unreachable!(),
             }
             assert!(s.start(now, g).is_err());
@@ -588,7 +607,7 @@ mod tests {
 
     #[test]
     fn no_renewal_early_wrong_generation_or_replayed_capability() -> Result<()> {
-        for mutation in 0..8 {
+        for mutation in 0..11 {
             let now = Instant::now();
             let expiry = now + Duration::from_secs(60);
             let mut s = session()?;
@@ -606,6 +625,11 @@ mod tests {
                 5 => next.binding.scope.deployment_generation += 1,
                 6 => next.binding.scope.artifact_manifest = [9; 32],
                 7 => next.binding.scope.workload = [9; 32],
+                8 => next.resources[2].source_version = "different-version-same-pin".into(),
+                9 => {
+                    next.resources.remove(1);
+                }
+                10 => next.resources.swap(0, 2),
                 _ => {}
             }
             assert!(s.renew(when, expired, next).is_err());
