@@ -337,3 +337,37 @@ burncloud seed-control --root /absolute/private/resident-state revoke GRANT_ID
 恢复和停止策略必须在隔离环境验证后由运维执行，禁止修改现有业务容器或共享防火墙。
 本模式不代表 WAN 速度、真实外网/反向验证或正式发行；官方引擎归档仍走原有验证分发，
 后续会接入同一租约机制。
+
+### 常驻服务的 systemd 运维模板
+
+`deploy/burncloud-resident-seed.service` 和配套 `burncloud-resident-seed.env.example`
+是**可独立审阅的 systemd 系统服务模板**，不是自动安装脚本，也不随普通客户端安装。
+部署须由源端所有者/运维在独立环境中批准并操作；现有容器、服务、防火墙、共享数据库和
+历史数据均不改变。先确认目标服务名、UDP 端口、账号、安装及状态目录均无冲突，不覆盖任何既有文件。
+
+- 专用非 root 账号和同组 `burncloud-resident`；二进制的独立位置为
+  `/opt/burncloud-resident/burncloud`，来源须对应已校验且包含 resident 功能的候选版本。
+  选用已核验的本地权重文件，置于获准的独立只读目录（示例 `/srv/burncloud-resident/model.gguf`），
+  不改动其他用户或现有业务数据权限。模型必须能被该专用账号读取，避免使用临时目录或用户家目录。
+- 复制环境示例到独立 `/etc/burncloud-resident-seed.env` 并填写本地文件、独立 SHA、精确长度、
+  可实际绑定的 IPv4、批准端口和上传上限。环境文件 root 控制且模式 0600；配置只允许非秘密值，
+  不写入私有票据、令牌或其他凭证。服务通过 `StateDirectory` 建立自己的 0700 持久状态目录，
+  实际根为 `/var/lib/burncloud-resident-seed/state`。不得复用原模型库。
+- 在从未存在的独立系统单元文件中安装模板，先 `systemd-analyze verify` 校验；由运维完成
+  `systemctl daemon-reload` 后按实际授权启动 `burncloud-resident-seed.service`，检查状态和源端
+  只读/限速/监听边界。默认不要求 boot enable。维护仅操作此精确单元；显式 stop 后不会自动重启，
+  意外退出则依 `Restart=on-failure` 有界重启。新进程保留节点身份和原内容，但全部旧授权失效。
+- 管理命令以相同专用账号运行（如运维使用 `sudo -u burncloud-resident` 执行），根为上述 state
+  目录。issue 的票据必须输出到专用账号拥有的 0700 私有目录内**新文件**，只按授权安全交付。
+  单元状态、日志、环境文件均不含票据内容。常驻服务不等于永久访问权。
+
+CI 对同一模板及候选二进制在可丢弃的托管 Linux VM 中使用唯一测试单元、独立私有回环网络，
+验证 systemd 强制崩溃自动重启、更换 PID、同一身份、旧授权拒绝、新授权 P2P 完整 SHA、显式停止
+保持停止。测试不会 enable 该单元，不涉及真实公网或真实业务机器，不替代 SLC 运维实测。
+
+提示：常驻目录的 marker 固定模型 SHA/长度、IPv4、端口和上传上限。修改配置并沿用同一根目录会拒绝启动；
+恢复原配置保留原身份但仍须签发新授权。首版不支持原地修改这些参数，不能删除 marker 冒充安全迁移，
+另建根目录会创建不同节点身份。systemd unit active 只证明启动进程，不是模型哈希完成或可签发授权的证明；
+须等待同所有者 `seed-control status` 成功、确认 digest/bytes/identity、实际新启动无恢复授权。
+源 `uploaded` 是已准备通过授权检查、交给传输层的字节，并非 QUIC ACK 或接收者已验字节；
+端到端验收以接收端完整 SHA/数量、peer/origin/路径为准。

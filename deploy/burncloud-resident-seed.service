@@ -1,0 +1,37 @@
+[Unit]
+Description=BurnCloud resident direct model seed (dedicated owner)
+StartLimitIntervalSec=60
+StartLimitBurst=3
+After=network-online.target
+
+[Service]
+Type=exec
+User=burncloud-resident
+Group=burncloud-resident
+StateDirectory=burncloud-resident-seed
+StateDirectoryMode=0700
+EnvironmentFile=/etc/burncloud-resident-seed.env
+ExecStart=/opt/burncloud-resident/burncloud seed-resident --root /var/lib/burncloud-resident-seed/state --file ${BURNCLOUD_RESIDENT_FILE} --sha256 ${BURNCLOUD_RESIDENT_SHA256} --bytes ${BURNCLOUD_RESIDENT_BYTES} --bind-ip ${BURNCLOUD_RESIDENT_IPV4} --port ${BURNCLOUD_RESIDENT_PORT} --upload-bps ${BURNCLOUD_RESIDENT_UPLOAD_BPS}
+# Keep the same explicitly tested sender control; no inherited relay settings.
+UnsetEnvironment=BURNCLOUD_P2P_SENDER_CC BURNCLOUD_P2P_RELAY_URLS BURNCLOUD_P2P_RELAY_AUTH_FILE
+UMask=0077
+NoNewPrivileges=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+KillMode=control-group
+KillSignal=SIGTERM
+TimeoutStopSec=30
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
