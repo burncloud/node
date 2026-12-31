@@ -365,13 +365,20 @@ struct Cache {
 }
 impl Cache {
     fn open(root: &Path, selection: &Selection, relay: bool) -> Result<Self> {
+        Self::open_pinned(root, &selection.tag, &selection.assets, relay)
+    }
+
+    // The tag and pins come exclusively from embedded, approved identities.
+    // A distinct tag prevents the file-only cache from adopting an engine
+    // archive cache, even though the checked byte transport is shared.
+    fn open_pinned(root: &Path, tag: &str, assets: &[super::Asset], relay: bool) -> Result<Self> {
         let guard = private_dir(root)?;
         let root = guard.path.as_path();
         let lock = mutable_file(&root.join("engine-p2p.lock"))?;
         lock.try_lock().context("engine archive cache is in use")?;
         let marker_path = root.join("engine-p2p.json");
-        let marker = serde_json::to_vec(&json!({"schema":1,"tag":selection.tag,
-            "pins":selection.assets.iter().map(|a|json!({"name":a.name,"size":a.bytes,"sha256":a.sha256})).collect::<Vec<_>>()}))?;
+        let marker = serde_json::to_vec(&json!({"schema":1,"tag":tag,
+            "pins":assets.iter().map(|a|json!({"name":a.name,"size":a.bytes,"sha256":a.sha256})).collect::<Vec<_>>()}))?;
         if marker_path.try_exists()? {
             regular(&marker_path)?;
             ensure!(
@@ -406,8 +413,7 @@ impl Cache {
                 "unexpected file in engine cache root"
             );
         }
-        let names: Vec<_> = selection
-            .assets
+        let names: Vec<_> = assets
             .iter()
             .map(|a| format!("sha256-{}", a.sha256))
             .collect();
@@ -437,8 +443,7 @@ impl Cache {
         for entry in fs::read_dir(&archives)? {
             let p = entry?.path();
             ensure!(
-                selection
-                    .assets
+                assets
                     .iter()
                     .any(|a| p.file_name().is_some_and(|name| name == a.name.as_str())),
                 "unexpected exported archive"
@@ -1306,12 +1311,49 @@ pub(super) async fn receive_links_observed(
     relay: bool,
     observe: &(dyn Fn(&serde_json::Value) + Send + Sync),
 ) -> Result<ReceiveResult> {
-    let pins: Vec<_> = selection.assets.iter().map(pin).collect();
+    receive_pinned_files(
+        &selection.tag,
+        &selection.assets,
+        links,
+        cache_dir,
+        relay,
+        observe,
+    )
+    .await
+}
+
+// Approved non-executable repository file: fixed pin is supplied by the
+// internal catalog, never by the ticket, URL, user name or runtime manifest.
+pub(super) async fn receive_approved_file(
+    tag: &str,
+    asset: &super::Asset,
+    ticket_file: &Path,
+    cache_dir: &Path,
+) -> Result<ReceiveResult> {
+    receive_pinned_files(
+        tag,
+        std::slice::from_ref(asset),
+        read_tickets(ticket_file)?,
+        cache_dir,
+        false,
+        &|_| {},
+    )
+    .await
+}
+
+async fn receive_pinned_files(
+    tag: &str,
+    assets: &[super::Asset],
+    links: Vec<String>,
+    cache_dir: &Path,
+    relay: bool,
+    observe: &(dyn Fn(&serde_json::Value) + Send + Sync),
+) -> Result<ReceiveResult> {
+    let pins: Vec<_> = assets.iter().map(pin).collect();
     let groups = crate::p2p::Network::engine_ticket_groups(&links, &pins)?;
-    let cache = Cache::open(cache_dir, selection, relay)?;
+    let cache = Cache::open_pinned(cache_dir, tag, assets, relay)?;
     let mut transfers = Vec::new();
-    for (a, ((digest, size), tickets)) in selection.assets.iter().zip(pins.into_iter().zip(groups))
-    {
+    for (a, ((digest, size), tickets)) in assets.iter().zip(pins.into_iter().zip(groups)) {
         let exported = cache.archives.join(&a.name);
         if cache.complete_export(a, &exported)? {
             eprintln!("Reusing verified original {}", a.name);
@@ -1426,6 +1468,20 @@ pub(super) async fn receive_links_observed(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn approved_file_cache_cannot_adopt_engine_marker() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?.join("owned-cache");
+        let selection = Selection::for_platform("linux", "x86_64", super::super::Backend::Cpu)?;
+        drop(Cache::open(&root, &selection, false)?);
+        assert!(
+            Cache::open_pinned(&root, "approved-file-test-v1", &selection.assets, false).is_err()
+        );
+        // The wrong domain cannot overwrite an existing cache marker.
+        drop(Cache::open(&root, &selection, false)?);
+        Ok(())
+    }
 
     #[test]
     fn model_receive_selection_is_separate_and_fail_closed() -> Result<()> {

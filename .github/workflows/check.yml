@@ -834,6 +834,35 @@ jobs:
           path: ${{ runner.temp }}/physical-reverse-receiver.json
           if-no-files-found: error
           retention-days: 7
+      - name: D08 approved fixed repository file delivery (isolated, data only)
+        id: approved_file
+        if: matrix.group == 'peer-systemd'
+        timeout-minutes: 3
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            changed="$(git diff --name-only HEAD^1 HEAD)"
+            if ! grep -Eq '^(src/external_engine/install/(artifact|peer)\.rs|src/cli\.rs|scripts/test-approved-file-p2p\.py|engines/llama-b13799\.json|\.github/workflows/check\.yml)$' <<<"$changed"; then
+              echo 'Approved file transport unchanged'
+              exit 0
+            fi
+          fi
+          report="$RUNNER_TEMP/approved-file-p2p.json"
+          sudo unshare --net -- bash -c '
+            set -euo pipefail
+            ip link set lo up
+            [[ $(ip -o link show | wc -l) == 1 ]]
+            runuser -u "$1" -- python3 "$2" --binary "$3" --original "$4" --candidate "$5" --report "$6"
+          ' _ "$(id -un)" "$PWD/scripts/test-approved-file-p2p.py" "$PWD/target/release/burncloud" "$PWD/engines/llama-b13799.json" "$PWD/dist/release-candidate.json" "$report"
+          echo 'ran=true' >> "$GITHUB_OUTPUT"
+      - name: Publish D08 fixed-file receipt
+        if: steps.approved_file.outputs.ran == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: burncloud-node-approved-file-p2p-evidence
+          path: ${{ runner.temp }}/approved-file-p2p.json
+          if-no-files-found: error
+          retention-days: 7
       - name: Actual verified cache auto-seed A-to-B-to-C (isolated synthetic only)
         if: matrix.group == 'peer-systemd'
         timeout-minutes: 4

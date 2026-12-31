@@ -413,3 +413,20 @@ burncloud seed-control --root /absolute/private/resident-state observe
 模型和官方归档常驻源都支持同一所有者的私有 Unix socket 观测。每次返回源进程 PID、单调运行时长、UTC 采样时间、实际发送端拥塞控制算法、配置的上传限速和进程累计已准备的 payload 字节。每组最多返回最近 8 条活跃和已关闭连接的匿名观测，并明确列出总数与省略数；底层已关闭历史本身有界，并非进程全历史。没有观测到字段返回 null，不把未知当成 0。连接序号和计数在重启时重新开始。
 
 单条记录区分已准备、QUIC 已提交、对端传输 ACK 的 payload、活动分片、超时和中断；所选路径仅保留 direct IPv4/IPv6 等类型与 RTT、cwnd、MTU、丢包及 QUIC 流量等数值，不返回 IP、节点身份、grant ID、凭证、模型名或文件路径。此诊断不是 receiver 已验证分片数，也不是可靠的物理网卡流量计量；严格验收仍需对照接收端逐片与完整 SHA-256。长传输建议运维每 5–10 秒采样一次并保留脱敏记录，停机前采集尾帧；不要以重启之后的空历史推断未发生传输或正常停种。此操作不签发/续期/撤销授权，不修改配置、不改变默认拥塞控制，也不打开任何新端口。
+
+### D08：独立审核的固定仓库文件（仅数据）
+
+第一版内置批准标识 `node-engine-manifest-b13799`，固定仓库
+`burncloud/node`、commit `8564e4f1dc2d5f50eb291c415ab91634634cc8b0`、
+路径 `engines/llama-b13799.json`、52,367 字节、
+SHA-256 `fa8e652b3b2f0adb95a7a0165b4762cc1cc69f9216515c8ac3d51834468c6a53`。
+独立 pin 是最终权威，分支移动、同名不同内容、网页、LFS 指针均不能替换它。仅批准这个单文件；尚未开放任意仓库、源码快照、子模块递归、任意路径或执行。
+
+```text
+burncloud artifact show --id node-engine-manifest-b13799
+burncloud artifact verify --id node-engine-manifest-b13799 --file <absolute-file>
+burncloud artifact seed-once --id node-engine-manifest-b13799 --file <absolute-file> --work-dir <new-private-dir> --bind-ip 127.0.0.1
+burncloud artifact peer-fetch --id node-engine-manifest-b13799 --ticket-file <owner-private-file> --cache-dir <dedicated-private-cache>
+```
+
+最后两行仅为获准内部源端与收件端诊断，不是 D06 最终客户流程；不暴露或复制票据内容。源在独立目录完整核对原始字节后才可发布短期授权；仅明确私网 IPv4 或本机回环，收件直连、独立 cache marker、不调用模型注册或引擎安装/解包，不自动转为种子。收件再次全量核对，回执只含文件身份、已验有效/复用/源站及路由字节，不含源 ID、私有路径或凭据。文件在明确的专用 cache 下原始 `archives/llama-b13799.json`，可由本机再次 verify；缓存重用不会重下完整文件。实际地理可达性、自动授权及独立目标网络需另验。

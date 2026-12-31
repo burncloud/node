@@ -211,7 +211,7 @@ impl ModelSeedLease {
     }
 }
 
-pub(super) fn local_absolute(path: &Path) -> Result<()> {
+pub(crate) fn local_absolute(path: &Path) -> Result<()> {
     ensure!(
         path.is_absolute()
             && path.file_name().is_some()
@@ -259,7 +259,7 @@ pub(super) fn ancestors(path: &Path) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn open_source(path: &Path, expected: u64) -> Result<fs::File> {
+pub(crate) fn open_source(path: &Path, expected: u64) -> Result<fs::File> {
     local_absolute(path)?;
     ancestors(path.parent().context("source parent missing")?)?;
     ordinary(&fs::symlink_metadata(path)?, false)?;
@@ -567,7 +567,7 @@ pub(crate) async fn run_leased_seed(
             "remaining_lease_ms":remaining.as_millis(),"minimum_ready_seconds":min_ready_seconds,
             "workspace_required_bytes":required,"workspace_available_bytes_at_preflight":available,
             "workspace_space_is_snapshot":true,
-            "scope":if gguf {"owner one-shot process-local GGUF seed; stop invalidates only this grant"} else {"owner one-shot process-local catalog-pinned original archive seed; stop invalidates all grants"}});
+            "scope":if gguf {"owner one-shot process-local GGUF seed; stop invalidates only this grant"} else {"owner one-shot process-local catalog-pinned original file seed; stop invalidates all grants"}});
         if gguf {
             receipt["sha256"] = json!(pins[0].digest);
             receipt["bytes"] = json!(pins[0].bytes);
