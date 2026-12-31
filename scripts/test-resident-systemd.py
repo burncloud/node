@@ -28,6 +28,249 @@ def run(*args, success=True, timeout=30, **kwargs):
     return result
 
 
+
+def cutover_fixture(template, binary, model, digest, size, manifest, receiver, tmp, unique):
+    """One approved bind, two roots, actual stop/switch/rollback; hosted CI only."""
+    assert os.environ.get("GITHUB_ACTIONS") == "true"
+    assert os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted"
+    assert os.environ.get("RUNNER_OS") == "Linux"
+    assert os.getuid() != 0 and Path("/proc/1/comm").read_text().strip() == "systemd"
+    owner = pwd.getpwuid(os.getuid()).pw_name
+    group = grp.getgrgid(os.getgid()).gr_name
+    rate = 10 * 1024 * 1024
+    port = 45831
+    anchor = unique + "-cutover-net.service"
+    records = []
+    installed = []
+    created = []
+    tickets = []
+
+    def sudo(*words, **kw):
+        return run("sudo", "-n", *(str(w) for w in words), **kw)
+
+    def ctl(*words, **kw):
+        return sudo("systemctl", *words, **kw)
+
+    def show(unit, name):
+        return ctl("show", unit, "--property=" + name, "--value").stdout.strip()
+
+    def absent(path):
+        assert sudo("test", "!", "-e", path, success=False).returncode == 0
+        assert sudo("test", "!", "-L", path, success=False).returncode == 0
+
+    def put_unit(unit, content):
+        path = Path("/run/systemd/system") / unit
+        absent(path)
+        assert ctl("show", unit, "--property=LoadState", "--value", success=False).stdout.strip() in ("not-found", "")
+        local = tmp / unit
+        local.write_text(content)
+        sudo("install", "-m", "0644", local, path)
+        installed.append(unit)
+        created.append(path)
+
+    def control(record, *words, success=True):
+        result = run(str(binary), "seed-control", "--root", str(record["root"]), *words,
+                     success=success, timeout=12)
+        assert all(t not in result.stdout + result.stderr for t in tickets)
+        if not success:
+            return result
+        data = json.loads(result.stdout)
+        assert data["result"] == "ok" and "ticket" not in data
+        return data
+
+    def stop(record):
+        ctl("stop", record["unit"])
+        assert show(record["unit"], "MainPID") == "0"
+        assert show(record["unit"], "ActiveState") == "inactive"
+        assert not (record["root"] / "control.sock").exists()
+
+    def start(record, other, namespace):
+        assert show(other["unit"], "MainPID") == "0"
+        anchor_pid = int(show(anchor, "MainPID"))
+        assert anchor_pid > 0 and sudo("readlink", f"/proc/{anchor_pid}/ns/net").stdout.strip() == namespace
+        before = sudo("nsenter", "--target", str(anchor_pid), "--net", "ss", "-H", "-u", "-l", "-n").stdout
+        assert not any(field.endswith(f":{port}") for field in before.split())
+        ctl("start", record["unit"])
+        deadline = time.monotonic() + 45
+        while time.monotonic() < deadline:
+            pid = int(show(record["unit"], "MainPID"))
+            if pid and control(record, "status", success=False).returncode == 0:
+                state = control(record, "status")
+                assert state["digest"] == "sha256:" + digest and state["bytes"] == size
+                assert state["grants"] == []
+                assert sudo("readlink", f"/proc/{pid}/ns/net").stdout.strip() == namespace
+                assert sudo("sha256sum", f"/proc/{pid}/exe").stdout.split()[0] == manifest["binary_sha256"]
+                assert show(record["unit"], "User") == owner
+                observe = control(record, "observe")
+                assert observe["source_pid"] == pid
+                assert observe["sender_congestion_control"] == record["cc"]
+                assert observe["upload_limit_bps"] == rate
+                assert observe["prepared_lifetime_bytes"] == 0
+                sockets = sudo("nsenter", "--target", str(pid), "--net", "ss", "-H", "-u", "-l", "-n").stdout
+                assert sum(field.endswith(f":{port}") for field in sockets.split()) == 1
+                return pid, state["node_id"]
+            time.sleep(0.15)
+        raise AssertionError("cutover resident startup timed out")
+
+    def issue(record, label):
+        path = tmp / (unique + "-" + label + ".ticket")
+        control(record, "issue", "--seconds", "120", "--ticket-file", str(path))
+        assert stat.S_IMODE(path.stat().st_mode) == 0o600
+        value = path.read_text().strip()
+        assert value.startswith("burncloud1_") and value not in tickets
+        tickets.append(value)
+        return value
+
+    def fetch(pid, label, value, success):
+        report = tmp / (unique + "-" + label + ".json")
+        result = sudo(
+            "nsenter", "--target", str(pid), "--net", "runuser", "-u", owner, "--",
+            sys.executable, receiver, "--binary", binary, "--binary-sha256",
+            manifest["binary_sha256"], "--sha256", digest, "--size", str(size),
+            "--mode", "direct", "--parallelism", "1", "--min-sources", "1",
+            "--deadline", "35" if success else "8", "--report", report,
+            input=value + "\n", success=False, timeout=50,
+        )
+        assert all(t not in result.stdout + result.stderr for t in tickets)
+        if success:
+            assert result.returncode == 0 and report.is_file()
+            data = json.loads(report.read_text())
+            assert data["verified"] and data["binary_pin_verified"]
+            assert data["weight_sha256"] == digest and data["size"] == size
+            assert data["peer_bytes"] == size and data["origin_bytes"] == data["reused_bytes"] == 0
+            assert len(data["sources"]) == 1
+            assert data["sources"][0]["sampled_route_bytes"]["direct"] == size
+            assert all(t not in report.read_text() for t in tickets)
+        else:
+            assert result.returncode != 0 and not report.exists()
+
+    def observe_full(record, pid):
+        deadline = time.monotonic() + 8
+        while time.monotonic() < deadline:
+            row = control(record, "observe")
+            assert row["source_pid"] == pid and row["sender_congestion_control"] == record["cc"]
+            assert row["active_omitted"] == row["recent_closed_omitted"] == 0
+            rows = row["active"] + row["recent_closed"]
+            ack = sum(r["transport_acked_body_bytes"] for r in rows)
+            prepared = sum(r["prepared_bytes"] for r in rows)
+            submitted = sum(r["quic_submitted_body_bytes"] for r in rows)
+            if ack == size:
+                assert prepared == submitted == row["prepared_lifetime_bytes"] == size
+                return {"sender_cc":record["cc"], "acked":ack, "prepared":prepared,
+                        "submitted":submitted, "uptime_ms":row["source_uptime_ms"]}
+            time.sleep(0.1)
+        raise AssertionError("cutover sender ACK did not match full receiver SHA")
+
+    original_stat = model.stat()
+    assert sha(model) == digest and original_stat.st_size == size
+    try:
+        # Anchor keeps the same isolated network namespace alive across all
+        # three source processes. No host listener or production port changes.
+        put_unit(anchor, f"[Unit]\nDescription=Disposable private cutover namespace\n"
+                 f"[Service]\nType=exec\nUser={owner}\nGroup={group}\n"
+                 "PrivateNetwork=true\nNoNewPrivileges=true\n"
+                 "ExecStart=/usr/bin/sleep infinity\n")
+        for cc in ("cubic", "bbr3"):
+            name = unique + "-cutover-" + cc
+            unit = name + ".service"
+            base = Path("/var/lib") / name
+            state = base / "state"
+            env_file = Path("/run") / (name + ".env")
+            for path in (base, env_file):
+                absent(path)
+            # Both units deliberately read one immutable model and exact ELF.
+            # Only their isolated state roots and selected policy differ.
+            text = template.read_text()
+            replacements = {
+                "User=burncloud-resident": "User=" + owner,
+                "Group=burncloud-resident": "Group=" + group,
+                "StateDirectory=burncloud-resident-seed": "StateDirectory=" + name,
+                "/etc/burncloud-resident-seed.env": str(env_file),
+                "/opt/burncloud-resident/burncloud": str(binary),
+                "/var/lib/burncloud-resident-seed/state": str(state),
+                "PrivateDevices=true": "PrivateDevices=true\nPrivateNetwork=true",
+                "[Unit]\n": "[Unit]\nJoinsNamespaceOf=" + anchor + "\n",
+            }
+            for old, new in replacements.items():
+                assert text.count(old) == 1
+                text = text.replace(old, new)
+            local = tmp / (name + ".env")
+            local.write_text(
+                f"BURNCLOUD_RESIDENT_FILE={model}\n"
+                f"BURNCLOUD_RESIDENT_SHA256={digest}\n"
+                f"BURNCLOUD_RESIDENT_BYTES={size}\n"
+                "BURNCLOUD_RESIDENT_IPV4=127.0.0.1\n"
+                f"BURNCLOUD_RESIDENT_PORT={port}\n"
+                f"BURNCLOUD_RESIDENT_UPLOAD_BPS={rate}\n"
+                f"BURNCLOUD_P2P_SENDER_CC={cc}\n"
+            )
+            sudo("install", "-m", "0600", local, env_file)
+            created.append(env_file)
+            put_unit(unit, text)
+            created.append(base)
+            records.append({"unit":unit, "root":state, "cc":cc})
+        ctl("daemon-reload")
+        for unit in installed:
+            sudo("systemd-analyze", "verify", Path("/run/systemd/system") / unit)
+        ctl("start", anchor)
+        anchor_pid = int(show(anchor, "MainPID"))
+        assert anchor_pid > 0
+        namespace = sudo("readlink", f"/proc/{anchor_pid}/ns/net").stdout.strip()
+        assert namespace != os.readlink("/proc/self/ns/net")
+        assert len(sudo("nsenter", "--target", str(anchor_pid), "--net", "ip", "-o", "link", "show").stdout.splitlines()) == 1
+        cubic, bbr = records
+        first_pid, first_id = start(cubic, bbr, namespace)
+        old = issue(cubic, "original-cubic")
+        fetch(first_pid, "original-cubic", old, True)
+        first = observe_full(cubic, first_pid)
+        stop(cubic)
+        bbr_pid, bbr_id = start(bbr, cubic, namespace)
+        assert bbr_id != first_id and bbr_pid != first_pid
+        fetch(bbr_pid, "old-cubic-on-bbr", old, False)
+        fresh_bbr = issue(bbr, "fresh-bbr")
+        fetch(bbr_pid, "fresh-bbr", fresh_bbr, True)
+        middle = observe_full(bbr, bbr_pid)
+        stop(bbr)
+        restored_pid, restored_id = start(cubic, bbr, namespace)
+        assert restored_id == first_id and restored_pid != first_pid
+        fetch(restored_pid, "stale-cubic-on-restore", old, False)
+        fetch(restored_pid, "stale-bbr-on-restore", fresh_bbr, False)
+        restored = issue(cubic, "new-cubic")
+        fetch(restored_pid, "restored-cubic", restored, True)
+        final = observe_full(cubic, restored_pid)
+        stop(cubic)
+        assert show(bbr["unit"], "MainPID") == "0"
+        after = sudo("nsenter", "--target", str(anchor_pid), "--net", "ss", "-H", "-u", "-l", "-n").stdout
+        assert not any(field.endswith(f":{port}") for field in after.split())
+        assert sha(model) == digest and model.stat().st_ino == original_stat.st_ino
+        assert model.stat().st_size == size and model.stat().st_mode == original_stat.st_mode
+        assert all(not (r["root"] / "p2p" / "state.json").exists() for r in records)
+        for record in records:
+            journal = sudo("journalctl", "-u", record["unit"], "--no-pager", "-o", "cat").stdout
+            assert all(t not in journal for t in tickets)
+        return {"result":"pass", "scope":"hosted private loopback only", "same_bind":True,
+                "distinct_roots":True, "sequential_stops":True, "new_bbr_identity":True,
+                "restored_cubic_identity":True, "stale_grants_denied":True,
+                "same_immutable_model":True, "model_sha256":digest, "bytes":size,
+                "full_sha_each_phase":True, "origin_bytes":0, "boot_enable_performed":False,
+                "cubic_before":first, "bbr3":middle, "cubic_after":final}
+    finally:
+        # Stop exact unique source units first, then the private anchor. Do not
+        # delete any source state if a stop is uncertain.
+        stopped = True
+        for unit in reversed(installed):
+            result = ctl("stop", unit, success=False)
+            stopped = stopped and result.returncode == 0 and show(unit, "MainPID") == "0"
+        if stopped:
+            for path in reversed(created):
+                assert unique in path.name
+                sudo("rm", "-rf", "--", path)
+            if installed:
+                ctl("daemon-reload")
+        else:
+            raise AssertionError("cutover owned unit not confirmed stopped; preserve files")
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--unit", required=True, type=Path)
@@ -290,7 +533,10 @@ def main():
             assert sha(model) == args.sha256 and sha(fixture) == args.sha256
             journal = sudo("journalctl", "-u", unit, "--no-pager", "-o", "cat")
             assert_redacted(journal)
+            cutover = cutover_fixture(args.unit, installed_binary, model, args.sha256, size,
+                                       manifest, receiver, tmp, unique)
             proof = {
+                "cutover": cutover,
                 "result": "pass", "scope": "actual systemd on disposable hosted Linux, private loopback only",
                 "source_sha": manifest["source_sha"], "binary_sha256": manifest["binary_sha256"],
                 "weight_sha256": args.sha256, "bytes": size,

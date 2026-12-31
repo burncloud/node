@@ -38,6 +38,49 @@ and remain readable without modification. Use a fresh isolated state root for
 a different policy; do not delete or edit an existing root or revive grants.
 The current BBR3 candidate is not a new default or a WAN performance claim.
 
+## Changing the resident sender policy on an existing approved bind
+
+Keep these two operations separate. The #201 one-shot source and original
+Windows EXE are the conditional warm-cache completion path; an explicit
+BBR3 resident source is an independent operational rollout, not a change to
+that already-delivered test.
+
+| Stage | Unit / root | Network / identity / grant |
+| --- | --- | --- |
+| Known-good CUBIC | Record exact installed ELF SHA, original unit, original environment file, state root, pinned immutable resource, CUBIC cap | Record the approved exact IP/UDP port and identity locally; prior grants remain short-lived. |
+| Staged BBR3 | Separate named unit, environment, dedicated state root, same verified ELF and original read-only file. Select BBR3 explicitly. | Same approved bind is reused sequentially, never concurrently; explicit owner-approved cap, fresh identity and fresh independent grants. |
+| Rollback | Original CUBIC unit and exact original root/ELF/environment/cap | Reuse original approved bind and verify original identity. Issue fresh grants; old ones never revive. |
+
+The fixed unit templates hard-code their state roots. Copy/render a **distinct**
+operator-approved instance of the template with matching `StateDirectory`,
+`EnvironmentFile`, `ExecStart --root`, and unique unit name. Do not edit an
+existing root marker to change the policy. Record paths and identities in the
+operator's private checklist only, never include plaintext tickets or keys.
+
+1. Before staging, independently verify the chosen executable and model/ZIP
+   lengths and SHA-256. Verify the proposed root is absent and explicitly
+   authorized, with no overlap with other services or historical data. Keep
+   the original model and CUBIC root unchanged. Review the actual host cap
+   allocation and obtain approval for any additional port or unit.
+2. With a single approved bind, stop only the named CUBIC unit and confirm
+   its MainPID is zero, inactive, control socket closed, and the exact
+   approved UDP bind is free. Keep its root and files. Do not stop unrelated
+   services to make a port available.
+3. Start only the staged BBR3 unit. Check owner, executable SHA, bound IP/port,
+   new identity, source PID, observed congestion control and rate. Issue a
+   fresh short grant. Old CUBIC ticket must be rejected. Test full independent
+   SHA and peer-only accounting before broader use.
+4. If the stage fails, or the owner chooses rollback, stop only the BBR3
+   unit and verify it released the binding. Restore the original CUBIC unit,
+   original marker/root and environment. Confirm original identity and
+   actual CUBIC policy; issue fresh grant and verify full transfer. Neither
+   old CUBIC nor BBR3 grant may be revived.
+
+The disposable hosted fixture exercises these three steps against one
+private loopback namespace and the same read-only GGUF. It does not install
+on a real server, enable boot startup, change a firewall, or validate WAN
+performance. No test or deployment is authorized simply by this checklist.
+
 ## Allocate the configured payload budget first
 
 Each process enforces its own payload cap, **not a shared host cap**. Two
