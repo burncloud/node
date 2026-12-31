@@ -485,6 +485,38 @@ jobs:
         env:
           ACCEPTANCE_GROUP: ${{ matrix.group }}
         run: bash scripts/ci-runtime-acceptance.sh "$ACCEPTANCE_GROUP"
+      - name: Actual out-of-order authorized peer attribution (local, no WAN)
+        id: late_source_attribution
+        if: matrix.group == 'core'
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          changed="$(git diff --name-only HEAD^1 HEAD)"
+          if ! grep -Eq '^(src/p2p/(download|stats)\.rs|scripts/test-live-peer-failover\.py)$' <<<"$changed"; then
+            echo 'Anonymous peer attempt attribution unchanged'
+            exit 0
+          fi
+          root="$(mktemp -d "$RUNNER_TEMP/late-source.XXXXXXXX")"
+          trap 'rm -rf -- "$root"' EXIT
+          model="$root/embed.gguf"
+          curl -fLsS --retry 1 --max-time 90 'https://registry.ollama.ai/v2/library/all-minilm/blobs/sha256:797b70c4edf85907fe0a49eb85811256f65fa0f7bf52166b147fd16be2be4662' -o "$model"
+          [[ $(stat -c '%s' "$model") == 45949216 ]]
+          printf '%s  %s\n' 797b70c4edf85907fe0a49eb85811256f65fa0f7bf52166b147fd16be2be4662 "$model" | sha256sum -c -
+          sudo unshare --net -- bash -c '
+            set -euo pipefail
+            ip link set lo up
+            [[ $(ip -o link show | wc -l) == 1 ]]
+            runuser -u "$1" -- env BURNCLOUD_TEST_OFFICIAL_BUNDLE="$2" python3 "$3" --binary "$4" --fixture "$5" --manifest "$6" --source-sha "$7" --report "$8" --late-source-only
+          ' _ "$(id -un)" "$BURNCLOUD_TEST_OFFICIAL_BUNDLE" "$PWD/scripts/test-live-peer-failover.py" "$PWD/target/release/burncloud" "$model" "$PWD/dist/release-candidate.json" "$(git rev-parse HEAD)" "$RUNNER_TEMP/late-source-attribution-evidence.json"
+          echo 'proved=true' >> "$GITHUB_OUTPUT"
+      - name: Publish actual anonymous source attribution evidence
+        if: matrix.group == 'core' && steps.late_source_attribution.outputs.proved == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: burncloud-node-late-source-attribution-evidence
+          path: ${{ runner.temp }}/late-source-attribution-evidence.json
+          if-no-files-found: error
+          retention-days: 7
       - name: Actual pinned Qwen3-4B hard non-thinking product answer (CPU only)
         id: qwen3_product
         if: matrix.group == 'resilience'
