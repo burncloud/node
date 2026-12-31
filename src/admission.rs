@@ -2,6 +2,25 @@
 //! Counts describe this worker, not physical GPU residency or utilization.
 use serde::Serialize;
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant, SystemTime};
+
+pub(crate) const MAX_OWNER_LEASE_SECONDS: u64 = 24 * 60 * 60;
+
+#[derive(Clone, Debug)]
+struct SharedLease {
+    deadline: Instant,
+    wall_started: SystemTime,
+    wall_deadline: SystemTime,
+    duration_seconds: u64,
+}
+
+#[derive(Serialize)]
+pub(crate) struct SharedLeaseObservation {
+    schema: u8,
+    state: &'static str,
+    duration_seconds: Option<u64>,
+    remaining_ms: Option<u64>,
+}
 
 #[derive(Clone)]
 pub struct Admission(Arc<Mutex<State>>);
@@ -13,6 +32,10 @@ pub struct State {
     pub accepting_shared_work: bool,
     #[serde(skip)]
     shared_epoch: u64,
+    #[serde(skip)]
+    shared_lease: Option<SharedLease>,
+    #[serde(skip)]
+    shared_lease_expired: bool,
     pub queued: usize,
     pub active: usize,
     pub queue_capacity: usize,
@@ -61,6 +84,39 @@ impl State {
     pub(crate) fn shared_revision(&self) -> u64 {
         self.shared_epoch
     }
+
+    /// Owner-local advisory snapshot. The same lock enforces expiration at
+    /// every real admission check; a wall-clock bound may shorten (never extend)
+    /// the monotonic bound after suspension or a forward clock correction.
+    pub(crate) fn shared_lease_observation(&self) -> SharedLeaseObservation {
+        let (state, duration_seconds, remaining_ms) = match &self.shared_lease {
+            Some(lease) => (
+                "bounded",
+                Some(lease.duration_seconds),
+                Some(
+                    lease
+                        .deadline
+                        .saturating_duration_since(Instant::now())
+                        .min(
+                            lease
+                                .wall_deadline
+                                .duration_since(SystemTime::now())
+                                .unwrap_or_default(),
+                        )
+                        .as_millis() as u64,
+                ),
+            ),
+            None if self.shared_lease_expired => ("expired", None, None),
+            None if self.accepting_shared_work => ("manual", None, None),
+            None => ("closed", None, None),
+        };
+        SharedLeaseObservation {
+            schema: 1,
+            state,
+            duration_seconds,
+            remaining_ms,
+        }
+    }
 }
 
 impl Admission {
@@ -69,6 +125,8 @@ impl Admission {
             accepting_new_work: true,
             accepting_shared_work: false,
             shared_epoch: 0,
+            shared_lease: None,
+            shared_lease_expired: false,
             queued: 0,
             active: 0,
             queue_capacity,
@@ -83,7 +141,9 @@ impl Admission {
 
     pub fn lock(&self) -> MutexGuard<'_, State> {
         // No external/user code is executed while holding this lock.
-        self.0.lock().unwrap()
+        let mut state = self.0.lock().unwrap();
+        Self::expire_shared_locked(&mut state, Instant::now(), SystemTime::now());
+        state
     }
 
     pub fn snapshot(&self) -> State {
@@ -101,7 +161,20 @@ impl Admission {
 
     pub(crate) fn revoke_locked(state: &mut State) {
         state.accepting_shared_work = false;
+        state.shared_lease = None;
+        state.shared_lease_expired = false;
         state.shared_epoch = state.shared_epoch.wrapping_add(1);
+    }
+
+    fn expire_shared_locked(state: &mut State, now: Instant, wall_now: SystemTime) {
+        if state.shared_lease.as_ref().is_some_and(|lease| {
+            now >= lease.deadline
+                || wall_now >= lease.wall_deadline
+                || wall_now < lease.wall_started
+        }) {
+            Self::revoke_locked(state);
+            state.shared_lease_expired = true;
+        }
     }
 
     pub fn revoke_shared(&self) -> State {
@@ -125,7 +198,7 @@ impl Admission {
     /// Explicit owner activation begins closed. A pause/revocation occurring
     /// while verification or warm-up is running invalidates this epoch.
     pub fn begin_shared_activation(&self) -> Result<u64, Draining> {
-        Self::begin_activation_locked(&mut self.lock())
+        Self::begin_activation_locked(&mut self.lock(), None)
     }
 
     /// Optional owner UI compare-and-begin: a pause or another activation
@@ -135,19 +208,38 @@ impl Admission {
     pub(crate) fn begin_guarded_shared_activation(
         &self,
         expected_revision: u64,
+        lease_seconds: Option<u64>,
     ) -> Result<Option<u64>, Draining> {
         let mut state = self.lock();
         if state.shared_epoch != expected_revision || state.accepting_shared_work {
             return Ok(None);
         }
-        Self::begin_activation_locked(&mut state).map(Some)
+        Self::begin_activation_locked(&mut state, lease_seconds).map(Some)
     }
 
-    fn begin_activation_locked(state: &mut State) -> Result<u64, Draining> {
+    fn begin_activation_locked(
+        state: &mut State,
+        lease_seconds: Option<u64>,
+    ) -> Result<u64, Draining> {
         if !state.accepting_new_work {
             return Err(Draining);
         }
+        let lease = match lease_seconds {
+            Some(seconds) if (1..=MAX_OWNER_LEASE_SECONDS).contains(&seconds) => {
+                let duration = Duration::from_secs(seconds);
+                let wall_started = SystemTime::now();
+                Some(SharedLease {
+                    deadline: Instant::now().checked_add(duration).ok_or(Draining)?,
+                    wall_started,
+                    wall_deadline: wall_started.checked_add(duration).ok_or(Draining)?,
+                    duration_seconds: seconds,
+                })
+            }
+            Some(_) => return Err(Draining),
+            None => None,
+        };
         Self::revoke_locked(state);
+        state.shared_lease = lease;
         Ok(state.shared_epoch)
     }
 
@@ -163,6 +255,7 @@ impl Admission {
     /// Use under the same admission lock as queue reservation and try_send.
     /// Stale readiness or a concurrent revoke cannot admit new shared work.
     pub fn require_activation(&self, state: &mut State, epoch: u64) -> Result<(), SharedClosed> {
+        Self::expire_shared_locked(state, Instant::now(), SystemTime::now());
         if !state.accepting_new_work || state.accepting_shared_work || state.shared_epoch != epoch {
             state.rejected_draining = state.rejected_draining.saturating_add(1);
             return Err(SharedClosed);
@@ -181,6 +274,7 @@ impl Admission {
     }
 
     pub fn require_shared(&self, state: &mut State, epoch: u64) -> Result<(), SharedClosed> {
+        Self::expire_shared_locked(state, Instant::now(), SystemTime::now());
         if !state.accepting_new_work || !state.accepting_shared_work || state.shared_epoch != epoch
         {
             state.rejected_draining = state.rejected_draining.saturating_add(1);
@@ -336,17 +430,153 @@ mod tests {
     }
 
     #[test]
+    fn bounded_shared_lease_expires_before_warmup_can_reopen() {
+        let gate = Admission::new(2);
+        let initial = gate.snapshot().shared_revision();
+        assert!(
+            gate.begin_guarded_shared_activation(initial, Some(0))
+                .is_err()
+        );
+        assert_eq!(gate.snapshot().shared_revision(), initial);
+        assert!(
+            gate.begin_guarded_shared_activation(initial, Some(MAX_OWNER_LEASE_SECONDS + 1))
+                .is_err()
+        );
+        assert_eq!(gate.snapshot().shared_revision(), initial);
+        let epoch = gate
+            .begin_guarded_shared_activation(initial, Some(60))
+            .unwrap()
+            .unwrap();
+        {
+            let mut state = gate.lock();
+            assert_eq!(state.shared_lease_observation().state, "bounded");
+            state.shared_lease.as_mut().unwrap().deadline = Instant::now();
+            assert!(gate.require_activation(&mut state, epoch).is_err());
+        }
+        assert!(!gate.finish_shared_activation(epoch));
+        let state = gate.snapshot();
+        assert_eq!(state.shared_lease_observation().state, "expired");
+        assert!(state.accepting_new_work && !state.accepting_shared_work);
+        assert_eq!(state.accepted, 0);
+        assert_eq!(
+            gate.begin_guarded_shared_activation(epoch, Some(60))
+                .unwrap(),
+            None
+        );
+        let next = gate
+            .begin_guarded_shared_activation(state.shared_revision(), Some(60))
+            .unwrap()
+            .unwrap();
+        assert!(gate.finish_shared_activation(next));
+        assert!(gate.shared_available(next));
+        assert!(!gate.revoke_shared_epoch(epoch));
+        assert!(gate.shared_available(next));
+    }
+
+    #[test]
+    fn actual_short_lease_expires_at_next_admission_without_background_timer() {
+        let gate = Admission::new(2);
+        let epoch = gate
+            .begin_guarded_shared_activation(0, Some(1))
+            .unwrap()
+            .unwrap();
+        assert!(gate.finish_shared_activation(epoch));
+        assert!(gate.shared_available(epoch));
+        std::thread::sleep(Duration::from_millis(1100));
+        assert!(!gate.shared_available(epoch));
+        let snapshot = gate.snapshot();
+        assert_eq!(snapshot.shared_lease_observation().state, "expired");
+        assert!(snapshot.accepting_new_work && !snapshot.accepting_shared_work);
+        assert_eq!(snapshot.accepted, 0);
+    }
+
+    #[test]
+    fn bounded_lease_wall_clock_can_shorten_but_not_extend_monotonic_expiry() {
+        let gate = Admission::new(2);
+        let epoch = gate
+            .begin_guarded_shared_activation(0, Some(60))
+            .unwrap()
+            .unwrap();
+        assert!(gate.finish_shared_activation(epoch));
+        {
+            let mut state = gate.lock();
+            let lease = state.shared_lease.as_mut().unwrap();
+            lease.wall_deadline = SystemTime::now();
+        }
+        assert!(!gate.shared_available(epoch));
+        assert_eq!(gate.snapshot().shared_lease_observation().state, "expired");
+        let next = gate
+            .begin_guarded_shared_activation(gate.snapshot().shared_revision(), Some(60))
+            .unwrap()
+            .unwrap();
+        assert!(gate.finish_shared_activation(next));
+        {
+            let mut state = gate.lock();
+            let lease = state.shared_lease.as_mut().unwrap();
+            lease.wall_started = SystemTime::now()
+                .checked_add(Duration::from_secs(3600))
+                .unwrap();
+        }
+        assert!(!gate.shared_available(next));
+        assert_eq!(gate.snapshot().shared_lease_observation().state, "expired");
+    }
+
+    #[test]
+    fn bounded_shared_lease_expiry_keeps_admitted_work_and_local_intake() {
+        let gate = Admission::new(2);
+        let epoch = gate
+            .begin_guarded_shared_activation(0, Some(60))
+            .unwrap()
+            .unwrap();
+        assert!(gate.finish_shared_activation(epoch));
+        let mut ticket = {
+            let mut state = gate.lock();
+            gate.require_shared(&mut state, epoch).unwrap();
+            let ticket = gate.reserve(&mut state).unwrap();
+            state.accepted += 1;
+            ticket
+        };
+        ticket.start();
+        {
+            let mut state = gate.lock();
+            state.shared_lease.as_mut().unwrap().deadline = Instant::now();
+            assert!(gate.require_shared(&mut state, epoch).is_err());
+            assert_eq!((state.accepted, state.active, state.queued), (1, 1, 0));
+        }
+        assert!(!gate.shared_available(epoch));
+        assert_eq!(gate.snapshot().shared_lease_observation().state, "expired");
+        ticket.finish(true);
+        let state = gate.snapshot();
+        assert_eq!((state.accepted, state.completed, state.active), (1, 1, 0));
+        assert!(state.accepting_new_work && !state.accepting_shared_work);
+        gate.set_accepting(false);
+        assert!(gate.set_accepting(true).accepting_new_work);
+        assert!(!gate.snapshot().accepting_shared_work);
+        assert_eq!(gate.snapshot().shared_lease_observation().state, "closed");
+        assert_eq!(
+            Admission::new(2)
+                .snapshot()
+                .shared_lease_observation()
+                .state,
+            "closed"
+        );
+    }
+
+    #[test]
     fn guarded_activation_rejects_stale_snapshot_before_any_reservation() {
         let gate = Admission::new(2);
         let stale = gate.snapshot().shared_revision();
         gate.set_accepting(false);
         assert!(
-            gate.begin_guarded_shared_activation(gate.snapshot().shared_revision())
+            gate.begin_guarded_shared_activation(gate.snapshot().shared_revision(), None)
                 .is_err()
         );
         gate.set_accepting(true);
         let before = gate.snapshot();
-        assert_eq!(gate.begin_guarded_shared_activation(stale).unwrap(), None);
+        assert_eq!(
+            gate.begin_guarded_shared_activation(stale, None).unwrap(),
+            None
+        );
         let after = gate.snapshot();
         assert_eq!(after.shared_revision(), before.shared_revision());
         assert_eq!(after.accepted, before.accepted);
@@ -354,28 +584,34 @@ mod tests {
         assert!(!after.accepting_shared_work);
 
         let epoch = gate
-            .begin_guarded_shared_activation(after.shared_revision())
+            .begin_guarded_shared_activation(after.shared_revision(), None)
             .unwrap()
             .unwrap();
         // A repeated request carrying the exact previous snapshot has no
         // effect, even when verification/activation is in flight.
         assert_eq!(
-            gate.begin_guarded_shared_activation(after.shared_revision())
+            gate.begin_guarded_shared_activation(after.shared_revision(), None)
                 .unwrap(),
             None
         );
         assert!(gate.finish_shared_activation(epoch));
         assert!(gate.shared_available(epoch));
         assert_eq!(
-            gate.begin_guarded_shared_activation(after.shared_revision())
+            gate.begin_guarded_shared_activation(after.shared_revision(), None)
                 .unwrap(),
             None
         );
         assert!(gate.shared_available(epoch));
-        assert_eq!(gate.begin_guarded_shared_activation(epoch).unwrap(), None);
+        assert_eq!(
+            gate.begin_guarded_shared_activation(epoch, None).unwrap(),
+            None
+        );
         assert!(gate.shared_available(epoch));
         gate.revoke_shared();
-        assert_eq!(gate.begin_guarded_shared_activation(epoch).unwrap(), None);
+        assert_eq!(
+            gate.begin_guarded_shared_activation(epoch, None).unwrap(),
+            None
+        );
         assert!(!gate.shared_available(epoch));
     }
 

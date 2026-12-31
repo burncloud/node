@@ -180,17 +180,35 @@ def activate_with_fresh_guard(server, worker, key, *, exercise_invalid=False):
                       {**guard, "instance_id": altered_first(guard["instance_id"])}, 409)
         guarded_denied(server, worker, key,
                       {**guard, "model_sha256": "sha256:" + altered_first(CHAT_SHA)}, 409)
+    before = wait_state(server, lambda s: s["state"]["active"] == 0 and s["state"]["queued"] == 0)
+    usage = shared_usage(server)
+    refused, _ = server.request("/api/worker/consent", {
+        "accepting_shared_work": True, "lease_seconds": 3600,
+    })
+    require(refused == 400, "bounded lease without explicit fresh owner guard was accepted")
+    require(server.checked("/api/admission") == before and shared_usage(server) == usage,
+            "invalid lease changed admission or usage")
     status = server.checked("/api/worker/consent", {
-        "accepting_shared_work": True, "expected_owner_guard": guard,
+        "accepting_shared_work": True, "expected_owner_guard": guard, "lease_seconds": 3600,
     })
     require(status["accepting_shared_work"] is True and status["ready"] is True,
             "fresh guarded owner activation did not reach verified readiness")
+    lease = status["owner_shared_lease"]
+    require(set(lease) == {"schema", "state", "duration_seconds", "remaining_ms"}
+            and lease["schema"] == 1 and lease["state"] == "bounded"
+            and lease["duration_seconds"] == 3600
+            and type(lease["remaining_ms"]) is int and 0 < lease["remaining_ms"] <= 3600000,
+            "bounded owner lease missing or invalid")
     newer = owner_guard(server)
     require(newer["instance_id"] == guard["instance_id"]
             and int(newer["revision"]) == int(guard["revision"]) + 1,
             "owner activation did not consume the displayed revision")
     guarded_denied(server, worker, key, guard, 409, ready_after=True)
     guarded_denied(server, worker, key, newer, 409, ready_after=True)
+    after = server.checked("/api/worker/consent")["owner_shared_lease"]
+    require(after["state"] == "bounded" and after["duration_seconds"] == 3600
+            and 0 < after["remaining_ms"] <= lease["remaining_ms"],
+            "replay renewed the lease")
     return newer
 
 
@@ -782,7 +800,16 @@ def main():
                 tokens+=assert_real(send(worker,PATH,payload(),key=key))
                 # Reboot while explicitly paused. Existing local API reopens as
                 # documented, but separate shared eligibility must fail closed.
-                server.checked("/api/worker/consent",{"accepting_shared_work":False})
+                paused = server.checked("/api/worker/consent",{"accepting_shared_work":False})
+                require(paused["owner_shared_lease"] == {"schema":1,"state":"closed","duration_seconds":None,"remaining_ms":None},
+                        "explicit pause did not revoke bounded lease")
+                report["owner_shared_lease"] = {
+                    "scope": "actual same-host bounded consent; expiry race proven by deterministic Rust tests",
+                    "unguarded_lease_refused_without_admission_or_usage": True,
+                    "actual_guarded_bounded_activation": True,
+                    "replay_did_not_extend": True,
+                    "pause_cleared_lease": True,
+                }
                 ready(worker,key,False)
                 before_local=shared_usage(server)
                 local=server.checked('/api/generate',{'model':ALIAS,'prompt':'hello','options':{'num_predict':2},'stream':False})
@@ -803,6 +830,9 @@ def main():
                         "shared consent did not fail closed on reboot")
                 require_zero_shared_usage(server)
                 report['shared_usage_observation']['restart_reset']=True
+                require(server.checked("/api/worker/consent")["owner_shared_lease"]["state"] == "closed",
+                        "restart restored bounded lease")
+                report["owner_shared_lease"]["restart_closed"] = True
                 require(owner_guard(server)["instance_id"] != old_process_guard["instance_id"],
                         "owner consent instance did not change on restart")
                 guarded_denied(server, worker, key, old_process_guard, 409)

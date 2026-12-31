@@ -167,7 +167,7 @@ dialog footer{margin-top:20px}
 #smartStatus.ready{color:var(--online)}
 #ownerPanel{margin:12px 0;padding:12px;border:1px solid var(--line);border-radius:12px;background:var(--side)}
 #ownerPanel h3{margin:0;font-size:14px}
-#ownerState,#ownerCounts,#ownerNote,#sharedUsageState,#sharedUsageChat,#sharedUsageEmbed,#sharedUsageNote,#sharedConsentTarget,#sharedConsentState{font-size:12px;line-height:1.6;overflow-wrap:anywhere}
+#ownerState,#ownerCounts,#ownerNote,#sharedUsageState,#sharedUsageChat,#sharedUsageEmbed,#sharedUsageNote,#sharedConsentTarget,#sharedConsentState,#sharedLeaseStatus{font-size:12px;line-height:1.6;overflow-wrap:anywhere}
 #ownerState.ready{color:var(--online)}
 #ownerButtons{display:flex;gap:8px;flex-wrap:wrap}
 #ownerButtons button{padding:7px 10px;border:1px solid var(--line);border-radius:8px;font-size:13px}
@@ -347,6 +347,15 @@ dialog footer{margin-top:20px}
   </div>
   <div id="sharedConsentControls" hidden>
    <p id="sharedConsentTarget" class="muted"></p>
+   <p id="sharedLeaseStatus" class="muted" role="status"></p>
+   <label for="sharedLeaseSeconds" data-t="本次共享时长|Sharing duration"></label>
+   <select id="sharedLeaseSeconds" disabled>
+    <option value="900" data-t="15 分钟|15 minutes">15 分钟</option>
+    <option value="1800" selected data-t="30 分钟|30 minutes">30 分钟</option>
+    <option value="3600" data-t="1 小时|1 hour">1 小时</option>
+    <option value="14400" data-t="4 小时|4 hours">4 小时</option>
+    <option value="86400" data-t="24 小时|24 hours">24 小时</option>
+   </select>
    <div class="row">
     <button id="sharedConsentEnable" type="button" disabled data-t="授权共享接单|Authorize shared intake"></button>
     <button id="sharedConsentPause" type="button" disabled data-t="关闭共享接单|Close shared intake"></button>
@@ -828,6 +837,23 @@ let sharedUsageSnapshot=null, sharedUsageState='idle', sharedUsageReader=null;
 // A local snapshot is not consent. Keep an uncertain activation closable
 // within this page, without storing guards or granting anything automatically.
 let sharedConsentSnapshot=null, sharedConsentAction=null, sharedConsentMayBeOpen=false, sharedConsentState='idle';
+function validSharedLease(value,accepting,busy) {
+  if(!value||typeof value!=='object'||Object.keys(value).length!==4||value.schema!==1)return null;
+  if(value.state==='bounded'){
+    const duration=value.duration_seconds,remaining=value.remaining_ms;
+    if(!Number.isSafeInteger(duration)||duration<1||duration>86400||
+       !Number.isSafeInteger(remaining)||remaining<0||remaining>duration*1000||
+       (!accepting&&!busy))return null;
+    return {state:'bounded',duration,remaining};
+  }
+  if(!['closed','manual','expired'].includes(value.state)||value.duration_seconds!==null||value.remaining_ms!==null||
+     (value.state==='manual')!==accepting)return null;
+  return {state:value.state,duration:null,remaining:null};
+}
+function selectedSharedLease() {
+  const value=$('sharedLeaseSeconds').value;
+  return ['900','1800','3600','14400','86400'].includes(value)?Number(value):null;
+}
 function validSharedConsent(report) {
   if(report?.scope!=='authenticated loopback Worker only; closed on restart or local owner pause'||
      typeof report.accepting_shared_work!=='boolean'||typeof report.ready!=='boolean'||
@@ -845,22 +871,27 @@ function validSharedConsent(report) {
     profile={dims,cap,digest,recovery:report.embedding_recovery_enabled};
   }
   const busy=report.owner_activation_in_progress,g=report.owner_activation_guard;
+  const lease=validSharedLease(report.owner_shared_lease,report.accepting_shared_work,busy);
+  if(!lease)return null;
   if(busy) {
     if(g!==null)return null;
-    return {accepting:report.accepting_shared_work,ready:report.ready,busy,model:report.model,modality:report.modality,profile,guard:null};
+    return {accepting:report.accepting_shared_work,ready:report.ready,busy,model:report.model,modality:report.modality,profile,lease,guard:null};
   }
   if(!g||typeof g!=='object'||Object.keys(g).length!==4||g.schema!==1||
      typeof g.instance_id!=='string'||!/^[0-9a-f]{32}$/.test(g.instance_id)||
      typeof g.model_sha256!=='string'||!/^sha256:[0-9a-f]{64}$/.test(g.model_sha256)||
      typeof g.revision!=='string'||!/^(0|[1-9][0-9]{0,19})$/.test(g.revision)||
      (g.revision.length===20&&g.revision>'18446744073709551615'))return null;
-  return {accepting:report.accepting_shared_work,ready:report.ready,busy,model:report.model,modality:report.modality,profile,
+  return {accepting:report.accepting_shared_work,ready:report.ready,busy,model:report.model,modality:report.modality,profile,lease,
     guard:{schema:1,instance_id:g.instance_id,revision:g.revision,model_sha256:g.model_sha256}};
 }
-function mayEnableShared() {
+function mayChooseSharedLease() {
   const s=sharedConsentSnapshot;
   return !!(s?.guard&&!s.accepting&&!s.busy&&!sharedConsentAction&&!sharedUsageReader&&
     !ownerBusy&&ownerSnapshot?.state?.accepting_new_work===true&&$('manager').open);
+}
+function mayEnableShared() {
+  return mayChooseSharedLease()&&selectedSharedLease()!==null;
 }
 function mayPauseShared() {
   const s=sharedConsentSnapshot;
@@ -870,8 +901,15 @@ function mayPauseShared() {
 function renderSharedConsent() {
   const s=sharedConsentSnapshot, active=sharedConsentAction;
   $('sharedConsentControls').hidden=!(s||active||sharedConsentMayBeOpen);
+  $('sharedLeaseSeconds').disabled=!mayChooseSharedLease();
   $('sharedConsentEnable').disabled=!mayEnableShared();
   $('sharedConsentPause').disabled=!mayPauseShared();
+  const lease=s?.lease;
+  $('sharedLeaseStatus').textContent=lease?.state==='bounded'?
+    t('本次限时共享|Bounded sharing')+' · '+Math.floor(lease.duration/60)+'m '+(lease.duration%60)+'s'+' · '+t('读取时剩余|Remaining at observation')+': '+Math.floor(lease.remaining/60000)+'m '+Math.floor((lease.remaining%60000)/1000)+'s':
+    lease?.state==='expired'?t('共享时限已到，须重新读取并明确授权。|Sharing duration expired; read and explicitly authorize again.'):
+    lease?.state==='manual'?t('手动模式：没有自动到期时间，可关闭共享接单。|Manual mode: no automatic expiry; close shared intake when finished.'):
+    lease?.state==='closed'?t('共享时限未开启。|No sharing lease is open.'):'';
   $('sharedConsentTarget').textContent=s?(t('已配置模型|Configured model')+': '+s.model+
     ' · '+(s.modality==='chat'?t('对话|Chat'):t('向量|Embedding'))+
     (s.guard?' · '+s.guard.model_sha256:'')+
@@ -894,9 +932,9 @@ function applySharedConsent(report) {
 }
 async function setSharedConsent(accepting) {
   if(accepting?!mayEnableShared():!mayPauseShared())return;
-  const s=sharedConsentSnapshot;
+  const s=sharedConsentSnapshot,seconds=accepting?selectedSharedLease():null;
   const prompt=accepting?
-    t('确认授权本机认证 Worker 接收共享任务？这将校验并预热已配置模型，不代表公网接入或收益。|Authorize this authenticated local Worker to accept shared jobs? This verifies and warms the configured model, not public access or earnings.')+'\n'+s.model+'\n'+s.guard.model_sha256+
+    t('确认授权本机认证 Worker 接收共享任务？这将校验并预热已配置模型，不代表公网接入或收益。|Authorize this authenticated local Worker to accept shared jobs? This verifies and warms the configured model, not public access or earnings.')+'\n'+t('本次最长共享分钟数（包含校验、预热，不自动续期）|Maximum sharing minutes (includes verification and warm-up, no renewal)')+': '+seconds/60+'\n'+s.model+'\n'+s.guard.model_sha256+
       (s.profile?'\n'+t('服务配置摘要|Serving profile')+' '+s.profile.digest+'\n'+t('维数|Dimensions')+' '+s.profile.dims+' · '+t('输入上限|Input cap')+' '+s.profile.cap+
         ' · '+t('恢复读取|Recovery')+' '+(s.profile.recovery?t('开启|On'):t('关闭|Off')):''):
     t('确认关闭共享接单？已接任务可继续，不代表释放显存。|Close shared intake? Admitted jobs may continue; this does not prove GPU memory release.');
@@ -904,7 +942,7 @@ async function setSharedConsent(accepting) {
   // A guarded enable can be superseded by an explicit unconditional pause.
   // If pause arrives first it advances the backend revision and makes the
   // old enable stale. A superseded HTTP response must never restore the UI.
-  const body=accepting?{accepting_shared_work:true,expected_owner_guard:s.guard}:{accepting_shared_work:false};
+  const body=accepting?{accepting_shared_work:true,expected_owner_guard:s.guard,lease_seconds:seconds}:{accepting_shared_work:false};
   const prior=sharedConsentAction,controller=new AbortController(),epoch=ownerEpoch;
   const action={kind:accepting?'enable':'pause',controller};sharedConsentAction=action;
   prior?.controller.abort();
@@ -920,7 +958,8 @@ async function setSharedConsent(accepting) {
     if(sharedConsentAction!==action||epoch!==ownerEpoch)return;
     const usage=validSharedUsage(report),consent=validSharedConsent(report);
     if(!usage||!consent||consent.accepting!==accepting||
-       (accepting&&(!consent.ready||consent.busy))||(!accepting&&consent.ready))throw new Error('unconfirmed action');
+       (accepting&&(!consent.ready||consent.busy||consent.lease.state!=='bounded'||consent.lease.duration!==seconds||consent.lease.remaining===0))||
+       (!accepting&&(consent.ready||consent.lease.state!=='closed')))throw new Error('unconfirmed action');
     sharedUsageSnapshot={...usage,observed:new Date().toISOString()};sharedUsageState='ready';
     applySharedConsent(report);sharedConsentState=accepting?'enabled':'paused';
   } catch(_) {
@@ -938,6 +977,7 @@ async function setSharedConsent(accepting) {
     }
   }
 }
+$('sharedLeaseSeconds').onchange=renderSharedConsent;
 $('sharedConsentEnable').onclick=()=>setSharedConsent(true);
 $('sharedConsentPause').onclick=()=>setSharedConsent(false);
 function validSharedUsage(report) {

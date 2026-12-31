@@ -22,6 +22,7 @@ const report=(revision='0',accepting=false,busy=false)=>({
  scope:'authenticated loopback Worker only; closed on restart or local owner pause',
  accepting_shared_work:accepting,ready:accepting&&!busy,model:'resilience-chat:latest',modality:'chat',
  owner_activation_in_progress:busy,owner_activation_guard:busy?null:{schema:1,instance_id:instance,revision,model_sha256:pin},
+ owner_shared_lease:accepting?{schema:1,state:'bounded',duration_seconds:1800,remaining_ms:1799000}:{schema:1,state:'closed',duration_seconds:null,remaining_ms:null},
  shared_usage_observation:{schema:1,available:true,reset_on_restart:true,scope:'process-local completed owner-shared engine jobs; not proof of delivery, billing, or payment',chat:{completed_jobs:0,input_tokens:0,output_tokens:0},embedding:{completed_jobs:0,input_tokens:0}}
 });
 const response=(status,body)=>({status,ok:status>=200&&status<300,json:async()=>body});
@@ -38,16 +39,26 @@ function good(f){const x=report();f(x);assert.ok(validSharedConsent(x));passed++
  bad(x=>x.owner_activation_guard.extra='raw');bad(x=>x.owner_activation_guard=null);
  bad(x=>x.model='Library/thing:latest');bad(x=>x.model='model');bad(x=>x.model='registry.ollama.ai/thing:latest');
  const embed=x=>Object.assign(x,{modality:'embedding',embedding_dimensions:384,embedding_input_token_cap:512,serving_profile_sha256:pin,embedding_recovery_enabled:false});
+ good(x=>x.owner_shared_lease={schema:1,state:'expired',duration_seconds:null,remaining_ms:null});
+ good(x=>{x.accepting_shared_work=true;x.ready=true;x.owner_shared_lease={schema:1,state:'manual',duration_seconds:null,remaining_ms:null}});
+ good(x=>{x.owner_activation_in_progress=true;x.owner_activation_guard=null;x.owner_shared_lease={schema:1,state:'bounded',duration_seconds:1,remaining_ms:500}});
+ bad(x=>delete x.owner_shared_lease);bad(x=>x.owner_shared_lease.extra='private');
+ bad(x=>x.owner_shared_lease.duration_seconds=1);
+ bad(x=>x.owner_shared_lease={schema:1,state:'bounded',duration_seconds:86401,remaining_ms:100});
+ bad(x=>{x.accepting_shared_work=true;x.ready=true;x.owner_shared_lease={schema:1,state:'bounded',duration_seconds:60,remaining_ms:60001}});
+ bad(x=>{x.accepting_shared_work=true;x.ready=true;x.owner_shared_lease={schema:1,state:'expired',duration_seconds:null,remaining_ms:null}});
+ bad(x=>x.owner_shared_lease={schema:1,state:'bounded',duration_seconds:1800,remaining_ms:1000});
  good(embed);bad(x=>{embed(x);x.embedding_dimensions=0});bad(x=>{embed(x);x.embedding_input_token_cap=15});
  bad(x=>{embed(x);x.serving_profile_sha256='bad'});bad(x=>{embed(x);x.embedding_recovery_enabled='false'});
- ownerSnapshot={state:{accepting_new_work:true}}; $('manager').open=true;renderSharedUsage();
+ ownerSnapshot={state:{accepting_new_work:true}}; $('manager').open=true;$('sharedLeaseSeconds').value='1800';renderSharedUsage();
  assert.equal(calls.length,0);assert.equal($('sharedConsentControls').hidden,true);passed++;
  handler=()=>response(200,report());await readSharedUsage();
  assert.equal(calls.length,1);assert.equal(calls[0].method,'GET');assert.equal(mayEnableShared(),true);passed++;
+ $('sharedLeaseSeconds').value='0';assert.equal(mayEnableShared(),false);assert.equal($('sharedLeaseSeconds').disabled,false);$('sharedLeaseSeconds').value='1800';passed++;
  assert.ok(!$('sharedConsentTarget').textContent.includes(instance));assert.ok($('sharedConsentTarget').textContent.includes(pin));passed++;
- acceptPrompt=false;await setSharedConsent(true);assert.equal(calls.length,1);assert.ok(prompts.at(-1).includes(pin));passed++;
+ acceptPrompt=false;await setSharedConsent(true);assert.equal(calls.length,1);assert.ok(prompts.at(-1).includes(pin));assert.ok(prompts.at(-1).includes('Maximum sharing minutes (includes verification and warm-up, no renewal): 30'));passed++;
  acceptPrompt=true;handler=()=>response(409,{});await setSharedConsent(true);
- assert.equal(calls.length,2);assert.deepEqual(calls.at(-1).body,{accepting_shared_work:true,expected_owner_guard:report().owner_activation_guard});
+ assert.equal(calls.length,2);assert.deepEqual(calls.at(-1).body,{accepting_shared_work:true,expected_owner_guard:report().owner_activation_guard,lease_seconds:1800});
  assert.equal(sharedConsentState,'conflict');assert.equal(sharedUsageSnapshot,null);assert.equal(mayPauseShared(),true);passed++;
  handler=()=>response(200,report('1'));await readSharedUsage();assert.equal(calls.length,3);assert.equal(mayEnableShared(),true);
  ownerSnapshot.state.accepting_new_work=false;assert.equal(mayEnableShared(),false);ownerSnapshot.state.accepting_new_work=true;passed++;
@@ -62,6 +73,14 @@ function good(f){const x=report();f(x);assert.ok(validSharedConsent(x));passed++
  finish(response(200,report('6',true)));await closing;assert.equal(sharedConsentSnapshot,null);assert.equal(sharedConsentState,'unknown');assert.equal(sharedConsentMayBeOpen,true);
  $('manager').open=true;assert.equal(mayPauseShared(),true);passed++;
  handler=()=>response(200,report('7'));await setSharedConsent(false);assert.equal(sharedConsentMayBeOpen,false);assert.equal(sharedConsentState,'paused');passed++;
+ handler=()=>response(200,report('8'));await readSharedUsage();$('sharedLeaseSeconds').value='900';
+ handler=()=>response(200,report('9',true));await setSharedConsent(true);
+ assert.equal(calls.at(-1).body.lease_seconds,900);assert.equal(sharedConsentState,'unknown');assert.equal(sharedConsentMayBeOpen,true);passed++;
+ handler=()=>response(200,report('10'));await readSharedUsage();
+ handler=()=>response(200,{...report('11',true),owner_shared_lease:{schema:1,state:'bounded',duration_seconds:900,remaining_ms:899000}});await setSharedConsent(true);
+ assert.equal(sharedConsentState,'enabled');assert.ok($('sharedLeaseStatus').textContent.includes('Remaining at observation'));assert.equal(sharedConsentSnapshot.lease.duration,900);passed++;
+ handler=()=>response(200,{...report('12'),owner_shared_lease:{schema:1,state:'expired',duration_seconds:null,remaining_ms:null}});await readSharedUsage();
+ assert.equal(mayEnableShared(),true);assert.equal(sharedConsentSnapshot.lease.state,'expired');assert.ok($('sharedLeaseStatus').textContent.includes('expired'));passed++;
  handler=()=>response(200,{shared_usage_observation:{schema:1,available:true,chat:{completed_jobs:'sensitive-text'}}});await readSharedUsage();
  assert.equal(sharedUsageSnapshot,null);assert.equal(sharedConsentSnapshot,null);assert.ok(!$('sharedUsageState').textContent.includes('sensitive-text'));passed++;
  assert.ok(calls.every(c=>c.u==='/api/worker/consent'));console.log('PASS',passed,'exact guard and explicit browser-control state/race tests (synthetic DOM/HTTP)');

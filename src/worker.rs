@@ -1,5 +1,6 @@
 //! Opt-in authenticated same-host Router worker. No remote administration.
 //! A new process never restores shared consent from local intake defaults.
+use crate::admission::{Admission, MAX_OWNER_LEASE_SECONDS};
 use crate::worker_recovery::{Cache, Lookup, Refusal};
 use crate::{
     api::{self, App},
@@ -315,6 +316,20 @@ struct Active {
     stamp: Stamp,
     epoch: u64,
 }
+// A canceled request or failed warm-up must not leave a pending lease.
+// Epoch comparison prevents an old activation from revoking a newer one.
+struct PendingActivation {
+    gate: Admission,
+    epoch: u64,
+    committed: bool,
+}
+impl Drop for PendingActivation {
+    fn drop(&mut self) {
+        if !self.committed {
+            self.gate.revoke_shared_epoch(self.epoch);
+        }
+    }
+}
 struct Inner {
     config: Config,
     owner_instance_id: String,
@@ -482,7 +497,11 @@ impl Worker {
         );
         Ok(a)
     }
-    async fn activate(&self, expected_revision: Option<u64>) -> Result<()> {
+    async fn activate(
+        &self,
+        expected_revision: Option<u64>,
+        lease_seconds: Option<u64>,
+    ) -> Result<()> {
         let _serial = self
             .0
             .activation
@@ -494,13 +513,23 @@ impl Worker {
         let gate = self.0.engine.admission();
         let epoch = match expected_revision {
             Some(revision) => gate
-                .begin_guarded_shared_activation(revision)
+                .begin_guarded_shared_activation(revision, lease_seconds)
                 .context(ActivationStage("admission"))?
                 .context(ActivationStage("owner_guard_stale"))?,
             None => gate
                 .begin_shared_activation()
                 .context(ActivationStage("admission"))?,
         };
+        let mut pending = PendingActivation {
+            gate: gate.clone(),
+            epoch,
+            committed: false,
+        };
+        let result = self.activate_verified(epoch).await;
+        pending.committed = result.is_ok();
+        result
+    }
+    async fn activate_verified(&self, epoch: u64) -> Result<()> {
         *self.0.active.write().await = None;
         let m = self
             .0
@@ -698,6 +727,7 @@ impl Worker {
                "ready":ready,"model":self.0.config.model,
                "owner_activation_in_progress":owner_activation_busy,
                "owner_activation_guard":owner_guard,
+               "owner_shared_lease":admission.shared_lease_observation(),
                "shared_usage_observation":self.0.engine.shared_usage_observation(),
                "scope":"authenticated loopback Worker only; closed on restart or local owner pause"});
         match &self.0.config.mode {
@@ -717,6 +747,12 @@ impl Worker {
     }
     pub async fn owner_set(&self, request: Consent) -> Response {
         if request.accepting_shared_work {
+            if request.lease_seconds.is_some() && request.expected_owner_guard.is_none() {
+                return error(
+                    StatusCode::BAD_REQUEST,
+                    "bounded sharing requires an owner activation guard",
+                );
+            }
             let expected_revision = match request.expected_owner_guard {
                 Some(guard) => {
                     match guard.validate(&self.0.owner_instance_id, &self.0.config.digest) {
@@ -737,7 +773,10 @@ impl Worker {
             }) {
                 return owner_guard_conflict();
             }
-            if let Err(error) = self.activate(expected_revision).await {
+            if let Err(error) = self
+                .activate(expected_revision, request.lease_seconds)
+                .await
+            {
                 let stage = error
                     .downcast_ref::<ActivationStage>()
                     .map_or("unknown", |stage| stage.0);
@@ -750,10 +789,10 @@ impl Worker {
         } else {
             // Closing consent is deliberately unconditional; a stale snapshot
             // must never stop the owner from revoking further shared work.
-            if request.expected_owner_guard.is_some() {
+            if request.expected_owner_guard.is_some() || request.lease_seconds.is_some() {
                 return error(
                     StatusCode::BAD_REQUEST,
-                    "pause does not take an activation guard",
+                    "pause does not take an activation guard or lease",
                 );
             }
             self.0.engine.admission().revoke_shared();
@@ -1335,12 +1374,27 @@ where
     OwnerActivationGuard::deserialize(deserializer).map(Some)
 }
 
+fn deserialize_owner_lease<'de, D>(deserializer: D) -> Result<Option<u64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let seconds = u64::deserialize(deserializer)?;
+    if !(1..=MAX_OWNER_LEASE_SECONDS).contains(&seconds) {
+        return Err(serde::de::Error::custom(
+            "owner lease seconds outside supported range",
+        ));
+    }
+    Ok(Some(seconds))
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Consent {
     pub accepting_shared_work: bool,
     #[serde(default, deserialize_with = "deserialize_owner_guard")]
     expected_owner_guard: Option<OwnerActivationGuard>,
+    #[serde(default, deserialize_with = "deserialize_owner_lease")]
+    lease_seconds: Option<u64>,
 }
 
 #[cfg(test)]
@@ -1392,6 +1446,85 @@ mod tests {
             "expected_owner_guard":{"schema":1,"instance_id":id,"revision":"0"}}))
             .is_err()
         );
+    }
+
+    #[test]
+    fn owner_lease_duration_is_explicit_integer_and_bounded() {
+        // Absent preserves the explicitly invoked legacy owner API. A
+        // provided null, fractional or out-of-range value never opts out.
+        assert!(
+            serde_json::from_value::<Consent>(json!({"accepting_shared_work": true}))
+                .unwrap()
+                .lease_seconds
+                .is_none()
+        );
+        for n in [
+            json!(null),
+            json!(0),
+            json!(-1),
+            json!(1.5),
+            json!("60"),
+            json!(true),
+            json!(86401),
+        ] {
+            assert!(
+                serde_json::from_value::<Consent>(
+                    json!({"accepting_shared_work":true,"lease_seconds":n})
+                )
+                .is_err()
+            );
+        }
+        for n in [1, 60, MAX_OWNER_LEASE_SECONDS] {
+            assert_eq!(
+                serde_json::from_value::<Consent>(
+                    json!({"accepting_shared_work":true,"lease_seconds":n})
+                )
+                .unwrap()
+                .lease_seconds,
+                Some(n)
+            );
+        }
+        assert_eq!(
+            serde_json::from_value::<Consent>(json!({"accepting_shared_work":false}))
+                .unwrap()
+                .lease_seconds,
+            None
+        );
+    }
+
+    #[test]
+    fn canceled_activation_only_revokes_its_own_epoch() {
+        let gate = Admission::new(2);
+        let old = gate
+            .begin_guarded_shared_activation(0, Some(60))
+            .unwrap()
+            .unwrap();
+        let pending = PendingActivation {
+            gate: gate.clone(),
+            epoch: old,
+            committed: false,
+        };
+        drop(pending);
+        assert!(!gate.finish_shared_activation(old));
+        let next = gate
+            .begin_guarded_shared_activation(gate.snapshot().shared_revision(), Some(60))
+            .unwrap()
+            .unwrap();
+        let stale = PendingActivation {
+            gate: gate.clone(),
+            epoch: old,
+            committed: false,
+        };
+        assert!(gate.finish_shared_activation(next));
+        drop(stale);
+        assert!(gate.shared_available(next));
+        let committed = PendingActivation {
+            gate: gate.clone(),
+            epoch: next,
+            committed: true,
+        };
+        drop(committed);
+        assert!(gate.shared_available(next));
     }
 
     #[test]

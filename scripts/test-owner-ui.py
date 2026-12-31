@@ -147,11 +147,14 @@ def check_shared_usage_ui(browser, server, out):
         page.set_viewport_size({"width": 390, "height": 844})
         check_pin_wrap()
         page.set_viewport_size({"width": 1280, "height": 800})
+        expect(page.locator("#sharedLeaseSeconds")).to_have_value("1800")
+        expect(page.locator("#sharedLeaseSeconds")).to_be_enabled()
         assert stale_guard["instance_id"] not in page.locator("#ownerPanel").inner_text()
         dialog_choice["accept"] = False
         page.locator("#sharedConsentEnable").click()
         assert requests == ["GET"] and not consent_posts
         assert alias in prompts[-1] and base["CHAT_SHA"] in prompts[-1]
+        assert "Maximum sharing minutes (includes verification and warm-up, no renewal): 30" in prompts[-1]
         dialog_choice["accept"] = True
         server.checked("/api/admission", {"accepting_new_work": False})
         server.checked("/api/admission", {"accepting_new_work": True})
@@ -160,7 +163,7 @@ def check_shared_usage_ui(browser, server, out):
         expect(page.locator("#sharedConsentState")).to_contain_text("Intake changed", timeout=15000)
         expect(page.locator("#sharedUsageResult")).to_be_hidden()
         assert requests == ["GET", "POST"]
-        assert consent_posts == [{"accepting_shared_work": True, "expected_owner_guard": stale_guard}]
+        assert consent_posts == [{"accepting_shared_work": True, "expected_owner_guard": stale_guard, "lease_seconds": 1800}]
         assert server.checked("/api/worker/consent")["accepting_shared_work"] is False
         # Only a fresh read and second explicit confirmation may activate.
         page.locator("#sharedUsageRead").click()
@@ -169,9 +172,12 @@ def check_shared_usage_ui(browser, server, out):
         page.locator("#sharedConsentEnable").click()
         expect(page.locator("#sharedConsentState")).to_contain_text("confirmed ready", timeout=45000)
         assert requests == ["GET", "POST", "GET", "POST"]
-        assert consent_posts[-1] == {"accepting_shared_work": True, "expected_owner_guard": fresh_guard}
+        assert consent_posts[-1] == {"accepting_shared_work": True, "expected_owner_guard": fresh_guard, "lease_seconds": 1800}
         active = server.checked("/api/worker/consent")
         assert active["ready"] is True
+        assert active["owner_shared_lease"]["state"] == "bounded" and active["owner_shared_lease"]["duration_seconds"] == 1800
+        assert 0 < active["owner_shared_lease"]["remaining_ms"] <= 1800000
+        expect(page.locator("#sharedLeaseStatus")).to_contain_text("Remaining at observation")
         # Execute one bounded authenticated synthetic chat over the separate
         # loopback listener; the read-only counters update only on click.
         status, response = helper["send"](worker, "/v1/chat/completions",
@@ -228,19 +234,26 @@ def check_shared_usage_ui(browser, server, out):
         # pause. Neither warm-up nor pausing credits another chat job, and
         # local intake remains available.
         again_guard = server.checked("/api/worker/consent")["owner_activation_guard"]
+        page.locator("#sharedLeaseSeconds").select_option("900")
         page.locator("#sharedConsentEnable").click()
         expect(page.locator("#sharedConsentState")).to_contain_text("confirmed ready", timeout=45000)
         expect(page.locator("#sharedUsageChat")).to_have_text(expected)
-        assert consent_posts[-1] == {"accepting_shared_work": True, "expected_owner_guard": again_guard}
+        assert consent_posts[-1] == {"accepting_shared_work": True, "expected_owner_guard": again_guard, "lease_seconds": 900}
+        selected = server.checked("/api/worker/consent")["owner_shared_lease"]
+        assert selected["state"] == "bounded" and selected["duration_seconds"] == 900 and 0 < selected["remaining_ms"] <= 900000
+        assert "Maximum sharing minutes (includes verification and warm-up, no renewal): 15" in prompts[-1]
+        expect(page.locator("#sharedLeaseStatus")).to_contain_text("Bounded sharing")
+        page.locator("#sharedLeaseStatus").scroll_into_view_if_needed()
+        png = out / "shared-usage.png"
+        page.screenshot(path=str(png), animations="disabled")
         page.locator("#sharedConsentPause").click()
         expect(page.locator("#sharedConsentState")).to_contain_text("confirmed closed", timeout=15000)
         expect(page.locator("#sharedUsageChat")).to_have_text(expected)
         assert consent_posts[-1] == {"accepting_shared_work": False}
         assert server.checked("/api/admission")["state"]["accepting_new_work"] is True
-        assert server.checked("/api/worker/consent")["accepting_shared_work"] is False
-        page.locator("#ownerPanel").scroll_into_view_if_needed()
-        png = out / "shared-usage.png"
-        page.screenshot(path=str(png), animations="disabled")
+        cleared = server.checked("/api/worker/consent")
+        assert cleared["accepting_shared_work"] is False and cleared["owner_shared_lease"]["state"] == "closed"
+        expect(page.locator("#sharedLeaseStatus")).to_contain_text("No sharing lease is open")
         forged["enabled"] = True
         page.locator("#sharedUsageRead").click()
         expect(page.locator("#sharedUsageState")).to_contain_text("Observation unconfirmed", timeout=15000)
@@ -256,6 +269,9 @@ def check_shared_usage_ui(browser, server, out):
                 "owner_consent_post_count": len(consent_posts), "dismissed_no_post": True,
                 "stale_guard_refused_without_reopen": True, "fresh_guard_activated": True,
                 "shared_only_pause_kept_local_intake": True, "guard_not_rendered": True, "full_pin_wrap_desktop_and_mobile": True,
+                "default_bounded_lease_seconds": 1800, "explicit_selected_lease_seconds": 900,
+                "bounded_lease_confirmed_by_local_status": True, "pause_cleared_lease": True,
+                "screenshot_scope": "active bounded local CPU sharing before explicit pause",
                 "input_tokens": usage["prompt_tokens"], "output_tokens": usage["completion_tokens"],
                 "warmup_excluded": True, "pause_kept_counters": True, "local_resume_did_not_reauthorize": True, "invalid_cleared": True,
                 "explicit_only": True, "screenshot_sha256": hashlib.sha256(png.read_bytes()).hexdigest(),
@@ -383,7 +399,7 @@ def main():
                             "exact two POST actions; no external requests or JS errors",
                             "explicit local diagnostic GET and actual clipboard copy; no automatic request or raw sensitive fields",
                             "closing report discards text; unknown schema rejected without revealing unexpected value",
-                            "explicit actual shared CPU Worker token snapshot, guarded owner activation and stale rejection, cancel does not POST, shared-only pause preserves local intake, no automatic refresh or currency",
+                            "explicit actual shared CPU Worker token snapshot, guarded bounded owner activation and stale rejection, cancel does not POST, 30-minute default and 15-minute explicit choice, shared-only pause clears lease and preserves local intake, no automatic refresh or currency",
                             "unconfigured 404, invalid snapshot clears previous counts, closing dialog discards observation",
                         ],
                         "scope": "actual local Chromium and same-host CPU intake; not GPU memory release, WAN, or customer workloads",
