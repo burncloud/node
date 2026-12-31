@@ -2,6 +2,8 @@
 //! A ticket pins both the final SHA-256 and the fixed-size piece hash table.
 //! Model settings and conversations are never part of the peer protocol.
 mod download;
+mod piece_layout;
+use piece_layout::PieceLayout;
 #[cfg(feature = "inference")]
 pub(crate) mod once;
 #[cfg(all(target_os = "linux", feature = "inference"))]
@@ -37,6 +39,7 @@ pub const PIECE: u64 = 4 * 1024 * 1024;
 const MAX_PEERS: usize = 32;
 const MAX_REGISTERED: usize = 512;
 const PREFIX: &str = "burncloud1_";
+const PREFIX_V2: &str = "burncloud2_";
 fn hash(bytes: &[u8]) -> String {
     format!("sha256:{:x}", Sha256::digest(bytes))
 }
@@ -50,6 +53,7 @@ fn raw(s: &str) -> Result<&str> {
         .filter(|x| valid_hex(x))
         .context("invalid SHA-256")
 }
+#[cfg(any(test, feature = "inference"))]
 fn piece_len(size: u64, i: u32) -> Result<usize> {
     let start = u64::from(i) * PIECE;
     ensure!(start < size, "piece outside blob");
@@ -62,20 +66,39 @@ struct Content {
     digest: String,
     size: u64,
     index: String,
+    #[serde(default, skip_serializing_if = "PieceLayout::is_legacy")]
+    layout: PieceLayout,
 }
 impl Content {
     fn check(&self) -> Result<()> {
         raw(&self.digest)?;
         raw(&self.index)?;
-        ensure!((24..=1 << 40).contains(&self.size), "invalid weight size");
+        ensure!(
+            self.layout.count(self.size).is_some(),
+            "invalid weight size or piece geometry"
+        );
         Ok(())
     }
     fn pieces(&self) -> usize {
-        self.size.div_ceil(PIECE) as usize
+        self.layout.count(self.size).expect("validated content") as usize
+    }
+    fn span(&self, i: u32) -> Result<(u64, usize)> {
+        self.layout.span(self.size, i).context("piece outside blob")
+    }
+    fn sidecar_extension(&self, suffix: &str) -> String {
+        if self.layout.is_legacy() {
+            format!("swarm.{suffix}")
+        } else {
+            format!(
+                "swarm-{}-{}.{suffix}",
+                self.layout.version_tag(),
+                self.index.strip_prefix("sha256:").expect("validated index")
+            )
+        }
     }
     fn check_index(&self, data: &[u8]) -> Result<()> {
         ensure!(
-            data.len() == 32 * self.pieces() && hash(data) == self.index,
+            Some(data.len()) == self.layout.table_bytes(self.size) && hash(data) == self.index,
             "piece table mismatch"
         );
         Ok(())
@@ -95,8 +118,13 @@ impl Ticket {
         hex::encode(&Sha256::digest(format!("{}:{}", self.addr.id, self.content.digest))[..12])
     }
     fn encode(&self) -> Result<String> {
+        let prefix = if self.content.layout.is_legacy() {
+            PREFIX
+        } else {
+            PREFIX_V2
+        };
         Ok(format!(
-            "{PREFIX}{}",
+            "{prefix}{}",
             URL_SAFE_NO_PAD.encode(serde_json::to_vec(self)?)
         ))
     }
@@ -110,17 +138,27 @@ impl Ticket {
     }
     fn decode(link: &str) -> Result<Self> {
         ensure!(link.len() <= 8192, "peer ticket too long");
-        let data = URL_SAFE_NO_PAD
-            .decode(
+        let (layout, encoded) = if let Some(v) = link.trim().strip_prefix(PREFIX_V2) {
+            (PieceLayout::WeakLink1MiB, v)
+        } else {
+            (
+                PieceLayout::Legacy4MiB,
                 link.trim()
                     .strip_prefix(PREFIX)
                     .or_else(|| link.trim().strip_prefix("olama1_"))
                     .context("invalid peer ticket prefix")?,
             )
+        };
+        let data = URL_SAFE_NO_PAD
+            .decode(encoded)
             .map_err(|_| anyhow::anyhow!("invalid peer ticket encoding"))?;
         let t: Self = serde_json::from_slice(&data)
             .map_err(|_| anyhow::anyhow!("invalid peer ticket data"))?;
         t.validate()?;
+        ensure!(
+            t.content.layout == layout,
+            "peer ticket prefix and piece geometry differ"
+        );
         Ok(t)
     }
 }
@@ -171,6 +209,7 @@ struct Shared {
     resident: Option<Arc<resident::ResidentPool>>,
     sources: Option<PathBuf>,
     parallelism: usize,
+    source_layout: PieceLayout,
     stats: Stats,
     up: Limits,
     down: Limits,
@@ -224,7 +263,9 @@ fn auto_seed_policy(
 
 fn persistent_config(cfg: &Config) -> Config {
     let mut saved = cfg.clone();
-    saved.shares.retain(|_, grant| !grant.automatic);
+    saved
+        .shares
+        .retain(|_, grant| !grant.automatic && grant.content.layout.is_legacy());
     saved
 }
 
@@ -392,9 +433,9 @@ impl Service {
             s.grant(cap)?;
             return Ok(buf);
         };
-        let n = piece_len(c.size, i)?;
+        let (offset, n) = c.span(i)?;
         let mut data = vec![0u8; n];
-        file.seek(SeekFrom::Start(u64::from(i) * PIECE)).await?;
+        file.seek(SeekFrom::Start(offset)).await?;
         file.read_exact(&mut data).await?;
         let mut index = File::open(s.index(c)?).await?;
         index.seek(SeekFrom::Start(u64::from(i) * 32)).await?;
@@ -427,9 +468,17 @@ fn initial_config(root: &Path, windows_local_only: bool) -> Result<Config> {
             "invalid share state"
         );
         g.content.check()?;
+        ensure!(
+            g.content.layout.is_legacy(),
+            "experimental grant cannot be restored"
+        );
     }
     for t in cfg.peers.values() {
         t.validate()?;
+        ensure!(
+            t.content.layout.is_legacy(),
+            "experimental ticket cannot be restored"
+        );
     }
     Ok(cfg)
 }
@@ -572,6 +621,24 @@ impl Network {
                 up.rate,
             )?
         };
+        // Experimental small-piece sharing is explicitly selected by the owner,
+        // manual and process-local. The old persistent grant catalog stays v1.
+        let source_layout = match std::env::var("BURNCLOUD_P2P_EXPERIMENTAL_LAYOUT") {
+            Err(std::env::VarError::NotPresent) => PieceLayout::Legacy4MiB,
+            Ok(v) if v == "1m" => {
+                ensure!(
+                    mode == "direct"
+                        && std::env::var("BURNCLOUD_P2P").is_ok_and(|v| v == "direct")
+                        && !receive_only
+                        && !isolated_engine
+                        && up.rate >= 16384
+                        && auto_seed.is_empty(),
+                    "experimental 1m layout requires explicit capped manual direct source"
+                );
+                PieceLayout::WeakLink1MiB
+            }
+            _ => anyhow::bail!("invalid BURNCLOUD_P2P_EXPERIMENTAL_LAYOUT"),
+        };
         let shared = Shared {
             root,
             config: RwLock::new(cfg),
@@ -590,6 +657,7 @@ impl Network {
             resident: None,
             sources,
             parallelism: number("BURNCLOUD_P2P_PARALLELISM", 6, 1, 16)? as usize,
+            source_layout,
             stats: Stats::default(),
             up,
             down: rate("BURNCLOUD_P2P_DOWNLOAD_BPS")?,
@@ -653,6 +721,7 @@ impl Network {
             resident: None,
             sources: None,
             parallelism: 1,
+            source_layout: PieceLayout::Legacy4MiB,
             stats: Stats::default(),
             up: Limits::new(rate),
             down: Limits::new(0),
@@ -721,6 +790,7 @@ impl Network {
             "network_observation":self.node.get().map(Node::network_observation),
             "upload_observation":s.stats.upload_observation(),
             "sender_congestion_control":self.node.get().and_then(Node::sender_congestion_control),
+            "source_piece_bytes":s.source_layout.piece_bytes(),
             "auto_seed_enabled":!s.auto_seed.is_empty(),"parallelism":s.parallelism,"upload_limit_bps":s.up.rate,"download_limit_bps":s.down.rate,
             "uploaded":s.stats.uploaded.load(Ordering::Relaxed),"downloaded":s.stats.downloaded.load(Ordering::Relaxed),
             "peers":peers,"shares":shares,"active":active,"last":last})
@@ -728,6 +798,10 @@ impl Network {
     pub async fn add(&self, links: &Value) -> Result<()> {
         let list = tickets(links)?;
         ensure!(!list.is_empty(), "no peer tickets supplied");
+        ensure!(
+            list.iter().all(|t| t.content.layout.is_legacy()),
+            "experimental tickets must be per-request and cannot be persisted"
+        );
         let s = &self.service.0;
         s.require()?;
         s.edit(|cfg| {
@@ -833,6 +907,7 @@ impl Network {
             digest: digest.to_owned(),
             size,
             index: hash(&table),
+            layout: PieceLayout::Legacy4MiB,
         };
         content.check()?;
         atomic_write(&s.index(&content)?, &table).await?;
@@ -875,6 +950,10 @@ impl Network {
         let mut tables = vec![None::<Content>; pins.len()];
         for link in links {
             let ticket = Ticket::decode(link)?;
+            ensure!(
+                ticket.content.layout.is_legacy(),
+                "experimental geometry is model-only"
+            );
             let idx = pins
                 .iter()
                 .position(|(digest, size)| {
@@ -953,9 +1032,13 @@ impl Network {
         );
         let mut table = Vec::new();
         let mut hasher = Sha256::new();
-        let mut buffer = vec![0; PIECE as usize];
-        for i in 0..m.size.div_ceil(PIECE) {
-            let n = piece_len(m.size, i as u32)?;
+        let layout = s.source_layout;
+        let count = layout
+            .count(m.size)
+            .context("invalid source piece geometry")?;
+        let mut buffer = vec![0; layout.piece_bytes() as usize];
+        for i in 0..count {
+            let (_, n) = layout.span(m.size, i).context("piece outside blob")?;
             file.read_exact(&mut buffer[..n]).await?;
             hasher.update(&buffer[..n]);
             table.extend_from_slice(&Sha256::digest(&buffer[..n]));
@@ -968,6 +1051,7 @@ impl Network {
             digest: m.digest.clone(),
             size: m.size,
             index: hash(&table),
+            layout,
         };
         content.check()?;
         atomic_write(&s.index(&content)?, &table).await?;
@@ -987,6 +1071,14 @@ impl Network {
         };
         s.edit_with_persistence(
             |cfg| {
+                if !layout.is_legacy() {
+                    ensure!(
+                        cfg.shares
+                            .get(&m.name)
+                            .is_none_or(|old| !old.content.layout.is_legacy()),
+                        "experimental sharing cannot replace an existing legacy grant"
+                    );
+                }
                 if automatic_pin.is_some() {
                     ensure!(
                         !cfg.auto_suppressed.contains(&m.digest),
@@ -1007,7 +1099,7 @@ impl Network {
                 cfg.shares.insert(m.name.clone(), grant.clone());
                 Ok(())
             },
-            automatic_pin.is_none(),
+            automatic_pin.is_none() && layout.is_legacy(),
         )
         .await?;
         let t = Ticket {
@@ -1032,6 +1124,7 @@ mod engine_ticket_tests {
                 digest: digest.into(),
                 size,
                 index: index.into(),
+                layout: PieceLayout::Legacy4MiB,
             },
         }
         .encode()
@@ -1072,6 +1165,45 @@ mod local_only_state_tests {
     use super::*;
 
     #[test]
+    fn experimental_ticket_version_is_explicit_and_legacy_shape_unchanged() -> Result<()> {
+        let addr = iroh::EndpointAddr::new(iroh::SecretKey::generate().public())
+            .with_ip_addr("127.0.0.1:12345".parse()?);
+        let mut t = Ticket {
+            addr,
+            cap: "d".repeat(64),
+            content: Content {
+                digest: format!("sha256:{}", "a".repeat(64)),
+                size: 5 << 20,
+                index: format!("sha256:{}", "b".repeat(64)),
+                layout: PieceLayout::Legacy4MiB,
+            },
+        };
+        let old = t.encode()?;
+        assert!(old.starts_with(PREFIX));
+        assert!(serde_json::to_value(&t.content)?.get("layout").is_none());
+        assert_eq!(Ticket::decode(&old)?.content.pieces(), 2);
+        assert!(Ticket::decode(&old.replacen(PREFIX, PREFIX_V2, 1)).is_err());
+        t.content.layout = PieceLayout::WeakLink1MiB;
+        let v2 = t.encode()?;
+        assert!(v2.starts_with(PREFIX_V2));
+        assert_eq!(Ticket::decode(&v2)?.content.pieces(), 5);
+        assert!(Ticket::decode(&v2.replacen(PREFIX_V2, PREFIX, 1)).is_err());
+        assert_ne!(t.content.sidecar_extension("map"), "swarm.map");
+        let mut cfg = Config::default();
+        cfg.shares.insert(
+            "experiment:latest".into(),
+            Grant {
+                cap: t.cap,
+                content: t.content,
+                sent: Arc::default(),
+                automatic: false,
+            },
+        );
+        assert!(persistent_config(&cfg).shares.is_empty());
+        Ok(())
+    }
+
+    #[test]
     fn automatic_seed_allowlist_is_explicit_bounded_and_requires_sender_limit() -> Result<()> {
         let pin = format!("sha256:{}", "a".repeat(64));
         assert!(auto_seed_policy(None, false, 0)?.is_empty());
@@ -1091,6 +1223,7 @@ mod local_only_state_tests {
                 digest: format!("sha256:{}", "b".repeat(64)),
                 size: 24,
                 index: format!("sha256:{}", "c".repeat(64)),
+                layout: PieceLayout::Legacy4MiB,
             },
             sent: Arc::default(),
             automatic: true,

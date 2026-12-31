@@ -155,6 +155,7 @@ impl ResidentState {
             digest: digest.to_owned(),
             size: bytes,
             index: hash(&table),
+            layout: super::PieceLayout::Legacy4MiB,
         };
         content.check()?;
         Ok(Self {
@@ -436,6 +437,7 @@ fn network(
         resident: Some(state),
         sources: None,
         parallelism: 1,
+        source_layout: super::PieceLayout::Legacy4MiB,
         stats: super::Stats::default(),
         up: super::Limits::new(rate),
         down: super::Limits::new(0),

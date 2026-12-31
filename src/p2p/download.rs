@@ -2,7 +2,7 @@
 //! for an offline fetch (optionally independently pinned by its recipient).
 //! A bad piece is never marked present on disk.
 use super::{
-    Content, Model, Network, PIECE, Shared, Store, Ticket, piece_len,
+    Content, Model, Network, PIECE, PieceLayout, Shared, Store, Ticket,
     stats::{Progress, TransferPhases},
     tickets,
 };
@@ -36,18 +36,20 @@ enum Source {
 }
 
 impl Source {
-    async fn read(&self, i: u32, n: usize, phases: &TransferPhases) -> Result<Vec<u8>> {
+    async fn read(
+        &self,
+        i: u32,
+        offset: u64,
+        n: usize,
+        phases: &TransferPhases,
+    ) -> Result<Vec<u8>> {
         let data = match self {
             Self::Seed { peer, cap, .. } => {
                 let observe = |bytes| phases.peer_payload(bytes);
                 peer.get_observed(cap, Some(i), Some(&observe)).await?
             }
             Self::Registry(origin) => {
-                timeout(
-                    Duration::from_secs(40),
-                    origin.range(u64::from(i) * PIECE, n),
-                )
-                .await??
+                timeout(Duration::from_secs(40), origin.range(offset, n)).await??
             }
         };
         if data.len() < n && matches!(self, Self::Seed { .. }) {
@@ -74,11 +76,13 @@ struct Partial {
     map: File,
     map_path: PathBuf,
     final_path: PathBuf,
+    layout: PieceLayout,
+    legacy_bits: Vec<u8>,
 }
 impl Partial {
     async fn open(path: PathBuf, c: &Content) -> Result<Self> {
         let part = path.with_extension("swarm.part");
-        let map_path = path.with_extension("swarm.map");
+        let map_path = path.with_extension(c.sidecar_extension("map"));
         let open = |p: &PathBuf| -> Result<File> {
             let fd = std::fs::OpenOptions::new()
                 .create(true)
@@ -90,10 +94,40 @@ impl Partial {
         };
         let data = open(&part)?;
         let map = open(&map_path)?;
-        if data.metadata().await?.len() != c.size {
+        let old_len = data.metadata().await?.len();
+        if old_len != c.size {
+            ensure!(
+                c.layout.is_legacy() || old_len == 0,
+                "experimental layout refuses mismatched existing partial length"
+            );
             map.set_len(0).await?;
             data.set_len(c.size).await?;
         }
+        // Reuse the existing on-disk byte ranges under the digest transfer
+        // lock. Old bitmap ordinals only nominate candidates: each new
+        // block is independently rehashed against the new pinned table.
+        let legacy_count = PieceLayout::Legacy4MiB
+            .count(c.size)
+            .context("invalid legacy geometry")? as usize;
+        let legacy_bits = if !c.layout.is_legacy() && old_len == c.size {
+            match File::open(path.with_extension("swarm.map")).await {
+                Ok(file) => {
+                    let mut bits = Vec::new();
+                    file.take(legacy_count as u64 + 1)
+                        .read_to_end(&mut bits)
+                        .await?;
+                    if bits.len() == legacy_count {
+                        bits
+                    } else {
+                        Vec::new()
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+                Err(e) => return Err(e.into()),
+            }
+        } else {
+            Vec::new()
+        };
         map.set_len(c.pieces() as u64).await?;
         Ok(Self {
             data,
@@ -101,6 +135,8 @@ impl Partial {
             map,
             map_path,
             final_path: path,
+            layout: c.layout,
+            legacy_bits,
         })
     }
     async fn resume(
@@ -113,7 +149,7 @@ impl Partial {
         let mut bits = vec![0; c.pieces()];
         self.map.read_exact(&mut bits).await?;
         let mut needed = VecDeque::new();
-        let mut buf = vec![0; PIECE as usize];
+        let mut buf = vec![0; c.layout.piece_bytes() as usize];
         // A previous registry-only pull may have left a contiguous prefix.
         // Borrow complete pieces only, and authenticate each against the
         // pinned index. Leave the original intact until final verification.
@@ -125,11 +161,17 @@ impl Partial {
             None => 0,
         };
         for (i, &bit) in bits.iter().enumerate() {
-            if bit == 1 {
-                let n = piece_len(c.size, i as u32)?;
-                self.data.seek(SeekFrom::Start(i as u64 * PIECE)).await?;
+            let (offset, n) = c.span(i as u32)?;
+            let legacy_marked = self.legacy_bits.get((offset / PIECE) as usize) == Some(&1);
+            if bit == 1 || legacy_marked {
+                self.data.seek(SeekFrom::Start(offset)).await?;
                 self.data.read_exact(&mut buf[..n]).await?;
                 if valid(index, i as u32, &buf[..n]) {
+                    if bit != 1 {
+                        self.map.seek(SeekFrom::Start(i as u64)).await?;
+                        self.map.write_all(&[1]).await?;
+                        self.map.flush().await?;
+                    }
                     p.reused += n as u64;
                     if i % 16 == 0 {
                         tx.send(p.update("checking saved pieces")).await?;
@@ -139,8 +181,6 @@ impl Partial {
                 self.map.seek(SeekFrom::Start(i as u64)).await?;
                 self.map.write_all(&[0]).await?;
             }
-            let offset = i as u64 * PIECE;
-            let n = piece_len(c.size, i as u32)?;
             if offset + n as u64 <= prefix_len
                 && let Some(f) = &mut prefix
             {
@@ -161,7 +201,7 @@ impl Partial {
     }
     async fn write(&mut self, i: u32, data: &[u8]) -> Result<()> {
         self.data
-            .seek(SeekFrom::Start(u64::from(i) * PIECE))
+            .seek(SeekFrom::Start(u64::from(i) * self.layout.piece_bytes()))
             .await?;
         self.data.write_all(data).await?;
         self.data.flush().await?;
@@ -193,7 +233,9 @@ impl Partial {
             .await
             .context("publish verified P2P content")?;
         let _ = fs::remove_file(&self.map_path).await;
-        let _ = fs::remove_file(self.final_path.with_extension("partial")).await;
+        if self.layout.is_legacy() {
+            let _ = fs::remove_file(self.final_path.with_extension("partial")).await;
+        }
         Ok(())
     }
 }
@@ -209,8 +251,10 @@ async fn cached(path: &std::path::Path, c: &Content) -> Result<bool> {
     }
     // run() holds the per-digest transfer lock. A local import can finish
     // while a previous network transfer is interrupted, leaving both formats.
-    for ext in ["partial", "swarm.part", "swarm.map", "swarm.hashes"] {
-        let _ = fs::remove_file(path.with_extension(ext)).await;
+    if c.layout.is_legacy() {
+        for ext in ["partial", "swarm.part", "swarm.map", "swarm.hashes"] {
+            let _ = fs::remove_file(path.with_extension(ext)).await;
+        }
     }
     Ok(true)
 }
@@ -225,6 +269,7 @@ fn valid(index: &[u8], i: u32, bytes: &[u8]) -> bool {
 // allocation and accidentally turn a slow peer into the dominant sender.
 struct SenderSlot {
     seed: bool,
+    layout: PieceLayout,
     active: usize,
     attempted: bool,
     bad: bool,
@@ -248,8 +293,6 @@ const MAX_TOTAL_INTERRUPTION_RETRIES: u8 = 24;
 // An interrupted peer starts serial. Only consecutive, complete and fast
 // verified direct pieces on the current capacity generation earn the right
 // to leave recovery. 4 MiB / 8s = 0.5 MiB/s, not a WAN throughput claim.
-const SERIAL_RECOVERY_PIECES: u8 = 3;
-const SERIAL_RECOVERY_TIME: Duration = Duration::from_secs(8);
 
 // A 4 MiB piece within 20s demonstrates >= 204.8 KiB/s application
 // goodput for that request. A 60s piece signals a conservative backoff
@@ -303,6 +346,7 @@ impl SenderSlot {
     fn new(seed: bool) -> Self {
         Self {
             seed,
+            layout: PieceLayout::Legacy4MiB,
             active: 0,
             attempted: false,
             bad: false,
@@ -322,8 +366,10 @@ impl SenderSlot {
         }
     }
 
-    fn for_source(source: &Source) -> Self {
-        Self::new(matches!(source, Source::Seed { .. }))
+    fn for_source(source: &Source, layout: PieceLayout) -> Self {
+        let mut slot = Self::new(matches!(source, Source::Seed { .. }));
+        slot.layout = layout;
+        slot
     }
 
     // A route change invalidates the capacity observation; stale in-flight
@@ -386,9 +432,12 @@ impl SenderSlot {
             // Do not let a tail, slow piece, stale generation or stale
             // parallel completion count towards recovery. A verified serial
             // request must have drained before considering the next ramp.
-            if self.active == 0 && bytes == PIECE && elapsed <= SERIAL_RECOVERY_TIME {
+            if self.active == 0
+                && bytes == self.layout.piece_bytes()
+                && elapsed <= Duration::from_millis(self.layout.recovery_piece_ms())
+            {
                 self.serial_direct_streak = self.serial_direct_streak.saturating_add(1);
-                if self.serial_direct_streak >= SERIAL_RECOVERY_PIECES {
+                if u32::from(self.serial_direct_streak) >= self.layout.recovery_pieces() {
                     self.serial = false;
                     self.reset_capacity();
                     // The next distinct verified direct allocation must
@@ -399,11 +448,15 @@ impl SenderSlot {
             }
             return;
         }
-        if elapsed >= PIECE_BACKOFF_TIME {
+        let scale = (PIECE / self.layout.piece_bytes()) as u32;
+        if elapsed >= PIECE_BACKOFF_TIME / scale {
             self.reset_capacity();
             return;
         }
-        if bytes == PIECE && elapsed <= PIECE_RAMP_TIME && probe.limit == self.capacity_limit {
+        if bytes == self.layout.piece_bytes()
+            && elapsed <= PIECE_RAMP_TIME / scale
+            && probe.limit == self.capacity_limit
+        {
             self.verified_direct = true;
             self.capacity_limit = (self.capacity_limit + 1).min(parallel.max(1));
         }
@@ -426,7 +479,7 @@ impl SenderSlot {
             || self.bad
             || self.sampled_route == SampledRoute::Unknown
             || probe.score_generation != self.score_generation
-            || bytes != PIECE
+            || bytes != self.layout.piece_bytes()
         {
             return;
         }
@@ -591,12 +644,12 @@ impl PieceJob<'_> {
         mut probe: CapacityProbe,
     ) -> (usize, u32, u32, CapacityProbe, Result<Vec<u8>>) {
         let task = async {
-            let n = piece_len(self.content.size, i)?;
+            let (offset, n) = self.content.span(i)?;
             self.shared.down.pace(n as u64).await;
             probe.wire_started = Some(Instant::now());
             let _request = matches!(source.as_ref(), Source::Seed { .. })
                 .then(|| self.phases.begin_peer_piece(src));
-            let data = source.read(i, n, self.phases).await?;
+            let data = source.read(i, offset, n, self.phases).await?;
             ensure!(valid(self.index, i, &data), "piece checksum mismatch");
             Ok(data)
         };
@@ -622,7 +675,7 @@ impl PieceJob<'_> {
         let mut sources: Vec<_> = sources.into_iter().map(Arc::new).collect();
         let mut slots: Vec<_> = sources
             .iter()
-            .map(|s| SenderSlot::for_source(s.as_ref()))
+            .map(|s| SenderSlot::for_source(s.as_ref(), self.content.layout))
             .collect();
         let mut cursor = 0;
         let mut discovering = true;
@@ -704,7 +757,7 @@ impl PieceJob<'_> {
                 result = timeout_at(discovery_deadline, discovery.next()), if discovering => {
                     match result {
                         Ok(Some(Ok(source))) => {
-                            slots.push(SenderSlot::for_source(&source));
+                            slots.push(SenderSlot::for_source(&source, self.content.layout));
                             sources.push(Arc::new(source));
                         }
                         Ok(Some(Err(_))) => {
@@ -831,6 +884,14 @@ impl Network {
             .context("fetch needs a trusted ticket")?
             .content
             .clone();
+        ensure!(
+            c.layout.is_legacy()
+                || (pin.is_some()
+                    && self.service.0.receive_only
+                    && !self.service.0.relay
+                    && !self.service.0.isolated_engine),
+            "experimental geometry requires an independently pinned receive-direct model fetch"
+        );
         let mut m = Model {
             name: crate::store::normalize(name)?,
             size: c.size,
@@ -867,8 +928,13 @@ impl Network {
         tx: &Sender<Value>,
     ) -> Result<()> {
         let list = tickets(links)?;
-        ensure!(!list.is_empty() && list.iter().all(|t| t.content.digest==expected_digest && t.content.size==expected_size),
-            "peer ticket does not match selected official archive");
+        ensure!(
+            !list.is_empty()
+                && list.iter().all(|t| t.content.layout.is_legacy()
+                    && t.content.digest == expected_digest
+                    && t.content.size == expected_size),
+            "peer ticket does not match selected official archive"
+        );
         // Model struct is only the existing progress label. No model catalog
         // or GGUF validation/manifest is touched on this path.
         let label = Model {
@@ -891,6 +957,10 @@ impl Network {
         tx: &Sender<Value>,
     ) -> Result<bool> {
         let mut list = tickets(links)?;
+        ensure!(
+            list.iter().all(|t| t.content.layout.is_legacy()),
+            "experimental geometry does not allow registry fallback"
+        );
         if !self.service.0.enabled {
             ensure!(list.is_empty(), "P2P is disabled");
             return Ok(false);
@@ -914,7 +984,8 @@ impl Network {
         };
         let cfg = self.service.0.config();
         for t in catalog.into_iter().chain(cfg.peers.into_values()) {
-            if t.content.digest == m.digest
+            if t.content.layout.is_legacy()
+                && t.content.digest == m.digest
                 && t.content.size == m.size
                 && list.first().is_none_or(|first| first.content == t.content)
             {
@@ -1062,7 +1133,7 @@ impl Network {
             // The registry can complete a previous partial download even when
             // every seed is now offline. Never use local metadata to authorize
             // a peer-only fetch after access has been revoked.
-            let saved = path.with_extension("swarm.hashes");
+            let saved = path.with_extension(c.sidecar_extension("hashes"));
             let index = match index {
                 Some(index) => index,
                 None if origin.is_some() && fs::try_exists(&saved).await? => {
@@ -1133,6 +1204,7 @@ impl Network {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::p2p::piece_len;
     #[test]
     fn hash_cannot_be_moved_between_pieces() {
         let table = [
@@ -1240,7 +1312,7 @@ mod sender_slots_tests {
         slot.observe_route("relay");
         slot.observe_route("direct");
         assert_eq!(slot.serial_direct_streak, 0);
-        for _ in 0..super::SERIAL_RECOVERY_PIECES - 1 {
+        for _ in 0..super::PieceLayout::Legacy4MiB.recovery_pieces() - 1 {
             verify(&mut slot, "direct", 1);
             assert!(slot.serial && !slot.can_expand());
         }
@@ -1251,6 +1323,37 @@ mod sender_slots_tests {
         assert_eq!(slot.capacity_limit, 2);
         slot.start();
         assert!(slot.can_expand());
+    }
+
+    #[test]
+    fn weak_link_layout_requires_the_same_serial_byte_volume_and_rate() {
+        let mut slot = SenderSlot::new(true);
+        slot.layout = super::PieceLayout::WeakLink1MiB;
+        let piece = slot.layout.piece_bytes();
+        let initial = slot.capacity_probe();
+        slot.observe_verified_piece("direct", initial, Duration::from_secs(1), piece, 6);
+        let epoch = slot.start();
+        slot.active -= 1;
+        slot.failure(epoch, true);
+        assert!(slot.serial);
+        let put = |slot: &mut SenderSlot, secs| {
+            let probe = slot.capacity_probe();
+            slot.observe_verified_piece("direct", probe, Duration::from_secs(secs), piece, 6);
+        };
+        for _ in 0..11 {
+            put(&mut slot, 2);
+            assert!(slot.serial && !slot.can_expand());
+        }
+        put(&mut slot, 3);
+        assert!(slot.serial);
+        assert_eq!(slot.serial_direct_streak, 0);
+        for _ in 0..12 {
+            put(&mut slot, 2);
+        }
+        assert!(!slot.serial);
+        assert_eq!(slot.capacity_limit, 1);
+        put(&mut slot, 5);
+        assert_eq!(slot.capacity_limit, 2);
     }
 
     #[test]
@@ -1268,7 +1371,7 @@ mod sender_slots_tests {
             }
             assert!(slot.serial && !slot.bad);
             let serial_epoch = slot.epoch;
-            for _ in 0..super::SERIAL_RECOVERY_PIECES {
+            for _ in 0..super::PieceLayout::Legacy4MiB.recovery_pieces() {
                 slot.success(serial_epoch);
                 verify(&mut slot, "direct", 1);
             }
