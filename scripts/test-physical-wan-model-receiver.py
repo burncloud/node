@@ -72,6 +72,77 @@ class Controls(unittest.TestCase):
         samples=self.samples();samples[5]["direct_bytes"]=0;samples[5]["relay_bytes"]=samples[5]["peer_bytes"]
         with self.assertRaises(r.Refused):r.probe_gate(samples,"cold")
 
+    def test_route_and_sampling_evidence_gate(self):
+        # Before this gate both these false positive direct probes passed:
+        # verified bytes with no route attribution, and sparse 45s samples.
+        samples=self.samples()
+        for v in samples:
+            v["unknown_bytes"]=v["direct_bytes"];v["direct_bytes"]=0
+        failed=r.probe_gate(samples,"cold")
+        self.assertEqual(failed["result"],"fail")
+        self.assertFalse(failed["route_proven"])
+        self.assertGreaterEqual(failed["verified_goodput_bps"],r.MIN_RATE)
+        self.assertEqual(r.probe_gate(samples,"cold",relay=True)["result"],"fail")
+        sparse=[dict(elapsed_ms=t,peer_bytes=t*800,reused_bytes=0,origin_bytes=0,
+                     direct_bytes=t*800,relay_bytes=0,unknown_bytes=0)
+                for t in [0,30000,75000,120000,165000,180000,225000,270000,300000]]
+        failed=r.probe_gate(sparse,"cold")
+        self.assertEqual(failed["result"],"fail")
+        self.assertEqual(failed["max_observation_gap_ms"],45000)
+        self.assertTrue(failed["route_proven"])
+        startup=self.samples()[3:]
+        failed=r.probe_gate(startup,"cold")
+        self.assertEqual(failed["result"],"fail")
+        self.assertEqual(failed["max_observation_gap_ms"],45000)
+        relay=self.samples()
+        for v in relay:
+            v["relay_bytes"]=v["direct_bytes"];v["direct_bytes"]=0
+        self.assertEqual(r.probe_gate(relay,"cold")["result"],"fail")
+        self.assertTrue(r.probe_gate(relay,"cold",relay=True,force=True)["route_proven"])
+        self.assertEqual(r.probe_gate(relay,"cold",relay=True,force=True)["result"],"pass")
+        mixed=self.samples()
+        for v in mixed:
+            v["relay_bytes"]=v["direct_bytes"]//2;v["direct_bytes"]-=v["relay_bytes"]
+        self.assertEqual(r.probe_gate(mixed,"cold",relay=True)["result"],"pass")
+        self.assertEqual(r.probe_gate(mixed,"cold",relay=True,force=True)["result"],"fail")
+        self.assertFalse(r.route_proven(samples[-1],False,False))
+        self.assertFalse(r.route_proven(samples[-1],True,True))
+        self.assertTrue(r.route_proven(mixed[-1],True,False))
+
+    def test_full_acquisition_timing_not_probe_replay(self):
+        good=self.samples()
+        p=r.full_progress(good)
+        self.assertEqual(p["result"],"pass")
+        self.assertTrue(p["long_window_proven"])
+        self.assertGreater(p["rolling_windows"],0)
+        short=r.full_progress(good[:3])
+        self.assertEqual(short["result"],"pass")
+        self.assertFalse(short["long_window_proven"])
+        self.assertIsNone(short["minimum_rolling_verified_goodput_bps"])
+        slow=self.samples(4194304)
+        self.assertEqual(r.full_progress(slow)["result"],"fail")
+        degraded=self.samples()
+        # Plenty of earlier fast data hides a bad final rolling window if
+        # only the overall throughput is checked.
+        for i in range(12,len(degraded)):
+            v=degraded[i]
+            v["peer_bytes"]=v["direct_bytes"]=degraded[11]["peer_bytes"]+(i-11)*4194304
+        p=r.full_progress(degraded)
+        self.assertGreaterEqual(p["verified_goodput_bps"],r.MIN_RATE)
+        self.assertLess(p["minimum_rolling_verified_goodput_bps"],r.MIN_RATE)
+        self.assertEqual(p["result"],"fail")
+        unknown=self.samples()
+        for v in unknown:v["unknown_bytes"]=v["direct_bytes"];v["direct_bytes"]=0
+        self.assertEqual(r.full_progress(unknown)["result"],"fail")
+        self.assertFalse(r.full_progress(unknown)["route_proven"])
+        rows=[good[0]]
+        r.append_full_sample(rows,{**good[0],"peer_bytes":1,"direct_bytes":1})
+        self.assertEqual(len(rows),1)
+        with self.assertRaises(r.Refused):r.append_full_sample(rows,good[0])
+        with self.assertRaises(r.Refused):r.full_progress([good[1],good[0]])
+        self.assertEqual(r.full_progress(good[::3])["max_observation_gap_ms"],45000)
+        self.assertEqual(r.full_progress(good[::3])["result"],"fail")
+
     def test_policy_route_and_isolation(self):
         state={"receive_only":True,"relay":False,"relay_policy":"disabled","relay_auth_configured":False,
                "relay_only":False,"shares":[],"peers":[],"uploaded":0}
@@ -143,9 +214,9 @@ def actual(binary, binary_sha):
             reused=partial["samples"][-1]["peer_bytes"]
             assert 4*1024**2<=reused<size,partial
             full=r.attempt(binary,recv_env,fd,fingerprint,False,False,40,pin,size)
-            assert full["result"]=="pass" and full["verified"] is True and full["origin_bytes"]==0 and full["reused_bytes"]>=reused and full["peer_bytes"]>0,full
+            assert full["result"]=="pass" and full["verified"] is True and full["route_proven"] is True and full["origin_bytes"]==0 and full["reused_bytes"]>=reused and full["peer_bytes"]>0 and full["direct_bytes"]==full["peer_bytes"] and full["relay_bytes"]==full["unknown_bytes"]==0 and full["performance"]["result"]=="pass" and full["performance"]["long_window_proven"] is False and len(full["samples"])>=2,full
             assert (recv/"models"/"blobs"/("sha256-"+pin)).is_file()
-            print(json.dumps({"result":"pass","scope":"real isolated synthetic loopback reverse receiver, not WAN/GPU","probe_peer_bytes":reused,"full_peer_bytes":full["peer_bytes"],"full_reused_bytes":full["reused_bytes"],"full_origin_bytes":full["origin_bytes"],"full_sha":True,"short_probe_refused":True,"binary_sha256":binary_sha}))
+            print(json.dumps({"result":"pass","scope":"real isolated synthetic loopback reverse receiver, not WAN/GPU","probe_peer_bytes":reused,"full_peer_bytes":full["peer_bytes"],"full_reused_bytes":full["reused_bytes"],"full_origin_bytes":full["origin_bytes"],"full_sha":True,"full_direct_route_proven":full["route_proven"],"full_direct_bytes":full["direct_bytes"],"full_unknown_bytes":full["unknown_bytes"],"full_performance":full["performance"],"full_samples":len(full["samples"]),"short_probe_refused":True,"binary_sha256":binary_sha}))
         finally:
             if fd is not None:os.close(fd)
             if lock is not None:os.close(lock)
