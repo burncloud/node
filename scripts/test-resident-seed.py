@@ -37,6 +37,9 @@ def main():
     env = {k: v for k, v in os.environ.items() if not k.startswith(("BURNCLOUD_", "OLAMA_"))}
     env["BURNCLOUD_P2P_SENDER_CC"] = "cubic"
     receiver = Path(__file__).resolve().with_name("benchmark-peer-receiver.py")
+    handoff = receiver.with_name("resident-cms-handoff.py")
+    subprocess.run([sys.executable, str(receiver.with_name("test-resident-cms-handoff.py"))],
+                   check=True, timeout=20)
 
     with tempfile.TemporaryDirectory(prefix="resident-seed-loopback-") as temporary:
         parent = Path(temporary)
@@ -217,8 +220,27 @@ def main():
             dest, failed = cms_issue("failed-encryption", ec, 120, False)
             assert not dest.exists() and grant_ids() == {a}
             assert "newly issued grants revoked" in failed.stderr
-            cipher, cms = cms_issue("b", cert, 120)
+            cipher, cms = cms_issue("b", cert, 180)
             b = cms["grant_ids"][0]
+            owner_receipt = parent / "b-owner-private.json"
+            with owner_receipt.open("x") as out:
+                owner_receipt.chmod(0o600)
+                json.dump(cms, out)
+            ready = parent / "b-ready.json"
+            exported = subprocess.run([sys.executable,str(handoff),"--owner-receipt",str(owner_receipt),
+                                       "--cipher",str(cipher),"--output",str(ready),
+                                       "--expected-recipient-sha256",sha(cert),
+                                       "--expected-digest",args.sha256,
+                                       "--minimum-remaining-seconds","120"],
+                                      capture_output=True,text=True,check=True,timeout=15)
+            public = json.loads(ready.read_text())
+            assert json.loads(exported.stdout) == public and public["result"] == "ready"
+            assert public["cipher_sha256"] == sha(cipher) and public["cipher_bytes"] == cipher.stat().st_size
+            assert public["recipient_public_sha256"] == sha(cert)
+            assert public["resource_digests"] == ["sha256:" + args.sha256]
+            assert public["expires_at_utc"] == cms["expires_at_utc"]
+            assert "grant_ids" not in public and b not in exported.stdout
+            assert stat.S_IMODE(ready.stat().st_mode) == 0o600
             ticket_b = decrypt_synthetic(cipher, cert, key)
             assert a != b
             original_cipher = sha(cipher)
@@ -271,7 +293,7 @@ def main():
                 "cms_recipient_pin_and_resource_pin_refused": True,
                 "cms_encryption_failure_revoked_only_new_grant": True,
                 "cms_no_clobber": True, "cms_sealed_grant_full_sha": True,
-                "cms_no_plaintext_file": True,
+                "cms_no_plaintext_file": True, "cms_redacted_handoff_verified": True,
                 "sender_observe_matches_receiver": True, "observe_reset_after_restart": True,
                 "first_observation": first_observation, "second_observation": second_observation,
             }
