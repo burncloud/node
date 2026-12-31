@@ -21,8 +21,15 @@ def support_route(route, base_url, state):
         return False
     state["requests"].append(route.request.method)
     if state.get("bad"):
-        forged = {**state["good"], "unexpected_private_value": "synthetic-secret"}
+        forged = {**state["good"], "engine_install_failure": {
+            "job_id": 1, "stage": "acquisition", "code": "source-refused",
+            "next_step": "check-current-owner-authorization", "raw": "synthetic-secret"}}
         route.fulfill(status=200, content_type="application/json", body=json.dumps(forged))
+    elif state.get("typed_fixture"):
+        fixture = {**state["good"], "engine_install_failure": {
+            "job_id": 3, "stage": "acquisition", "code": "source-refused",
+            "next_step": "check-current-owner-authorization"}}
+        route.fulfill(status=200, content_type="application/json", body=json.dumps(fixture))
     else:
         route.continue_()
     return True
@@ -38,7 +45,8 @@ def check_support_ui(ctx, page, server, state):
     raw = page.locator("#supportReport").input_value()
     report = json.loads(raw)
     state["good"] = report
-    assert report["schema"] == 1 and report["product"] == "BurnCloud Node"
+    assert report["schema"] == 2 and report["product"] == "BurnCloud Node"
+    assert report["engine_install_failure"] is None
     assert report["local_service"]["status"] == "connected"
     assert report["local_service"]["inference"] is True
     assert report["local_service"]["gpu_offload_supported"] is False
@@ -63,6 +71,15 @@ def check_support_ui(ctx, page, server, state):
     page.locator("#supportClear").click()
     expect(page.locator("#supportResult")).to_be_hidden()
     state["bad"] = False
+    # Browser schema control only; not a claim that this real source refused.
+    state["typed_fixture"] = True
+    page.locator("#supportGenerate").click()
+    expect(page.locator("#supportCopy")).to_be_enabled(timeout=15000)
+    assert json.loads(page.locator("#supportReport").input_value())["engine_install_failure"] == {
+        "job_id": 3, "stage": "acquisition", "code": "source-refused",
+        "next_step": "check-current-owner-authorization"}
+    page.locator("#supportClear").click()
+    state["typed_fixture"] = False
 
 
 def check_shared_usage_ui(browser, server, out):

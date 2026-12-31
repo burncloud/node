@@ -188,10 +188,11 @@ fn archive_capacity(bytes: u64, copies: u64, piece_table: bool) -> Result<u64> {
 }
 
 fn check_archive_capacity(required: u64, available: u64, stage: &str) -> Result<()> {
-    ensure!(
-        available >= required,
-        "insufficient archive {stage} capacity: requires at least {required} additional bytes, {available} available to caller; retain verified cache and choose adequate storage"
-    );
+    if available < required {
+        return Err(crate::diagnostics::DeploymentCode::Storage.error(format!(
+            "insufficient archive {stage} capacity: requires at least {required} additional bytes, {available} available to caller; retain verified cache and choose adequate storage"
+        )));
+    }
     Ok(())
 }
 
@@ -1533,7 +1534,15 @@ mod tests {
             bytes + ARCHIVE_SPACE_ALLOWANCE
         );
         assert!(archive_capacity(u64::MAX, 2, true).is_err());
-        assert!(check_archive_capacity(two, two - 1, "fixture").is_err());
+        let rejected =
+            check_archive_capacity(two, two - 1, "fixture").expect_err("insufficient space");
+        assert_eq!(
+            crate::diagnostics::DeploymentCode::observed(
+                &rejected,
+                crate::diagnostics::DeploymentCode::AcquireFailed
+            ),
+            crate::diagnostics::DeploymentCode::Storage
+        );
         check_archive_capacity(two, two, "fixture")?;
         let root = tempfile::tempdir()?;
         let a = root.path().join("a");

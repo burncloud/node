@@ -66,11 +66,12 @@ impl Source {
             )
             .context(RecoverablePeerStream));
         }
-        ensure!(
-            data.len() == n,
-            "wrong piece {i} length: expected {n} bytes, received {}",
-            data.len()
-        );
+        if data.len() != n {
+            return Err(crate::diagnostics::DeploymentCode::Integrity.error(format!(
+                "wrong piece {i} length: expected {n} bytes, received {}",
+                data.len()
+            )));
+        }
         Ok(data)
     }
 }
@@ -663,7 +664,11 @@ impl PieceJob<'_> {
                 Source::Registry(_) => None,
             };
             let data = source.read(i, offset, n, self.phases).await?;
-            ensure!(valid(self.index, i, &data), "piece checksum mismatch");
+            if !valid(self.index, i, &data) {
+                return Err(
+                    crate::diagnostics::DeploymentCode::Integrity.error("piece checksum mismatch")
+                );
+            }
             Ok(data)
         };
         let result = task.await;
@@ -1138,10 +1143,29 @@ impl Network {
                 (true, false) => 3,
             };
             let deadline = Instant::now() + Duration::from_secs(seconds);
+            use crate::diagnostics::DeploymentCode;
+            let mut discovery_failure = DeploymentCode::NoSource;
             while let Ok(Some(result)) = timeout_at(deadline, connected.next()).await {
-                let Ok((attempt, peer, t, data)) = result else {
-                    p.retries += 1;
-                    continue;
+                let (attempt, peer, t, data) = match result {
+                    Ok(found) => found,
+                    Err(error) => {
+                        // Prefer actually observed corrupt data over a refusal,
+                        // and either over an unanswered request. Do not infer
+                        // expiry, revocation or the state of other sources.
+                        match DeploymentCode::observed(&error, DeploymentCode::NoSource) {
+                            DeploymentCode::Integrity => {
+                                discovery_failure = DeploymentCode::Integrity
+                            }
+                            DeploymentCode::SourceRefused
+                                if discovery_failure == DeploymentCode::NoSource =>
+                            {
+                                discovery_failure = DeploymentCode::SourceRefused
+                            }
+                            _ => {}
+                        }
+                        p.retries += 1;
+                        continue;
+                    }
                 };
                 index = Some(data);
                 seeds.push(Source::Seed {
@@ -1181,7 +1205,10 @@ impl Network {
                     c.check_index(&index)?;
                     index
                 }
-                None => bail!("no reachable peer provided the pinned piece table"),
+                None => {
+                    return Err(discovery_failure
+                        .error("no reachable peer provided the pinned piece table"));
+                }
             };
             if let Some(origin) = origin {
                 seeds.push(Source::Registry(origin));

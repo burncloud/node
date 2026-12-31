@@ -99,10 +99,9 @@ impl Content {
         }
     }
     fn check_index(&self, data: &[u8]) -> Result<()> {
-        ensure!(
-            Some(data.len()) == self.layout.table_bytes(self.size) && hash(data) == self.index,
-            "piece table mismatch"
-        );
+        if Some(data.len()) != self.layout.table_bytes(self.size) || hash(data) != self.index {
+            return Err(crate::diagnostics::DeploymentCode::Integrity.error("piece table mismatch"));
+        }
         Ok(())
     }
 }

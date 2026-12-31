@@ -1102,7 +1102,10 @@ async fn receive(
         match status[0] {
             READY => break,
             PENDING if remaining > 0 => remaining -= 1,
-            DENIED => bail!("peer declined this request"),
+            DENIED => {
+                return Err(crate::diagnostics::DeploymentCode::SourceRefused
+                    .error("peer declined this request"));
+            }
             _ => bail!("invalid peer response"),
         }
     }
