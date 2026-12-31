@@ -142,7 +142,22 @@ impl Daemon {
         mode: Option<&str>,
         relays: Option<&str>,
     ) -> Result<Self> {
+        Self::with_layout(root, registry, download, upload, mode, relays, None).await
+    }
+
+    async fn with_layout(
+        root: &Path,
+        registry: Option<&str>,
+        download: Option<usize>,
+        upload: Option<usize>,
+        mode: Option<&str>,
+        relays: Option<&str>,
+        layout: Option<&str>,
+    ) -> Result<Self> {
         let mut cmd = Self::command();
+        if let Some(layout) = layout {
+            cmd.env("BURNCLOUD_P2P_EXPERIMENTAL_LAYOUT", layout);
+        }
         cmd.arg("serve")
             .env("BURNCLOUD_HOST", "127.0.0.1:0")
             .env("BURNCLOUD_MODELS", root)
@@ -2495,6 +2510,82 @@ async fn mismatched_pins_do_not_publish_even_with_one_healthy_sender() -> Result
                 .exists()
         );
     }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+#[tokio::test]
+async fn experimental_piece_layout_rehashes_legacy_ranges_and_rejects_mixed_grants() -> Result<()> {
+    let tmp = tempdir()?;
+    let data = weights(5);
+    let hash = digest(&data);
+    let seed = Daemon::with_layout(
+        &tmp.path().join("weak-source"),
+        None,
+        None,
+        Some(2 * MIB),
+        Some("direct"),
+        None,
+        Some("1m"),
+    )
+    .await?;
+    let legacy = Daemon::start(&tmp.path().join("legacy-source"), None, None).await?;
+    seed.install(&data, &hash).await?;
+    legacy.install(&data, &hash).await?;
+    let v2 = seed.share().await?;
+    let v1 = legacy.share().await?;
+    assert!(v2.starts_with("burncloud2_"));
+    assert!(v1.starts_with("burncloud1_"));
+    assert_eq!(seed.status().await?["source_piece_bytes"], MIB);
+    let client = Daemon::with_mode(
+        &tmp.path().join("receiver"),
+        None,
+        None,
+        None,
+        Some("receive-direct"),
+    )
+    .await?;
+    let file = client.blob(&hash);
+    std::fs::create_dir_all(file.parent().context("blob dir")?)?;
+    let partial = file.with_extension("swarm.part");
+    let bitmap = file.with_extension("swarm.map");
+    let mut old = vec![0; data.len()];
+    old[..4 * MIB].copy_from_slice(&data[..4 * MIB]);
+    old[MIB + 10] ^= 1;
+    std::fs::write(&partial, &old)?;
+    std::fs::write(&bitmap, [1, 0])?;
+    let request = json!({"model":"received","tickets":[v2.clone()],"stream":false,
+                         "expected_digest":hash,"expected_bytes":data.len()});
+    assert!(
+        client
+            .post(
+                "p2p/fetch",
+                json!({"model":"unpinned","tickets":[v2.clone()],"stream":false})
+            )
+            .await
+            .is_err()
+    );
+    let mut mixed = request.clone();
+    mixed["tickets"] = json!([v2.clone(), v1]);
+    assert!(client.post("p2p/fetch", mixed).await.is_err());
+    assert_eq!(client.status().await?["node_id"], "");
+    assert_eq!(std::fs::read(&bitmap)?, [1, 0]);
+    let result = client.post("p2p/fetch", request).await?;
+    assert_eq!(result["status"], "success");
+    let last = client.status().await?["last"].clone();
+    assert_eq!(last["reused_bytes"], 3 * MIB);
+    assert_eq!(last["peer_bytes"], data.len() - 3 * MIB);
+    assert_eq!(last["origin_bytes"], 0);
+    assert_eq!(std::fs::read(&file)?.as_slice(), data.as_ref());
+    assert_eq!(std::fs::read(&bitmap)?, [1, 0]);
+    client.verify("received", &hash).await?;
+    let state = seed.root.join("p2p/state.json");
+    if state.exists() {
+        assert!(!std::fs::read_to_string(&state)?.contains("v2-1m"));
+    }
+    seed.kill().await?;
+    let restarted = Daemon::start(&tmp.path().join("weak-source"), None, None).await?;
+    assert_eq!(restarted.status().await?["shares"], json!([]));
     Ok(())
 }
 
