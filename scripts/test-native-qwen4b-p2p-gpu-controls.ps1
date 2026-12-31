@@ -105,6 +105,9 @@ Expect-Failure {Plan-WanTransfer $passedProbe 600 320000L 7200} 'Authorized sour
 Expect-Failure {Plan-WanTransfer $passedProbe 1800 320000L 300} 'Authorized source lease too short'
 $slowPlan=[pscustomobject]@{remaining_bytes=$passedProbe.remaining_bytes;verified_goodput_bps=$rate;recent_verified_goodput_bps=524288L}
 Expect-Failure {Plan-WanTransfer $slowPlan 3600 320000L 7200} 'Authorized source lease too short'
+$longPlan=Plan-WanTransfer $slowPlan 7200 320000L 7200
+Require ($longPlan.transfer_timeout_seconds -eq 6760L -and $longPlan.estimated_remaining_seconds -lt $longPlan.transfer_timeout_seconds) 'Explicit two-hour lease was not honored';$passed++
+Expect-Failure {Plan-WanTransfer $slowPlan 7201 320000L 7200} 'Invalid bounded source lease plan'
 
 $wan.result='probe-fail'
 Expect-Failure {Assert-WanProbe $wan $pin $length $false $false} 'Passing bounded warm-cache probe'

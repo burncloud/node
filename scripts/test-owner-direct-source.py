@@ -89,6 +89,74 @@ def receiver(root,binary,ticket,pin,size,expect):
     finally:stop(p)
 
 
+def sustained_case(owner,a,root,binary,pem,key,pin,size):
+    # Local synthetic time only. The actual operator CLI cannot choose this
+    # shortened duration, and never starts this profile automatically.
+    for bad in (None,479,7201):
+        a.serve_probe=False;a.serve_full=True;a.full_lease_seconds=bad
+        try:owner["source_profile"](a)
+        except ValueError:pass
+        else:raise ValueError("invalid full lease accepted")
+    a.full_lease_seconds=7200;a.serve_probe=True
+    try:owner["source_profile"](a)
+    except ValueError:pass
+    else:raise ValueError("mixed profiles accepted")
+    a.serve_probe=False
+    need(owner["source_profile"](a)==("full-acquisition",7200),"explicit full profile")
+    out=root/"full-receipts";a.output_dir=out
+    with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as sock:
+        sock.bind(("127.0.0.1",0));a.udp_port=sock.getsockname()[1]
+    pid=os.fork()
+    if not pid:
+        def interrupted(*_):raise KeyboardInterrupt
+        signal.signal(signal.SIGTERM,interrupted)
+        try:
+            result=owner["run"](a,model_pin=pin,model_size=size,allow_loopback=True,
+                                first_window=5000,synthetic_full_lease=25)
+            os._exit(0 if result["result"]=="full-source-stopped" else 1)
+        except BaseException:os._exit(1)
+    finished=False
+    try:
+        deadline=time.monotonic()+45
+        while not (out/"receipt.json").exists() and time.monotonic()<deadline:time.sleep(.25)
+        need((out/"receipt.json").exists(),"full source not ready")
+        receipt=json.loads((out/"receipt.json").read_text())
+        need(receipt["source_profile"]=="full-acquisition" and receipt["first_probe_stop_ms"] is None and
+             10<=receipt["effective_ready_seconds"]<=25 and receipt["requested_full_lease_seconds"]==25 and
+             receipt["shutdown_reserve_seconds"]==0,"full ready receipt bounds")
+        cipher=out/"ticket.cms";opaque=root/"full-synthetic-ticket.private"
+        need(sha(cipher)==receipt["cipher_sha256"],"full cipher mismatch")
+        subprocess.run(["openssl","cms","-decrypt","-binary","-inform","DER","-recip",str(pem),
+                        "-inkey",str(key),"-in",str(cipher),"-out",str(opaque)],check=True,
+                       stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+        receiver(root/"full-receiver",binary,opaque,pin,size,True)
+        opaque.unlink()
+        # Prove the full source is still active more than the synthetic
+        # one-shot 5 s after first prepared bytes, rather than trusting CLI flags.
+        until=time.monotonic()+12;observed=False
+        while time.monotonic()<until:
+            status=json.loads((out/"status.json").read_text())
+            first=status.get("first_prepared_elapsed_ms")
+            if status["state"]=="full-transfer-started" and first is not None and status["elapsed_since_ready_ms"]-first>=5500:
+                observed=True;break
+            time.sleep(.25)
+        need(observed,"full source did not remain active beyond probe cutoff")
+        until=time.monotonic()+30
+        while time.monotonic()<until:
+            got,status=os.waitpid(pid,os.WNOHANG)
+            if got:finished=True;need(status==0,"full source lifecycle failed");break
+            time.sleep(.2)
+        need(finished,"full source exceeded bounded lease")
+        stopped=json.loads((out/"stop-receipt.json").read_text())
+        need(stopped["reason"]=="full-lease-ended" and stopped["grant_revoked"] and
+             stopped["owned_process_stopped"] and not list(root.glob("bc-owner-source-*")),"full source cleanup")
+        return {"full_profile_explicit":True,"full_profile_receipt_no_probe_cutoff":True,
+                "full_source_beyond_probe_cutoff":True,"full_fixture_bytes":size,"full_origin_bytes":0,
+                "full_independent_sha":True,"full_lease_revoked":True,"full_owned_process_stopped":True}
+    finally:
+        if not finished:
+            os.kill(pid,signal.SIGTERM);os.waitpid(pid,0)
+
 def run(binary,manifest,report):
     m=json.loads(manifest.read_text());need(sha(binary)==m['binary_sha256'],'exact candidate mismatch')
     owner=runpy.run_path(str(Path(__file__).with_name('owner-model-probe-seed.py')))
@@ -133,7 +201,8 @@ def run(binary,manifest,report):
             need(finished,'source did not finish bounded first-payload window')
             stop_receipt=json.loads((out/'stop-receipt.json').read_text());need(stop_receipt['grant_revoked'] and stop_receipt['owned_process_stopped'],'source did not stop and revoke')
             need(not list(root.glob('bc-owner-source-*')),'new source scratch remains')
-            report.write_text(json.dumps({'result':'pass','scope':'synthetic same-host owner direct source, not WAN','source_sha':m['source_sha'],'binary_sha256':m['binary_sha256'],'fixture_sha256':pin,'fixture_bytes':size,'peer_bytes':size,'origin_bytes':0,'independent_full_sha256':True,'offline_preflight_no_service':True,'missing_port_refused':True,'mixed_relay_refused':True,'relay_disabled':True,'cipher_verified':True,'grant_revoked':True,'owned_process_stopped':True,'owned_scratch_removed':True},indent=2))
+            full_evidence=sustained_case(owner,a,root,binary,pem,key,pin,size)
+            report.write_text(json.dumps({'result':'pass','scope':'synthetic same-host owner direct source, not WAN','source_sha':m['source_sha'],'binary_sha256':m['binary_sha256'],'fixture_sha256':pin,'fixture_bytes':size,'peer_bytes':size,'origin_bytes':0,'independent_full_sha256':True,'offline_preflight_no_service':True,'missing_port_refused':True,'mixed_relay_refused':True,'relay_disabled':True,'cipher_verified':True,'grant_revoked':True,'owned_process_stopped':True,'owned_scratch_removed':True,**full_evidence},indent=2))
             print('Owner direct-only source: actual full SHA, origin zero, CMS and stop proof passed')
         finally:
             if not finished:

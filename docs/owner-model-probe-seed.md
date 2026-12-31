@@ -134,3 +134,36 @@ Do not use this helper against an existing model store or shared services.
 Stop only the process created by this script and share only the redacted
 receipt or the intended recipient's sealed ticket, not a plaintext ticket or
 private key.
+
+## Separately approved full acquisition source (not the probe)
+
+A passing 300-second network probe does not extend the probe source's grant.
+Its six-minute first-prepared window and its idle expiry are separate clocks.
+For Qwen3-4B, even at 0.5 MiB/s, approximately 77 minutes of payload remain
+after reusing 76 MiB (plus setup/verification reserve). Never pass the probe
+receipt's idle expiry as a full-download lease.
+
+Once the owner has independently approved a full acquisition following a
+passing physical probe, an operator in a new isolated non-root account may
+use the same pinned binary, model, public certificate, direct or authenticated
+owner-relay settings, and new output directory from the preflight command.
+Replace only `--serve-probe` with
+`--serve-full --full-lease-seconds N` where N is the actual authorized
+ready lifetime (480–7200 seconds). This starts a new private source, not an
+extension or renewal of the earlier source. Do not reuse an output directory,
+open a plaintext ticket, change existing services or firewall, or start a
+new paid resource. The full profile is never automatically selected.
+
+The redacted ready/status records identify `source_profile=full-acquisition`,
+`first_probe_stop_ms=null`, `effective_ready_seconds`, and
+`expires_at_utc`. The lifetime starts at ready, not first data; setup is
+separately bounded. The advertised usable lifetime reserves 60 seconds
+for shutdown within the explicitly requested lease. The 2 MiB/s source cap, pinned model, CMS recipient,
+private scratch cleanup and grant revocation are unchanged. The source
+ends at the effective ready deadline or explicit operator stop, does not
+auto-renew, and does not assert that a receiver finished or passed WAN.
+Use only the shortest actual remaining authorized lifetime with the
+receiver, with the 120-second reserve; do not infer duration from this cap.
+For the combined acceptance helper on a newly authorized grant, its own
+300-second network gate still applies. Report a network pass with insufficient
+time separately and retain verified pieces.
