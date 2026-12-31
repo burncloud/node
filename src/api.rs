@@ -237,6 +237,82 @@ async fn engine_startup_select(State(app): State<App>, headers: HeaderMap, raw: 
     }
 }
 
+#[cfg(feature = "inference")]
+fn receive_startup_engine_ready(app: &App) -> bool {
+    app.engine.available() && app.engine.descriptor()["bundle_verified"] == true
+}
+
+#[cfg(feature = "inference")]
+async fn model_receive_startup_status(State(app): State<App>) -> Response {
+    let root = app.store.model_store_root().to_path_buf();
+    let ready = receive_startup_engine_ready(&app);
+    let worker = app.worker.is_some();
+    match tokio::task::spawn_blocking(move || {
+        crate::external_engine::install::model_receive_startup_status(&root, ready, worker)
+    })
+    .await
+    {
+        Ok(receipt) => json(receipt),
+        Err(_) => json(json!({"supported":false,"allowed":false,"can_enable":false,
+            "invalid":true,"selection":"default","generation":null})),
+    }
+}
+
+#[cfg(feature = "inference")]
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ModelReceiveStartupRequest {
+    selection: String,
+    owner_confirmed: bool,
+}
+
+#[cfg(feature = "inference")]
+async fn model_receive_startup_set(
+    State(app): State<App>,
+    headers: HeaderMap,
+    raw: Bytes,
+) -> Response {
+    let refused = || {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error":"model receive startup selection refused"})),
+        )
+            .into_response()
+    };
+    if app.worker.is_some()
+        || headers.get_all(header::ORIGIN).iter().count() != 1
+        || headers.get_all(header::CONTENT_TYPE).iter().count() != 1
+        || headers
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            != Some("application/json")
+        || raw.len() > 1024
+    {
+        return refused();
+    }
+    let Ok(request) = serde_json::from_slice::<ModelReceiveStartupRequest>(&raw) else {
+        return refused();
+    };
+    if !request.owner_confirmed {
+        return refused();
+    }
+    let root = app.store.model_store_root().to_path_buf();
+    let ready = receive_startup_engine_ready(&app);
+    match tokio::task::spawn_blocking(move || {
+        crate::external_engine::install::save_model_receive_startup(
+            &root,
+            &request.selection,
+            ready,
+            false,
+        )
+    })
+    .await
+    {
+        Ok(Ok(receipt)) => json(receipt),
+        _ => refused(),
+    }
+}
+
 pub fn router(
     store: Store,
     #[cfg(feature = "inference")] engine: Engine,
@@ -336,6 +412,10 @@ pub fn router(
             .route("/api/admission", get(admission_status).post(admission_set))
             .route("/api/engine/source-register", post(engine_source_register))
             .route("/api/engine/startup-select", post(engine_startup_select))
+            .route(
+                "/api/p2p/startup",
+                get(model_receive_startup_status).post(model_receive_startup_set),
+            )
             .route(
                 "/api/engine/install",
                 get(engine_install::status).post(engine_install::install),
