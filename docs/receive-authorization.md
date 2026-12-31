@@ -60,3 +60,32 @@ cache reuse, proves revocation and restart refusal, and produces redacted
 receipts. D06 additionally requires the actual signed, dual-upstream-blocked
 clean-device first answer. Do not replace any of these field requirements
 with the component fixture.
+
+## Alignment with the public next contract
+
+At `burncloud/next` commit
+[`c116e4136118963ee5096bfbc686dc7a9fdd500d`](https://github.com/burncloud/next/tree/c116e4136118963ee5096bfbc686dc7a9fdd500d),
+[Assignment and ArtifactDigest](https://github.com/burncloud/next/blob/c116e4136118963ee5096bfbc686dc7a9fdd500d/crates/kernel/src/model.rs)
+and [Artifact/Deployment/Checkpoint](https://github.com/burncloud/next/blob/c116e4136118963ee5096bfbc686dc7a9fdd500d/crates/inference/src/model.rs)
+define semantic boundaries. The test-only Node session additionally binds
+opaque account, workload, assigned device, assignment epoch, deployment
+generation, intent, trusted artifact-manifest digest, and a fresh local
+challenge. The transport-grant generation is **separate** from assignment
+epoch and deployment generation; on renewal none of the assignment or
+artifact identity may silently change. Tests inject changes in those
+fields on initial and renewed grants, preserving existing terminal refusal
+semantics. The actual three-resource local-cache fixture uses the same
+binding (synthetic identity only).
+
+The trusted artifact's manifest digest is not a raw GGUF digest or a
+P2P piece-table hash. The authority must validate ordered shards and
+independently approved engine archive identities and lengths. A P2P
+checkpoint can contain non-contiguous verified pieces. The aggregate
+completed-byte count is not the verified **prefix** required by the
+Next Checkpoint; an adapter must rehash contiguous bytes and bind the
+source version, not substitute the aggregate. No cross-tenant cache or
+private ticket is exported. These ports do not specify the real wire
+issuer, signing keys, authenticated status channel, endpoint, consent
+UI integration or service-side deduplication. The local UI intent guard
+described in [local engine intent](local-engine-intent.md) is deliberately
+not a substitute for the trust/assignment authorization contract.

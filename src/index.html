@@ -162,7 +162,8 @@ dialog footer{margin-top:20px}
 #smartPeerSource label{display:block}
 #smartPeerSource textarea{display:block;width:100%;box-sizing:border-box;margin-top:5px;resize:vertical}
 
-#smartRows .modelRow>div{min-width:0}
+#smartRows .modelRow>div{min-width:0;overflow-wrap:anywhere}
+#smartRows [data-starter-preview] .details{white-space:normal;overflow-wrap:anywhere}
 #smartRows .modelRow button{padding:7px 10px;font-size:13px;border:1px solid var(--line)}
 #smartStatus.ready{color:var(--online)}
 #ownerPanel{margin:12px 0;padding:12px;border:1px solid var(--line);border-radius:12px;background:var(--side)}
@@ -1136,15 +1137,17 @@ $('ownerRefresh').onclick=()=>refreshOwner();
 // Smart-deploy uses the server's curated starter plan only; the browser
 // neither discovers arbitrary URLs nor treats a requested GPU as measured.
 const starterPins = {
-  'chat-small':{path:'smollm2',model:'burncloud-smollm2:135m',purpose:'chat',bytes:270885952,sha256:'f535f83ec568d040f88ddc04a199fa6da90923bbb41d4dcaed02caa924d6ef57'},
-  'embedding-small':{path:'all-minilm',model:'burncloud-minilm:latest',purpose:'embedding',bytes:45949216,sha256:'797b70c4edf85907fe0a49eb85811256f65fa0f7bf52166b147fd16be2be4662'},
-  'qwen3-4b':{path:null,model:'burncloud-qwen3:4b-q4km',purpose:'chat',bytes:2497280256,sha256:'7485fe6f11af29433bc51cab58009521f205840f5b4ae3a32fa7f92e8534fdf5',revision:'bc640142c66e1fdd12af0bd68f40445458f3869b',file:'Qwen3-4B-Q4_K_M.gguf'}
+  'chat-small':{path:'smollm2',model:'burncloud-smollm2:135m',purpose:'chat',quantization:'F16',parameter_size:'135M',notice:'58d1e17ffe5109a7ae296caafcadfdbe6a7d176f0bc4ab01e12a689b0499d8bd',bytes:270885952,sha256:'f535f83ec568d040f88ddc04a199fa6da90923bbb41d4dcaed02caa924d6ef57'},
+  'embedding-small':{path:'all-minilm',model:'burncloud-minilm:latest',purpose:'embedding',quantization:'F16',parameter_size:'22.57M',notice:'c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4',bytes:45949216,sha256:'797b70c4edf85907fe0a49eb85811256f65fa0f7bf52166b147fd16be2be4662'},
+  'qwen3-4b':{path:null,model:'burncloud-qwen3:4b-q4km',purpose:'chat',quantization:'Q4_K_M',parameter_size:'4B',notice:'5de36594c10839788a8c589443a8ef9d8b8d17c65a1b5807206ae037fc36c6bd',bytes:2497280256,sha256:'7485fe6f11af29433bc51cab58009521f205840f5b4ae3a32fa7f92e8534fdf5',revision:'bc640142c66e1fdd12af0bd68f40445458f3869b',file:'Qwen3-4B-Q4_K_M.gguf'}
 };
 let smartController=null, smartRevision=0, smartPlan=null;
 function validStarter(p) {
   const pin=Object.hasOwn(starterPins,p?.id)?starterPins[p.id]:null;
   return !!pin && p.model===pin.model && p.purpose===pin.purpose && p.sha256===pin.sha256 && p.bytes===pin.bytes &&
+    p.quantization===pin.quantization&&p.parameter_size===pin.parameter_size&&
     (pin.path===null?p.download_url===null&&p.gpu_required===true&&p.source_revision===pin.revision&&p.source_file===pin.file:
+      p.gpu_required===false&&p.source_revision===null&&p.source_file===null&&
       p.download_url==='https://registry.ollama.ai/v2/library/'+pin.path+'/blobs/sha256:'+pin.sha256) &&
     typeof p.cpu_eligible==='boolean' && typeof p.gpu_eligible==='boolean';
 }
@@ -1153,6 +1156,64 @@ function starterEligible(p,plan) {
   return validStarter(p)&&p.cpu_eligible===true&&(!fixedGpuStarter(p)||
     (p.gpu_eligible===true&&plan?.official_engine_plan?.running_backend==='cuda13'));
 }
+const starterCacheLabels={
+ 'matching-manifest-unverified':'本机同名清单与长度匹配；需重新完整校验|Local manifest and length match; full revalidation required',
+ 'unbound-blob-unverified':'有未绑定的缓存文件；需授权来源并重新校验|Unbound local cache; authorized source and revalidation required',
+ 'partial-unverified':'存在部分缓存；续传重校验，预检不计算已验证字节|Partial cache present; resume rehash required, no verified-byte claim in preview',
+ 'cold':'当前未观察到缓存|No cache observed',
+ 'existing-model-conflict':'现有文件或模型与固定身份不符；拒绝覆盖|Existing model or cache differs from the pin; refusing replacement',
+ 'unavailable':'无法观察本机缓存；停止|Local cache state unavailable; stopped'
+};
+function validStarterPreview(p) {
+  const v=p?.local_deployment_preview;
+  return validStarter(p)&&v?.schema===1&&v.target==='this-local-node'&&v.profile===p.id&&v.model===p.model&&
+    v.sha256===p.sha256&&v.model_bytes===p.bytes&&Object.hasOwn(starterCacheLabels,v.cache_state)&&
+    v.verified_cache_bytes===0&&v.space_is_snapshot===true&&
+    (v.available_bytes===null||Number.isSafeInteger(v.available_bytes)&&v.available_bytes>=0)&&
+    Number.isSafeInteger(v.cold_required_bytes)&&v.cold_required_bytes===p.bytes+16*1024*1024+33*Math.ceil(p.bytes/(1024*1024))&&
+    v.license_id==='Apache-2.0'&&v.license_notice_sha256===starterPins[p.id].notice&&v.license_source===(fixedGpuStarter(p)?'pinned-qwen-upstream-model-card':'recorded-pinned-registry-license')&&
+    v.price_scope==='local-only-no-billing-request'&&v.commercial_price===null&&
+    typeof v.receive_only_allowed==='boolean'&&['allowed','public-relay-forbidden','relay-auth-required','receive-only-required'].includes(v.receive_policy_reason)&&
+    v.receive_only_allowed===(v.receive_policy_reason==='allowed')&&typeof v.shared_intake_open==='boolean'&&v.new_sharing_authorization===false;
+}
+function starterReceivePolicyRefusal(reason) {
+  if(reason==='public-relay-forbidden') return t('入门模型仅允许直连或所有者指定的可信认证中继；不会使用公共开发中继。|Starter model requires direct or owner-configured authenticated relay; public development relays are not used.');
+  if(reason==='relay-auth-required') return t('所有者指定的中继缺少认证配置；不会开始下载。|Owner-configured relay authentication is missing; download stopped.');
+  return t('缺少仅接收 P2P 授权；请先配置所有者允许的仅接收模式。|Receive-only P2P is not configured; select an owner-authorized receive-only mode first.');
+}
+function starterPreviewRefusal(p) {
+  if(!validStarterPreview(p))return t('本机部署预检不完整；请刷新。|Local deployment preview incomplete; refresh.');
+  const v=p.local_deployment_preview;
+  if(v.shared_intake_open)return t('共享接单已开启；请先关闭共享，再部署本机模型。|Shared intake is open; close sharing before local deployment.');
+  if(['existing-model-conflict','unavailable'].includes(v.cache_state))return t(starterCacheLabels[v.cache_state]);
+  if(v.cache_state==='matching-manifest-unverified')return null;
+  if(!v.receive_only_allowed)return starterReceivePolicyRefusal(v.receive_policy_reason);
+  if(v.available_bytes===null)return t('无法观察磁盘可用空间；下载停止。|Caller-available disk space unknown; download stopped.');
+  if(v.cache_state!=='partial-unverified'&&v.available_bytes<v.cold_required_bytes)
+    return t('可用空间不足；下载停止，保留缓存。|Insufficient caller-available storage; download stopped, cache retained.');
+  return null;
+}
+function starterPreviewLines(p,plan) {
+  if(!validStarterPreview(p))return [t('本机部署预检不完整；请刷新。|Local deployment preview incomplete; refresh.')];
+  const v=p.local_deployment_preview,h=plan?.hardware||{};
+  const device=['windows','linux','macos'].includes(h.os)&&typeof h.architecture==='string'&&/^[a-z0-9_]+$/.test(h.architecture)?' ('+h.os+'/'+h.architecture+')':'';
+  const cache=t(starterCacheLabels[v.cache_state]);
+  const available=v.available_bytes===null?t('未知|Unknown'):size(v.available_bytes);
+  return [
+    t('目标：本机 Node|Target: this local Node')+device,
+    t('文件：|File: ')+(p.source_file||'GGUF blob')+' · '+size(p.bytes)+' ('+p.bytes+' B) · '+p.quantization,
+    t('SHA-256: |SHA-256: ')+p.sha256+(fixedGpuStarter(p)?' · '+p.source_revision:''),
+    t('缓存：|Cache: ')+cache,
+    t('本机磁盘可用：|Caller-available disk: ')+available+' · '+t('冷下载预算：|Cold budget: ')+size(v.cold_required_bytes)+' · '+t('仅快照，非预留空间|Snapshot, not reserved'),
+    t('模型许可：|Model license: ')+v.license_id+' · '+t(v.license_source==='pinned-qwen-upstream-model-card'?'固定上游模型卡|Pinned upstream model card':'固定权重的登记许可|Recorded license for pinned weight'),
+    t('本机试运行不发账务请求；商业价格未提供，电力/网络费用另计。|Local smoke test sends no billing request; commercial price unavailable; electricity/network costs excluded.'),
+    v.shared_intake_open?t('共享接单已开启；先关闭。|Shared intake is open; close it first.'):
+      t('共享接单关闭；本次不会授权共享。|Shared intake closed; this will not authorize sharing.'),
+    v.receive_only_allowed?t('P2P 仅接收，关闭自动做种。|P2P receive-only; automatic seeding off.'):
+      starterReceivePolicyRefusal(v.receive_policy_reason)
+  ];
+}
+
 function fixedAnswerCorrect(raw,thinking) {
   // The anchored single literal object rejects duplicates, extra fields and
   // visible thought content without trimming/repairing model output.
@@ -1224,10 +1285,15 @@ function appendEngineRegistration(row,choice) {
   };
 }
 let engineInstallBusy=false,engineInstallTimer=null,engineInstallRevision=0;
-let engineInstallPhase='idle';
+let engineInstallPhase='idle',engineInstallGuard=null;
+function validEngineIntentGuard(g,id) {
+  return supportKeys(g,['schema','instance_id','previous_job_id'])&&g.schema===1&&
+    typeof g.instance_id==='string'&&/^[a-f0-9]{32}$/.test(g.instance_id)&&
+    Number.isSafeInteger(g.previous_job_id)&&g.previous_job_id>=0&&g.previous_job_id<=4294967295&&g.previous_job_id===id;
+}
 function installButtons() {
-  const blocked=engineInstallBusy||['acquiring','cancelling','finalizing'].includes(engineInstallPhase);
-  document.querySelectorAll('[data-engine-install]').forEach(b=>{b.disabled=blocked;});
+  const blocked=engineInstallBusy||!engineInstallGuard||['unknown','acquiring','cancelling','finalizing'].includes(engineInstallPhase);
+  document.querySelectorAll('[data-engine-install]').forEach(b=>{b.disabled=blocked||b.dataset.preflightBlocked==='true';});
 }
 const deploymentActions=Object.freeze({
  'source-unreachable':['check-approved-source-online','检查已批准来源是否在线。|Check that the approved source is online.'],
@@ -1236,6 +1302,7 @@ const deploymentActions=Object.freeze({
  'integrity-rejected':['verify-pinned-resource-and-retain-cache','数据未通过完整性校验；核对固定资源并保留已校验缓存。|Integrity rejected; check the pinned resource and retain verified cache.'],
  'insufficient-storage':['check-caller-storage-and-retain-cache','当前用户可用空间不足；检查存储并保留已校验缓存。|Insufficient caller storage; check space and retain verified cache.'],
  'local-setup-refused':['check-local-engine-setup','本机引擎配置拒绝请求；核对本机配置。|Local engine setup refused; check local settings.'],
+ 'cuda-device-unverified':['check-compatible-cuda-driver-and-device','未观察到满足保守条件的 CUDA 设备/驱动；检查驱动和设备可见性，不会下载大包或切换 CPU。|Compatible CUDA device/driver not observed; check driver and device visibility. No large download or CPU fallback.'],
  'installation-failed':['check-local-engine-setup','本机安装失败；核对引擎配置和安装目录。|Local installation failed; check engine setup and installation directory.'],
  'acquisition-failed':['check-approved-source-and-retain-cache','下载失败；核对已批准来源并保留缓存。|Acquisition failed; check approved source and retain cache.'],
  'deadline-reached':['check-approved-source-and-retain-cache','下载达到时限；核对来源并保留缓存。|Download deadline reached; check source and retain cache.'],
@@ -1251,10 +1318,15 @@ function renderEngineInstall(status) {
   const state=$('engineInstallState'),cancel=$('engineInstallCancel');
   cancel.hidden=true;cancel.onclick=null;
   if(!status||!['idle','acquiring','cancelling','finalizing','cancelled','timed_out','failed','interrupted','complete'].includes(status.phase)) {
-    engineInstallPhase='unknown';state.textContent=t('安装状态不明，请刷新。|Install state unknown; refresh before retrying.');
+    engineInstallPhase='unknown';engineInstallGuard=null;state.textContent=t('安装状态不明，请刷新。|Install state unknown; refresh before retrying.');
     installButtons();return;
   }
   engineInstallPhase=status.phase;
+  const observedId=status.phase==='idle'?0:status.job_id;
+  engineInstallGuard=validEngineIntentGuard(status.owner_intent_guard,observedId)?status.owner_intent_guard:null;
+  if(!engineInstallGuard) {
+    engineInstallPhase='unknown';state.textContent=t('本机确认状态无法核对，请刷新。|Local confirmation state unavailable; refresh.');installButtons();return;
+  }
   if(status.phase==='idle') {state.textContent='';installButtons();return;}
   const label=Object.hasOwn(officialBackendLabels,status.backend)?officialBackendLabels[status.backend]:'';
   const message={
@@ -1265,9 +1337,11 @@ function renderEngineInstall(status) {
     timed_out:'达到下载时限，保留缓存；检查来源。|Download deadline reached; cache retained. Check the source.',
     failed:'安装失败，保留缓存；核对来源与本机目录。|Installation failed; cache retained. Check the source and local directory.',
     interrupted:'请求中断；请刷新状态后再尝试。|Request interrupted; refresh before retrying.',
-    complete:'官方引擎已校验安装，未启动。请退出当前 Node 后执行启动命令；GPU 仍需验证。|Official engine verified and installed, not started. Stop Node before running the launch command; GPU still needs validation.'
+    complete:'上次任务已校验安装官方引擎，未启动。启动前仍须核对当前安装，GPU 仍需验证。|Last job verified and installed the official engine, not started. Verify the current installation before launch; GPU still needs validation.'
   };
-  state.textContent=label+' · '+t(message[status.phase]);
+  state.textContent=label+' · '+t(status.phase==='acquiring'&&status.stage==='preflight'?
+    '正在检查本机设备与存储空间，尚未开始下载。|Checking local device and storage capacity; download not started.':message[status.phase]);
+  if(status.existing_job===true)state.textContent+=' · '+t('原任务回执，未重复启动。|Original job receipt; no new installation.');
   if(validDeploymentFailure(status.failure)&&status.failure.job_id===status.job_id) {
     state.textContent+=' #'+status.failure.job_id+' · '+t(deploymentActions[status.failure.code][1]);
   }
@@ -1283,7 +1357,7 @@ function renderEngineInstall(status) {
     cancel.onclick=async()=>{
       if(!confirm(t('取消当前引擎下载并保留缓存？|Cancel this engine download and retain the cache?')))return;
       cancel.disabled=true;
-      try {await api('engine/install-cancel',{job_id:status.job_id,owner_confirmed:true});}
+      try {await api('engine/install-cancel',{job_id:status.job_id,owner_confirmed:true,owner_intent_guard:status.owner_intent_guard});}
       catch {toast(t('取消未确认；请检查当前阶段。|Cancellation not confirmed; check current stage.'));}
       await refreshEngineInstall();
     };
@@ -1305,17 +1379,57 @@ async function refreshEngineInstall() {
     engineInstallTimer=setTimeout(refreshEngineInstall,1000);
   }
 }
+function engineStoragePreflightAllows(s) {
+  if(s?.status==='existing-install-unverified')return s.space_is_snapshot===true; // actual bundle verification required
+  if(!['cold-capacity-observed','warm-cache-deferred'].includes(s?.status)||s.space_is_snapshot!==true||
+      ![s.cache_required_if_cold,s.install_required,s.cache_available,s.install_available].every(n=>Number.isSafeInteger(n)&&n>=0)||
+      typeof s.same_capacity_group!=='boolean')return false;
+  const cache=s.status==='warm-cache-deferred'?0:s.cache_required_if_cold;
+  if(s.same_capacity_group) {
+    const total=cache+s.install_required;
+    return Number.isSafeInteger(total)&&s.cache_available>=total&&s.install_available>=total;
+  }
+  return s.cache_available>=cache&&s.install_available>=s.install_required;
+}
+function enginePreflightAllows(choice) {
+  const p=choice?.local_preflight,s=p?.storage;
+  if(!engineStoragePreflightAllows(s))return false;
+  if(s.status==='existing-install-unverified')return true;
+  if(choice.backend==='cuda13')return p.device==='cuda-candidate-observed';
+  return choice.backend==='cpu'?p.device==='cpu-package':choice.backend==='vulkan'&&p.device==='vulkan-probe-required';
+}
+function showLocalEnginePreflight(row,choice) {
+  const p=choice.local_preflight,s=p?.storage;
+  const device={
+    'cuda-device-unverified':t('CUDA 设备或保守驱动条件未观察到；新安装暂停。|CUDA device or conservative driver conditions not observed; fresh install blocked.'),
+    'cuda-candidate-observed':t('观察到 CUDA 候选设备，安装后仍须实际探测。|CUDA candidate observed; actual device probe still required.'),
+    'vulkan-probe-required':t('Vulkan 需安装后实际探测，未声称设备兼容。|Vulkan requires an actual post-install probe; compatibility not established.'),
+    'cpu-package':t('CPU 包身份固定。|Pinned CPU package.')
+  };
+  if(Object.hasOwn(device,p?.device))row.append(el('div','muted',device[p.device]));
+  if(s?.status==='existing-install-unverified') {
+    row.append(el('div','muted',t('本机已有安装目录；仍须校验全部文件。|Existing local installation directory; full verification still required.')));
+  } else if(['cold-capacity-observed','warm-cache-deferred','insufficient'].includes(s?.status)&&s.space_is_snapshot===true&&
+      [s.cache_required_if_cold,s.install_required,s.cache_available,s.install_available].every(n=>Number.isSafeInteger(n)&&n>=0)) {
+    row.append(el('div','muted',t('冷缓存预算 |Cold cache budget ')+size(s.cache_required_if_cold)+' · '+t('解压预算 |Expansion budget ')+size(s.install_required)+' · '+t('缓存盘可用 |Cache available ')+size(s.cache_available)+' · '+t('安装盘可用 |Install available ')+size(s.install_available)));
+    row.append(el('div','muted',s.status==='insufficient'||!engineStoragePreflightAllows(s)?t('空间不足；不会开始下载。|Insufficient space; download will not start.'):
+      s.status==='warm-cache-deferred'?t('已有缓存：续传容量需在实际写入和解压前复核。|Existing cache: resume capacity rechecked before writes and extraction.'):
+      t('空间快照通过，不代表预留。|Space snapshot passed; not reserved.')));
+  } else row.append(el('div','muted',t('容量无法确认；新安装暂停。|Capacity unavailable; fresh install blocked.')));
+}
 function appendEngineInstall(row,choice) {
   if(choice.source_registration_allowed!==true||choice.source_registered!==true||choice.source_registry_invalid!==false||
      !Number.isSafeInteger(choice.source_generation)||choice.source_generation<1||!['direct','relay'].includes(choice.install_peer_policy))return;
   const policy=choice.install_peer_policy==='relay'?t('所有者已允许中继|Owner permits relay'):t('仅直连|Direct only');
   const button=el('button','',t('P2P 下载并安装|Install via P2P'));button.type='button';button.dataset.engineInstall=choice.backend;
+  button.dataset.preflightBlocked=String(!enginePreflightAllows(choice));button.disabled=button.dataset.preflightBlocked==='true';
   row.append(el('div','muted',policy+' · '+t('来源代次|Source generation')+' '+choice.source_generation),button);
   button.onclick=async()=>{
-    if(engineInstallBusy||['acquiring','cancelling','finalizing'].includes(engineInstallPhase))return;
+    const guard=engineInstallGuard;
+    if(!enginePreflightAllows(choice)||!guard||engineInstallBusy||['unknown','acquiring','cancelling','finalizing'].includes(engineInstallPhase))return;
     if(!confirm(t('使用已登记的确切官方包来源，下载并校验安装？不会启动引擎或回退源站。|Download, verify and install from this exact registered official source? No engine launch or origin fallback.')+' '+policy+' · '+choice.source_generation))return;
     engineInstallBusy=true;installButtons();
-    const request=api('engine/install',{backend:choice.backend,generation:choice.source_generation,owner_confirmed:true}).then(response=>response.json(),()=>null);
+    const request=api('engine/install',{backend:choice.backend,generation:choice.source_generation,owner_confirmed:true,owner_intent_guard:guard}).then(response=>response.json(),()=>null);
     void refreshEngineInstall();
     try {
       const status=await request;
@@ -1408,6 +1522,7 @@ function showEnginePlan(plan) {
     for(const a of choice.archives)assets.append(el('div','muted',a.name+' · '+size(a.bytes)),el('code','',a.sha256));
     row.append(assets);
     if(!isCurrent) {
+      showLocalEnginePreflight(row,choice);
       const command=(plan.os==='windows'?'.\\burncloud.exe':'burncloud')+' engine serve --backend '+choice.backend;
       row.append(el('code','',command));
       const copy=el('button','',t('复制命令|Copy command'));copy.type='button';
@@ -1443,6 +1558,15 @@ function showSmart(plan) {
     } else {
       info.append(el('div','muted details',!eligible?t('资源或推理能力不足/未知|Insufficient or unknown resources'):p.gpu_eligible?t('预计可请求 GPU，实际卸载尚未验证|GPU request estimated; placement not proven'):t('建议 CPU|CPU recommended')));
     }
+    const preview=el('details','');preview.dataset.starterPreview=p.id;
+    preview.append(el('summary','',t('本机部署预检与用途|Local deployment preview and terms')));
+    for(const line of starterPreviewLines(p,plan))preview.append(el('div','muted details',line));
+    if(validStarterPreview(p)) {
+      const notice=el('a','muted',t('查看本机第三方模型许可原文|Read original third-party model notice locally'));
+      notice.href='/api/starter-license/'+p.id;notice.target='_blank';notice.rel='noopener noreferrer';
+      preview.append(notice);
+    }
+    info.append(preview);
     const button=el('button','load',t('一键部署|Deploy starter'));
     button.dataset.starter=p.id;
     button.disabled=!eligible||deploying||!!pulling||!!working||!!importRequest||!!receiving;
@@ -1525,6 +1649,8 @@ async function starterProfile(pin, signal) {
     throw new Error(t('模型身份发生变化，已停止。|Starter identity changed; stopped.'));
   if(!starterEligible(p,report))
     throw new Error(t('资源或固定 GPU 引擎不符合要求；未开始部署或切换后端。|Resources or pinned GPU engine do not qualify; no deployment or backend switch.'));
+  const refusal=starterPreviewRefusal(p);
+  if(refusal)throw new Error(refusal);
   return p;
 }
 async function starterVerify(p, signal) {
@@ -1549,10 +1675,11 @@ function starterTicketList(raw) {
   return list;
 }
 function starterPeerMode(state) {
-  if(state?.enabled!==true||typeof state.relay!=='boolean')
-    throw new Error(t('P2P 未启用；请使用所有者明确配置的仅接收模式或已校验本地模型。|P2P is disabled; use the owner-configured receive-only mode or a verified local model.'));
-  if(state.relay===true&&state.relay_policy!=='custom')
-    throw new Error(t('入门模型仅允许直连或所有者指定的可信中继；不会使用公共开发中继。|Starter model requires direct or owner-configured trusted relay; public development relays are not used.'));
+  if(state?.enabled!==true||state.receive_only!==true||state.auto_seed_enabled!==false||typeof state.relay!=='boolean')
+    throw new Error(t('P2P 仅接收未启用或自动做种已开启；请先使用所有者明确配置的仅接收模式。|Owner-configured receive-only P2P without auto-seeding is required.'));
+  if(!((state.relay===false&&state.relay_policy==='disabled')||
+      (state.relay===true&&state.relay_policy==='custom'&&state.relay_auth_configured===true)))
+    throw new Error(t('入门模型仅允许直连或所有者指定的可信认证中继；不会使用公共开发中继。|Starter model requires direct or owner-configured authenticated relay; public development relays are not used.'));
 }
 function starterTransferProof(state,p) {
   const v=state?.last;
@@ -1579,7 +1706,7 @@ async function starterPeerFetch(p,signal) {
     starterPeerMode(before);
     let complete=false;
     try {
-      await stream('p2p/fetch',{model:p.model,tickets:list,replace:false,expected_digest:'sha256:'+p.sha256,expected_bytes:p.bytes},progress=>{
+      await stream('p2p/fetch',{starter_profile:p.id,model:p.model,tickets:list,replace:false,expected_digest:'sha256:'+p.sha256,expected_bytes:p.bytes},progress=>{
         if(progress.origin_bytes>0||progress.status==='falling back to registry')
           throw new Error('unexpected origin');
         complete=progress.status==='success';
@@ -1603,7 +1730,13 @@ async function starterPeerFetch(p,signal) {
 async function deployStarter(pin) {
   if(smartController||deploying||pulling||working||importRequest||receiving)return;
   if(!starterEligible(pin,smartPlan))return;
-  if(!confirm(t('部署固定入门模型，复用已校验权重；缺少时仅通过授权 P2P 下载，不访问源站：|Deploy pinned starter, reusing verified weights or downloading only via authorized P2P, no origin: ')+pin.model+' · '+size(pin.bytes)))return;
+  const refusal=starterPreviewRefusal(pin);
+  if(refusal){clearSmartPeerTickets();smartText(refusal,'warn');return;}
+  const approved=pin.local_deployment_preview;
+  if(!confirm(t('核对本机固定模型部署方案；确认后才校验/下载/试运行，不访问源站：|Review this pinned local deployment; verification/download/smoke test begins only after confirmation, no origin:')+
+      '\n'+pin.model+'\n'+starterPreviewLines(pin,smartPlan).join('\n'))) {
+    clearSmartPeerTickets();smartText(t('已取消，未开始下载或推理。|Cancelled; no download or inference started.'),'muted');return;
+  }
   const controller=smartController=new AbortController(),signal=controller.signal;
   const deploymentStarted=performance.now();
   let acquisition=null;
@@ -1614,6 +1747,10 @@ async function deployStarter(pin) {
   let resultMessage;
   try{
     const p=await starterProfile(pin,signal),layers=starterCompute(p);
+    const checked=p.local_deployment_preview;
+    if(checked.cache_state!==approved.cache_state||checked.receive_only_allowed!==approved.receive_only_allowed||
+       checked.receive_policy_reason!==approved.receive_policy_reason||checked.shared_intake_open!==approved.shared_intake_open)
+       throw new Error(t('本机缓存或共享条件发生变化，请刷新并重新确认。|Local cache or sharing conditions changed; refresh and confirm again.'));
     let v=await starterVerify(p,signal);
     if(!v){
       acquisition=await starterPeerFetch(p,signal);
@@ -1621,6 +1758,7 @@ async function deployStarter(pin) {
     }
     if(!v)throw new Error(t('缺少已校验模型|Missing verified starter'));
     const fresh=await starterProfile(p,signal);
+    if(smartPlan)smartPlan.profiles=smartPlan.profiles.map(item=>item.id===fresh.id?fresh:item);
     if(starterCompute(fresh)!==layers)throw new Error(t('资源已变化，部署停止|Resources changed; deployment stopped'));
     const fixed=fixedGpuStarter(p);
     const options={num_gpu:layers,num_ctx:2048,temperature:0,seed:0,num_predict:fixed?64:16};
@@ -1754,7 +1892,7 @@ $('manager').onclose = () => {
   clearEngineSourceInputs();
   clearSmartPeerTickets();
   ++receiveStartupRevision;$('smartReceiveStartup').hidden=true;
-  clearTimeout(engineInstallTimer);engineInstallTimer=null;
+  clearTimeout(engineInstallTimer);engineInstallTimer=null;++engineInstallRevision;engineInstallGuard=null;
   clearSupport();
   stopOwner();
   $('introPull').append($('pullPanel'));

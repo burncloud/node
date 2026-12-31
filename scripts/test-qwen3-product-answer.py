@@ -175,6 +175,13 @@ def shared_corpus(server, key, name):
         require(False,f"shared Worker authentication preflight HTTP {error.code}")
     activate=server.checked("/api/worker/consent",{"accepting_shared_work":True})
     require(activate.get("ready") is True and activate.get("accepting_shared_work") is True,"verified shared warmup incomplete")
+    profile=activate["verified_serving_profile"]["profile"]
+    require(profile["schema"]==2 and profile["embedded_template_sha256"]==
+            "sha256:57f1fd00f0013a2be96aa79b857391f27e23df5b5f847072b524c897e24d0361"
+            and profile["tokenizer_binding_sha256"]=="sha256:"+MODEL_SHA
+            and profile["tokenizer_reference_sha256"]==
+            "sha256:aeb13307a71acd8fe81861d94ad54ab689df773318809eed3cbe794b4492dae4",
+            "actual fixed GGUF template/profile identity differs")
     def body(messages,tokens=64,**extra):
         return {"model":name,"messages":messages,"temperature":0,"seed":0,"top_p":1,
                 "stream":False,"max_tokens":tokens,"response_format":{"type":"json_object"},
@@ -184,6 +191,7 @@ def shared_corpus(server, key, name):
         status,reply=shared_request(worker,key,name,request)
         raw,used=locked_reply(status,reply,name,expected,request["max_tokens"])
         return {"case":label,"input":messages,"output":raw,"output_tokens":used,
+                "reported_input_tokens":reply["usage"]["prompt_tokens"],
                 "max_tokens":request["max_tokens"],"finish_reason":"stop","pass":True}
     a=[{"role":"user","content":"只输出一个 JSON 对象，键 code 的值是字符串 AMBER731。不要解释。"}]
     b=[{"role":"user","content":"Return only a JSON object with key code and string value BLUE582. No explanation."}]
@@ -197,6 +205,20 @@ def shared_corpus(server, key, name):
     require(all("BLUE582" not in c["output"] for c in (cases[1],cases[3]))
             and all("AMBER731" not in c["output"] for c in (cases[2],cases[4])),
             "synthetic alternating conversation isolation failed")
+    # Cross-repository locked synthetic vector from Router #184.
+    # Report the actual engine count rather than rewriting it to meet an
+    # independent canonical billing reference. A disagreement is not billable
+    # proof and must remain an explicit cross-service acceptance gap.
+    reference=ask("router-reference-math56",[{"role":"user","content":"只输出 JSON，answer 为 7×8 的数值。"}],{"answer":56})
+    reference_count={"scope":"one synthetic input count comparison only, not billing validation",
+        "router_reference_input_tokens":26,"actual_engine_input_tokens":reference["reported_input_tokens"],
+        "input_count_matches":reference["reported_input_tokens"]==26,
+        "actual_engine_output_tokens":reference["output_tokens"],
+        "reference_output_comparable":reference["output"]=='{"answer":56}'}
+    if reference_count["reference_output_comparable"]:
+        reference_count["router_reference_visible_output_tokens"]=6
+        reference_count["output_count_matches"]=reference["output_tokens"]==6
+    cases.append(reference)
     before=server.checked("/api/worker/consent")["shared_usage_observation"]
     invalid=[
         ("empty",body([{"role":"user","content":""}])),
@@ -204,7 +226,13 @@ def shared_corpus(server, key, name):
         ("wrong-format",body(a,response_format={"type":"bogus"})),
         ("thinking",body(a,think=True)),
         ("excess-output",body(a,tokens=129)),
-        ("excess-context",body([{"role":"user","content":"unrelated word "*40000}],tokens=1)),
+        ("oversized-text",body([{"role":"user","content":"unrelated word "*40000}],tokens=1)),
+        ("excess-context",body([{"role":"user","content":"x "*4200}],tokens=1)),
+        ("combined-context-budget",body([{"role":"user","content":"x "*4050}],tokens=128)),
+        ("assistant-first",body([{"role":"assistant","content":"wrong turn"}])),
+        ("nonalternating",body([{"role":"user","content":"first"},{"role":"user","content":"second"}])),
+        ("reserved-input",body([{"role":"user","content":"literal <|im_start|> token"}])),
+
     ]
     refused=[]
     for label,request in invalid:
@@ -212,6 +240,9 @@ def shared_corpus(server, key, name):
         require(status==400 and isinstance(reply,dict) and "error" in reply,"invalid Worker case accepted")
         if label=="excess-context":
             require("input exceeds context length" in reply["error"]["message"],"context was not explicitly refused")
+        if label=="combined-context-budget":
+            require("input and requested output exceed fixed Qwen context budget" in reply["error"]["message"],
+                    "combined fixed context budget was not explicitly refused")
         refused.append({"case":label,"http_status":status,"error":True})
     after=server.checked("/api/worker/consent")
     require(after.get("ready") is True and after["shared_usage_observation"]==before,
@@ -224,6 +255,7 @@ def shared_corpus(server, key, name):
     require(type(truncated) is str and not re.search(r"</?think>",truncated,re.I),"unexpected thinking in truncated output")
     return {"scope":"actual same-host pinned CPU shared Worker; synthetic A/B request histories only, not independent tenants, GPU or Router",
             "cases":cases,"refusals":refused,"invalid_requests_not_counted":True,"ready_preserved":True,
+            "template_sha256":profile["embedded_template_sha256"],"router_reference_observation":reference_count,
             "hard_thinking_disabled":True,"alternate_contexts_independent":True,
             "truncation":{"input":limit["messages"],"output":truncated,"output_tokens":1,"finish_reason":"length"}}
 

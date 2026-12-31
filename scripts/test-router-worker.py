@@ -342,41 +342,62 @@ def assert_real(response):
 
 
 def queue_drain_probe(server, worker, key, report):
-    """Require an observed active+queued pair and a pause with real work still in flight.
+    """Observe real active+full queue, reject a fourth request, then drain.
 
-    A hosted machine can finish a short generation before a subsequent request
-    passes authentication. Only retry an observation miss if both actual jobs
-    succeeded and every admission counter reconciles. Any HTTP, accounting or
-    consent failure fails immediately. Larger real prompts widen the window;
-    no simulated delay, queue injection, or hidden test-only product endpoint.
+    A fast CI host can finish a request while the independent observer is
+    sampling. Retry only an observation miss with exactly reconciled actual
+    jobs/counters; any unexpected HTTP or accounting failure fails immediately.
+    No simulated delay, queue injection, or hidden test-only product endpoint.
     """
     attempts = report.setdefault("queue_drain_attempts", [])
     tokens = 0
     def summary(s):
-        return {k:s["state"][k] for k in ("active","queued","accepted","completed","failed","canceled_before_start","accepting_new_work")}
+        return {k:s["state"][k] for k in ("active","queued","queue_capacity","accepted","completed","failed",
+                "canceled_before_start","rejected_queue","accepting_new_work")}
 
     for repeats in (128, 256, 512):
         initial = wait_state(server, lambda s:s["state"]["active"]==0 and s["state"]["queued"]==0)
         before = summary(initial)
-        record = {"prompt_repeats":repeats,"before":before,"observed_overlap":False,"pause_snapshot":None}
+        require(before["queue_capacity"]==2, "unexpected owner queue capacity")
+        usage_before = shared_usage(server)
+        record = {"prompt_repeats":repeats,"before":before,"observed_overlap":False,
+                  "overload_http_status":None,"pause_snapshot":None}
         attempts.append(record)
         messages = []
-        for phrase in ("apple orange pear ", "river mountain forest "):
+        for phrase in ("apple orange pear ", "river mountain forest ", "sun moon star "):
             body = payload(512)
             body["temperature"] = 0
             body["messages"][0]["content"] = ("Read these test words: " + phrase*repeats +
                 "Now list the integers from 1 to 500, separated by commas. Start with 1, 2, 3,")
             messages.append(body)
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            jobs = [pool.submit(send,worker,PATH,body,key) for body in messages]
+        extra_success = []
+        overload_count = 0
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            jobs = [pool.submit(send,worker,PATH,messages[0],key)]
+            deadline = time.monotonic() + 20
+            while not jobs[0].done() and time.monotonic() < deadline:
+                if server.checked("/api/admission")["state"]["active"]==1:
+                    break
+                time.sleep(.005)
+            jobs.extend(pool.submit(send,worker,PATH,body,key) for body in messages[1:])
             deadline = time.monotonic() + 20
             while time.monotonic() < deadline:
                 state = server.checked("/api/admission")
-                if state["state"]["active"]==1 and state["state"]["queued"]==1:
+                if state["state"]["active"]==1 and state["state"]["queued"]==2:
                     record["observed_overlap"] = True
                     record["overlap_snapshot"] = summary(state)
-                    require(state["state"]["accepted"]==before["accepted"]+2,
-                            "unexpected admission count during overlap")
+                    require(state["state"]["accepted"]==before["accepted"]+3,
+                            "unexpected admission count during full queue")
+                    status, data = send(worker,PATH,payload(),key=key)
+                    record["overload_http_status"] = status
+                    if status == 200:
+                        # The queue drained before this actual request could
+                        # admit. Account for it, do not label it an overload.
+                        extra_success.append((status,data))
+                        break
+                    require(status==429 and data.get("error",{}).get("code")=="worker_queue_full"
+                            and "usage" not in data, "full shared queue did not return explicit HTTP 429")
+                    overload_count = 1
                     closed = server.checked("/api/admission",{"accepting_new_work":False})
                     record["pause_snapshot"] = summary(closed)
                     require(closed["state"]["accepting_new_work"] is False,
@@ -388,27 +409,34 @@ def queue_drain_probe(server, worker, key, report):
                 if all(job.done() for job in jobs):
                     break
                 time.sleep(.005)
-            responses = [job.result(timeout=120) for job in jobs]
+            responses = [job.result(timeout=120) for job in jobs] + extra_success
             record["http_statuses"] = [response[0] for response in responses]
-            # Explicitly surface a second request's HTTP error instead of
-            # hiding it behind an environmental observation timeout.
             tokens += sum(assert_real(response) for response in responses)
         finished = wait_state(server,lambda s:s["state"]["active"]==0 and s["state"]["queued"]==0)
         after = summary(finished)
         record["after"] = after
-        require(after["accepted"]==before["accepted"]+2 and after["completed"]==before["completed"]+2
-                and after["failed"]==before["failed"] and after["canceled_before_start"]==before["canceled_before_start"],
-                "queue probe lost, canceled or miscounted a real request")
+        admitted = len(responses)
+        require(after["accepted"]==before["accepted"]+admitted and after["completed"]==before["completed"]+admitted
+                and after["failed"]==before["failed"] and after["canceled_before_start"]==before["canceled_before_start"]
+                and after["rejected_queue"]==before["rejected_queue"]+overload_count,
+                "queue probe lost, canceled or miscounted real or rejected requests")
+        usage_after = shared_usage(server)
+        a,b = usage_before["chat"],usage_after["chat"]
+        delta = {k:b[k]-a[k] for k in b}
+        record["shared_usage_delta"] = delta
+        require(delta=={"completed_jobs":admitted,
+                        "input_tokens":sum(r[1]["usage"]["prompt_tokens"] for r in responses),
+                        "output_tokens":sum(r[1]["usage"]["completion_tokens"] for r in responses)}
+                and usage_before["embedding"]==usage_after["embedding"],
+                "overload or pause incorrectly counted shared tokens")
         paused = record["pause_snapshot"]
         if paused is not None:
             require(finished["drained"], "paused queue did not drain")
-            require(paused["accepted"]==before["accepted"]+2, "unexpected count at owner pause")
+            require(paused["accepted"]==before["accepted"]+3, "unexpected count at owner pause")
             if paused["active"]+paused["queued"]>0:
-                record["result"] = "actual-overlap-and-inflight-pause-observed"
+                record["result"] = "actual-full-queue-429-and-inflight-pause-observed"
                 return tokens
-            # Both jobs completed before the owner POST was processed. This
-            # is a failed observation, not evidence of draining. Restore using
-            # explicit owner actions before trying the next bounded real pair.
+            # All completed before owner POST. Restore only explicitly.
             server.checked("/api/admission",{"accepting_new_work":True})
             ready(worker,key,False)
             require(send(worker,PATH,payload(),key=key)[0]==503,"local resume opened shared intake")
@@ -417,8 +445,9 @@ def queue_drain_probe(server, worker, key, report):
         else:
             require(after["accepting_new_work"], "intake closed without owner pause")
             ready(worker,key)
-        record["result"] = "both-real-jobs-completed-but-overlap-pause-not-observed"
-    raise AssertionError("actual active+queued and inflight owner pause not observed after three bounded real pairs")
+        record["result"] = "real-jobs-completed-but-full-queue-pause-not-observed"
+    raise AssertionError("actual full queue HTTP 429 and inflight pause not observed after three bounded real bursts")
+
 
 def verified_mapping_count(server, path_stat):
     # Linux acceptance only; read only owned control-plane and verified
@@ -1047,7 +1076,7 @@ def main():
                               checks=["partial/non-private key config and wrong weight pin refused","separate opt-in listener","exact alias","auth incl duplicate","local-only",
                                       "no management routes","bounded input","Router default tier real JSON/SSE with exact meter details; non-default rejected",
                                       "actual owner-local completed shared terminal token counters agree with JSON and SSE; exclude warmup and refusals; reset after restart",
-                                      "actual active+queued owner pause/drain/resume","explicit shared consent",
+                                      "actual full shared queue HTTP 429 without admission/usage and owner pause HTTP 503/drain/resume","explicit shared consent",
                                       "actual local owner activation guarded by exact instance, revision and model pin; stale/malformed/refused requests do not warm up, reopen or count work",
                                       "paused restart stays unavailable","explicit unload revokes, local preload cannot reopen",
                                       "manifest drift revokes consent; exact byte restoration requires explicit reactivation",

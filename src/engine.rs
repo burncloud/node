@@ -588,13 +588,25 @@ impl Engine {
             "sha256:{:x}",
             sha2::Sha256::digest(serde_json::to_vec(&owner_config).ok()?)
         );
-        let profile = json!({"schema":1,"model":model.name,"weight_sha256":model.digest,"weight_bytes":model.size,
+        let mut profile = json!({"schema":1,"model":model.name,"weight_sha256":model.digest,"weight_bytes":model.size,
             "quantization":model.details["quantization_level"],"tokenizer_source":"embedded-gguf","tokenizer_binding_sha256":model.digest,
             "template_source":if model.template.is_empty() {"embedded-gguf"} else {"owner-override"},
             "template_binding_sha256":if model.template.is_empty() {model.digest.clone()} else {format!("sha256:{:x}",sha2::Sha256::digest(model.template.as_bytes()))},
             "owner_configuration_sha256":config_hash,"context_length":r.context,"threads":r.threads,"batch":r.batch,
             "gpu_layers_requested":r.requested_gpu,"gpu_layers_observed":r.gpu_layers.map(|(n,_)|n),"total_layers_observed":r.gpu_layers.map(|(_,n)|n),
             "full_gpu_offload_observed":full_gpu_layers(r.gpu_layers),"engine":self.descriptor()});
+        if crate::qwen_profile::fixed(&model.digest) {
+            // The external reference tokenizer JSON is NOT loaded by the
+            // Node. Actual raw tokenizer material is bound by complete
+            // verified GGUF SHA; template bytes are separately verified.
+            profile["schema"] = json!(2);
+            profile["embedded_template_sha256"] =
+                json!(crate::qwen_profile::template_digest(&model.model_info)?);
+            profile["tokenizer_reference_sha256"] =
+                json!(crate::qwen_profile::TOKENIZER_REFERENCE_DIGEST);
+            profile["tokenizer_reference_scope"] =
+                json!("independent reference identity, not a Node-loaded file");
+        }
         let profile_sha256 = format!(
             "sha256:{:x}",
             sha2::Sha256::digest(serde_json::to_vec(&profile).ok()?)
@@ -761,6 +773,7 @@ impl Engine {
         if let Some(SharedJob { epoch, ready, .. }) = shared {
             if ready {
                 self.admission.require_shared(&mut state, epoch)?;
+                Admission::require_shared_capacity(&mut state)?;
             } else {
                 self.admission.require_activation(&mut state, epoch)?;
             }
@@ -793,11 +806,15 @@ impl Engine {
                 }
             }
             Err(err) => {
-                let mut job = match err {
-                    mpsc::TrySendError::Full(job) | mpsc::TrySendError::Disconnected(job) => job,
+                let (mut job, full) = match err {
+                    mpsc::TrySendError::Full(job) => (job, true),
+                    mpsc::TrySendError::Disconnected(job) => (job, false),
                 };
                 if let Some(ticket) = &mut job.ticket {
                     ticket.reject_queue(&mut state);
+                }
+                if full && shared.is_some_and(|s| s.ready) {
+                    return Err(crate::admission::SharedQueueFull.into());
                 }
                 anyhow::bail!("inference queue unavailable");
             }
@@ -1022,6 +1039,14 @@ async fn generate(engine: &mut ExternalProcess, j: &Job) -> Result<Value> {
     ensure!(!tokens.is_empty(), "empty prompt after tokenization");
     let max = o.num_ctx as usize;
     require_shared_context(tokens.len(), max, j.shared.is_some())?;
+    if j.shared.is_some()
+        && crate::qwen_profile::fixed(&j.model.digest)
+        && !crate::qwen_profile::context_allows(tokens.len(), o.num_predict, max)
+    {
+        return Err(
+            InputRejected("input and requested output exceed fixed Qwen context budget").into(),
+        );
+    }
     if tokens.len() >= max {
         ensure!(b["truncate"] != false, "input exceeds context length");
         let keep = if o.num_keep < 0 {
@@ -1045,6 +1070,8 @@ async fn generate(engine: &mut ExternalProcess, j: &Job) -> Result<Value> {
     request["cache_prompt"] = json!(false);
     request["return_tokens"] = json!(true);
     let mut generated = Vec::new();
+    let mut visible_guard = (j.shared.is_some() && crate::qwen_profile::fixed(&j.model.digest))
+        .then(crate::qwen_profile::VisibleGuard::default);
     let terminal = engine
         .completion_stream(request, |v| {
             ensure!(!j.tx.is_closed(), "client disconnected");
@@ -1062,7 +1089,13 @@ async fn generate(engine: &mut ExternalProcess, j: &Job) -> Result<Value> {
                 }
             }
             if let Some(delta) = v["content"].as_str().filter(|s| !s.is_empty()) {
-                post(&j.tx, Event::Text(delta.to_owned()))?;
+                let text = match &mut visible_guard {
+                    Some(guard) => guard.push(delta)?,
+                    None => delta.to_owned(),
+                };
+                if !text.is_empty() {
+                    post(&j.tx, Event::Text(text))?;
+                }
             }
             Ok(())
         })
@@ -1081,6 +1114,12 @@ async fn generate(engine: &mut ExternalProcess, j: &Job) -> Result<Value> {
         Some("limit") => "length",
         _ => bail!("invalid official completion stop reason"),
     };
+    if let Some(guard) = visible_guard {
+        let tail = guard.finish();
+        if !tail.is_empty() {
+            post(&j.tx, Event::Text(tail))?;
+        }
+    }
     let mut metrics = json!({"done_reason":reason,"prompt_eval_count":n_prompt,
         "prompt_eval_duration":duration_from_ms(&terminal["timings"]["prompt_ms"])?,
         "eval_count":generated.len(),"eval_duration":duration_from_ms(&terminal["timings"]["predicted_ms"])?});

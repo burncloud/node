@@ -20,11 +20,34 @@ use std::{
 use tokio::sync::watch;
 
 const ACQUISITION_LIMIT: Duration = Duration::from_secs(7200);
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub(super) struct Jobs(Arc<Mutex<JobState>>);
+
+impl Default for Jobs {
+    fn default() -> Self {
+        let mut random = [0_u8; 16];
+        let instance = getrandom::fill(&mut random)
+            .ok()
+            .map(|_| hex::encode(random));
+        Self(Arc::new(Mutex::new(JobState {
+            instance,
+            ..JobState::default()
+        })))
+    }
+}
+
+#[derive(Clone, Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct IntentGuard {
+    schema: u8,
+    instance_id: String,
+    previous_job_id: u32,
+}
 
 #[derive(Default)]
 struct JobState {
+    instance: Option<String>,
+    accepted_from: Option<u32>,
     serial: u32,
     active: bool,
     cancel: Option<watch::Sender<bool>>,
@@ -47,40 +70,91 @@ impl FailureReceipt {
     }
 }
 
+enum Start {
+    New(Job, watch::Receiver<bool>),
+    Existing(Value, bool),
+    Conflict,
+}
+
+impl JobState {
+    fn guard_matches(&self, guard: &IntentGuard) -> bool {
+        guard.schema == 1 && self.instance.as_deref() == Some(&guard.instance_id)
+    }
+
+    fn public(&self) -> Value {
+        let mut value = if self.status.is_null() {
+            json!({"phase":"idle"})
+        } else {
+            self.status.clone()
+        };
+        value["owner_intent_guard"] = self.instance.as_ref().map_or(
+            Value::Null,
+            |id| json!({"schema":1,"instance_id":id,"previous_job_id":self.serial}),
+        );
+        value
+    }
+}
+
 impl Jobs {
     fn lock(&self) -> MutexGuard<'_, JobState> {
         self.0.lock().unwrap_or_else(|error| error.into_inner())
     }
 
-    fn begin(&self, backend: &str, generation: u64) -> Option<(Job, watch::Receiver<bool>)> {
+    /// This is a local process/confirmation freshness guard, not a remote
+    /// account credential. A repeated exact intent returns the original job
+    /// without creating a second transfer, even after a terminal result.
+    fn start_or_join(&self, backend: &str, generation: u64, guard: &IntentGuard) -> Start {
         let mut state = self.lock();
-        if state.active {
-            return None;
+        if !state.guard_matches(guard) {
+            return Start::Conflict;
         }
-        let id = state.serial.checked_add(1)?;
+        if state.accepted_from == Some(guard.previous_job_id)
+            && guard.previous_job_id.checked_add(1) == Some(state.serial)
+        {
+            if state.status["backend"] != backend || state.status["generation"] != generation {
+                return Start::Conflict;
+            }
+            let mut receipt = state.public();
+            receipt["existing_job"] = json!(true);
+            return Start::Existing(receipt, state.active);
+        }
+        if state.active || guard.previous_job_id != state.serial {
+            return Start::Conflict;
+        }
+        let Some(id) = state.serial.checked_add(1) else {
+            return Start::Conflict;
+        };
         let (send, recv) = watch::channel(false);
+        state.accepted_from = Some(guard.previous_job_id);
         state.serial = id;
         state.active = true;
         state.cancel = Some(send);
         state.failure = None;
-        state.status =
-            json!({"phase":"acquiring","job_id":id,"backend":backend,"generation":generation});
-        Some((
+        state.status = json!({"phase":"acquiring","stage":"preflight","job_id":id,"backend":backend,"generation":generation});
+        Start::New(
             Job {
                 jobs: self.clone(),
                 id,
                 complete: false,
             },
             recv,
-        ))
+        )
     }
 
     fn snapshot(&self) -> Value {
-        let state = self.lock();
-        if state.status.is_null() {
-            json!({"phase":"idle"})
-        } else {
-            state.status.clone()
+        self.lock().public()
+    }
+
+    #[cfg(test)]
+    fn fresh_guard(&self) -> IntentGuard {
+        serde_json::from_value(self.snapshot()["owner_intent_guard"].clone()).unwrap()
+    }
+
+    #[cfg(test)]
+    fn begin(&self, backend: &str, generation: u64) -> Option<(Job, watch::Receiver<bool>)> {
+        match self.start_or_join(backend, generation, &self.fresh_guard()) {
+            Start::New(job, recv) => Some((job, recv)),
+            _ => None,
         }
     }
 
@@ -88,9 +162,14 @@ impl Jobs {
         self.lock().failure.map(FailureReceipt::public)
     }
 
-    fn cancel(&self, id: u32) -> bool {
+    fn cancel_confirmed(&self, id: u32, guard: &IntentGuard) -> bool {
         let mut state = self.lock();
-        if !state.active || state.serial != id || state.status["phase"] != "acquiring" {
+        if !state.guard_matches(guard)
+            || guard.previous_job_id != id
+            || !state.active
+            || state.serial != id
+            || state.status["phase"] != "acquiring"
+        {
             return false;
         }
         let Some(sender) = &state.cancel else {
@@ -101,6 +180,11 @@ impl Jobs {
         }
         state.status["phase"] = json!("cancelling");
         true
+    }
+
+    #[cfg(test)]
+    fn cancel(&self, id: u32) -> bool {
+        self.cancel_confirmed(id, &self.fresh_guard())
     }
 }
 
@@ -114,6 +198,15 @@ struct Job {
 }
 
 impl Job {
+    fn begin_acquisition(&self) -> bool {
+        let mut state = self.jobs.lock();
+        if state.serial != self.id || state.status["phase"] != "acquiring" {
+            return false;
+        }
+        state.status["stage"] = json!("acquisition");
+        true
+    }
+
     fn progress(&self, progress: &Value) {
         let mut state = self.jobs.lock();
         if state.serial == self.id && state.status["phase"] == "acquiring" {
@@ -128,6 +221,7 @@ impl Job {
         }
         state.cancel = None;
         state.status["phase"] = json!("finalizing");
+        state.status["stage"] = json!("installation");
         true
     }
 
@@ -152,13 +246,16 @@ impl Job {
     ) -> Value {
         let mut state = self.jobs.lock();
         state.failure = failure;
+        if let Some(failure) = failure {
+            state.status["stage"] = json!(failure.stage);
+        }
         state.status["failure"] = failure.map(FailureReceipt::public).unwrap_or(Value::Null);
         state.status["phase"] = json!(phase);
         state.status["receipt"] = receipt.unwrap_or(Value::Null);
         state.active = false;
         state.cancel = None;
         self.complete = true;
-        state.status.clone()
+        state.public()
     }
 }
 
@@ -167,10 +264,10 @@ impl Drop for Job {
         if !self.complete {
             let mut state = self.jobs.lock();
             if state.serial == self.id {
-                let stage = if state.status["phase"] == "finalizing" {
-                    "installation"
-                } else {
-                    "acquisition"
+                let stage = match state.status["stage"].as_str() {
+                    Some("installation") => "installation",
+                    Some("preflight") => "preflight",
+                    _ => "acquisition",
                 };
                 let failure = FailureReceipt {
                     job: self.id,
@@ -193,6 +290,7 @@ struct InstallRequest {
     backend: String,
     generation: u64,
     owner_confirmed: bool,
+    owner_intent_guard: IntentGuard,
 }
 
 #[derive(serde::Deserialize)]
@@ -200,6 +298,7 @@ struct InstallRequest {
 struct CancelRequest {
     job_id: u32,
     owner_confirmed: bool,
+    owner_intent_guard: IntentGuard,
 }
 
 fn request_allowed(app: &App, headers: &HeaderMap, raw: &Bytes) -> bool {
@@ -238,7 +337,9 @@ pub(super) async fn cancel(
     let Ok(request) = serde_json::from_slice::<CancelRequest>(&raw) else {
         return refusal(StatusCode::BAD_REQUEST);
     };
-    if !request.owner_confirmed || !jobs.cancel(request.job_id) {
+    if !request.owner_confirmed
+        || !jobs.cancel_confirmed(request.job_id, &request.owner_intent_guard)
+    {
         return refusal(StatusCode::CONFLICT);
     }
     Json(jobs.snapshot()).into_response()
@@ -262,8 +363,24 @@ pub(super) async fn install(
     if !matches!(request.backend.as_str(), "cpu" | "cuda13" | "vulkan") {
         return refusal(StatusCode::BAD_REQUEST);
     }
-    let Some((job, mut cancelled)) = jobs.begin(&request.backend, request.generation) else {
-        return refusal(StatusCode::CONFLICT);
+    let (job, mut cancelled) = match jobs.start_or_join(
+        &request.backend,
+        request.generation,
+        &request.owner_intent_guard,
+    ) {
+        Start::New(job, cancelled) => (job, cancelled),
+        Start::Existing(receipt, active) => {
+            return (
+                if active {
+                    StatusCode::ACCEPTED
+                } else {
+                    StatusCode::OK
+                },
+                Json(receipt),
+            )
+                .into_response();
+        }
+        Start::Conflict => return refusal(StatusCode::CONFLICT),
     };
     let plan = match prepare_browser_install(&request.backend, request.generation) {
         Ok(plan) => plan,
@@ -277,6 +394,31 @@ pub(super) async fn install(
         }
     };
 
+    // Run fresh storage/driver observations before acquiring any payload.
+    // Cancellation is still owner-authorized while preflight is running.
+    let preflight = tokio::select! {
+        biased;
+        _ = cancelled.changed() => None,
+        result = plan.preflight() => Some(result),
+    };
+    match preflight {
+        Some(Ok(())) => {}
+        Some(Err(error)) => {
+            return Json(job.fail(
+                "failed",
+                "preflight",
+                DeploymentCode::observed(&error, DeploymentCode::LocalSetup),
+            ))
+            .into_response();
+        }
+        None => {
+            return Json(job.fail("cancelled", "preflight", DeploymentCode::Cancelled))
+                .into_response();
+        }
+    }
+    if !job.begin_acquisition() {
+        return Json(job.fail("cancelled", "preflight", DeploymentCode::Cancelled)).into_response();
+    }
     let acquisition = {
         let observer = |progress: &Value| job.progress(progress);
         tokio::select! {
@@ -334,15 +476,20 @@ mod tests {
     fn single_slot_cancellation_and_finalization_are_ordered() {
         let jobs = Jobs::default();
         let (job, recv) = jobs.begin("cuda13", 1).unwrap();
+        assert_eq!(jobs.snapshot()["stage"], "preflight");
         assert!(jobs.begin("cpu", 2).is_none());
         assert!(!jobs.cancel(2));
         assert!(jobs.cancel(1));
         assert!(*recv.borrow());
+        assert!(!job.begin_acquisition());
         assert!(!job.finalize());
         assert!(!jobs.cancel(1));
         assert_eq!(job.finish("cancelled", None)["phase"], "cancelled");
         let (job, _) = jobs.begin("cpu", 2).unwrap();
+        assert!(job.begin_acquisition());
+        assert_eq!(jobs.snapshot()["stage"], "acquisition");
         assert!(job.finalize());
+        assert_eq!(jobs.snapshot()["stage"], "installation");
         assert!(!jobs.cancel(2));
         assert!(jobs.begin("cpu", 2).is_none());
         assert_eq!(
@@ -352,7 +499,58 @@ mod tests {
         let (job, _) = jobs.begin("cpu", 3).unwrap();
         drop(job);
         assert_eq!(jobs.snapshot()["phase"], "interrupted");
+        assert_eq!(jobs.diagnostic().unwrap()["stage"], "preflight");
         assert!(jobs.begin("cpu", 3).is_some());
+    }
+
+    #[test]
+    fn same_local_intent_replays_original_job_and_never_restarts_after_restart() {
+        let jobs = Jobs::default();
+        let first = jobs.fresh_guard();
+        let Start::New(job, _receiver) = jobs.start_or_join("cuda13", 1, &first) else {
+            panic!("new job")
+        };
+        let Start::Existing(duplicate, true) = jobs.start_or_join("cuda13", 1, &first) else {
+            panic!("active duplicate")
+        };
+        assert_eq!(duplicate["job_id"], 1);
+        assert_eq!(duplicate["existing_job"], true);
+        assert!(matches!(
+            jobs.start_or_join("cpu", 1, &first),
+            Start::Conflict
+        ));
+        assert!(matches!(
+            jobs.start_or_join("cuda13", 2, &first),
+            Start::Conflict
+        ));
+        assert!(matches!(
+            jobs.start_or_join("cuda13", 1, &jobs.fresh_guard()),
+            Start::Conflict
+        ));
+        assert!(!jobs.cancel_confirmed(1, &first));
+        let current = jobs.fresh_guard();
+        assert!(!Jobs::default().cancel_confirmed(1, &current));
+        assert!(jobs.cancel_confirmed(1, &current));
+        job.fail("cancelled", "acquisition", DeploymentCode::Cancelled);
+        let Start::Existing(done, false) = jobs.start_or_join("cuda13", 1, &first) else {
+            panic!("terminal replay")
+        };
+        assert_eq!(done["phase"], "cancelled");
+        assert_eq!(done["job_id"], 1);
+        assert!(matches!(
+            Jobs::default().start_or_join("cuda13", 1, &first),
+            Start::Conflict
+        ));
+        let fresh = jobs.fresh_guard();
+        let Start::New(next, _) = jobs.start_or_join("cuda13", 1, &fresh) else {
+            panic!("explicit retry")
+        };
+        assert_eq!(next.id, 2);
+        assert!(matches!(
+            jobs.start_or_join("cuda13", 1, &first),
+            Start::Conflict
+        ));
+        drop(next);
     }
 
     #[test]
@@ -389,6 +587,11 @@ mod tests {
                 DeploymentCode::LocalSetup,
                 "local-setup-refused",
                 "check-local-engine-setup",
+            ),
+            (
+                DeploymentCode::DriverUnverified,
+                "cuda-device-unverified",
+                "check-compatible-cuda-driver-and-device",
             ),
             (
                 DeploymentCode::AcquireFailed,
@@ -452,15 +655,17 @@ mod tests {
     fn strict_gui_install_requests_and_sanitized_progress() {
         assert!(
             serde_json::from_str::<InstallRequest>(
-                r#"{"backend":"cpu","generation":1,"owner_confirmed":true}"#
+                r#"{"backend":"cpu","generation":1,"owner_confirmed":true,"owner_intent_guard":{"schema":1,"instance_id":"fixture","previous_job_id":0}}"#
             )
             .is_ok()
         );
         for raw in [
             r#"{"backend":"cpu","generation":1}"#,
-            r#"{"backend":"cpu","generation":1,"owner_confirmed":true,"relay":true}"#,
-            r#"{"backend":"cpu","generation":1,"owner_confirmed":true,"directory":"external"}"#,
-            r#"{"backend":"cpu","generation":1,"generation":2,"owner_confirmed":true}"#,
+            r#"{"backend":"cpu","generation":1,"owner_confirmed":true,"owner_intent_guard":{"schema":1,"instance_id":"fixture","previous_job_id":0},"relay":true}"#,
+            r#"{"backend":"cpu","generation":1,"owner_confirmed":true,"owner_intent_guard":{"schema":1,"instance_id":"fixture","previous_job_id":0},"directory":"external"}"#,
+            r#"{"backend":"cpu","generation":1,"generation":2,"owner_confirmed":true,"owner_intent_guard":{"schema":1,"instance_id":"fixture","previous_job_id":0}}"#,
+            r#"{"backend":"cpu","generation":1,"owner_confirmed":true}"#,
+            r#"{"backend":"cpu","generation":1,"owner_confirmed":true,"owner_intent_guard":{"schema":1,"instance_id":"fixture","previous_job_id":0,"account":"never-accepted"}}"#,
         ] {
             assert!(serde_json::from_str::<InstallRequest>(raw).is_err());
         }

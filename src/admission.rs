@@ -66,6 +66,16 @@ impl std::fmt::Display for SharedClosed {
 }
 impl std::error::Error for SharedClosed {}
 
+/// A healthy, consented shared Worker has no queue slot at admission.
+#[derive(Debug)]
+pub(crate) struct SharedQueueFull;
+impl std::fmt::Display for SharedQueueFull {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("shared Worker inference queue is full; request not admitted")
+    }
+}
+impl std::error::Error for SharedQueueFull {}
+
 #[derive(Clone, Copy)]
 enum Stage {
     Queued,
@@ -265,12 +275,29 @@ impl Admission {
 
     /// Advisory readiness is a single snapshot of consent and queue capacity;
     /// a subsequent actual admission still checks under the reservation lock.
+    fn open(state: &State, epoch: u64) -> bool {
+        state.accepting_new_work && state.accepting_shared_work && state.shared_epoch == epoch
+    }
+
     pub fn shared_available(&self, epoch: u64) -> bool {
         let state = self.lock();
-        state.accepting_new_work
-            && state.accepting_shared_work
-            && state.shared_epoch == epoch
-            && state.queued < state.queue_capacity
+        Self::open(&state, epoch) && state.queued < state.queue_capacity
+    }
+
+    /// Check owner consent and freshness, separately from capacity. Requests
+    /// must distinguish an unavailable/revoked Worker from transient overload.
+    pub(crate) fn shared_open(&self, epoch: u64) -> bool {
+        Self::open(&self.lock(), epoch)
+    }
+
+    /// Under the reservation lock only, reject a shared request before any
+    /// admission or metering when the bounded queue has no slot.
+    pub(crate) fn require_shared_capacity(state: &mut State) -> Result<(), SharedQueueFull> {
+        if state.queued >= state.queue_capacity {
+            state.rejected_queue = state.rejected_queue.saturating_add(1);
+            return Err(SharedQueueFull);
+        }
+        Ok(())
     }
 
     pub fn require_shared(&self, state: &mut State, epoch: u64) -> Result<(), SharedClosed> {
@@ -666,10 +693,20 @@ mod tests {
             t
         };
         assert!(!gate.shared_available(epoch));
+        assert!(gate.shared_open(epoch));
+        {
+            let mut state = gate.lock();
+            assert!(Admission::require_shared_capacity(&mut state).is_err());
+            assert_eq!(state.queued, 1);
+            assert_eq!(state.accepted, 1);
+            assert_eq!(state.rejected_queue, 1);
+        }
         ticket.start();
         assert!(gate.shared_available(epoch));
+        assert!(Admission::require_shared_capacity(&mut gate.lock()).is_ok());
         gate.revoke_shared();
         assert!(!gate.shared_available(epoch));
+        assert!(!gate.shared_open(epoch));
         ticket.finish(true);
     }
 }

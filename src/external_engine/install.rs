@@ -488,6 +488,164 @@ pub(crate) struct BrowserInstall {
 
 pub(crate) struct BrowserArchives(Option<peer::ReceiveResult>);
 
+// Read-only nearest existing directory, rejecting existing symlink/reparse
+// ancestors. Do not create anything merely to display a plan.
+fn storage_ancestor(path: &Path) -> Result<PathBuf> {
+    ensure!(path.is_absolute(), "storage location must be absolute");
+    let mut ancestors: Vec<_> = path.ancestors().collect();
+    ancestors.reverse();
+    let mut found = None;
+    for ancestor in ancestors {
+        if !ancestor.is_absolute() {
+            continue;
+        }
+        match fs::symlink_metadata(ancestor) {
+            Ok(meta) => {
+                check_directory(&meta)?;
+                found = Some(ancestor.to_path_buf());
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    found.context("no existing ordinary storage ancestor")
+}
+
+const EXPANSION_ALLOWANCE: u64 = 16 * 1024 * 1024;
+fn engine_expansion_bytes(selection: &Selection) -> Result<u64> {
+    selection
+        .record
+        .entries
+        .iter()
+        .try_fold(EXPANSION_ALLOWANCE, |total, entry| {
+            total
+                .checked_add(entry.bytes.unwrap_or(0))
+                .context("engine expansion size overflow")
+        })
+}
+fn cold_engine_cache_bytes(selection: &Selection) -> Result<u64> {
+    selection.assets.iter().try_fold(0u64, |total, archive| {
+        total
+            .checked_add(peer::archive_capacity(archive.bytes, 2, true)?)
+            .context("engine cold cache size overflow")
+    })
+}
+
+#[derive(Clone, Copy)]
+struct StorageEstimate {
+    cache_required: u64,
+    install_required: u64,
+    same_group: bool,
+    cache_available: u64,
+    install_available: u64,
+    warm_cache: bool,
+}
+impl StorageEstimate {
+    // Warm checkpoint files may be sparse. Never count logical lengths as
+    // allocated capacity or demand another entire cold cache for a resume.
+    fn enough(self) -> Result<bool> {
+        let cache = if self.warm_cache {
+            0
+        } else {
+            self.cache_required
+        };
+        if self.same_group {
+            let combined = cache
+                .checked_add(self.install_required)
+                .context("combined storage overflow")?;
+            Ok(self.cache_available >= combined && self.install_available >= combined)
+        } else {
+            Ok(self.cache_available >= cache && self.install_available >= self.install_required)
+        }
+    }
+    fn public(self) -> Result<serde_json::Value> {
+        Ok(
+            json!({"status":if !self.enough()? {"insufficient"} else if self.warm_cache {"warm-cache-deferred"} else {"cold-capacity-observed"},
+            "cache_required_if_cold":self.cache_required,"install_required":self.install_required,
+            "cache_available":self.cache_available,"install_available":self.install_available,
+            "same_capacity_group":self.same_group,"space_is_snapshot":true}),
+        )
+    }
+}
+
+fn observe_engine_storage(
+    selection: &Selection,
+    cache: &Path,
+    dest: &Path,
+) -> Result<Option<StorageEstimate>> {
+    match fs::symlink_metadata(dest) {
+        Ok(meta) => {
+            check_directory(&meta)?;
+            // Still requires independent bundle verification before reuse;
+            // this is only an observation that no new extraction is planned.
+            return Ok(None);
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+    let cache_parent = storage_ancestor(cache)?;
+    let destination_parent =
+        storage_ancestor(dest.parent().context("missing engine destination parent")?)?;
+    let warm_cache = cache.try_exists()?;
+    let cache_available = crate::p2p::once::available_workspace_bytes(&cache_parent)?;
+    let install_available = crate::p2p::once::available_workspace_bytes(&destination_parent)?;
+    Ok(Some(StorageEstimate {
+        cache_required: cold_engine_cache_bytes(selection)?,
+        install_required: engine_expansion_bytes(selection)?,
+        same_group: peer::same_archive_capacity_group(&cache_parent, &destination_parent)?,
+        cache_available,
+        install_available,
+        warm_cache,
+    }))
+}
+
+fn device_preflight(backend: Backend, hardware: &crate::hardware::Hardware) -> &'static str {
+    if backend.is_cuda() {
+        if crate::hardware::single_cuda_candidate(hardware) {
+            "cuda-candidate-observed"
+        } else {
+            "cuda-device-unverified"
+        }
+    } else if backend == Backend::Vulkan {
+        // Vulkan is an explicit alternate backend; no pre-install enumeration
+        // result is claimed. Actual verified engine probe remains mandatory.
+        "vulkan-probe-required"
+    } else {
+        "cpu-package"
+    }
+}
+async fn require_fresh_cuda_device(backend: Backend) -> Result<()> {
+    if backend.is_cuda() {
+        let report = crate::hardware::snapshot_for_engine(None, Some(false)).await;
+        if device_preflight(backend, &report.hardware) != "cuda-candidate-observed" {
+            return Err(crate::diagnostics::DeploymentCode::DriverUnverified
+                .error("compatible CUDA device and conservative driver branch not observed"));
+        }
+    }
+    Ok(())
+}
+
+fn preflight_engine_view(
+    backend: Backend,
+    hardware: &crate::hardware::Hardware,
+) -> Result<serde_json::Value> {
+    let selection = Selection::current(backend)?;
+    let dest = serve_destination(None, backend)?;
+    let cache = engine_peer_cache_path(
+        backend,
+        crate::config::var_os("BURNCLOUD_ENGINE_PEER_CACHE_DIR").map(PathBuf::from),
+    )?;
+    let storage = observe_engine_storage(&selection, &cache, &dest)?;
+    Ok(json!({
+        "device":device_preflight(backend,hardware),
+        "storage":match storage {
+            Some(estimate)=>estimate.public()?,
+            None=>json!({"status":"existing-install-unverified","space_is_snapshot":true}),
+        },
+        "scope":"read-only conservative local deployment preflight; not a reservation, device compatibility or GPU execution proof"
+    }))
+}
+
 pub(crate) fn prepare_browser_install(backend: &str, generation: u64) -> Result<BrowserInstall> {
     let backend = match backend {
         "cpu" => Backend::Cpu,
@@ -534,6 +692,19 @@ pub(crate) fn prepare_browser_install(backend: &str, generation: u64) -> Result<
 }
 
 impl BrowserInstall {
+    pub(crate) async fn preflight(&self) -> Result<()> {
+        use crate::diagnostics::DeploymentCode;
+        if let Some(estimate) =
+            observe_engine_storage(&self.selection, &self.source.cache_dir, &self.destination)?
+        {
+            if !estimate.enough()? {
+                return Err(DeploymentCode::Storage.error("insufficient caller storage for pinned official engine archives and installation"));
+            }
+            require_fresh_cuda_device(self.backend).await?;
+        }
+        Ok(())
+    }
+
     /// The caller owns the future, so cancellation drops all transfer work
     /// before the separate, non-cancellable atomic installation stage.
     pub(crate) async fn acquire(
@@ -656,6 +827,17 @@ pub(crate) fn ui_plan(
                 registered_for(backend)
             } else {
                 Ok(None)
+            };
+            choice["local_preflight"] = if local_platform {
+                preflight_engine_view(backend, hardware).unwrap_or_else(|_| {
+                    json!({
+                        "device":device_preflight(backend,hardware),
+                        "storage":{"status":"unavailable","space_is_snapshot":true},
+                        "scope":"read-only conservative local deployment preflight unavailable"
+                    })
+                })
+            } else {
+                serde_json::Value::Null
             };
             choice["source_registered"] = json!(source.as_ref().is_ok_and(Option::is_some));
             choice["source_generation"] = json!(
@@ -836,6 +1018,18 @@ fn resolve_peer_source(
         ticket_file.is_absolute() && ticket_file.file_name().is_some(),
         "engine peer ticket file must be an absolute file path"
     );
+    let cache_dir = engine_peer_cache_path(backend, configured_cache_dir)?;
+    Ok(Some(PeerSource {
+        ticket_file,
+        cache_dir,
+        relay,
+    }))
+}
+
+fn engine_peer_cache_path(
+    backend: Backend,
+    configured_cache_dir: Option<PathBuf>,
+) -> Result<PathBuf> {
     let cache_dir = match configured_cache_dir {
         Some(path) => path,
         None => std::env::home_dir()
@@ -854,11 +1048,7 @@ fn resolve_peer_source(
         cache_dir.is_absolute() && cache_dir.file_name().is_some(),
         "engine peer cache must be an absolute non-root directory"
     );
-    Ok(Some(PeerSource {
-        ticket_file,
-        cache_dir,
-        relay,
-    }))
+    Ok(cache_dir)
 }
 
 async fn ensure_installed_from_selected_source(
@@ -905,6 +1095,13 @@ async fn ensure_installed_from_selected_source(
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(e.into()),
+        }
+        if let Some(estimate) = observe_engine_storage(&selection, &peer_source.cache_dir, dest)?
+            && !estimate.enough()?
+        {
+            return Err(crate::diagnostics::DeploymentCode::Storage.error(
+                "insufficient caller storage for pinned official engine archives and installation",
+            ));
         }
         let (receipt, generation) = if let Some(registered) = registered {
             let receipt = peer::receive_links(
@@ -1320,6 +1517,14 @@ impl EngineCommand {
                 peer,
             } => {
                 let dest = serve_destination(directory, backend)?;
+                // A fresh network-backed CUDA start is a local deployment,
+                // not an archive seeding operation. Refuse before payload if
+                // the conservative device observation is missing. An existing
+                // verified install or explicit offline archive still requires
+                // actual engine device enumeration at launch.
+                if archive_dir.is_none() && !dest.try_exists()? {
+                    require_fresh_cuda_device(backend).await?;
+                }
                 let (bundle, already_verified, receipt) = ensure_installed_from_selected_source(
                     backend,
                     &dest,
@@ -2097,6 +2302,10 @@ fn install(selection: Selection, backend: Backend, dest: &Path, archive_dir: &Pa
     must_not_exist(dest)?;
     let parent = dest.parent().context("engine destination has no parent")?;
     prepare_parent(parent)?;
+    if crate::p2p::once::available_workspace_bytes(parent)? < engine_expansion_bytes(&selection)? {
+        return Err(crate::diagnostics::DeploymentCode::Storage
+            .error("insufficient caller storage for official engine expansion"));
+    }
     let temp = tempfile::Builder::new()
         .prefix(".official-engine-")
         .tempdir_in(parent)?;
@@ -2224,6 +2433,102 @@ mod tests {
                 mig_mode: "[N/A]".into(),
             }],
         }
+    }
+
+    #[test]
+    fn full_cold_storage_preflight_accounts_for_both_archives_and_expansion() -> Result<()> {
+        let s = Selection::for_platform("windows", "x86_64", Backend::Cuda13)?;
+        let cache = cold_engine_cache_bytes(&s)?;
+        let expand = engine_expansion_bytes(&s)?;
+        assert!(cache > 2 * (230_873_930 + 426_314_199));
+        assert!(expand > 0);
+        let mut e = StorageEstimate {
+            cache_required: cache,
+            install_required: expand,
+            same_group: true,
+            cache_available: cache + expand - 1,
+            install_available: cache + expand - 1,
+            warm_cache: false,
+        };
+        assert!(!e.enough()?);
+        e.install_available = cache + expand;
+        assert!(!e.enough()?);
+        e.cache_available = cache + expand;
+        assert!(e.enough()?);
+        // Separate caller locations require the independent amount; an
+        // unverified warm checkpoint must not be treated as fully allocated.
+        e.same_group = false;
+        e.cache_available = cache;
+        e.install_available = expand;
+        assert!(e.enough()?);
+        e.cache_available -= 1;
+        assert!(!e.enough()?);
+        e.warm_cache = true;
+        assert!(e.enough()?);
+        assert_eq!(e.public()?["status"], "warm-cache-deferred");
+        e.install_available -= 1;
+        assert_eq!(e.public()?["status"], "insufficient");
+        Ok(())
+    }
+
+    #[test]
+    fn storage_probe_does_not_create_or_export_local_paths() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let root = root.path().canonicalize()?;
+        let cache = root.join("private-cache");
+        let dest = root.join("private-engine");
+        let s = Selection::for_platform("windows", "x86_64", Backend::Cuda13)?;
+        let cold = observe_engine_storage(&s, &cache, &dest)?.context("cold plan")?;
+        assert!(!cold.warm_cache && cold.same_group);
+        let safe = cold.public()?.to_string();
+        assert!(!safe.contains("private-cache") && !safe.contains("private-engine"));
+        assert!(!cache.exists() && !dest.exists());
+        fs::create_dir(&cache)?;
+        assert!(
+            observe_engine_storage(&s, &cache, &dest)?
+                .unwrap()
+                .warm_cache
+        );
+        fs::write(&dest, b"unrelated")?;
+        assert!(observe_engine_storage(&s, &cache, &dest).is_err());
+        assert_eq!(fs::read(&dest)?, b"unrelated");
+        #[cfg(unix)]
+        {
+            let alias = root.join("alias");
+            std::os::unix::fs::symlink(&cache, &alias)?;
+            assert!(storage_ancestor(&alias.join("new")).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn cuda_preflight_fails_closed_without_claiming_compatibility() {
+        let mut h = observed_hardware("windows", "x86_64");
+        assert_eq!(
+            device_preflight(Backend::Cuda13, &h),
+            "cuda-candidate-observed"
+        );
+        h.gpus[0].driver = "619.99".into();
+        assert_eq!(
+            device_preflight(Backend::Cuda13, &h),
+            "cuda-device-unverified"
+        );
+        h.gpus[0].driver = "621.24".into();
+        h.gpu_visibility_filtered = true;
+        assert_eq!(
+            device_preflight(Backend::Cuda13, &h),
+            "cuda-device-unverified"
+        );
+        h.gpus.clear();
+        assert_eq!(
+            device_preflight(Backend::Cuda13, &h),
+            "cuda-device-unverified"
+        );
+        assert_eq!(device_preflight(Backend::Cpu, &h), "cpu-package");
+        assert_eq!(
+            device_preflight(Backend::Vulkan, &h),
+            "vulkan-probe-required"
+        );
     }
 
     #[test]

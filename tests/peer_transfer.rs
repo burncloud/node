@@ -1129,11 +1129,23 @@ async fn receive_native_engine_archive(relay: Option<iroh::RelayUrl>) -> Result<
             let request = |backend: &str, confirmed: bool| json!({"backend":backend,"tickets":ticket,"owner_confirmed":confirmed});
             let install_endpoint = format!("{url}/api/engine/install");
             let cancel_endpoint = format!("{url}/api/engine/install-cancel");
-            let install_body = |generation: u64, confirmed: bool| json!({"backend":"vulkan","generation":generation,"owner_confirmed":confirmed});
+            let install_body = |generation: u64, confirmed: bool, guard: &Value| json!({"backend":"vulkan","generation":generation,"owner_confirmed":confirmed,"owner_intent_guard":guard});
+            let read_guard = || async {
+                let state: Value = client
+                    .get(&install_endpoint)
+                    .send()
+                    .await?
+                    .error_for_status()?
+                    .json()
+                    .await?;
+                Ok::<_, anyhow::Error>(state["owner_intent_guard"].clone())
+            };
+            let initial_guard = read_guard().await?;
+            assert_eq!(initial_guard["previous_job_id"], 0);
             let denied = client
                 .post(&install_endpoint)
                 .header("Origin", url.as_str())
-                .json(&install_body(1, true))
+                .json(&install_body(1, true, &initial_guard))
                 .send()
                 .await?;
             assert_eq!(denied.status(), StatusCode::BAD_REQUEST);
@@ -1201,11 +1213,29 @@ async fn receive_native_engine_archive(relay: Option<iroh::RelayUrl>) -> Result<
             assert_eq!(state["downloaded"], 0);
             assert_eq!(state["uploaded"], 0);
             // Install is a separate owner action, bound to the displayed generation.
+            let registered_guard = read_guard().await?;
+            assert_eq!(registered_guard["previous_job_id"], 1);
+            let mut foreign_guard = registered_guard.clone();
+            foreign_guard["instance_id"] = json!("0".repeat(32));
+            let stale_instance = client
+                .post(&install_endpoint)
+                .header("Origin", url.as_str())
+                .json(&install_body(1, true, &foreign_guard))
+                .send()
+                .await?;
+            assert_eq!(stale_instance.status(), StatusCode::CONFLICT);
+            assert_eq!(read_guard().await?, registered_guard);
             for (origin, body) in [
-                (None, install_body(1, true)),
-                (Some("https://untrusted.invalid"), install_body(1, true)),
-                (Some(url.as_str()), install_body(2, true)),
-                (Some(url.as_str()), install_body(1, false)),
+                (None, install_body(1, true, &registered_guard)),
+                (
+                    Some("https://untrusted.invalid"),
+                    install_body(1, true, &registered_guard),
+                ),
+                (Some(url.as_str()), install_body(2, true, &registered_guard)),
+                (
+                    Some(url.as_str()),
+                    install_body(1, false, &registered_guard),
+                ),
             ] {
                 let mut req = client.post(&install_endpoint).json(&body);
                 if let Some(origin) = origin {
@@ -1223,15 +1253,19 @@ async fn receive_native_engine_archive(relay: Option<iroh::RelayUrl>) -> Result<
                 "code":"source-changed","next_step":"check-current-owner-authorization"});
             assert_eq!(previous["phase"], "failed");
             assert_eq!(previous["failure"], stale_failure);
+            let accepted_guard = read_guard().await?;
+            assert_eq!(accepted_guard["previous_job_id"], 2);
+            let accepted_body = install_body(1, true, &accepted_guard);
             let install = {
                 let client = client.clone();
                 let endpoint = install_endpoint.clone();
                 let origin = url.clone();
+                let body = accepted_body.clone();
                 tokio::spawn(async move {
                     client
                         .post(endpoint)
                         .header("Origin", origin)
-                        .json(&json!({"backend":"vulkan","generation":1,"owner_confirmed":true}))
+                        .json(&body)
                         .send()
                         .await?
                         .json::<Value>()
@@ -1256,17 +1290,37 @@ async fn receive_native_engine_archive(relay: Option<iroh::RelayUrl>) -> Result<
                 }
             })
             .await??;
+            // Two tabs with the same observed confirmation get the same
+            // actual job. A different scope or fresh competing intent is
+            // still refused. No second transfer is created.
             let duplicate = client
                 .post(&install_endpoint)
                 .header("Origin", url.as_str())
-                .json(&install_body(1, true))
+                .json(&accepted_body)
                 .send()
                 .await?;
-            assert_eq!(duplicate.status(), StatusCode::CONFLICT);
+            assert_eq!(duplicate.status(), StatusCode::ACCEPTED);
+            let joined: Value = duplicate.json().await?;
+            assert_eq!(joined["existing_job"], true);
+            assert_eq!(joined["job_id"], id);
+            let active_guard = read_guard().await?;
+            assert_eq!(active_guard["previous_job_id"], id);
+            for body in [
+                install_body(2, true, &accepted_guard),
+                install_body(1, true, &active_guard),
+            ] {
+                let refused = client
+                    .post(&install_endpoint)
+                    .header("Origin", url.as_str())
+                    .json(&body)
+                    .send()
+                    .await?;
+                assert_eq!(refused.status(), StatusCode::CONFLICT);
+            }
             let stale = client
                 .post(&cancel_endpoint)
                 .header("Origin", url.as_str())
-                .json(&json!({"job_id":id+1,"owner_confirmed":true}))
+                .json(&json!({"job_id":id+1,"owner_confirmed":true,"owner_intent_guard":active_guard}))
                 .send()
                 .await?;
             assert_eq!(stale.status(), StatusCode::CONFLICT);
@@ -1288,7 +1342,9 @@ async fn receive_native_engine_archive(relay: Option<iroh::RelayUrl>) -> Result<
             let cancel = client
                 .post(&cancel_endpoint)
                 .header("Origin", url.as_str())
-                .json(&json!({"job_id":id,"owner_confirmed":true}))
+                .json(
+                    &json!({"job_id":id,"owner_confirmed":true,"owner_intent_guard":active_guard}),
+                )
                 .send()
                 .await?;
             assert!(cancel.status().is_success());
@@ -1303,10 +1359,24 @@ async fn receive_native_engine_archive(relay: Option<iroh::RelayUrl>) -> Result<
                 !installed.exists() && !exported.exists(),
                 "cancelled transfer published install"
             );
+            let cancelled_replay = client
+                .post(&install_endpoint)
+                .header("Origin", url.as_str())
+                .json(&accepted_body)
+                .send()
+                .await?;
+            assert_eq!(cancelled_replay.status(), StatusCode::OK);
+            let cancelled_replay: Value = cancelled_replay.json().await?;
+            assert_eq!(cancelled_replay["existing_job"], true);
+            assert_eq!(cancelled_replay["job_id"], id);
+            assert_eq!(cancelled_replay["phase"], "cancelled");
+            assert!(!installed.exists());
+            let resume_guard = read_guard().await?;
+            let resume_body = install_body(1, true, &resume_guard);
             let response = client
                 .post(&install_endpoint)
                 .header("Origin", url.as_str())
-                .json(&install_body(1, true))
+                .json(&resume_body)
                 .send()
                 .await?;
             assert!(response.status().is_success());
@@ -1338,11 +1408,26 @@ async fn receive_native_engine_archive(relay: Option<iroh::RelayUrl>) -> Result<
                 .json()
                 .await?;
             assert_eq!(runtime["inference"], false);
-            // Repeating the explicit request performs local verification only.
+            // Repeat the exact same owner intent: return its terminal
+            // receipt, not a new install. A newly confirmed operation
+            // performs fresh local verification only.
+            let original_receipt: Value = client
+                .post(&install_endpoint)
+                .header("Origin", url.as_str())
+                .json(&resume_body)
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+            assert_eq!(original_receipt["existing_job"], true);
+            assert_eq!(original_receipt["job_id"], completed["job_id"]);
+            assert_eq!(original_receipt["phase"], "complete");
+            let fresh_guard = read_guard().await?;
             let repeat: Value = client
                 .post(&install_endpoint)
                 .header("Origin", url.as_str())
-                .json(&install_body(1, true))
+                .json(&install_body(1, true, &fresh_guard))
                 .send()
                 .await?
                 .json()
@@ -2130,15 +2215,19 @@ async fn two_senders_cli_and_revocation_survive_restart() -> Result<()> {
 
 #[tokio::test]
 async fn abrupt_exit_resumes_only_verified_pieces() -> Result<()> {
+    // D14 engineering fixture: use the same controlled synthetic GGUF and
+    // actual process restart, but preserve >=64 MiB even after corrupting
+    // one complete 4 MiB piece. This is not the physical pinned 4B run.
     let tmp = tempdir()?;
     let target = tmp.path().join("target");
     let seed = Daemon::start(&tmp.path().join("seed"), None, None).await?;
-    let data = weights(17);
+    let data = weights(85);
     let hash = digest(&data);
     seed.install(&data, &hash).await?;
     let ticket = seed.share().await?;
-    let receiver = Daemon::start(&target, None, Some(2 * MIB)).await?;
-    let fetch = json!({"model":"resumed","tickets":[ticket],"stream":false});
+    let receiver = Daemon::start(&target, None, Some(8 * MIB)).await?;
+    let fetch = json!({"model":"resumed","tickets":[ticket],"stream":false,
+        "expected_digest":hash,"expected_bytes":data.len()});
     let request = receiver
         .client
         .post(format!("{}/api/p2p/fetch", receiver.url))
@@ -2152,7 +2241,7 @@ async fn abrupt_exit_resumes_only_verified_pieces() -> Result<()> {
             );
             let s = receiver.status().await?;
             let bytes = s["active"][0]["completed"].as_u64().unwrap_or(0);
-            if bytes >= 8 * MIB as u64 && bytes < data.len() as u64 {
+            if bytes >= 68 * MIB as u64 && bytes < data.len() as u64 {
                 break;
             }
             sleep(Duration::from_millis(30)).await;
@@ -2175,7 +2264,10 @@ async fn abrupt_exit_resumes_only_verified_pieces() -> Result<()> {
     let (i, _) = marked.next().context("missing completed piece")?;
     damage(&part, i * 4 * MIB + 128).await?;
     let verified: usize = marked.map(|(_, piece)| piece.len()).sum();
-    assert!(verified > 0);
+    ensure!(
+        verified >= 64 * MIB,
+        "less than 64 MiB independently verified after one damaged piece"
+    );
     // Preserve a second copy of the interrupted state to test recovery
     // when no working seed is left but the registry can still serve ranges.
     let backup = tmp.path().join("registry-resume");
@@ -2205,8 +2297,19 @@ async fn abrupt_exit_resumes_only_verified_pieces() -> Result<()> {
         data.len() as u64
     );
     assert_eq!(last["origin_bytes"], 0);
+    assert_eq!(
+        tokio::fs::read(receiver.blob(&hash)).await?.as_slice(),
+        data.as_ref()
+    );
     assert!(!table.exists());
+    eprintln!(
+        "actual local restart: verified cache={} bytes; refetched={} bytes; origin=0; exact final bytes",
+        reused,
+        last["peer_bytes"].as_u64().unwrap()
+    );
 
+    // Separate explicitly legacy hybrid recovery test; not the D14 P2P
+    // zero-origin receipt above.
     seed.post("p2p/unshare", json!({"model":"demo"})).await?;
     let ranges = Arc::new(Ranges::default());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;

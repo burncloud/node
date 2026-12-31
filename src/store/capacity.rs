@@ -7,14 +7,14 @@ use std::{io::ErrorKind, path::Path};
 
 const METADATA_ALLOWANCE: u64 = 16 * 1024 * 1024;
 
-fn required_bytes(bytes: u64, metadata_bytes: u64) -> Result<u64> {
+pub(crate) fn required_bytes(bytes: u64, metadata_bytes: u64) -> Result<u64> {
     bytes
         .checked_add(metadata_bytes)
         .and_then(|n| n.checked_add(METADATA_ALLOWANCE))
         .context("model cache size overflow")
 }
 
-fn caller_available_bytes(parent: &Path) -> Result<u64> {
+pub(crate) fn caller_available_bytes(parent: &Path) -> Result<u64> {
     // On Windows fs4 uses GetDiskFreeSpaceExW's caller-available value,
     // not the volume-wide total. On Unix use f_bavail, not f_bfree.
     #[cfg(windows)]

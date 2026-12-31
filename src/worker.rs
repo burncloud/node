@@ -539,10 +539,7 @@ impl Worker {
             .clone()
             .context("Worker not activated")?;
         let gate = self.0.engine.admission();
-        ensure!(
-            gate.shared_available(a.epoch),
-            "Worker consent closed or queue full"
-        );
+        ensure!(gate.shared_open(a.epoch), "Worker consent closed");
         let integrity: Result<()> = async {
             let m = self.0.store.get(&self.0.config.model).await?;
             ensure!(
@@ -576,10 +573,7 @@ impl Worker {
             gate.revoke_shared_epoch(a.epoch);
             return Err(error);
         }
-        ensure!(
-            gate.shared_available(a.epoch),
-            "Worker no longer ready or queue full"
-        );
+        ensure!(gate.shared_open(a.epoch), "Worker no longer ready");
         Ok(a)
     }
     async fn activate(
@@ -626,6 +620,12 @@ impl Worker {
             m.digest == self.0.config.digest,
             ActivationStage("model_pin")
         );
+        if crate::qwen_profile::fixed(&m.digest) {
+            ensure!(
+                crate::qwen_profile::valid_model(&m),
+                ActivationStage("fixed_qwen_profile")
+            );
+        }
         if self.0.config.require_full_gpu {
             require_gpu_model_options(&m.parameters).context(ActivationStage("gpu_policy"))?;
             ensure!(
@@ -700,6 +700,29 @@ impl Worker {
                     == before,
             ActivationStage("weight_hash_drift")
         );
+        // The fixed profile pins actual embedded template bytes, not only
+        // a mutable local manifest description. Read the bounded GGUF header
+        // after the independently verified complete weight SHA. Windows
+        // retains its already-held weight guard; recheck the path stamp.
+        if crate::qwen_profile::fixed(&m.digest) {
+            let inspected_path = load_path.clone();
+            let (details, info) =
+                tokio::task::spawn_blocking(move || crate::store::inspect(&inspected_path))
+                    .await
+                    .context(ActivationStage("fixed_qwen_metadata"))?
+                    .context(ActivationStage("fixed_qwen_metadata"))?;
+            ensure!(
+                details["quantization_level"] == "Q4_K_M"
+                    && crate::qwen_profile::template_digest(&info).as_deref()
+                        == Some(crate::qwen_profile::TEMPLATE_DIGEST)
+                    && info["tokenizer.chat_template"] == m.model_info["tokenizer.chat_template"]
+                    && stamp(&path)
+                        .await
+                        .context(ActivationStage("weight_stamp"))?
+                        == before,
+                ActivationStage("fixed_qwen_template_drift")
+            );
+        }
         // Real bounded local warm-up, not a fabricated readiness flag.
         let mut out = match &self.0.config.mode {
             Mode::Chat => self
@@ -981,7 +1004,11 @@ fn verified_vector(v: &Value, dimensions: u64) -> bool {
 }
 
 async fn models(State(worker): State<Worker>) -> Json<Value> {
-    let active = worker.current().await.ok();
+    let active = worker
+        .current()
+        .await
+        .ok()
+        .filter(|a| worker.0.engine.admission().shared_available(a.epoch));
     let ready = active.is_some();
     let profile = active
         .as_ref()
@@ -1136,7 +1163,10 @@ async fn chat(State(worker): State<Worker>, headers: HeaderMap, raw: Bytes) -> R
     let b = match serde_json::from_slice(&raw)
         .ok()
         .and_then(|b| checked_request(b, &worker.0.config.model, worker.0.config.max_tokens).ok())
-    {
+        .filter(|b| {
+            !crate::qwen_profile::fixed(&worker.0.config.digest)
+                || crate::qwen_profile::valid_messages(&b["messages"])
+        }) {
         Some(b) => b,
         None => {
             return error(

@@ -171,7 +171,7 @@ fn mutable_file(path: &Path) -> Result<File> {
 // existing owned partial paths are rechecked at the actual publication copy.
 const ARCHIVE_SPACE_ALLOWANCE: u64 = 16 * 1024 * 1024;
 
-fn archive_capacity(bytes: u64, copies: u64, piece_table: bool) -> Result<u64> {
+pub(super) fn archive_capacity(bytes: u64, copies: u64, piece_table: bool) -> Result<u64> {
     let index = if piece_table {
         bytes
             .div_ceil(crate::p2p::PIECE)
@@ -212,7 +212,7 @@ fn archive_space_snapshot(
     )
 }
 
-fn same_archive_capacity_group(first: &Path, second: &Path) -> Result<bool> {
+pub(super) fn same_archive_capacity_group(first: &Path, second: &Path) -> Result<bool> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
