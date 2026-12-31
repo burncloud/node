@@ -115,6 +115,30 @@ def main():
                     expect(preview).to_contain_text('Shared intake closed')
                     expect(preview).to_contain_text('receive-only; automatic seeding off')
                     expect(preview.locator('a')).to_have_attribute('href','/api/starter-license/embedding-small')
+                    # DOM text alone is insufficient: the actual first
+                    # capture showed the full pin spilling outside its column.
+                    # Check every rendered hex glyph inside the visible preview
+                    # at both desktop and narrow browser widths.
+                    def visible_full_pin():
+                        return preview.evaluate("""(el, hash) => {
+                            const line=Array.from(el.querySelectorAll('.details')).find(x=>x.textContent.includes(hash));
+                            if(!line||!line.firstChild||line.firstChild.nodeType!==Node.TEXT_NODE) return false;
+                            const bounds=el.getBoundingClientRect(), node=line.firstChild;
+                            const index=node.textContent.indexOf(hash);
+                            if(index<0||bounds.width<=0||bounds.left<0||bounds.right>innerWidth+1) return false;
+                            const range=document.createRange();
+                            for(let i=0;i<hash.length;i++){
+                                range.setStart(node,index+i);range.setEnd(node,index+i+1);
+                                const r=range.getBoundingClientRect();
+                                if(r.width<=0||r.left<bounds.left-1||r.right>bounds.right+1) return false;
+                            }
+                            return el.scrollWidth<=el.clientWidth+1;
+                        }""",base['EMBED_SHA'])
+                    assert visible_full_pin(), 'desktop preview clips the independent SHA-256'
+                    page.set_viewport_size({'width':390,'height':844})
+                    assert visible_full_pin(), 'mobile preview clips the independent SHA-256'
+                    page.set_viewport_size({'width':1280,'height':800})
+                    assert visible_full_pin()
                     preflight_capture=Path(root)/'smart-deploy-preflight.png'
                     preview.screenshot(path=str(preflight_capture),animations='disabled')
                     # Decline with a real isolated source already available:
@@ -199,6 +223,7 @@ def main():
                                 'p2p_entry_screenshot_sha256':hashlib.sha256(p2p_png.read_bytes()).hexdigest(),
                                 'preflight_screenshot_sha256':hashlib.sha256(preflight_png.read_bytes()).hexdigest(),
                                 'cancel_before_download':cancel_receipt,
+                                'preflight_full_pin_visible_desktop_and_mobile':True,
                                 'browser_version':browser.version,'viewport':page.viewport_size,
                                 'checks':['read-only exact local deployment plan including size, cache, disk, notice, commercial-price boundary and sharing status','owner cancellation with actual available source before any fetch, inference or upload','wrong alias refused, not loaded or overwritten','missing source refused before endpoint or pull','wrong independent model pin refused before dial','cold exact peer-only embedding followed by real smoke, grant revoked','pinned text and embedding local reuse','no external browser request or registry pull'],
                                 'peer_acquisition':{'verified_bytes':size,'origin_bytes':0,'reused_bytes':0,'source_revoked':True,'exact_sha256':base['EMBED_SHA']},
