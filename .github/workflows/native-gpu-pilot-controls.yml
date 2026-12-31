@@ -5,6 +5,9 @@ on:
       - 'scripts/test-native-official-cuda-pilot.ps1'
       - 'scripts/test-native-official-cuda-pilot-controls.ps1'
       - 'scripts/verify-native-gpu-durability.py'
+      - 'scripts/verify-native-long-probe.py'
+      - 'scripts/test-verify-native-long-probe.py'
+      - 'scripts/test-native-long-probe-cross-check.ps1'
       - 'scripts/test-native-pinned-model-p2p.ps1'
       - 'scripts/test-native-pinned-model-p2p-controls.ps1'
       - 'scripts/start-native-pinned-model-seed.ps1'
@@ -43,3 +46,12 @@ jobs:
       - name: Offline 24-hour durability receipt chain controls (no GPU)
         shell: pwsh
         run: python scripts/verify-native-gpu-durability.py --self-test
+      - name: Independent offline native 900-second report parser controls (no GPU)
+        shell: pwsh
+        run: python scripts/test-verify-native-long-probe.py
+      - name: Cross-check exact PowerShell 5.1 synthetic probe reports in Python
+        shell: powershell
+        run: powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts/test-native-long-probe-cross-check.ps1
+      - name: Cross-check exact PowerShell 7 synthetic probe reports in Python
+        shell: pwsh
+        run: pwsh -NoProfile -NonInteractive -File scripts/test-native-long-probe-cross-check.ps1
