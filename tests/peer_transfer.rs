@@ -2130,15 +2130,19 @@ async fn two_senders_cli_and_revocation_survive_restart() -> Result<()> {
 
 #[tokio::test]
 async fn abrupt_exit_resumes_only_verified_pieces() -> Result<()> {
+    // D14 engineering fixture: use the same controlled synthetic GGUF and
+    // actual process restart, but preserve >=64 MiB even after corrupting
+    // one complete 4 MiB piece. This is not the physical pinned 4B run.
     let tmp = tempdir()?;
     let target = tmp.path().join("target");
     let seed = Daemon::start(&tmp.path().join("seed"), None, None).await?;
-    let data = weights(17);
+    let data = weights(85);
     let hash = digest(&data);
     seed.install(&data, &hash).await?;
     let ticket = seed.share().await?;
-    let receiver = Daemon::start(&target, None, Some(2 * MIB)).await?;
-    let fetch = json!({"model":"resumed","tickets":[ticket],"stream":false});
+    let receiver = Daemon::start(&target, None, Some(8 * MIB)).await?;
+    let fetch = json!({"model":"resumed","tickets":[ticket],"stream":false,
+        "expected_digest":hash,"expected_bytes":data.len()});
     let request = receiver
         .client
         .post(format!("{}/api/p2p/fetch", receiver.url))
@@ -2152,7 +2156,7 @@ async fn abrupt_exit_resumes_only_verified_pieces() -> Result<()> {
             );
             let s = receiver.status().await?;
             let bytes = s["active"][0]["completed"].as_u64().unwrap_or(0);
-            if bytes >= 8 * MIB as u64 && bytes < data.len() as u64 {
+            if bytes >= 68 * MIB as u64 && bytes < data.len() as u64 {
                 break;
             }
             sleep(Duration::from_millis(30)).await;
@@ -2175,7 +2179,10 @@ async fn abrupt_exit_resumes_only_verified_pieces() -> Result<()> {
     let (i, _) = marked.next().context("missing completed piece")?;
     damage(&part, i * 4 * MIB + 128).await?;
     let verified: usize = marked.map(|(_, piece)| piece.len()).sum();
-    assert!(verified > 0);
+    ensure!(
+        verified >= 64 * MIB,
+        "less than 64 MiB independently verified after one damaged piece"
+    );
     // Preserve a second copy of the interrupted state to test recovery
     // when no working seed is left but the registry can still serve ranges.
     let backup = tmp.path().join("registry-resume");
@@ -2205,8 +2212,19 @@ async fn abrupt_exit_resumes_only_verified_pieces() -> Result<()> {
         data.len() as u64
     );
     assert_eq!(last["origin_bytes"], 0);
+    assert_eq!(
+        tokio::fs::read(receiver.blob(&hash)).await?.as_slice(),
+        data.as_ref()
+    );
     assert!(!table.exists());
+    eprintln!(
+        "actual local restart: verified cache={} bytes; refetched={} bytes; origin=0; exact final bytes",
+        reused,
+        last["peer_bytes"].as_u64().unwrap()
+    );
 
+    // Separate explicitly legacy hybrid recovery test; not the D14 P2P
+    // zero-origin receipt above.
     seed.post("p2p/unshare", json!({"model":"demo"})).await?;
     let ranges = Arc::new(Ranges::default());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
