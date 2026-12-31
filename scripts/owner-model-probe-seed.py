@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline preflight / explicitly started one-shot owner Linux source.
+"""Offline preflight / explicitly started bounded owner Linux source.
 No GitHub token, origin download, public discovery, automated external message,
 or credential inspection. Existing exact binary, public model and recipient
 certificate supplied on the owner host. Only encrypted CMS and redacted receipts.
@@ -15,6 +15,8 @@ CAP=2*1024**2
 IDLE_READY_SECONDS=4500
 HARD_PROCESS_SECONDS=4800
 FIRST_WINDOW_MS=360000
+MAX_FULL_LEASE_SECONDS=7200
+MIN_FULL_LEASE_SECONDS=480
 
 def regular(path):
     path=Path(path)
@@ -116,7 +118,7 @@ def write_status(path,value):
 
 def status_value(identity,expires,prepared,first,elapsed,phase,sequence):
     # No peer ID, address, capabilities, token, or config contents.
-    return {"schema":1,"scope":"owner one-shot source redacted timing status",**identity,
+    return {"schema":1,"scope":("owner full acquisition source redacted timing status" if identity.get("source_profile")=="full-acquisition" else "owner one-shot source redacted timing status"),**identity,
             "expires_at_utc":expires,"sample_utc":int(time.time()),"prepared_total_bytes":prepared,
             "first_prepared_elapsed_ms":first,"elapsed_since_ready_ms":elapsed,
             "state":phase,"sample_sequence":sequence}
@@ -130,17 +132,43 @@ def stop_process(p):
             p.wait(timeout=10)
     return p.poll() is not None
 
+def source_profile(a):
+    full=getattr(a,"serve_full",False)
+    probe=getattr(a,"serve_probe",False)
+    lease=getattr(a,"full_lease_seconds",None)
+    need(not (full and probe),"probe and full source are mutually exclusive")
+    if full:
+        need(type(lease) is int and MIN_FULL_LEASE_SECONDS<=lease<=MAX_FULL_LEASE_SECONDS,
+             "full source requires explicit bounded lease")
+        return "full-acquisition",lease
+    need(lease is None,"full lease requires explicit full source mode")
+    return "one-shot-probe",None
+
 def run(a,model_pin=PIN,model_size=SIZE,model_name=MODEL,allow_loopback=False,
-        ready_seconds=IDLE_READY_SECONDS,hard_seconds=HARD_PROCESS_SECONDS,first_window=FIRST_WINDOW_MS,min_ready=3600):
+        ready_seconds=IDLE_READY_SECONDS,hard_seconds=HARD_PROCESS_SECONDS,first_window=FIRST_WINDOW_MS,min_ready=3600,
+        synthetic_full_lease=None):
+    profile,lease=source_profile(a)
+    full=profile=="full-acquisition"
+    if full:
+        need(os.geteuid()!=0,"full source requires a dedicated non-root isolated test account")
+        if synthetic_full_lease is not None:
+            need(allow_loopback and 10<=synthetic_full_lease<=60,"invalid synthetic full lease")
+            lease=synthetic_full_lease
+        ready_seconds=lease if synthetic_full_lease is not None else lease-60
+        hard_seconds=lease+300
+        min_ready=10 if synthetic_full_lease is not None else MIN_FULL_LEASE_SECONDS-60
+        first_window=None
+    else:
+        need(synthetic_full_lease is None,"synthetic full lease only with full source mode")
     binary,model,pem,cfg,count=preflight(a,model_pin,model_size,allow_loopback)
     auth=owner_auth_path(getattr(a,"owned_relay_auth_file",None))
     direct=getattr(a,"direct_only",False);policy="disabled" if direct else "custom"
     info={"scope":"local offline preflight; does not prove network readiness", "binary_sha256":a.binary_sha256,
           "source_sha":a.source_sha,"model_sha256":model_pin,"model_bytes":model_size,
           "recipient_public_sha256":a.recipient_sha256,"owned_relay_config_sha256":a.owned_relay_sha256,
-          "owner_relay_count":count,"requested_relay_auth_configured":auth is not None,"upload_limit_bps":CAP,"result":"preflight-pass"}
+          "owner_relay_count":count,"requested_relay_auth_configured":auth is not None,"upload_limit_bps":CAP,"result":"preflight-pass","source_profile":profile}
     if direct:info.update(relay_policy=policy,requested_udp_port=a.udp_port)
-    if not a.serve_probe:
+    if not (a.serve_probe or full):
         print(json.dumps(info));return info
     out=Path(a.output_dir)
     out.mkdir(mode=0o700)
@@ -199,16 +227,23 @@ def run(a,model_pin=PIN,model_size=SIZE,model_name=MODEL,allow_loopback=False,
             need(snapshot["prepared_total_bytes"]==0,"source prepared payload before ready handoff")
             identity={"cipher_sha256":sha(cipher),"model_sha256":model_pin,"model_bytes":model_size,
                       "recipient_public_sha256":a.recipient_sha256,"owned_relay_config_sha256":a.owned_relay_sha256,
-                      "seed_binary_sha256":a.binary_sha256,"first_probe_stop_ms":first_window}
+                      "seed_binary_sha256":a.binary_sha256,"first_probe_stop_ms":first_window,"source_profile":profile,
+                      "effective_ready_seconds":remaining}
+            if full:identity.update(requested_full_lease_seconds=lease,shutdown_reserve_seconds=0 if synthetic_full_lease is not None else 60)
             if direct:identity["relay_policy"]=policy
             write_status(out/"status.json",status_value(identity,expires,0,None,0,"awaiting-first-payload",0))
-            write_json(out/"receipt.json",{**info,**identity,"scope":"owner one-shot probe seed only; no WAN/data proof",
+            write_json(out/"receipt.json",{**info,**identity,"scope":("owner separately authorized full acquisition source; no WAN/data proof" if full else "owner one-shot probe seed only; no WAN/data proof"),
                        "result":"ready","expires_at_utc":expires,"initial_observation":snapshot,
                        "confirmed_relay_auth_configured":state.get("relay_auth_configured")})
-            armed=True;reason="hard-deadline";first=None
-            print("Owner probe ready; encrypted ticket and redacted receipt only.",flush=True)
+            armed=True;reason="full-lease-ended" if full else "hard-deadline";first=None
+            print("Owner bounded source ready; encrypted ticket and redacted receipt only.",flush=True)
             while p.poll() is None and time.monotonic()-ready_at<remaining:
-                state=api(port,"p2p")
+                if full:
+                    try:state=api(port,"p2p",timeout=max(.1,min(10,remaining-(time.monotonic()-ready_at))))
+                    except (OSError,TimeoutError):
+                        if time.monotonic()-ready_at>=remaining:break
+                        raise
+                else:state=api(port,"p2p")
                 check_auth_status(state,auth is not None)
                 snap=observation(state,policy,CAP)
                 ms=int((time.monotonic()-ready_at)*1000)
@@ -217,13 +252,19 @@ def run(a,model_pin=PIN,model_size=SIZE,model_name=MODEL,allow_loopback=False,
                 last_prepared=snap["prepared_total_bytes"]
                 if first is None and last_prepared>0:first=ms
                 write_status(out/"status.json",status_value(identity,expires,last_prepared,first,ms,
-                             "awaiting-first-payload" if first is None else "probe-started",len(samples)))
+                             "awaiting-first-payload" if first is None else ("full-transfer-started" if full else "probe-started"),len(samples)))
                 # Individual source goodput is NOT the aggregate gate. End the
                 # one-shot after a bounded window irrespective of its speed.
-                if first is not None and ms-first>=first_window:
+                if first_window is not None and first is not None and ms-first>=first_window:
                     reason="one-shot-probe-window-ended";break
-                time.sleep(10 if not allow_loopback else .25)
+                interval=10 if not allow_loopback else .25
+                time.sleep(max(0,min(interval,remaining-(time.monotonic()-ready_at))) if full else interval)
             if p.poll() is not None:reason="seed-ended"
+        except KeyboardInterrupt:
+            reason="operator-interrupted";raise
+        except Exception:
+            if armed:reason="source-error"
+            raise
         finally:
             private.unlink(missing_ok=True)
             if p is not None and p.poll() is None and port is not None:
@@ -242,12 +283,12 @@ def run(a,model_pin=PIN,model_size=SIZE,model_name=MODEL,allow_loopback=False,
             if armed:
                 write_status(out/"status.json",status_value(identity,expires,last_prepared,first,
                              int((time.monotonic()-ready_at)*1000),"stopped",len(samples)+1))
-            write_json(out/"stop-receipt.json",{"scope":"one owned probe source, no network acceptance",
+            write_json(out/"stop-receipt.json",{"scope":("one owned full acquisition source, no network acceptance" if full else "one owned probe source, no network acceptance"),"source_profile":profile,
                        "reason":reason,"armed":armed,"grant_revoked":revoked,
                        "owned_process_stopped":stopped,"sample_count":len(samples),"samples":samples})
-    need(stopped,"owned probe process failed to stop")
-    need(armed and revoked,"owner probe did not finish with explicit revocation")
-    return {"result":"probe-source-stopped","reason":reason,"grant_revoked":revoked,"owned_process_stopped":stopped}
+    need(stopped,"owned source process failed to stop")
+    need(armed and revoked,"owner source did not finish with explicit revocation")
+    return {"result":"full-source-stopped" if full else "probe-source-stopped","reason":reason,"grant_revoked":revoked,"owned_process_stopped":stopped}
 
 if __name__=="__main__":
     p=argparse.ArgumentParser(description=__doc__)
@@ -258,11 +299,14 @@ if __name__=="__main__":
     p.add_argument("--udp-port",type=int,help="owner-approved dedicated already reachable UDP port (no firewall modifications)")
     for key in ("binary-sha256","source-sha","recipient-sha256"):p.add_argument("--"+key,required=True)
     p.add_argument("--owned-relay-auth-file",type=Path,help="owner-private local file path; never send or print its contents")
-    p.add_argument("--serve-probe",action="store_true",help="explicitly start one owner-approved bounded private probe")
+    modes=p.add_mutually_exclusive_group()
+    modes.add_argument("--serve-probe",action="store_true",help="explicitly start one owner-approved bounded private probe")
+    modes.add_argument("--serve-full",action="store_true",help="separate owner-approved full transfer after probe pass; never auto-renews")
+    p.add_argument("--full-lease-seconds",type=int,help="actual explicitly authorized ready lifetime (480–7200); requires --serve-full")
     a=p.parse_args()
     os.umask(0o077)
     def interrupted(*_):raise KeyboardInterrupt
     signal.signal(signal.SIGTERM,interrupted)
     try:run(a)
-    except KeyboardInterrupt:raise SystemExit("Owner probe interrupted; cleanup attempted") from None
-    except Exception as e:raise SystemExit("Owner probe stopped: "+type(e).__name__) from None
+    except KeyboardInterrupt:raise SystemExit("Owner source interrupted; cleanup attempted") from None
+    except Exception as e:raise SystemExit("Owner source stopped: "+type(e).__name__) from None

@@ -225,3 +225,19 @@ hash on the receiver only; both real host locations and source authorization
 remain operator facts, not independently attested by the script. A local
 synthetic test uses the same receiver to interrupt and resume a small model
 but is never accepted as WAN evidence.
+
+### Explicit full-acquisition window
+
+A one-shot probe's idle expiry is not the first-payload cutoff. Never use that
+grant for full acquisition. An independently authorized full source may
+provide a redacted full-acquisition receipt with a real remaining lifetime
+up to 7,200 seconds. Both native WAN and Linux reverse receiver planners
+accept that explicitly supplied remaining lifetime (not a default grant).
+For an authorized larger window, set the maximum transfer seconds to at
+most 7,200 as well; the planner still subtracts elapsed setup/probe time
+and a 120-second reserve and uses the lower of the measured rates. The
+300-second probe, measured rate thresholds, first/gap bounds, zero origin,
+resume and independent full SHA checks remain unchanged. A passing probe
+with inadequate remaining lifetime is not a network failure. Stop, preserve
+the verified cache, and obtain separate owner authorization rather than
+automatically renewing or restarting.

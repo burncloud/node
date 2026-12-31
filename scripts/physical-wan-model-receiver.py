@@ -209,7 +209,9 @@ def probe_gate(samples, profile, size=SIZE):
 
 def lease_plan(report, lease, elapsed, max_wait):
     need(report["result"] == "pass", "probe-gate-failed")
+    need(60<=lease<=7200 and 60<=max_wait<=7200 and elapsed>=0,"invalid-acceptance-pins-or-window")
     rate = min(report["verified_goodput_bps"], report["recent_verified_goodput_bps"])
+    need(rate>=524288 and report["remaining_bytes"]>0,"invalid-acceptance-pins-or-window")
     cap = min(max_wait, lease - math.ceil(elapsed) - 120)
     eta = math.ceil(report["remaining_bytes"] / rate)
     need(cap >= 60 and eta <= cap, "authorized-source-lease-too-short")
@@ -339,7 +341,7 @@ def main():
     try:
         need(os.geteuid()!=0,"nonroot-isolated-owner-required")
         need(re.fullmatch(r"[0-9a-f]{64}",a.binary_sha256) is not None and re.fullmatch(r"[0-9a-f]{40}",a.source_sha) is not None and
-             60<=a.source_lease_remaining_seconds<=3600 and 60<=a.max_transfer_seconds<=3600,"invalid-acceptance-pins-or-window")
+             60<=a.source_lease_remaining_seconds<=7200 and 60<=a.max_transfer_seconds<=7200,"invalid-acceptance-pins-or-window")
         binary=a.binary.resolve(strict=True)
         need(binary.is_file() and sha(binary)==a.binary_sha256,"binary-pin-mismatch")
         relay=any((a.owned_relay_config,a.owned_relay_sha256,a.owned_relay_auth_file,a.relay_only))

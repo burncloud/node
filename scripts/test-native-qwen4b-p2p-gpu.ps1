@@ -21,7 +21,7 @@ param(
     [string]$OwnedRelaySha256,
     [string]$OwnedRelayAuthFile,
     [switch]$WanAcceptance,
-    [ValidateRange(60,3600)][int]$SourceLeaseRemainingSeconds,
+    [ValidateRange(60,7200)][int]$SourceLeaseRemainingSeconds,
     [switch]$RequireNewPeerBytes,
     [string]$ExpectedGpuName='NVIDIA GeForce RTX 3060',
     [ValidateRange(60,86400)][int]$EnduranceSeconds=900
@@ -234,7 +234,7 @@ function Plan-WanTransfer([object]$Probe,[int]$LeaseAtStart,[long]$ElapsedMs,[in
     # not a lease guarantee. Reserve two minutes for startup and verification.
     $remaining=Count-Exact $Probe.remaining_bytes
     $rate=[Math]::Min((Count-Exact $Probe.verified_goodput_bps),(Count-Exact $Probe.recent_verified_goodput_bps))
-    Require ($remaining -gt 0L -and $rate -ge 524288L -and $LeaseAtStart -ge 60 -and $LeaseAtStart -le 3600 -and $ElapsedMs -ge 0L) 'Invalid bounded source lease plan'
+    Require ($remaining -gt 0L -and $rate -ge 524288L -and $LeaseAtStart -ge 60 -and $LeaseAtStart -le 7200 -and $ElapsedMs -ge 0L) 'Invalid bounded source lease plan'
     $left=$LeaseAtStart-[long][Math]::Ceiling($ElapsedMs/1000.0)-120L
     $cap=[Math]::Min([long]$RequestedMax,$left)
     $eta=[long][Math]::Ceiling($remaining/[double]$rate)

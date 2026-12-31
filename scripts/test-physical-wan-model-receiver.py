@@ -57,6 +57,8 @@ class Controls(unittest.TestCase):
         with self.assertRaises(r.Refused):r.lease_plan(warm,600,320,3600)
         slow={**warm,"recent_verified_goodput_bps":524288}
         with self.assertRaises(r.Refused):r.lease_plan(slow,3600,320,3600)
+        self.assertEqual(r.lease_plan(slow,7200,320,7200)["transfer_seconds"],6760)
+        with self.assertRaises(r.Refused):r.lease_plan(slow,7201,320,7200)
 
     def test_speed_origin_and_time_fail_closed(self):
         self.assertEqual(r.probe_gate(self.samples(4194304),"cold")["result"],"fail")
