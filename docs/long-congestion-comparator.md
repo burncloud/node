@@ -68,3 +68,25 @@ and verified byte counts. A ceiling of 1 cannot prove parallel re-ramp; a
 ceiling of 6 must earn it from observed verified pieces, not mere elapsed time.
 Performance results and coverage misses are reported honestly; no real WAN
 acceptance, no algorithm or parallelism default change and no deployed host.
+
+## Follow-up: post-blackout sender path attribution
+
+The original #210 results and performance gates remain unchanged: verified
+receiver bytes, time and gap are independently valid. The old helper
+concatenated active and recently closed sessions and selected the last
+path; after a reconnect this could return a frozen closed-session path
+while real verified bytes or counters advanced. Thus historical per-phase
+Cwnd/RTT medians from that helper must not be used as proof of the current
+connection after a reconnect. The aggregate source counters remain history
+sums and can become discontinuous when bounded recent history is evicted.
+
+This diagnostic-only follow-up prefers the sole active payload connection,
+labels active-idle and closed-history snapshots separately, returns no
+attributed path if multiple active payloads are ambiguous or current path
+is missing, and records anonymous attempt ordinals. Phase medians and
+coverage use only unambiguous live payload paths; ACK deltas require
+monotonic samples across the window. No runtime, scheduler, grant or
+performance threshold changes. Repeat only the best #210 BBR3/1 candidate
+with the same exact #209 ELF, 957s profile and cap to establish live-path
+evidence and see whether the 64.193s stall recurs; do not repeat the two
+weaker cases or claim measured WAN/release approval.
