@@ -1,0 +1,198 @@
+#!/usr/bin/env python3
+"""Exercise the actual Linux resident CLI in an isolated loopback namespace."""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import socket
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+
+
+def sha(path):
+    with path.open("rb") as f:
+        return hashlib.file_digest(f, "sha256").hexdigest()
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--binary", required=True, type=Path)
+    parser.add_argument("--fixture", required=True, type=Path)
+    parser.add_argument("--sha256", required=True)
+    parser.add_argument("--manifest", required=True, type=Path)
+    parser.add_argument("--report", required=True, type=Path)
+    args = parser.parse_args()
+    binary = args.binary.resolve(strict=True)
+    fixture = args.fixture.resolve(strict=True)
+    manifest = json.loads(args.manifest.read_text())
+    assert manifest["binary_sha256"] == sha(binary)
+    assert sha(fixture) == args.sha256
+    size = fixture.stat().st_size
+    assert os.getuid() != 0
+    assert not args.report.exists()
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("BURNCLOUD_", "OLAMA_"))}
+    env["BURNCLOUD_P2P_SENDER_CC"] = "cubic"
+    receiver = Path(__file__).resolve().with_name("benchmark-peer-receiver.py")
+
+    with tempfile.TemporaryDirectory(prefix="resident-seed-loopback-") as temporary:
+        parent = Path(temporary)
+        root = parent / "state"
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+        command = [
+            str(binary), "seed-resident", "--root", str(root), "--file", str(fixture),
+            "--sha256", args.sha256, "--bytes", str(size), "--bind-ip", "127.0.0.1",
+            "--port", str(port), "--upload-bps", str(10 * 1024 * 1024),
+        ]
+        secrets = []
+        logs = []
+        processes = []
+
+        def clean_output(result):
+            combined = result.stdout + result.stderr
+            assert all(ticket not in combined for ticket in secrets)
+            return combined
+
+        def control(*words, success=True):
+            result = subprocess.run(
+                [str(binary), "seed-control", "--root", str(root), *words],
+                env=env, capture_output=True, text=True, timeout=12,
+            )
+            clean_output(result)
+            if success:
+                assert result.returncode == 0
+                reply = json.loads(result.stdout)
+                assert reply["result"] == "ok" and "ticket" not in reply
+                return reply
+            assert result.returncode != 0
+            return None
+
+        def start(name):
+            log = parent / (name + ".log")
+            logs.append(log)
+            with log.open("wb") as out:
+                proc = subprocess.Popen(
+                    command, env=env, stdout=out, stderr=out, stdin=subprocess.DEVNULL,
+                )
+            processes.append(proc)
+            deadline = time.monotonic() + 30
+            while time.monotonic() < deadline:
+                assert proc.poll() is None, "resident source exited while starting"
+                result = subprocess.run(
+                    [str(binary), "seed-control", "--root", str(root), "status"],
+                    env=env, capture_output=True, text=True, timeout=12,
+                )
+                clean_output(result)
+                if result.returncode == 0:
+                    state = json.loads(result.stdout)
+                    assert state["result"] == "ok" and state["grants"] == []
+                    assert state["digest"] == "sha256:" + args.sha256
+                    assert state["bytes"] == size
+                    return proc, state
+                time.sleep(0.1)
+            raise AssertionError("resident source readiness timed out")
+
+        def issue(name, seconds):
+            destination = parent / (name + ".ticket")
+            state = control("issue", "--seconds", str(seconds), "--ticket-file", str(destination))
+            assert stat.S_IMODE(destination.stat().st_mode) == 0o600
+            ticket = destination.read_text().strip()
+            assert ticket.startswith("burncloud1_") and ticket not in secrets
+            secrets.append(ticket)
+            return state["grant_id"], ticket
+
+        def fetch(name, ticket, success):
+            report = parent / (name + ".json")
+            result = subprocess.run(
+                [sys.executable, str(receiver), "--binary", str(binary),
+                 "--binary-sha256", sha(binary), "--sha256", args.sha256,
+                 "--size", str(size), "--mode", "direct", "--min-sources", "1",
+                 "--deadline", "30" if success else "8", "--report", str(report)],
+                input=ticket + "\n", text=True, capture_output=True, env=env, timeout=45,
+            )
+            clean_output(result)
+            if success:
+                assert result.returncode == 0 and report.is_file()
+                data = json.loads(report.read_text())
+                assert all(secret not in report.read_text() for secret in secrets)
+                assert data["verified"] and data["binary_pin_verified"]
+                assert data["peer_bytes"] == size and data["reused_bytes"] == data["origin_bytes"] == 0
+                assert len(data["sources"]) == 1
+                source = data["sources"][0]
+                assert source["sampled_route_bytes"]["direct"] == size
+                assert source["sampled_route_bytes"]["relay"] == 0
+            else:
+                assert result.returncode != 0 and not report.exists()
+
+        try:
+            wrong = command.copy()
+            wrong[wrong.index("--sha256") + 1] = "0" * 64
+            bad = subprocess.run(wrong, env=env, capture_output=True, text=True, timeout=20)
+            assert bad.returncode != 0 and not root.exists()
+            proc, first = start("first")
+            existing = parent / "existing.ticket"
+            existing.write_text("preserve existing file")
+            control("issue", "--seconds", "60", "--ticket-file", str(existing), success=False)
+            assert existing.read_text() == "preserve existing file"
+            a, ticket_a = issue("a", 60)
+            b, ticket_b = issue("b", 120)
+            assert a != b
+            assert {g["grant_id"] for g in control("status")["grants"]} == {a, b}
+            assert control("revoke", a)["revoked"] is True
+            fetch("revoked-a", ticket_a, False)
+            fetch("granted-b", ticket_b, True)
+            assert proc.poll() is None
+            # Abrupt death, not a normal grant-revoke/cleanup path. Restart
+            # the same dedicated root/port; old access must not resurrect.
+            proc.kill()
+            assert proc.wait(timeout=10) != 0
+            restarted, second = start("restart")
+            assert first["node_id"] == second["node_id"]
+            fetch("old-b-after-restart", ticket_b, False)
+            c, ticket_c = issue("c", 60)
+            d, ticket_d = issue("d", 120)
+            deadline = time.monotonic() + 65
+            while time.monotonic() < deadline:
+                active = {grant["grant_id"] for grant in control("status")["grants"]}
+                assert d in active
+                if c not in active:
+                    break
+                time.sleep(1)
+            else:
+                raise AssertionError("resident grant did not expire")
+            fetch("expired-c", ticket_c, False)
+            fetch("still-authorized-d", ticket_d, True)
+            restarted.terminate()
+            assert restarted.wait(timeout=15) == 0
+            assert not (root / "control.sock").exists()
+            assert sha(fixture) == args.sha256 and not (root / "p2p" / "state.json").exists()
+            for log in logs:
+                content = log.read_text()
+                assert all(ticket not in content for ticket in secrets)
+            record = {
+                "result": "pass", "scope": "isolated actual native Linux direct loopback, not WAN",
+                "source_sha": manifest["source_sha"], "binary_sha256": sha(binary),
+                "weight_sha256": args.sha256, "bytes": size, "two_independent_grants": True,
+                "revoked_denied": True, "expired_denied": True, "other_grant_verified": True,
+                "crash_restart_same_identity": True, "old_grant_denied_after_restart": True,
+                "explicit_stop": True, "original_file_unchanged": True, "no_persisted_grant_state": True,
+                "private_ticket_output_and_redacted_logs": True, "origin_bytes": 0,
+            }
+            with args.report.open("x") as out:
+                json.dump(record, out, sort_keys=True)
+                out.write("\n")
+            print("Actual resident source CLI: two independent grants, complete SHA, revoke, expiry, restart and stop PASS")
+        finally:
+            for proc in processes:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=10)
+
+
+if __name__ == "__main__":
+    main()
