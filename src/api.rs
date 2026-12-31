@@ -872,12 +872,22 @@ async fn create(s: &Store, name: &str, b: &Value) -> Result<Response> {
     }
     let mut m = match (b["from"].as_str(), b["files"].as_object()) {
         (Some(src), None) => s.get(src).await?,
-        (None, Some(files)) if files.len() == 1 => {
-            let digest = files
-                .values()
-                .next()
-                .and_then(Value::as_str)
-                .context("missing file digest")?;
+        (None, Some(files)) => {
+            // A per-file digest does not authenticate a shard index or all
+            // files that a loader may discover next to a shard. The current
+            // first-edition model store activates one independently checked
+            // GGUF; do not interpret an index (even a single-entry index)
+            // as a model or silently select one file from a multi-file set.
+            ensure!(
+                files.len() == 1,
+                "multi-file or indexed model bundles are not supported; select one complete GGUF"
+            );
+            let (filename, digest) = files.iter().next().context("missing file")?;
+            ensure!(
+                !filename.to_ascii_lowercase().ends_with(".json"),
+                "model indexes are not supported; select one complete GGUF"
+            );
+            let digest = digest.as_str().context("missing file digest")?;
             let mut blob = tokio::fs::File::open(s.path(digest)?)
                 .await
                 .context("upload the blob before creating a model")?;

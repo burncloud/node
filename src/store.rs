@@ -530,8 +530,9 @@ pub(crate) fn inspect(path: &Path) -> Result<(Value, Value)> {
         // that the native loader would discover automatically.
         ensure!(
             (key != "split.count" || value.as_u64() == Some(1))
-                && (key != "split.no" || value.as_u64() == Some(0)),
-            "split GGUF models are unsupported"
+                && (key != "split.no" || value.as_u64() == Some(0))
+                && (key != "split.tensors.count" || value.as_u64() == Some(tensors)),
+            "split GGUF models are unsupported or have inconsistent tensor counts"
         );
         let len = key.len() + value.as_str().map_or(16, str::len);
         budget = budget.checked_sub(len).context("excessive GGUF metadata")?;
