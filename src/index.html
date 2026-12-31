@@ -1492,22 +1492,70 @@ function peerFetchError(message,mode) {
   const retry=t('未找到可访问的已授权来源。请确认分享端在线，重新获取模型凭证后再试。|No authorized source was reachable. Check that the source is online, obtain fresh tickets, and try again.');
   return mode==='direct' ? retry+' '+t('当前传输仅允许直连。若所有设备拥有者及网络策略允许，可由双方手动配置受信任的中继，重新获取凭证；中继可能暴露连接元数据。不会自动切换。|This transfer allowed direct connections only. If all device owners and network policies permit it, manually configure a trusted relay on both sides and obtain fresh tickets; relays may expose connection metadata. No automatic switch.') : retry;
 }
-// Estimate from the verified payload average, excluding reused cache and
-// partial unverified reads. This is an estimate, not a deadline guarantee.
+// The Node exposes a conservative recent window of newly verified peer
+// bytes. This is not wire throughput, origin data, or a release/SLA verdict.
+// Validate its independent frame before displaying or using it for ETA.
+function peerHealth(p) {
+  const h=p.verified_route_health;
+  if(!h || typeof h!=='object') return null;
+  const {observed_elapsed_ms:elapsed,recent_window_ms:window,peer_bytes:bytes,recent_peer_bytes:recent,
+    overall_bps:overall,recent_bps:rate,first_verified_ms:first,last_verified_ms:last,
+    current_gap_ms:gap,max_gap_ms:max,recent_sampled_route_bytes:routes}=h;
+  const isCount=n=>Number.isSafeInteger(n)&&n>=0;
+  if(![elapsed,window,bytes,recent,overall,rate,gap,max,p.peer_bytes,p.elapsed_ms,
+       p.origin_bytes,p.reused_bytes,p.completed,p.total].every(isCount)||
+     p.completed>p.total||p.peer_bytes+p.origin_bytes+p.reused_bytes!==p.completed||
+     bytes!==p.peer_bytes||elapsed<p.elapsed_ms||window!==Math.min(elapsed,120000)||recent>bytes||gap>max||max>elapsed||
+     !routes||!['direct','relay','unknown'].every(k=>isCount(routes[k]))||
+     routes.direct+routes.relay+routes.unknown!==recent) return null;
+  if(!bytes) {
+    if(first!==null||last!==null||gap!==elapsed||max!==elapsed) return null;
+  } else if(!isCount(first)||!isCount(last)||first>last||last>elapsed||gap!==elapsed-last||max<first) return null;
+  const bps=(n,ms)=>ms?Number(BigInt(n)*1000n/BigInt(ms)):0;
+  if((elapsed===0&&bytes>0)||(window===0&&recent>0)||overall!==bps(bytes,elapsed)||rate!==bps(recent,window)) return null;
+  return {window,rate,gap,max};
+}
+function peerHealthText(p) {
+  const h=peerHealth(p);
+  if(!h) return '';
+  const seconds=n=>Math.ceil(n/1000);
+  return [
+    t('近期已校验 P2P（|Recent verified P2P (')+seconds(h.window)+t(' 秒）：| s): ')+size(h.rate)+'/s',
+    t('采样时距上次已校验分片（或启动）|At sample, since last verified piece (or start): ')+seconds(h.gap)+t(' 秒| s'),
+    t('历史最长间隔 |Max observed gap: ')+seconds(h.max)+t(' 秒| s')
+  ].join(' · ');
+}
+function peerHealthWarning(p) {
+  const h=peerHealth(p);
+  // A peer-only window must not be confused with a hybrid registry transfer
+  // or with time spent checking the final whole-file hash.
+  if(!h||p.origin_bytes!==0||!Number.isSafeInteger(p.total)||!Number.isSafeInteger(p.completed)||p.completed>=p.total||
+     !['finding peers','downloading verified pieces','retrying interrupted peer stream serially','retrying piece on another source'].includes(p.status)) return '';
+  if(h.gap>60000) return t('已超过 60 秒没有新的已校验 P2P 分片。可暂停保留缓存，核对授权来源；不会自动切换。|No new verified P2P piece for over 60 s. You can pause and retain cache, then check authorized sources; no automatic switch.');
+  if(h.window===120000&&h.rate<524288) return t('近期已校验 P2P 速度低于 512 KiB/s；实际剩余时间可能更长。|Recent verified P2P rate is below 512 KiB/s; completion may take longer.');
+  return '';
+}
+// Estimate verified payload progress, excluding reused cache and unverified
+// reads. Prefer the full recent peer-only window; a current stall has no ETA.
+// This is an estimate, not a deadline guarantee.
 function peerRemaining(p) {
   const {total,completed,peer_bytes,origin_bytes,reused_bytes,speed_bps,elapsed_ms}=p;
   if(![total,completed,peer_bytes,origin_bytes,reused_bytes,speed_bps,elapsed_ms].every(n=>Number.isSafeInteger(n)&&n>=0) ||
     !['downloading verified pieces','retrying interrupted peer stream serially','retrying piece on another source'].includes(p.status) ||
     total<=completed || peer_bytes+origin_bytes===0 || peer_bytes+origin_bytes+reused_bytes!==completed ||
     speed_bps<=0 || elapsed_ms<=0) return null;
-  const seconds=Math.ceil((total-completed)/speed_bps);
+  const h=peerHealth(p), useRecent=origin_bytes===0&&h?.window===120000;
+  if(origin_bytes===0&&h&&h.gap>60000) return null;
+  const rate=useRecent?h.rate:speed_bps;
+  if(rate<=0) return null;
+  const seconds=Math.ceil((total-completed)/rate);
   if(!Number.isSafeInteger(seconds)||seconds<=0) return null;
   let duration;
   if(seconds>=7*86400) duration=t('7 天以上|7+ days');
   else if(seconds>=3600) duration=Math.ceil(seconds/3600)+t(' 小时| h');
   else if(seconds>=60) duration=Math.ceil(seconds/60)+t(' 分钟| min');
   else duration=seconds+t(' 秒| s');
-  return {seconds,text:t('按已验证平均速度估计剩余 |Estimated remaining at verified average: ')+duration};
+  return {seconds,text:t(useRecent?'按近期已校验 P2P 速度估计剩余 |Estimated remaining at recent verified P2P rate: ':'按已验证平均速度估计剩余 |Estimated remaining at verified average: ')+duration};
 }
 function peerPhaseText(p) {
   const q=p.phases;
@@ -1555,9 +1603,9 @@ function peerRawText(p) {
   return parts.join(' · ');
 }
 function peerStats(p) {
-  const estimate=peerRemaining(p);
+  const estimate=peerRemaining(p), health=peerHealthText(p);
   return [
-    size(p.speed_bps || 0)+'/s',
+    t('已验证传输平均 |Verified transfer average ')+size(p.speed_bps || 0)+'/s',
     (p.peers || 0)+t(p.peers===1?' 个已贡献节点| contributing peer':' 个已贡献节点| contributing peers'),
     ...(Number.isInteger(p.phases?.verified_table_sources) ?
       [p.phases.verified_table_sources+t(' 个已验证分片表来源| table-verified sources')] : []),
@@ -1565,6 +1613,7 @@ function peerStats(p) {
     t('仓库 |Registry ')+size(p.origin_bytes || 0),
     t('复用 |Reused ')+size(p.reused_bytes || 0),
     t('重试 |Retries ')+(p.retries || 0),
+    ...(health?[health]:[]),
     ...(estimate?[estimate.text]:[])
   ].join(' · ');
 }
@@ -1737,6 +1786,8 @@ function renderPeerStatus(state) {
     if(phase) meter.append(el('div','muted',phase));
     const raw=peerRawText(p);
     if(raw) meter.append(el('div','muted',raw));
+    const warning=tasks.length?peerHealthWarning(p):'';
+    if(warning) meter.append(el('div','warn',warning));
     const estimate=peerRemaining(p);
     if(estimate&&estimate.seconds>=3600)
       meter.append(el('div','warn',t('预计仍需一小时以上。可暂停并保留已校验缓存，换用其他获授权的可达来源。|Estimated time exceeds one hour. You can stop, retain verified cache, and try another authorized reachable source.')));
@@ -1905,7 +1956,7 @@ $('peerForm').onsubmit=async event=>{
       if(success && pin.expected_digest &&
         (p.independent_pin_verified!==true || p.digest!==pin.expected_digest || p.bytes!==pin.expected_bytes))
         throw new Error(t('未收到与独立校验值一致的完成证明；请勿将此次下载视为通过独立校验。|Completion proof did not match the independent pins. Do not treat this download as independently verified.'));
-      $('peerProgress').textContent=[transferLabel(p.status),progressText(p),peerRemaining(p)?.text,peerPhaseText(p),peerRawText(p)].filter(Boolean).join(' · ');
+      $('peerProgress').textContent=[transferLabel(p.status),progressText(p),peerRemaining(p)?.text,peerHealthText(p),peerPhaseText(p),peerRawText(p)].filter(Boolean).join(' · ');
       showMeter($('peerBar'),p);
     },receiving.signal);
     if(!success) throw new Error(t('传输中断，请重试。|Transfer interrupted. Try again.'));

@@ -26,3 +26,20 @@ selection is not packet-level accounting or physical-path proof. No source
 identity, address, capability or actual ticket enters these new report rows.
 This diagnostic does not change routing, authorizations, integrity checks, or
 throughput gates.
+
+## Reading recent progress in the transfer interface
+
+The P2P transfer panel distinguishes the verified transfer lifetime average from
+newly verified P2P bytes in the available recent window (at most 120 seconds).
+It shows the gap at the sample and the historical maximum gap separately. A
+previous interruption does not itself mean the current transfer is stalled.
+For a peer-only transfer with a complete recent window, the remaining-time
+estimate uses that recent verified rate; if no new verified piece was seen for
+over 60 seconds, the ETA is withheld and the owner can retain verified cache.
+An initial short observation or a transfer using registry payload keeps the
+explicitly labeled lifetime-average estimate. The warning below 512 KiB/s
+is a diagnostic, not a throughput promise or an automatic route change. Raw
+body reception, cache reuse, and origin bytes do not count as recent P2P data.
+A completed transfer does not display an active stall warning or remaining ETA.
+Inconsistent or missing recent observations do not produce a fabricated recent
+rate. Neither the display nor any estimate establishes production acceptance.
