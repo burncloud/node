@@ -777,7 +777,7 @@ impl Node {
         Ok(Peer(Arc::new(Session {
             node: self.clone(),
             addr,
-            connection: Mutex::new(connection),
+            connection: Mutex::new(SessionConnection::new(connection)),
         })))
     }
 
@@ -819,7 +819,57 @@ fn redact_owner_relay_failure<T>(result: Result<T>, private_auth: bool) -> Resul
 struct Session {
     node: Node,
     addr: EndpointAddr,
-    connection: Mutex<Connection>,
+    connection: Mutex<SessionConnection>,
+}
+
+// Keep redial accounting with the logical peer rather than the QUIC
+// connection, whose counters reset after reconnecting. The same lock
+// serializes redials and lets concurrent callers share the replacement.
+struct SessionConnection {
+    connection: Connection,
+    redial_attempts: u64,
+    redial_successes: u64,
+    redial_failures: u64,
+    consecutive_failed_or_cancelled: u32,
+}
+
+impl SessionConnection {
+    fn new(connection: Connection) -> Self {
+        Self {
+            connection,
+            redial_attempts: 0,
+            redial_successes: 0,
+            redial_failures: 0,
+            consecutive_failed_or_cancelled: 0,
+        }
+    }
+
+    fn observation(&self) -> Value {
+        let mut sample = connection_observation(&self.connection);
+        sample["reconnect"] = json!({
+            "connection_generation": self.redial_successes,
+            "attempts": self.redial_attempts,
+            "successes": self.redial_successes,
+            "failures": self.redial_failures,
+            // Cancellation can occur at an independent caller deadline.
+            "incomplete": self.redial_attempts.saturating_sub(
+                self.redial_successes.saturating_add(self.redial_failures)
+            ),
+            "closed": self.connection.close_reason().is_some(),
+        });
+        sample
+    }
+}
+
+// Give a transiently unavailable path time to recover without extending
+// the stream or handshake deadlines. The first redial remains immediate.
+fn reconnect_delay(previous_failures: u32) -> Duration {
+    Duration::from_secs(match previous_failures {
+        0 => 0,
+        1 => 1,
+        2 => 2,
+        _ => 4,
+    })
 }
 
 #[derive(Clone)]
@@ -831,7 +881,7 @@ impl PeerObservation {
     pub(crate) fn sample(&self) -> Option<Value> {
         let session = self.0.upgrade()?;
         let connection = session.connection.try_lock().ok()?;
-        Some(connection_observation(&connection))
+        Some(connection.observation())
     }
 }
 
@@ -922,7 +972,12 @@ impl Peer {
         let Ok(connection) = self.0.connection.try_lock() else {
             return "unknown".to_owned();
         };
-        match connection.paths().iter().find(|p| p.is_selected()) {
+        match connection
+            .connection
+            .paths()
+            .iter()
+            .find(|p| p.is_selected())
+        {
             Some(p) if p.is_ip() => "direct",
             Some(p) if p.is_relay() => "relay",
             _ => "unknown",
@@ -935,10 +990,27 @@ impl Peer {
     // an existing stream. Concurrent downloads share the new connection.
     async fn connection(&self) -> Result<Connection> {
         let mut current = self.0.connection.lock().await;
-        if current.close_reason().is_some() {
-            *current = self.0.node.dial(&self.0.addr).await?;
+        if current.connection.close_reason().is_some() {
+            let delay = reconnect_delay(current.consecutive_failed_or_cancelled);
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
+            current.redial_attempts = current.redial_attempts.saturating_add(1);
+            current.consecutive_failed_or_cancelled =
+                current.consecutive_failed_or_cancelled.saturating_add(1);
+            match self.0.node.dial(&self.0.addr).await {
+                Ok(connection) => {
+                    current.connection = connection;
+                    current.redial_successes = current.redial_successes.saturating_add(1);
+                    current.consecutive_failed_or_cancelled = 0;
+                }
+                Err(error) => {
+                    current.redial_failures = current.redial_failures.saturating_add(1);
+                    return Err(error);
+                }
+            }
         }
-        Ok(current.clone())
+        Ok(current.connection.clone())
     }
 
     pub async fn get(&self, cap: &str, piece: Option<u32>) -> Result<Vec<u8>> {
@@ -1410,6 +1482,97 @@ mod tests {
                 .port(),
         ));
         assert!(outsider.connect(receiver_addr).await.is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn reconnect_backoff_is_bounded() {
+        assert_eq!(reconnect_delay(0), Duration::ZERO);
+        assert_eq!(reconnect_delay(1), Duration::from_secs(1));
+        assert_eq!(reconnect_delay(2), Duration::from_secs(2));
+        assert_eq!(reconnect_delay(3), Duration::from_secs(4));
+        assert_eq!(reconnect_delay(u32::MAX), Duration::from_secs(4));
+    }
+
+    #[tokio::test]
+    async fn closed_peer_redials_and_keeps_anonymous_generation() -> Result<()> {
+        let receiver = Node::bind_receive_only(RelayMode::Disabled).await?;
+        let seed = Endpoint::builder(presets::Minimal)
+            .alpns(vec![ALPN.to_vec()])
+            .relay_mode(RelayMode::Disabled)
+            .net_report_config(NetReportConfig::minimal())
+            .portmapper_config(PortmapperConfig::Disabled)
+            .clear_ip_transports()
+            .bind_addr((Ipv4Addr::LOCALHOST, 0))?
+            .bind()
+            .await?;
+        let target = EndpointAddr::new(seed.id()).with_ip_addr(
+            seed.bound_sockets()
+                .into_iter()
+                .find(SocketAddr::is_ipv4)
+                .context("seed socket")?,
+        );
+        let (peer, incoming) = tokio::join!(receiver.connect(target), async {
+            let attempt = timeout(HANDSHAKE, seed.accept())
+                .await?
+                .context("seed acceptance")?;
+            Ok::<_, anyhow::Error>(timeout(HANDSHAKE, attempt).await??)
+        });
+        let peer = peer?;
+        let incoming = incoming?;
+        let observer = peer.observation();
+        assert_eq!(
+            observer.sample().context("initial sample")?["reconnect"]["attempts"],
+            0
+        );
+        peer.connection()
+            .await?
+            .close(0u32.into(), b"synthetic close");
+        drop(incoming);
+
+        let cap = "a".repeat(CAP_LEN);
+        let (body, incoming) = tokio::join!(peer.get(&cap, Some(0)), async {
+            let attempt = timeout(HANDSHAKE, seed.accept())
+                .await?
+                .context("redial acceptance")?;
+            let incoming = timeout(HANDSHAKE, attempt).await??;
+            let (mut send, mut recv) = timeout(IDLE, incoming.accept_bi()).await??;
+            let request = timeout(IDLE, recv.read_to_end(CAP_LEN + 4)).await??;
+            ensure!(
+                request.len() == CAP_LEN + 4 && &request[..CAP_LEN] == cap.as_bytes(),
+                "synthetic capability"
+            );
+            ensure!(request[CAP_LEN..] == [0; 4], "synthetic piece");
+            send.write_all(&[READY]).await?;
+            send.write_all(b"reconnected").await?;
+            send.finish()?;
+            Ok::<_, anyhow::Error>(incoming)
+        });
+        assert_eq!(body?, b"reconnected");
+        let incoming = incoming?;
+        let sample = observer.sample().context("redial sample")?;
+        assert_eq!(sample["reconnect"]["connection_generation"], 1);
+        assert_eq!(sample["reconnect"]["attempts"], 1);
+        assert_eq!(sample["reconnect"]["successes"], 1);
+        assert_eq!(sample["reconnect"]["failures"], 0);
+        assert_eq!(sample["reconnect"]["incomplete"], 0);
+
+        // A new connection does not bypass the per-request capability
+        // check. A rejection must remain terminal rather than retryable.
+        let (denied, response) = tokio::join!(peer.get(&cap, Some(1)), async {
+            let (mut send, mut recv) = timeout(IDLE, incoming.accept_bi()).await??;
+            let _ = timeout(IDLE, recv.read_to_end(CAP_LEN + 4)).await??;
+            send.write_all(&[DENIED]).await?;
+            send.finish()?;
+            Ok::<_, anyhow::Error>(())
+        });
+        response?;
+        let error = denied.expect_err("capability denied");
+        assert!(error.downcast_ref::<RecoverablePeerStream>().is_none());
+        assert_eq!(
+            observer.sample().context("denial sample")?["reconnect"]["attempts"],
+            1
+        );
         Ok(())
     }
 

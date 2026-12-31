@@ -198,6 +198,19 @@ function Transport-Observation([object]$Raw,[long]$Elapsed) {
             foreach ($k in @('direct_ipv4_paths','direct_ipv6_paths','relay_paths','connection_quic_rx_bytes','connection_quic_tx_bytes','connection_sent_packets','connection_lost_packets')) {
                 $safe[$k]=Count-Exact $o.$k
             }
+            # Backward compatible: old clients do not report redials.
+            if ($null -ne $o.PSObject.Properties['reconnect']) {
+                $r=$o.reconnect;$redial=[ordered]@{}
+                Require ($null -ne $r -and $r.closed -is [bool]) 'Invalid reconnect observation'
+                foreach ($k in @('connection_generation','attempts','successes','failures','incomplete')) {
+                    $redial[$k]=Count-Exact $r.$k
+                }
+                Require ($redial.attempts -le 1000000L -and $redial.connection_generation -eq $redial.successes -and
+                    $redial.successes -le $redial.attempts -and $redial.failures -le $redial.attempts -and $redial.incomplete -le $redial.attempts -and
+                    $redial.successes+$redial.failures+$redial.incomplete -eq $redial.attempts) 'Invalid reconnect accounting'
+                $redial.closed=$r.closed
+                $safe.reconnect=$redial
+            }
             $safe.selected=$null
             if ($null -ne $o.selected) {
                 $x=$o.selected
@@ -378,7 +391,7 @@ function Full-Transfer-Sample([object]$State,[string]$Name,[string]$Hash,[long]$
         retries=$ob.retries;hedges=$ob.hedges;contributing_sources=$ob.contributing_sources;
         interval_elapsed_ms=$null;interval_peer_bytes=$null;interval_goodput_bps=$null;
         raw_body_bytes=$null;last_payload_ms=$null;active_piece_requests=$null;peak_piece_requests=$null;body_deadlines=$null;
-        receiver_transport=@()}
+        receiver_transport=@();receiver_reconnect=@()}
     if ($null -ne $Prior) {
         Require ($Elapsed -gt $Prior.wall_elapsed_ms) 'Non-monotonic full-transfer wall time'
         foreach ($key in @('peer_bytes','reused_bytes','direct_bytes','relay_bytes','unknown_bytes')) {
@@ -395,6 +408,9 @@ function Full-Transfer-Sample([object]$State,[string]$Name,[string]$Hash,[long]$
         }
         if ($ob.phases.Contains('transport_observation')) {
             foreach ($p in $ob.phases.transport_observation.peers) {
+                if ($p.fresh -and $null -ne $p.observation -and $p.observation.Contains('reconnect')) {
+                    $row.receiver_reconnect+=,[ordered]@{attempt=$p.attempt;sample_elapsed_ms=$p.sample_elapsed_ms;reconnect=$p.observation.reconnect}
+                }
                 if ($p.fresh -and $null -ne $p.observation -and $null -ne $p.observation.selected) {
                     $x=$p.observation.selected
                     $row.receiver_transport+=,[ordered]@{attempt=$p.attempt;sample_elapsed_ms=$p.sample_elapsed_ms;
@@ -811,11 +827,12 @@ try {
         } else {
             # Preserve the original hard wait budget. A bounded loopback sample
             # is diagnostic only and never restarts or changes the active fetch.
+            $fullTransferStartedUtc=[DateTime]::UtcNow.ToString('o')
             $timer=[Diagnostics.Stopwatch]::StartNew()
             $fullSamples=New-Object 'System.Collections.Generic.List[object]'
             $prior=$null;$exited=$false
             $report.full_transfer_trace=[ordered]@{scope='sampled receiver diagnostics only; not a speed, final SHA or GPU acceptance';
-                interval_target_ms=30000L;elapsed_ms=0L;available_samples=0L;unavailable_or_rejected_samples=0L;samples=@()}
+                transfer_started_utc=$fullTransferStartedUtc;interval_target_ms=30000L;elapsed_ms=0L;available_samples=0L;unavailable_or_rejected_samples=0L;samples=@()}
             try {
                 while ($timer.ElapsedMilliseconds -lt $MaxTransferSeconds*1000L) {
                     $remaining=$MaxTransferSeconds*1000L-$timer.ElapsedMilliseconds

@@ -312,6 +312,18 @@ $transport=[pscustomobject]@{dial_attempts=2L;dial_failures=1L;table_failures=0L
 $t=Transport-Observation $transport 1000L
 Require ($t.peers[0].observation.selected.kind -ceq 'relay' -and -not $t.peers[0].Contains('secret') -and -not $t.peers[0].observation.selected.Contains('address')) 'Transport observation redaction failed';$passed++
 Require (-not $t.peers[0].observation.selected.Contains('relay_endpoint_slot')) 'Legacy observation invented a slot';$passed++
+Require (-not $t.peers[0].observation.Contains('reconnect')) 'Legacy observation invented redial metrics';$passed++
+$sample | Add-Member -NotePropertyName reconnect -NotePropertyValue ([pscustomobject]@{connection_generation=1L;attempts=3L;successes=1L;failures=1L;incomplete=1L;closed=$false;private_error='private-example'})
+$t=Transport-Observation $transport 1000L
+Require ($t.peers[0].observation.reconnect.connection_generation -eq 1L -and $t.peers[0].observation.reconnect.attempts -eq 3L -and
+    -not $t.peers[0].observation.reconnect.Contains('private_error')) 'Reconnect observation leaked or lost counters';$passed++
+$sample.reconnect.incomplete=2L
+Expect-Failure {Transport-Observation $transport 1000L} 'Invalid reconnect accounting'
+$sample.reconnect.incomplete=1L;$sample.reconnect.connection_generation=2L
+Expect-Failure {Transport-Observation $transport 1000L} 'Invalid reconnect accounting'
+$sample.reconnect.connection_generation=1L;$sample.reconnect.closed='private-example'
+Expect-Failure {Transport-Observation $transport 1000L} 'Invalid reconnect observation'
+$sample.reconnect.closed=$false
 $selected | Add-Member -NotePropertyName relay_endpoint_slot -NotePropertyValue 3L
 $t=Transport-Observation $transport 1000L
 Require ($t.peers[0].observation.selected.relay_endpoint_slot -eq 3L -and -not $t.peers[0].observation.selected.Contains('address')) 'Anonymous relay slot mismatch';$passed++
@@ -337,10 +349,11 @@ $phases | Add-Member -NotePropertyName transport_observation -NotePropertyValue 
 $traced=Full-Transfer-Sample $state $name $pin $len $true 'custom' $false $false 2000L $null
 Require ($traced.raw_body_bytes -eq 700L -and $traced.peer_bytes -eq 600L -and $traced.active_piece_requests -eq 1L -and
     $traced.receiver_transport.Count -eq 1 -and $traced.receiver_transport[0].receiver_cwnd_bytes -eq 100000L -and
+    $traced.receiver_reconnect.Count -eq 1 -and $traced.receiver_reconnect[0].reconnect.attempts -eq 3L -and
     (($traced | ConvertTo-Json -Compress -Depth 8) -notmatch 'private-example|private-phase-fixture|private-raw-fixture')) 'Full transport trace leaked or misclassified diagnostics';$passed++
 $transport.peers[0].fresh=$false
 $stale=Full-Transfer-Sample $state $name $pin $len $true 'custom' $false $false 32000L $traced
-Require ($stale.receiver_transport.Count -eq 0 -and $stale.interval_goodput_bps -eq 0L) 'Stale receiver path treated as current';$passed++
+Require ($stale.receiver_transport.Count -eq 0 -and $stale.receiver_reconnect.Count -eq 0 -and $stale.interval_goodput_bps -eq 0L) 'Stale receiver path treated as current';$passed++
 Write-Output "Redacted WAN telemetry synthetic controls including legacy cases: $passed PASS"
 
 $probe=@()
