@@ -86,6 +86,7 @@ python3 scripts/test-worker-embedding-recovery.py --binary "$candidate" --manife
 python3 scripts/test-rust-pilot.py --binary "$candidate" --pilot-binary "$candidate" --manifest dist/release-candidate.json --chat "$temporary/chat.gguf" --embed "$temporary/embed.gguf" --authorized-nonproduction --require-same-binary --evidence-dir "$RUNNER_TEMP/burncloud-rust-pilot-evidence"
 fi
 if [[ "$group" == all || "$group" == browser ]]; then
+node scripts/test-owner-consent-controls.js
 "$temporary/venv/bin/python" scripts/test-smart-ui.py --binary "$candidate" --browser "$browser" --chat "$temporary/chat.gguf" --embed "$temporary/embed.gguf" --manifest dist/release-candidate.json --evidence-dir "$RUNNER_TEMP/burncloud-node-smart-ui-evidence"
 "$temporary/venv/bin/python" scripts/test-owner-ui.py --binary "$candidate" --browser "$browser" --chat "$temporary/chat.gguf" --embed "$temporary/embed.gguf" --manifest dist/release-candidate.json --evidence-dir "$RUNNER_TEMP/burncloud-node-owner-ui-evidence"
 fi
