@@ -100,7 +100,7 @@ def accepted(server):
 def ready(worker,key,expected):
     status,_,raw=wire(worker,'/v1/models',key)
     r=json.loads(raw)
-    require(status==200 and r['burncloud_readiness_schema']==2 and r['ready'] is expected,
+    require(status==200 and r['burncloud_readiness_schema']==2 and r.get('burncloud_model_pin_required') is True and r['ready'] is expected,
             'wrong schema 2 readiness')
     if expected:
         require(r['data']==[{'id':ALIAS,'object':'model','burncloud_model_sha256':'sha256:'+PIN,
