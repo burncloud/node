@@ -29,6 +29,10 @@ SIZE = 2_497_280_256
 MIN_RATE = 524288
 MIN_REUSE = 64 * 1024**2
 MAX_OBSERVATION_GAP_MS = 30000
+SAMPLE_INTERVAL_MS = 10000
+# Loopback status RPC has a 4-second deadline. Allow that measured jitter,
+# but never accept a missed 10-second slot or the historic 15-second cadence.
+POST_300_MAX_GAP_MS = 14500
 OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
@@ -182,12 +186,22 @@ def route_proven(sample, relay, force):
     return sample["direct_bytes"] + sample["relay_bytes"] == sample["peer_bytes"]
 
 
+def next_sample_wait(elapsed, limit):
+    """Wait until the next absolute 10-second slot, not 10s after each RPC."""
+    next_slot = (math.floor(elapsed / 10) + 1) * 10
+    return max(0, min(limit, next_slot) - elapsed)
+
+
+def post_300_gap(previous_ms, current_ms):
+    return max(0, current_ms - max(300000, previous_ms))
+
+
 def probe_gate(samples, profile, size=SIZE, *, relay=False, force=False):
     need(profile in ("cold", "resume") and 2 <= len(samples) <= 40, "invalid-probe")
     prev = {"elapsed_ms":-1,"peer_bytes":0,"reused_bytes":0,
             "direct_bytes":0,"relay_bytes":0,"unknown_bytes":0}
     first = last = None
-    gap = observation_gap = 0
+    gap = observation_gap = after_300_gap = 0
     route_is_proven = not force or relay
     for s in samples:
         ms, peer, reuse = (integer(s[k]) for k in ("elapsed_ms","peer_bytes","reused_bytes"))
@@ -200,6 +214,7 @@ def probe_gate(samples, profile, size=SIZE, *, relay=False, force=False):
         # Include startup-to-first-sample; later gaps cannot be hidden by
         # having good end-point throughput or a single recent window.
         observation_gap = max(observation_gap, ms - max(0, prev["elapsed_ms"]))
+        after_300_gap = max(after_300_gap, post_300_gap(prev["elapsed_ms"], ms))
         route_is_proven = route_is_proven and route_proven(s, relay, force)
         if peer > prev["peer_bytes"]:
             first = ms if first is None else first
@@ -220,12 +235,14 @@ def probe_gate(samples, profile, size=SIZE, *, relay=False, force=False):
     recent = (prev["peer_bytes"]-base["peer_bytes"]) * 1000 // recent_ms
     remaining = size - prev["peer_bytes"] - prev["reused_bytes"]
     passed = (rate >= MIN_RATE and recent >= MIN_RATE and first <= 60000 and gap <= 60000 and remaining > 0 and
-              observation_gap <= MAX_OBSERVATION_GAP_MS and route_is_proven and
+              observation_gap <= MAX_OBSERVATION_GAP_MS and after_300_gap <= POST_300_MAX_GAP_MS and route_is_proven and
               (prev["reused_bytes"] == 0 if profile == "cold" else prev["reused_bytes"] >= MIN_REUSE))
     return {**prev,"result":"pass" if passed else "fail","profile":profile,
             "verified":False,"verified_goodput_bps":rate,"recent_verified_goodput_bps":recent,
             "recent_window_ms":recent_ms,"first_verified_progress_ms":first,
             "max_sampled_progress_gap_ms":gap,"max_observation_gap_ms":observation_gap,
+            "interval_target_ms":SAMPLE_INTERVAL_MS,"post_300_max_observation_gap_ms":after_300_gap,
+            "post_300_coverage_proven":after_300_gap <= POST_300_MAX_GAP_MS,
             "route_proven":route_is_proven,"remaining_bytes":remaining,
             "verified_cache_bytes":size-remaining,"samples":samples}
 
@@ -254,10 +271,10 @@ def full_progress(rows, relay=False, force=False):
     evidence of the following acquisition's throughput. A fast completion
     that takes <120s can pass the short gate but cannot prove a long window.
     """
-    need(bool(rows) and len(rows) <= 500, "full-observation-missing")
+    need(bool(rows) and len(rows) <= 730, "full-observation-missing")
     previous = {"elapsed_ms": 0, **dict.fromkeys(FULL_COUNTERS, 0)}
     first_progress = last_progress = None
-    max_observation_gap = max_progress_gap = 0
+    max_observation_gap = max_progress_gap = after_300_gap = 0
     route_is_proven = not force or relay
     windows = []
     baseline = -1
@@ -269,6 +286,7 @@ def full_progress(rows, relay=False, force=False):
              row["direct_bytes"]+row["relay_bytes"]+row["unknown_bytes"] == row["peer_bytes"],
              "full-observation-accounting")
         max_observation_gap = max(max_observation_gap, ms - previous["elapsed_ms"])
+        after_300_gap = max(after_300_gap, post_300_gap(previous["elapsed_ms"], ms))
         route_is_proven = route_is_proven and route_proven(row, relay, force)
         if row["peer_bytes"] > previous["peer_bytes"]:
             if first_progress is None:
@@ -291,8 +309,10 @@ def full_progress(rows, relay=False, force=False):
     rate = previous["peer_bytes"]*1000//max(1,ms)
     window_min = min(windows) if windows else None
     long_window_proven = (bool(windows) and window_min >= MIN_RATE and
-                          max_observation_gap <= MAX_OBSERVATION_GAP_MS)
+                          max_observation_gap <= MAX_OBSERVATION_GAP_MS and
+                          after_300_gap <= POST_300_MAX_GAP_MS)
     passed = (route_is_proven and max_observation_gap <= MAX_OBSERVATION_GAP_MS and
+              after_300_gap <= POST_300_MAX_GAP_MS and
               first_progress is not None and first_progress <= 60000 and max_progress_gap <= 60000 and
               rate >= MIN_RATE and (not windows or long_window_proven) and
               (ms < 150000 or bool(windows)))
@@ -301,6 +321,8 @@ def full_progress(rows, relay=False, force=False):
             "verified_goodput_bps":rate, "first_verified_progress_ms":first_progress,
             "max_sampled_progress_gap_ms":max_progress_gap,
             "max_observation_gap_ms":max_observation_gap,
+            "interval_target_ms":SAMPLE_INTERVAL_MS,"post_300_max_observation_gap_ms":after_300_gap,
+            "post_300_coverage_proven":after_300_gap <= POST_300_MAX_GAP_MS,
             "rolling_windows":len(windows),"minimum_rolling_verified_goodput_bps":window_min,
             "long_window_proven":long_window_proven,"route_proven":route_is_proven}
 
@@ -389,7 +411,7 @@ def attempt(binary, env, fd, fingerprint, relay, force, seconds, pin=PIN, size=S
                     return {"result":"fail","reason":"local-observation-failed","samples":rows}
                 if rows[-1]["elapsed_ms"] >= seconds*1000:
                     return {"result":"observed","samples":rows}
-                time.sleep(max(0,min(15,seconds-(time.monotonic()-start))))
+                time.sleep(next_sample_wait(time.monotonic()-start, seconds))
         # Keep valid samples through the full acquisition, not just the
         # successful short probe. The wait is capped by the original
         # authorization; no automatic retry, new grant or change of route.
@@ -412,7 +434,7 @@ def attempt(binary, env, fd, fingerprint, relay, force, seconds, pin=PIN, size=S
                 return {"result":"fail","reason":"transfer-timeout","partial":final,
                         "samples":rows,"performance":full_progress(rows,relay,force)}
             try:
-                fetch.wait(timeout=min(15,remaining))
+                fetch.wait(timeout=next_sample_wait(time.monotonic()-start, seconds))
             except subprocess.TimeoutExpired:
                 pass
         performance=full_progress(rows,relay,force)

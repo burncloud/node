@@ -365,6 +365,12 @@ jobs:
         run: |
           cargo clippy --locked --release --all-targets -- -D warnings
           if ($LASTEXITCODE -ne 0) { throw 'full clippy failed' }
+          # Same already-built native test binary; no extra compilation or
+          # actual GPU/WAN claim. Exercise the D12 Windows cache branch.
+          cargo test --locked --release --bin burncloud p2p::lease::tests -- --test-threads=1
+          if ($LASTEXITCODE -ne 0) { throw 'native receive lease lifecycle controls failed' }
+          cargo test --locked --release --bin burncloud p2p::download::lease_cache_tests::three_resources_reuse_verified_cache_after_natural_lease_expiry -- --exact --test-threads=1
+          if ($LASTEXITCODE -ne 0) { throw 'native three-resource cache lease controls failed' }
           cargo test --locked --release external_engine::tests::windows_key_uses_canonical_protected_parent -- --exact
           if ($LASTEXITCODE -ne 0) { throw 'external engine credential lifecycle failed' }
           cargo test --locked --release external_engine::install::peer::tests::engine_cache_is_separate_and_identity_bound -- --exact

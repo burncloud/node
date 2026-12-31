@@ -541,13 +541,25 @@ function Finish-Full-Transfer-Trace([object]$Trace,[System.Collections.Generic.L
     $Trace.elapsed_ms=[long][Math]::Max($Trace.elapsed_ms,$Elapsed)
     $Trace.samples=$Samples.ToArray()
 }
+# Monotonic sampling schedule: target every 10 seconds without accumulating
+# loopback HTTP latency. Report actual sample times; never invent missed frames.
+function Next-SampleWait([long]$Elapsed,[long]$Limit) {
+    Require ($Elapsed -ge 0L -and $Limit -gt 0L) 'Invalid sample wait'
+    if ($Elapsed -ge $Limit) {return 0}
+    $next=([long][Math]::Floor($Elapsed/10000.0)+1L)*10000L
+    return [int][Math]::Max(1L,[Math]::Min($Limit,$next)-$Elapsed)
+}
+function Post300-ObservationGap([long]$Previous,[long]$Current) {
+    if ($Current -le 300000L) {return 0L}
+    return [long]($Current-[Math]::Max(300000L,$Previous))
+}
 # Do not reuse a previous short probe as evidence of sustained acquisition.
 # This assessment is separate from the independent model SHA result; even a
 # failed performance observation never deletes a verified or partial model.
 function Full-Trace-Performance([object[]]$Samples,[long]$Elapsed,[long]$Length,[bool]$AllowRelay,[bool]$ForceRelay,[bool]$Complete,[bool]$FinalSampleProven) {
-    Require ($Elapsed -ge 0L -and $Elapsed -le 14415000L -and $Length -gt 0L -and $Samples.Count -le 1000) 'Invalid full performance observation bounds'
+    Require ($Elapsed -ge 0L -and $Elapsed -le 14415000L -and $Length -gt 0L -and $Samples.Count -le 1450) 'Invalid full performance observation bounds'
     $available=New-Object 'System.Collections.Generic.List[object]'
-    $lastWall=-1L;$lastAvailable=0L;$maxObservationGap=0L;$maxProgressGap=0L
+    $lastWall=-1L;$lastAvailable=0L;$maxObservationGap=0L;$maxProgressGap=0L;$post300Gap=0L
     $firstProgress=$null;$lastProgress=$null;$previousPeer=0L;$missing=0L;$previous=$null
     $routeProven=(-not $ForceRelay -or $AllowRelay)
     $keys=@('peer_bytes','reused_bytes','direct_bytes','relay_bytes','unknown_bytes')
@@ -566,6 +578,7 @@ function Full-Trace-Performance([object[]]$Samples,[long]$Elapsed,[long]$Length,
         Require ((Count-Exact $row.origin_bytes) -eq 0L -and $peer+$reuse -le $Length -and $direct+$relayed+$unknown -eq $peer -and (Count-Exact $row.completed_bytes) -eq $peer+$reuse) 'Invalid full performance byte accounting'
         $routeProven=$routeProven -and $unknown -eq 0L -and (-not $ForceRelay -or ($direct -eq 0L -and $relayed -eq $peer)) -and ($AllowRelay -or ($relayed -eq 0L -and $direct -eq $peer))
         $maxObservationGap=[Math]::Max($maxObservationGap,$wall-$lastAvailable)
+        $post300Gap=[Math]::Max($post300Gap,(Post300-ObservationGap $lastAvailable $wall))
         $lastAvailable=$wall
         if ($peer -gt $previousPeer) {
             if ($null -eq $firstProgress) { $firstProgress=$wall }
@@ -575,6 +588,8 @@ function Full-Trace-Performance([object[]]$Samples,[long]$Elapsed,[long]$Length,
         $previousPeer=$peer;$previous=$row;$available.Add($row)
     }
     $maxObservationGap=[Math]::Max($maxObservationGap,$Elapsed-$lastAvailable)
+    $post300Gap=[Math]::Max($post300Gap,(Post300-ObservationGap $lastAvailable $Elapsed))
+    $post300Coverage=$post300Gap -le 13500L
     if ($null -ne $lastProgress) { $maxProgressGap=[Math]::Max($maxProgressGap,$Elapsed-$lastProgress) }
     $overall=if ($Elapsed -gt 0L) {[long][Math]::Floor(1000.0*$previousPeer/$Elapsed)} else {0L}
     $windowCount=0L;$minRolling=$null;$baseline=-1
@@ -587,7 +602,7 @@ function Full-Trace-Performance([object[]]$Samples,[long]$Elapsed,[long]$Length,
         if ($null -eq $minRolling -or $rate -lt $minRolling) { $minRolling=$rate }
         $windowCount++
     }
-    $timing=($available.Count -gt 0 -and $maxObservationGap -le 30000L -and $null -ne $firstProgress -and $firstProgress -le 60000L -and $maxProgressGap -le 60000L -and $overall -ge 524288L)
+    $timing=($available.Count -gt 0 -and $maxObservationGap -le 30000L -and $post300Coverage -and $null -ne $firstProgress -and $firstProgress -le 60000L -and $maxProgressGap -le 60000L -and $overall -ge 524288L)
     $longProven=($windowCount -gt 0L -and $minRolling -ge 524288L -and $timing -and $routeProven)
     $finalProof=($Complete -and $FinalSampleProven -and $null -ne $previous -and $previous.wall_elapsed_ms -eq $Elapsed -and $previous.status -ceq 'success' -and $previous.completed_bytes -eq $Length)
     $passed=($timing -and $routeProven -and ($windowCount -eq 0L -or $longProven) -and ($Elapsed -lt 150000L -or $windowCount -gt 0L) -and $finalProof)
@@ -596,7 +611,8 @@ function Full-Trace-Performance([object[]]$Samples,[long]$Elapsed,[long]$Length,
         final_sample_proven=$finalProof;route_proven=($routeProven -and $previousPeer -gt 0L);timing_gate_passed=$timing;elapsed_ms=$Elapsed;
         verified_peer_bytes=$previousPeer;verified_goodput_bps=$overall;available_samples=[long]$available.Count;unavailable_samples=$missing;
         first_verified_progress_ms=$firstProgress;max_observation_gap_ms=$maxObservationGap;max_sampled_progress_gap_ms=$maxProgressGap;
-        rolling_windows=$windowCount;minimum_rolling_verified_goodput_bps=$minRolling;long_window_proven=$longProven}
+        rolling_windows=$windowCount;minimum_rolling_verified_goodput_bps=$minRolling;long_window_proven=$longProven;
+        interval_target_ms=10000L;post_300_max_observation_gap_ms=$post300Gap;post_300_coverage_proven=$post300Coverage}
 }
 # Short diagnostic only: a pass is NOT a complete model or GPU proof.
 # Use monotonic wall time and newly verified peer bytes, never cached/raw bytes.
@@ -611,10 +627,13 @@ function Check-LongDirectProbe([bool]$Long,[bool]$OnlyProbe,[string]$Profile,[in
     }
 }
 function Long-Direct-Window([object[]]$Samples) {
-    $minimum=$null;$windows=0L;$baselineIndex=0;$prior=-1L;$maxObservationGap=0L;$missing=0L
+    $minimum=$null;$windows=0L;$baselineIndex=0;$prior=-1L;$maxObservationGap=0L;$missing=0L;$post300Gap=0L
     foreach ($s in $Samples) {
         $now=Count-Exact $s.elapsed_ms
-        if ($prior -ge 0L) {$maxObservationGap=[Math]::Max($maxObservationGap,$now-$prior)}
+        if ($prior -ge 0L) {
+            $maxObservationGap=[Math]::Max($maxObservationGap,$now-$prior)
+            $post300Gap=[Math]::Max($post300Gap,(Post300-ObservationGap $prior $now))
+        }
         $prior=$now
         if ($now -lt 120000L) {continue}
         while ($baselineIndex+1 -lt $Samples.Count -and $Samples[$baselineIndex+1].elapsed_ms -le ($now-120000L)) {$baselineIndex++}
@@ -624,15 +643,15 @@ function Long-Direct-Window([object[]]$Samples) {
         $minimum=if ($null -eq $minimum) {$bps} else {[Math]::Min($minimum,$bps)}
         $windows++
     }
-    $coverage=$maxObservationGap -le 30000L -and $missing -eq 0L -and $windows -ge 2L -and $null -ne $minimum
+    $coverage=$maxObservationGap -le 30000L -and $post300Gap -le 13500L -and $missing -eq 0L -and $windows -ge 2L -and $null -ne $minimum
     return [ordered]@{minimum_rolling_verified_goodput_bps=$minimum;rolling_windows=$windows;missing_rolling_windows=$missing;
-        maximum_observation_gap_ms=$maxObservationGap;coverage_proven=$coverage;
+        maximum_observation_gap_ms=$maxObservationGap;post_300_max_observation_gap_ms=$post300Gap;coverage_proven=$coverage;
         result=$(if ($coverage -and $minimum -ge 524288L) {'pass'} else {'fail'})}
 }
 function Probe-Receipt([object[]]$Samples,[int]$RequestedSeconds,[string]$Profile='Resume',[bool]$RequireTwoEndpoints=$false,[bool]$LongDirect=$false) {
     Require ($Profile -cin @('Resume','Cold')) 'Invalid probe profile' 
     Require ($Samples.Count -ge 2 -and (($LongDirect -and $RequestedSeconds -eq 900 -and $Profile -ceq 'Cold' -and -not $RequireTwoEndpoints) -or (-not $LongDirect -and $RequestedSeconds -ge 300 -and $RequestedSeconds -le 600))) 'Invalid bounded probe'
-    $priorTime=-1L;$priorBytes=0L;$firstProgress=$null;$lastProgress=$null;$maxGap=0L;$reused=0L
+    $priorTime=-1L;$priorBytes=0L;$firstProgress=$null;$lastProgress=$null;$maxGap=0L;$reused=0L;$post300Gap=0L
     $safeSamples=@();$maxRelayEndpoints=$null;$lastContributors=$null;$priorContributors=0L;$priorProgress=@{};$progressAvailable=$true;$priorRoute=@{direct_bytes=0L;relay_bytes=0L;unknown_bytes=0L}
     foreach ($s in $Samples) {
         $ms=Count-Exact $s.elapsed_ms;$bytes=Count-Exact $s.peer_bytes;$reuse=Count-Exact $s.reused_bytes
@@ -700,6 +719,7 @@ function Probe-Receipt([object[]]$Samples,[int]$RequestedSeconds,[string]$Profil
         } else {$progressAvailable=$false}
         $safe.source_progress=$progress
         $safeSamples+=,$safe
+        $post300Gap=[Math]::Max($post300Gap,(Post300-ObservationGap ([Math]::Max(0L,$priorTime)) $ms))
         $priorTime=$ms;$priorBytes=$bytes;$reused=$reuse
     }
     Require ($priorTime -ge $RequestedSeconds*1000L -and $priorTime -le ($RequestedSeconds+30)*1000L) 'Probe did not run requested duration'
@@ -712,7 +732,8 @@ function Probe-Receipt([object[]]$Samples,[int]$RequestedSeconds,[string]$Profil
     Require ($priorBytes+$reused -le 2497280256L) 'Probe progress exceeds pinned model length'
     $remaining=2497280256L-$priorBytes-$reused
     $eta=if ($recentRate -gt 0) {[long][Math]::Ceiling($remaining/[double]$recentRate)} else {$null}
-    $networkPass=$rate -ge 524288L -and $recentRate -ge 524288L -and $maxGap -le 60000L -and $null -ne $firstProgress -and $firstProgress -le 60000L
+    $post300Coverage=$post300Gap -le 13500L
+    $networkPass=$post300Coverage -and $rate -ge 524288L -and $recentRate -ge 524288L -and $maxGap -le 60000L -and $null -ne $firstProgress -and $firstProgress -le 60000L
     # Keep the existing warm resume criterion exactly. A cold run must
     # start in a new cache and have zero reuse, not bypass this criterion.
     $resumePass=$reused -ge 67108864L
@@ -769,6 +790,7 @@ function Probe-Receipt([object[]]$Samples,[int]$RequestedSeconds,[string]$Profil
         result=$(if ($passes) {'pass'} else {'fail'});elapsed_ms=$priorTime;
         peer_bytes=$priorBytes;reused_bytes=$reused;origin_bytes=0L;verified_goodput_bps=$rate;
         recent_window_ms=$recentElapsed;recent_verified_goodput_bps=$recentRate;remaining_bytes=$remaining;recent_rate_eta_seconds=$eta;
+        interval_target_ms=10000L;post_300_max_observation_gap_ms=$post300Gap;post_300_coverage_proven=$post300Coverage;
         minimum_goodput_bps=524288L;minimum_reused_bytes=$(if ($Profile -ceq 'Resume') {67108864L} else {$null});required_cold_reused_bytes=$(if ($Profile -ceq 'Cold') {0L} else {$null});first_verified_progress_ms=$firstProgress;max_sampled_progress_gap_ms=$maxGap;
         path_scope='sampled routes at piece completion, not actual wire bytes';relay_endpoint_scope='process-local selected endpoint grouping, not physical path or ISP diversity';max_sampled_distinct_relay_endpoints=$maxRelayEndpoints;samples=$safeSamples}
 }
@@ -1030,8 +1052,7 @@ try {
             $samples.Add([ordered]@{elapsed_ms=0L;peer_bytes=0L;reused_bytes=0L;origin_bytes=0L;direct_bytes=0L;relay_bytes=0L;unknown_bytes=0L;selected_path_kinds=@();selected_relay_endpoint_slots=@();contributing_sources=0L;source_progress=@()})
             $exited=$false
             while ($timer.ElapsedMilliseconds -lt $MaxTransferSeconds*1000L) {
-                $remaining=$MaxTransferSeconds*1000L-$timer.ElapsedMilliseconds
-                $exited=$fetch.WaitForExit([int][Math]::Max(1,[Math]::Min(15000,$remaining)))
+                $exited=$fetch.WaitForExit((Next-SampleWait $timer.ElapsedMilliseconds ($MaxTransferSeconds*1000L)))
                 if ($exited) {break}
                 $state=Local-Json '/api/p2p' $null 3000
                 Check-ReceiverStatus $state ([bool]$Relay) $relayPolicy ([bool]$RelayOnly) ([bool]$RequireTwoRelayEndpoints) ([bool]$expectAuth) $explicitParallelism
@@ -1070,11 +1091,10 @@ try {
             $fullSamples=New-Object 'System.Collections.Generic.List[object]'
             $prior=$null;$exited=$false
             $report.full_transfer_trace=[ordered]@{scope='sampled receiver diagnostics; full-speed assessment and final SHA are separate';
-                transfer_started_utc=$fullTransferStartedUtc;interval_target_ms=15000L;elapsed_ms=0L;available_samples=0L;unavailable_or_rejected_samples=0L;final_sample_proven=$false;samples=@()}
+                transfer_started_utc=$fullTransferStartedUtc;interval_target_ms=10000L;elapsed_ms=0L;available_samples=0L;unavailable_or_rejected_samples=0L;final_sample_proven=$false;samples=@()}
             try {
                 while ($timer.ElapsedMilliseconds -lt $MaxTransferSeconds*1000L) {
-                    $remaining=$MaxTransferSeconds*1000L-$timer.ElapsedMilliseconds
-                    $exited=$fetch.WaitForExit([int][Math]::Max(1,[Math]::Min(15000,$remaining)))
+                    $exited=$fetch.WaitForExit((Next-SampleWait $timer.ElapsedMilliseconds ($MaxTransferSeconds*1000L)))
                     if ($exited) {break}
                     # Do not issue even a local request in the last 3.1 seconds.
                     if ($MaxTransferSeconds*1000L-$timer.ElapsedMilliseconds -lt 3100L) {continue}

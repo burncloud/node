@@ -101,7 +101,7 @@ def utc(x):
         raise AuditError('invalid UTC timestamp') from None
 
 
-def verify_report(report, source, binary, parallelism):
+def verify_report(report, source, binary, parallelism, *, require_v15=False):
     pin(source, 40); pin(binary)
     need(type(parallelism) is int and parallelism in (1, 6), 'expected declared direct parallelism 1 or 6')
     for k, v in {
@@ -179,15 +179,26 @@ def verify_report(report, source, binary, parallelism):
         rolling.append((values[i]-values[b])*1000//(now-times[b]))
     max_observation=max(y-x for x,y in zip(times,times[1:]))
     minimum=min(rolling) if rolling else None
-    coverage=max_observation<=30000 and missing==0 and len(rolling)>=2
+    cadence_keys={'interval_target_ms','post_300_max_observation_gap_ms','post_300_coverage_proven'}
+    new_cadence=bool(cadence_keys.intersection(probe))
+    need(not require_v15 or new_cadence, 'historic receipt cannot prove v1.5 cadence')
+    post_300_gap=max(max(0,y-max(x,300000)) for x,y in zip(times,times[1:]))
+    post_300_pass=post_300_gap<=13500
+    if new_cadence:
+        exact(probe,'interval_target_ms',10000)
+        exact(probe,'post_300_max_observation_gap_ms',post_300_gap)
+        exact(probe,'post_300_coverage_proven',post_300_pass)
+    coverage=max_observation<=30000 and missing==0 and len(rolling)>=2 and (not new_cadence or post_300_pass)
     long_pass=coverage and minimum is not None and minimum>=MIN
-    network_pass=whole>=MIN and recent>=MIN and max_gap<=60000 and first is not None and first<=60000
+    network_pass=(not new_cadence or post_300_pass) and whole>=MIN and recent>=MIN and max_gap<=60000 and first is not None and first<=60000
     direct_pass=prior_route==[total,0,0]; cold_pass=reuse==0
     passes=network_pass and direct_pass and cold_pass and long_pass
     yes=lambda x:'pass' if x else 'fail'
     long_expected={'minimum_rolling_verified_goodput_bps':minimum,'rolling_windows':len(rolling),
                    'missing_rolling_windows':missing,'maximum_observation_gap_ms':max_observation,
                    'coverage_proven':coverage,'result':yes(long_pass)}
+    if new_cadence:
+        long_expected['post_300_max_observation_gap_ms']=post_300_gap
     long_actual=probe.get('long_window')
     need(type(long_actual) is dict,'missing rolling-window result')
     for k,v in long_expected.items(): exact(long_actual,k,v)
@@ -215,6 +226,7 @@ def verify_report(report, source, binary, parallelism):
             'direct_bytes':prior_route[0],'relay_bytes':prior_route[1],'unknown_bytes':prior_route[2],
             'overall_bps':whole,'recent_bps':recent,'recent_window_ms':span,'first_sampled_verified_ms':first,
             'max_sampled_gap_ms':max_gap,'rolling':long_expected,'network_gate':yes(network_pass),
+            'v15_cadence_proven':new_cadence and post_300_pass,
             'direct_gate':yes(direct_pass),'cold_gate':yes(cold_pass)}
 
 
@@ -223,10 +235,11 @@ def main():
     for key in ('report','report-sha256','source-sha','binary-sha256'):
         p.add_argument('--'+key, required=True)
     p.add_argument('--parallelism', type=int, choices=(1,6), required=True)
+    p.add_argument('--require-v15',action='store_true',help='Require the independently verified 10-second post-300s cadence')
     a=p.parse_args()
     try:
         receipt=read_pinned(a.report,a.report_sha256.lower())
-        result=verify_report(receipt,a.source_sha.lower(),a.binary_sha256.lower(),a.parallelism)
+        result=verify_report(receipt,a.source_sha.lower(),a.binary_sha256.lower(),a.parallelism,require_v15=a.require_v15)
         result['report_sha256']=a.report_sha256.lower()
         print(json.dumps(result,sort_keys=True))
         return 0 if result['result']=='consistent-probe-pass' else 1

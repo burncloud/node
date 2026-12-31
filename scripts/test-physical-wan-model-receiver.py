@@ -143,6 +143,29 @@ class Controls(unittest.TestCase):
         self.assertEqual(r.full_progress(good[::3])["max_observation_gap_ms"],45000)
         self.assertEqual(r.full_progress(good[::3])["result"],"fail")
 
+    def test_v15_absolute_sampling_and_observed_cadence(self):
+        self.assertEqual(r.next_sample_wait(0, 900), 10)
+        self.assertEqual(r.next_sample_wait(12.5, 900), 7.5)
+        self.assertEqual(r.next_sample_wait(899.5, 900), 0.5)
+        self.assertEqual(r.next_sample_wait(901, 900), 0)
+        def rows(times):
+            return [dict(elapsed_ms=t,peer_bytes=t*1000,reused_bytes=0,
+                         origin_bytes=0,direct_bytes=t*1000,relay_bytes=0,unknown_bytes=0)
+                    for t in times]
+        dense=r.full_progress(rows(range(0, 400001, 10000)))
+        self.assertEqual(dense["result"],"pass")
+        self.assertEqual(dense["interval_target_ms"],10000)
+        self.assertEqual(dense["post_300_max_observation_gap_ms"],10000)
+        self.assertTrue(dense["post_300_coverage_proven"])
+        historic=r.full_progress(rows([*range(0, 400000, 15000),400000]))
+        self.assertEqual(historic["result"],"fail")
+        self.assertGreaterEqual(historic["minimum_rolling_verified_goodput_bps"],r.MIN_RATE)
+        self.assertEqual(historic["post_300_max_observation_gap_ms"],15000)
+        self.assertFalse(historic["post_300_coverage_proven"])
+        dropped=r.full_progress(rows(t for t in range(0,400001,10000) if t!=350000))
+        self.assertEqual(dropped["result"],"fail")
+        self.assertEqual(dropped["post_300_max_observation_gap_ms"],20000)
+
     def test_policy_route_and_isolation(self):
         state={"receive_only":True,"relay":False,"relay_policy":"disabled","relay_auth_configured":False,
                "relay_only":False,"shares":[],"peers":[],"uploaded":0}
