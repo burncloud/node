@@ -1605,6 +1605,13 @@ mod tests {
         });
         response?;
         let error = denied.expect_err("capability denied");
+        assert_eq!(
+            crate::diagnostics::DeploymentCode::observed(
+                &error,
+                crate::diagnostics::DeploymentCode::NoSource
+            ),
+            crate::diagnostics::DeploymentCode::SourceRefused
+        );
         assert!(error.downcast_ref::<RecoverablePeerStream>().is_none());
         assert_eq!(
             observer.sample().context("denial sample")?["reconnect"]["attempts"],
