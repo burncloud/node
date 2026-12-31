@@ -83,6 +83,13 @@ impl Server {
         cmd.env("HOME", root.path());
         #[cfg(windows)]
         cmd.env("USERPROFILE", root.path());
+        // Receive-only requires an absent port environment variable, not
+        // even an explicit zero. Keep the existing test port for other modes.
+        if peer_mode.is_some_and(|mode| mode.starts_with("receive-")) {
+            cmd.env_remove("BURNCLOUD_P2P_PORT");
+        } else {
+            cmd.env("BURNCLOUD_P2P_PORT", "0");
+        }
         let mut child = cmd
             .env("BURNCLOUD_HOST", "127.0.0.1:0")
             .env("BURNCLOUD_MODELS", root.path().join("models"))
@@ -96,7 +103,6 @@ impl Server {
                     "direct"
                 }),
             )
-            .env("BURNCLOUD_P2P_PORT", "0")
             .env("BURNCLOUD_P2P_PARALLELISM", "4")
             .env("TOKIO_WORKER_THREADS", "2")
             .env_remove("BURNCLOUD_P2P_SOURCES")
