@@ -245,6 +245,7 @@ impl ResidentState {
 pub(super) struct ResidentPool {
     resources: Vec<(String, Arc<ResidentState>)>,
     archives: bool,
+    started: Instant,
 }
 
 impl ResidentPool {
@@ -252,6 +253,7 @@ impl ResidentPool {
         Self {
             resources: vec![("model".into(), state)],
             archives: false,
+            started: Instant::now(),
         }
     }
 
@@ -271,6 +273,7 @@ impl ResidentPool {
         Ok(Self {
             resources,
             archives: true,
+            started: Instant::now(),
         })
     }
 
@@ -638,6 +641,7 @@ enum Request {
     Issue { seconds: u64 },
     Revoke { grant_id: String },
     Status,
+    Observe,
 }
 
 #[derive(Subcommand)]
@@ -653,6 +657,8 @@ enum Control {
         grant_id: String,
     },
     Status,
+    /// Read bounded, anonymous sender transport counters; no grants or identities.
+    Observe,
 }
 
 #[derive(Args)]
@@ -684,18 +690,150 @@ fn check_peer(stream: &UnixStream) -> Result<()> {
     Ok(())
 }
 
+/// Expose only a fixed numeric projection of the existing redacted transport
+/// observation. A long-lived source can have many historical sessions; never
+/// let that history overflow the private 32 KiB control protocol or imply
+/// omitted history is zero. No remote identities, capabilities or paths.
+const OBSERVE_LIMIT: usize = 8;
+
+fn numeric_fields(value: &Value, fields: &[&str]) -> Value {
+    let mut projected = serde_json::Map::new();
+    for field in fields {
+        projected.insert(
+            (*field).to_owned(),
+            value[*field].as_u64().map_or(Value::Null, Value::from),
+        );
+    }
+    Value::Object(projected)
+}
+
+fn project_upload_session(row: &Value, state: &str) -> Value {
+    let mut out = numeric_fields(
+        row,
+        &[
+            "attempt",
+            "elapsed_ms",
+            "authorized_tables",
+            "prepared_pieces",
+            "prepared_bytes",
+            "active_pieces",
+            "peak_active_pieces",
+            "quic_submitted_body_bytes",
+            "transport_acked_body_bytes",
+            "transport_acked_pieces",
+            "interrupted_pieces",
+            "ack_wait_timeouts",
+            "peer_stopped_pieces",
+            "ack_wait_errors",
+        ],
+    );
+    out["state"] = json!(state);
+    let transport = &row["transport"];
+    let mut projected = numeric_fields(
+        transport,
+        &[
+            "direct_ipv4_paths",
+            "direct_ipv6_paths",
+            "relay_paths",
+            "connection_quic_rx_bytes",
+            "connection_quic_tx_bytes",
+            "connection_sent_packets",
+            "connection_lost_packets",
+        ],
+    );
+    let selected = &transport["selected"];
+    projected["selected"] = if selected.is_object() {
+        let mut path = numeric_fields(
+            selected,
+            &[
+                "rtt_ms",
+                "cwnd_bytes",
+                "bandwidth_estimate_bps",
+                "mtu_bytes",
+                "congestion_events",
+                "sent_packets",
+                "lost_packets",
+                "quic_rx_bytes",
+                "quic_tx_bytes",
+            ],
+        );
+        path["kind"] = json!(match selected["kind"].as_str() {
+            Some(kind @ ("direct_ipv4" | "direct_ipv6" | "relay")) => kind,
+            _ => "unknown",
+        });
+        path
+    } else {
+        Value::Null
+    };
+    out["transport"] = projected;
+    out
+}
+
+fn observe_snapshot(
+    observation: &Value,
+    sender_cc: Option<&str>,
+    prepared_lifetime_bytes: u64,
+    upload_limit_bps: u64,
+    source_uptime_ms: u64,
+) -> Value {
+    let project = |field: &str, state: &str| {
+        let rows = observation[field]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let start = rows.len().saturating_sub(OBSERVE_LIMIT);
+        let selected = rows[start..]
+            .iter()
+            .map(|row| project_upload_session(row, state))
+            .collect::<Vec<_>>();
+        (rows.len(), start, selected)
+    };
+    let (active_count, active_omitted, active) = project("active", "active");
+    let (recent_closed_count, recent_closed_omitted, recent_closed) =
+        project("recent_closed", "closed");
+    json!({
+        "result":"ok",
+        "schema":1,
+        "source_pid":std::process::id(),
+        "source_uptime_ms":source_uptime_ms,
+        "snapshot_utc_unix_ms":(time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64,
+        "sender_congestion_control": match sender_cc {
+            Some(cc @ ("cubic" | "bbr3")) => Some(cc),
+            _ => None,
+        },
+        "upload_limit_bps":upload_limit_bps,
+        "prepared_lifetime_bytes":prepared_lifetime_bytes,
+        "active_count":active_count,
+        "active_omitted":active_omitted,
+        "recent_closed_count":recent_closed_count,
+        "recent_closed_omitted":recent_closed_omitted,
+        "per_group_snapshot_limit":OBSERVE_LIMIT,
+        "active":active,
+        "recent_closed":recent_closed,
+        "scope":"sender observation only; recent closed history bounded; counters reset on restart; not receiver verified bytes or wire accounting"
+    })
+}
+
 async fn handle(mut stream: UnixStream, network: &Network, state: &ResidentPool) -> Result<()> {
     check_peer(&stream)?;
     let body = read_control(&mut stream).await?;
     let result = async {
         let request: Request = serde_json::from_slice(&body)?;
-        let address = network.node().await?.address();
+        let node = network.node().await?;
+        let address = node.address();
         match request {
             Request::Issue { seconds } => state.issue(seconds, address),
             Request::Revoke { grant_id } => {
                 let revoked = state.revoke(&grant_id)?;
                 Ok(json!({"result":"ok","revoked":revoked,"grant_id":grant_id}))
             }
+            Request::Observe => Ok(observe_snapshot(
+                &network.service.0.stats.upload_observation(),
+                node.sender_congestion_control(),
+                network.service.0.stats.uploaded.load(Ordering::Relaxed),
+                network.service.0.up.rate,
+                state.started.elapsed().as_millis() as u64,
+            )),
             Request::Status => {
                 let mut reply = state.describe();
                 reply["result"] = json!("ok");
@@ -711,7 +849,12 @@ async fn handle(mut stream: UnixStream, network: &Network, state: &ResidentPool)
     .await;
     // Remote malformed input and private values must never enter logs.
     let response = result.unwrap_or_else(|_| json!({"result":"rejected"}));
-    stream.write_all(&serde_json::to_vec(&response)?).await?;
+    let bytes = serde_json::to_vec(&response)?;
+    ensure!(
+        bytes.len() as u64 <= CONTROL_LIMIT,
+        "resident control response too large"
+    );
+    stream.write_all(&bytes).await?;
     stream.shutdown().await?;
     Ok(())
 }
@@ -971,6 +1114,7 @@ impl SeedControl {
         }
         let request = match self.action {
             Control::Status => Request::Status,
+            Control::Observe => Request::Observe,
             Control::Revoke { grant_id } => Request::Revoke { grant_id },
             Control::Issue { .. } => unreachable!(),
         };
@@ -986,6 +1130,75 @@ impl SeedControl {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bounded_sender_observation_omits_unknown_fields_and_history() -> Result<()> {
+        let make =
+            |count: u64| {
+                (0..count)
+                .map(|attempt| json!({
+                    "attempt":attempt, "elapsed_ms":u64::MAX,
+                    "prepared_bytes":u64::MAX, "quic_submitted_body_bytes":u64::MAX,
+                    "transport_acked_body_bytes":1, "grant_id":"do-not-disclose",
+                    "transport":{"connection_lost_packets":u64::MAX,"peer":"do-not-disclose",
+                        "selected":{"kind":"direct_ipv4","rtt_ms":175,"cwnd_bytes":u64::MAX,
+                            "lost_packets":"do-not-disclose","address":"do-not-disclose"}}
+                }))
+                .collect::<Vec<_>>()
+            };
+        let result = observe_snapshot(
+            &json!({"active":make(19),"recent_closed":make(32)}),
+            Some("bbr3"),
+            u64::MAX,
+            2 * 1024 * 1024,
+            100,
+        );
+        assert_eq!(result["sender_congestion_control"], "bbr3");
+        assert_eq!(result["active_count"], 19);
+        assert_eq!(result["active_omitted"], 11);
+        assert_eq!(result["recent_closed_count"], 32);
+        assert_eq!(result["recent_closed_omitted"], 24);
+        assert_eq!(result["active"].as_array().unwrap().len(), OBSERVE_LIMIT);
+        assert_eq!(
+            result["recent_closed"].as_array().unwrap().len(),
+            OBSERVE_LIMIT
+        );
+        assert_eq!(result["active"][0]["attempt"], 11);
+        assert_eq!(result["recent_closed"][0]["attempt"], 24);
+        assert_eq!(result["active"][0]["transport"]["selected"]["rtt_ms"], 175);
+        assert!(result["active"][0]["transport"]["selected"]["lost_packets"].is_null());
+        let encoded = serde_json::to_string(&result)?;
+        assert!(!encoded.contains("do-not-disclose"));
+        assert!(encoded.len() < CONTROL_LIMIT as usize);
+        // Bound even the pessimistic case with every projected numeric field
+        // carrying a full-width u64 instead of a short number or null.
+        fn maximize_numbers(value: &mut Value) {
+            match value {
+                Value::Object(map) => map.values_mut().for_each(maximize_numbers),
+                Value::Array(rows) => rows.iter_mut().for_each(maximize_numbers),
+                Value::Number(_) | Value::Null => *value = json!(u64::MAX),
+                _ => {}
+            }
+        }
+        let mut worst = result;
+        maximize_numbers(&mut worst);
+        assert!(serde_json::to_vec(&worst)?.len() < CONTROL_LIMIT as usize);
+        let empty = observe_snapshot(&json!({"active":[],"recent_closed":[]}), None, 0, 16384, 0);
+        assert_eq!(empty["active"], json!([]));
+        assert_eq!(empty["recent_closed_count"], 0);
+        assert!(empty["sender_congestion_control"].is_null());
+        let absent_path = project_upload_session(
+            &json!({"attempt":1,"transport":{"selected":null}}),
+            "closed",
+        );
+        assert!(absent_path["transport"]["selected"].is_null());
+        let unknown_path = project_upload_session(
+            &json!({"transport":{"selected":{"kind":"do-not-disclose"}}}),
+            "active",
+        );
+        assert_eq!(unknown_path["transport"]["selected"]["kind"], "unknown");
+        Ok(())
+    }
 
     #[test]
     fn independent_expiry_and_revocation_on_same_content() -> Result<()> {

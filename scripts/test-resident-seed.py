@@ -72,6 +72,35 @@ def main():
             assert result.returncode != 0
             return None
 
+        def observe(pid, expected):
+            deadline = time.monotonic() + 8
+            while time.monotonic() < deadline:
+                reply = control("observe")
+                assert reply["schema"] == 1 and reply["source_pid"] == pid
+                assert reply["source_uptime_ms"] >= 0 and reply["snapshot_utc_unix_ms"] > 0
+                assert reply["sender_congestion_control"] == "cubic"
+                assert reply["upload_limit_bps"] == 10 * 1024 * 1024
+                assert reply["active_omitted"] == reply["recent_closed_omitted"] == 0
+                assert "grants" not in reply and "node_id" not in reply and "ticket" not in reply
+                rows = reply["active"] + reply["recent_closed"]
+                assert all(row["state"] in ("active", "closed") for row in rows)
+                acknowledged = sum(row["transport_acked_body_bytes"] for row in rows)
+                submitted = sum(row["quic_submitted_body_bytes"] for row in rows)
+                prepared = sum(row["prepared_bytes"] for row in rows)
+                if acknowledged == expected:
+                    assert submitted == prepared == reply["prepared_lifetime_bytes"] == expected
+                    assert all("transport" in row for row in rows)
+                    if expected:
+                        assert any(row["authorized_tables"] > 0 for row in rows)
+                    else:
+                        assert not rows
+                    return {"transport_acked_body_bytes":acknowledged,
+                            "prepared_body_bytes":prepared,"quic_submitted_body_bytes":submitted,
+                            "sender_congestion_control":reply["sender_congestion_control"],
+                            "source_uptime_ms":reply["source_uptime_ms"]}
+                time.sleep(0.1)
+            raise AssertionError("resident sender ACK did not match independently verified receiver")
+
         def start(name):
             log = parent / (name + ".log")
             logs.append(log)
@@ -135,6 +164,7 @@ def main():
             bad = subprocess.run(wrong, env=env, capture_output=True, text=True, timeout=20)
             assert bad.returncode != 0 and not root.exists()
             proc, first = start("first")
+            observe(proc.pid, 0)
             existing = parent / "existing.ticket"
             existing.write_text("preserve existing file")
             control("issue", "--seconds", "60", "--ticket-file", str(existing), success=False)
@@ -146,12 +176,14 @@ def main():
             assert control("revoke", a)["revoked"] is True
             fetch("revoked-a", ticket_a, False)
             fetch("granted-b", ticket_b, True)
+            first_observation = observe(proc.pid, size)
             assert proc.poll() is None
             # Abrupt death, not a normal grant-revoke/cleanup path. Restart
             # the same dedicated root/port; old access must not resurrect.
             proc.kill()
             assert proc.wait(timeout=10) != 0
             restarted, second = start("restart")
+            observe(restarted.pid, 0)
             assert first["node_id"] == second["node_id"]
             fetch("old-b-after-restart", ticket_b, False)
             c, ticket_c = issue("c", 60)
@@ -167,6 +199,7 @@ def main():
                 raise AssertionError("resident grant did not expire")
             fetch("expired-c", ticket_c, False)
             fetch("still-authorized-d", ticket_d, True)
+            second_observation = observe(restarted.pid, size)
             restarted.terminate()
             assert restarted.wait(timeout=15) == 0
             assert not (root / "control.sock").exists()
@@ -182,6 +215,8 @@ def main():
                 "crash_restart_same_identity": True, "old_grant_denied_after_restart": True,
                 "explicit_stop": True, "original_file_unchanged": True, "no_persisted_grant_state": True,
                 "private_ticket_output_and_redacted_logs": True, "origin_bytes": 0,
+                "sender_observe_matches_receiver": True, "observe_reset_after_restart": True,
+                "first_observation": first_observation, "second_observation": second_observation,
             }
             with args.report.open("x") as out:
                 json.dump(record, out, sort_keys=True)
