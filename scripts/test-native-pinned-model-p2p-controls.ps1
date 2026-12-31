@@ -5,7 +5,7 @@ $source=Join-Path $PSScriptRoot 'test-native-pinned-model-p2p.ps1'
 $tokens=$null;$errors=$null
 $ast=[Management.Automation.Language.Parser]::ParseFile($source,[ref]$tokens,[ref]$errors)
 if ($errors.Count -gt 0) { throw ($errors | Out-String) }
-$wanted=@('Require','Check-FollowOnOptIn','Check-TicketEnvelope','Start-NoBomTicketChild','Count-Exact','Expected-RelayPolicy','Decode-OwnedRelayConfig','Check-ReceiverStatus','Local-Directory','Local-File','Resolve-OwnerRelayAuthPath','Read-OwnedRelayConfig','Check-ModelProof','Phase-Observation','Network-Observation','Transport-Observation','Probe-Receipt','Transfer-Totals','Transfer-Receipt','Partial-Observation','Check-ForcedRoute')
+$wanted=@('Require','Check-FollowOnOptIn','Check-TicketEnvelope','Start-NoBomTicketChild','Count-Exact','Expected-RelayPolicy','Decode-OwnedRelayConfig','Check-ReceiverStatus','Local-Directory','Local-File','Resolve-PrivateTicketFile','Resolve-OwnerRelayAuthPath','Read-OwnedRelayConfig','Check-ModelProof','Phase-Observation','Network-Observation','Transport-Observation','Probe-Receipt','Transfer-Totals','Transfer-Receipt','Partial-Observation','Check-ForcedRoute')
 $defs=@($ast.EndBlock.Statements | Where-Object {$_ -is [Management.Automation.Language.FunctionDefinitionAst] -and $_.Name -in $wanted})
 if ($defs.Count -ne $wanted.Count) { throw 'Missing receipt functions' }
 . ([ScriptBlock]::Create(($defs | ForEach-Object {$_.Extent.Text}) -join "`n"))
@@ -43,6 +43,28 @@ Expect-Failure {Test-EnvelopeBytes $bom} 'without a BOM'
 Expect-Failure {Test-EnvelopeBytes ([Text.Encoding]::ASCII.GetBytes("not-a-ticket`n"))} 'prefix or encoding'
 Expect-Failure {Test-EnvelopeBytes ([Text.Encoding]::ASCII.GetBytes("burncloud1_bad!`n"))} 'prefix or encoding'
 Expect-Failure {Test-EnvelopeBytes ([Text.Encoding]::ASCII.GetBytes("burncloud1_test`nextra-output`n"))} 'prefix or encoding'
+# Exact native path preflight: owner-only content is not read here. Use a
+# synthetic private grant, a quoted path, and invalid path/metadata controls.
+$pathDir=Join-Path ([IO.Path]::GetTempPath()) ('bc-synthetic-ticket-path-'+[Guid]::NewGuid().ToString('N'))
+$null=New-Item -ItemType Directory -Path $pathDir
+try {
+    $validPath=Join-Path $pathDir 'synthetic.ticket'
+    [IO.File]::WriteAllBytes($validPath,$raw)
+    Require ((Resolve-PrivateTicketFile $validPath).FullName -ceq $validPath) 'Local absolute path changed';$passed++
+    Require ((Resolve-PrivateTicketFile (' "'+$validPath+'" ')).FullName -ceq $validPath) 'Quoted local path changed';$passed++
+    Expect-Failure {Resolve-PrivateTicketFile ('"'+$validPath)} 'requires a local absolute path'
+    Expect-Failure {Resolve-PrivateTicketFile 'relative.ticket'} 'requires a local absolute path'
+    Expect-Failure {Resolve-PrivateTicketFile '\\localhost\share\synthetic.ticket'} 'requires a local absolute path'
+    Expect-Failure {Resolve-PrivateTicketFile (Join-Path $pathDir 'missing.ticket')} 'unavailable or unsafe'
+    Expect-Failure {Resolve-PrivateTicketFile $pathDir} 'unavailable or unsafe'
+    $empty=Join-Path $pathDir 'empty.ticket';[IO.File]::WriteAllBytes($empty,[byte[]]@())
+    Expect-Failure {Resolve-PrivateTicketFile $empty} 'Invalid ticket file length'
+    $unused=@(65..90 | ForEach-Object {[string][char]$_} | Where-Object { -not (Get-PSDrive -Name $_ -ErrorAction SilentlyContinue) } | Select-Object -First 1)
+    Require ($unused.Count -eq 1) 'Synthetic missing-drive control requires an unused drive letter'
+    Expect-Failure {Resolve-PrivateTicketFile ($unused[0]+':\synthetic.ticket')} 'unavailable or unsafe'
+} finally {
+    Remove-Item -LiteralPath $pathDir -Recurse -Force
+}
 $stdinDir=Join-Path ([IO.Path]::GetTempPath()) ('bc-synthetic-stdin-'+[Guid]::NewGuid().ToString('N'))
 $null=New-Item -ItemType Directory -Path $stdinDir
 $child=Join-Path $stdinDir 'hash-input.ps1'
