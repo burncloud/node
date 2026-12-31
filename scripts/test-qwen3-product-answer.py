@@ -43,9 +43,43 @@ def shared_request(base, key, name, body):
             return error.code,json.load(error)
 
 
+def failure_category(status, reply):
+    # Never include a raw response, URL, key, prompt, model output or path in
+    # CI logs. A fixed mapping can distinguish the actual failing boundary.
+    error=reply.get("error") if type(reply) is dict else None
+    message=error.get("message") if type(error) is dict else None
+    code=error.get("code") if type(error) is dict else None
+    fixed={
+        "invalid or unsupported Worker chat request":"request-validation",
+        "shared Worker is not ready; explicit owner consent and verified resident model required":"worker-not-ready",
+        "verified shared model mapping no longer resident":"verified-resident-lost",
+        "Worker chat model pin required":"pin-required",
+        "invalid or duplicate Worker model SHA-256 pin":"pin-invalid",
+        "Worker model digest differs from requested artifact pin":"pin-mismatch",
+        "input exceeds context length":"context-limit",
+        "official engine truncated the context unexpectedly":"engine-truncated",
+        "official completion token accounting mismatch":"engine-token-accounting",
+        "official engine exceeded requested token limit":"engine-output-limit",
+        "shared usage observation unavailable":"usage-observation",
+        "official engine exited":"engine-exited",
+    }
+    if type(message) is str:
+        if message in fixed:
+            return fixed[message]
+        if re.fullmatch(r"official completion request failed with HTTP [0-9]{3}(?: [A-Za-z ]+)?",message):
+            return "official-completion-http"
+        if re.fullmatch(r"official engine request failed with HTTP [0-9]{3}(?: [A-Za-z ]+)?",message):
+            return "official-engine-http"
+    if code in ("worker_artifact_pin_required","worker_artifact_pin_invalid","worker_artifact_pin_mismatch"):
+        return code
+    return "unclassified-redacted"
+
+
 def locked_reply(status,reply,name,expected,cap):
-    require(status==200 and type(reply) is dict and reply.get("model")==name,
-            "synthetic Worker reply incomplete")
+    require(type(status) is int and status==200,
+            f"synthetic Worker HTTP {status if type(status) is int else 0}: {failure_category(status,reply)}")
+    require(type(reply) is dict and reply.get("model")==name,
+            "synthetic Worker response model or shape mismatch")
     require(type(reply.get("choices")) is list and len(reply["choices"])==1,"invalid choice count")
     choice=reply["choices"][0];message=choice["message"];raw=message["content"]
     require(message.get("role")=="assistant" and type(raw) is str and not re.search(r"</?think>",raw,re.I)
@@ -90,7 +124,13 @@ def synthetic_controls():
             count+=1
         else:
             raise AssertionError("invalid synthetic response passed")
-    print(f"{count} synthetic locked-answer controls passed; no inference")
+    require(failure_category(400,{"error":{"message":"invalid or unsupported Worker chat request"}})=="request-validation",
+            "known synthetic failure classification changed")
+    require(failure_category(400,{"error":{"message":"synthetic-secret raw response"}})=="unclassified-redacted",
+            "unknown failure leaked raw response")
+    require(failure_category(400,{"error":{"message":"official completion request failed with HTTP 400 Bad Request"}})=="official-completion-http",
+            "official HTTP classification changed")
+    print(f"{count} synthetic locked-answer controls and 3 redaction controls passed; no inference")
 
 
 def shared_corpus(server, key, name):
