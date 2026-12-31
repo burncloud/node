@@ -85,8 +85,10 @@ def check_shared_usage_ui(browser, server, out):
     helper = runpy.run_path(str(Path(__file__).with_name("test-router-worker.py")))
     worker = helper["locate_worker"](server)
     ctx = browser.new_context(viewport={"width": 1280, "height": 800}, locale="en-US", color_scheme="light")
-    requests, external, errors, owner_posts = [], [], [], []
+    requests, external, errors, owner_posts, consent_posts = [], [], [], [], []
     forged = {"enabled": False}
+    dialog_choice = {"accept": True}
+    prompts = []
     try:
         def route(r):
             req = r.request
@@ -98,6 +100,8 @@ def check_shared_usage_ui(browser, server, out):
                 owner_posts.append(req.post_data_json)
             if req.url == server.base + "/api/worker/consent":
                 requests.append(req.method)
+                if req.method == "POST":
+                    consent_posts.append(req.post_data_json)
                 if forged["enabled"]:
                     r.fulfill(status=200, json={"shared_usage_observation": {"schema": 1,
                               "available": True, "chat": {"completed_jobs": "synthetic-private-value"}}})
@@ -106,7 +110,10 @@ def check_shared_usage_ui(browser, server, out):
         ctx.route("**/*", route)
         page = ctx.new_page()
         page.on("pageerror", lambda _: errors.append(True))
-        page.on("dialog", lambda dialog: dialog.accept())
+        def confirm_owner(dialog):
+            prompts.append(dialog.message)
+            dialog.accept() if dialog_choice["accept"] else dialog.dismiss()
+        page.on("dialog", confirm_owner)
         page.goto(server.base + "/ui", wait_until="networkidle")
         if page.locator("html").get_attribute("lang") != "en":
             page.locator("#lang").click()
@@ -117,10 +124,39 @@ def check_shared_usage_ui(browser, server, out):
         expect(page.locator("#sharedUsageState")).to_contain_text("Shared intake closed", timeout=15000)
         expect(page.locator("#sharedUsageChat")).to_have_text("Chat completed 0 · Input tokens 0 · Output tokens 0")
         expect(page.locator("#sharedUsageEmbed")).to_have_text("Embedding completed 0 · Input tokens 0")
-        # Activate explicitly outside the browser, then execute one bounded
-        # authenticated synthetic chat over the separate loopback listener.
-        active = server.checked("/api/worker/consent", {"accepting_shared_work": True})
+        # Owner sees the exact local model pin and explicitly confirms. A
+        # dismissed confirmation must not POST, and an intervening local
+        # pause/resume makes the displayed snapshot stale.
+        expect(page.locator("#sharedConsentEnable")).to_be_enabled(timeout=15000)
+        stale_guard = server.checked("/api/worker/consent")["owner_activation_guard"]
+        expect(page.locator("#sharedConsentTarget")).to_contain_text("sha256:" + base["CHAT_SHA"])
+        assert stale_guard["instance_id"] not in page.locator("#ownerPanel").inner_text()
+        dialog_choice["accept"] = False
+        page.locator("#sharedConsentEnable").click()
+        assert requests == ["GET"] and not consent_posts
+        assert alias in prompts[-1] and base["CHAT_SHA"] in prompts[-1]
+        dialog_choice["accept"] = True
+        server.checked("/api/admission", {"accepting_new_work": False})
+        server.checked("/api/admission", {"accepting_new_work": True})
+        expect(page.locator("#sharedConsentEnable")).to_be_enabled(timeout=15000)
+        page.locator("#sharedConsentEnable").click()
+        expect(page.locator("#sharedConsentState")).to_contain_text("Intake changed", timeout=15000)
+        expect(page.locator("#sharedUsageResult")).to_be_hidden()
+        assert requests == ["GET", "POST"]
+        assert consent_posts == [{"accepting_shared_work": True, "expected_owner_guard": stale_guard}]
+        assert server.checked("/api/worker/consent")["accepting_shared_work"] is False
+        # Only a fresh read and second explicit confirmation may activate.
+        page.locator("#sharedUsageRead").click()
+        expect(page.locator("#sharedConsentEnable")).to_be_enabled(timeout=15000)
+        fresh_guard = server.checked("/api/worker/consent")["owner_activation_guard"]
+        page.locator("#sharedConsentEnable").click()
+        expect(page.locator("#sharedConsentState")).to_contain_text("confirmed ready", timeout=45000)
+        assert requests == ["GET", "POST", "GET", "POST"]
+        assert consent_posts[-1] == {"accepting_shared_work": True, "expected_owner_guard": fresh_guard}
+        active = server.checked("/api/worker/consent")
         assert active["ready"] is True
+        # Execute one bounded authenticated synthetic chat over the separate
+        # loopback listener; the read-only counters update only on click.
         status, response = helper["send"](worker, "/v1/chat/completions",
             {"model": alias, "messages": [{"role": "user", "content": "Hello"}], "max_tokens": 8, "stream": False},
             key=key, headers={"X-BurnCloud-Model-SHA256": "sha256:" + base["CHAT_SHA"]})
@@ -132,7 +168,7 @@ def check_shared_usage_ui(browser, server, out):
         # No polling or automatic freshness inference. The previous snapshot
         # remains labelled and only another explicit GET exposes new counts.
         expect(page.locator("#sharedUsageChat")).to_have_text("Chat completed 0 · Input tokens 0 · Output tokens 0")
-        assert requests == ["GET"]
+        assert requests == ["GET", "POST", "GET", "POST"]
         page.locator("#sharedUsageRead").click()
         expected = f'Chat completed 1 · Input tokens {usage["prompt_tokens"]} · Output tokens {usage["completion_tokens"]}'
         expect(page.locator("#sharedUsageChat")).to_have_text(expected, timeout=15000)
@@ -144,7 +180,7 @@ def check_shared_usage_ui(browser, server, out):
         page.locator("#lang").click()
         page.locator("#manage").click()
         expect(page.locator("#sharedUsageResult")).to_be_hidden()
-        assert requests == ["GET"] * 2
+        assert requests.count("GET") == 3 and requests.count("POST") == 2
         page.locator("#sharedUsageRead").click()
         expect(page.locator("#sharedUsageChat")).to_contain_text("对话完成数 1", timeout=15000)
         expect(page.locator("#sharedUsageNote")).to_contain_text("不代表客户收到结果、计费或收益")
@@ -152,7 +188,7 @@ def check_shared_usage_ui(browser, server, out):
         page.locator("#lang").click()
         page.locator("#manage").click()
         expect(page.locator("#sharedUsageResult")).to_be_hidden()
-        assert requests == ["GET"] * 3
+        assert requests.count("GET") == 4 and requests.count("POST") == 2
         page.locator("#sharedUsageRead").click()
         expect(page.locator("#sharedUsageChat")).to_have_text(expected, timeout=15000)
         # Actual browser local pause also revokes shared consent. A local
@@ -171,6 +207,20 @@ def check_shared_usage_ui(browser, server, out):
         expect(page.locator("#sharedUsageState")).to_contain_text("Shared intake closed", timeout=15000)
         expect(page.locator("#sharedUsageChat")).to_have_text(expected)
         assert owner_posts == [{"accepting_new_work": False}, {"accepting_new_work": True}]
+        # A fresh guarded enable can be explicitly followed by a shared-only
+        # pause. Neither warm-up nor pausing credits another chat job, and
+        # local intake remains available.
+        again_guard = server.checked("/api/worker/consent")["owner_activation_guard"]
+        page.locator("#sharedConsentEnable").click()
+        expect(page.locator("#sharedConsentState")).to_contain_text("confirmed ready", timeout=45000)
+        expect(page.locator("#sharedUsageChat")).to_have_text(expected)
+        assert consent_posts[-1] == {"accepting_shared_work": True, "expected_owner_guard": again_guard}
+        page.locator("#sharedConsentPause").click()
+        expect(page.locator("#sharedConsentState")).to_contain_text("confirmed closed", timeout=15000)
+        expect(page.locator("#sharedUsageChat")).to_have_text(expected)
+        assert consent_posts[-1] == {"accepting_shared_work": False}
+        assert server.checked("/api/admission")["state"]["accepting_new_work"] is True
+        assert server.checked("/api/worker/consent")["accepting_shared_work"] is False
         page.locator("#ownerPanel").scroll_into_view_if_needed()
         png = out / "shared-usage.png"
         page.screenshot(path=str(png), animations="disabled")
@@ -183,12 +233,16 @@ def check_shared_usage_ui(browser, server, out):
         page.locator("#manager .close").click()
         page.locator("#manage").click()
         expect(page.locator("#sharedUsageResult")).to_be_hidden()
-        assert requests == ["GET"] * 7 and not external and not errors
-        return {"method": "GET", "read_count": len(requests), "actual_chat_jobs": 1,
+        assert requests == ["GET", "POST", "GET", "POST", "GET", "GET", "GET", "GET", "GET", "POST", "POST", "GET"] and not external and not errors
+        assert len(consent_posts) == 4
+        return {"method": "GET", "read_count": requests.count("GET"), "actual_chat_jobs": 1,
+                "owner_consent_post_count": len(consent_posts), "dismissed_no_post": True,
+                "stale_guard_refused_without_reopen": True, "fresh_guard_activated": True,
+                "shared_only_pause_kept_local_intake": True, "guard_not_rendered": True,
                 "input_tokens": usage["prompt_tokens"], "output_tokens": usage["completion_tokens"],
                 "warmup_excluded": True, "pause_kept_counters": True, "local_resume_did_not_reauthorize": True, "invalid_cleared": True,
                 "explicit_only": True, "screenshot_sha256": hashlib.sha256(png.read_bytes()).hexdigest(),
-                "scope": "same-host real CPU Worker observation; not GPU, WAN, delivery or earnings"}
+                "scope": "same-host real CPU Worker observation and owner consent; not GPU, WAN, delivery or earnings"}
     finally:
         ctx.close()
         server.stop()
@@ -312,7 +366,7 @@ def main():
                             "exact two POST actions; no external requests or JS errors",
                             "explicit local diagnostic GET and actual clipboard copy; no automatic request or raw sensitive fields",
                             "closing report discards text; unknown schema rejected without revealing unexpected value",
-                            "explicit actual shared CPU Worker read-only token snapshot, auth workload and owner pause, no automatic refresh or currency",
+                            "explicit actual shared CPU Worker token snapshot, guarded owner activation and stale rejection, cancel does not POST, shared-only pause preserves local intake, no automatic refresh or currency",
                             "unconfigured 404, invalid snapshot clears previous counts, closing dialog discards observation",
                         ],
                         "scope": "actual local Chromium and same-host CPU intake; not GPU memory release, WAN, or customer workloads",
