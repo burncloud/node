@@ -62,6 +62,7 @@ struct Config {
     max_tokens: u64,
     mode: Mode,
     recovery: bool,
+    require_model_pin: bool,
 }
 
 fn config_value(name: &str) -> Result<Option<String>> {
@@ -141,6 +142,17 @@ fn read_key(_path: &Path) -> Result<[u8; 32]> {
     bail!("private Worker credentials are unsupported on this platform")
 }
 
+fn model_pin_policy(mode: &Mode, value: Option<&str>) -> Result<bool> {
+    match (mode, value) {
+        (Mode::Chat, None | Some("false")) => Ok(false),
+        (_, Some("true")) | (Mode::Embedding { .. }, None) => Ok(true),
+        (Mode::Embedding { .. }, Some("false")) => {
+            bail!("embedding Worker model pin cannot be disabled")
+        }
+        _ => bail!("invalid Worker model pin policy"),
+    }
+}
+
 impl Config {
     fn read() -> Result<Option<Self>> {
         let port = config_value("BURNCLOUD_WORKER_PORT")?;
@@ -152,6 +164,7 @@ impl Config {
         let dimensions = config_value("BURNCLOUD_WORKER_EMBED_DIMENSIONS")?;
         let profile = config_value("BURNCLOUD_WORKER_EMBED_PROFILE_SHA256")?;
         let recovery = config_value("BURNCLOUD_WORKER_EMBED_RECOVERY")?;
+        let require_model_pin = config_value("BURNCLOUD_WORKER_REQUIRE_MODEL_PIN")?;
         if port.is_none()
             && model.is_none()
             && digest.is_none()
@@ -161,6 +174,7 @@ impl Config {
             && dimensions.is_none()
             && profile.is_none()
             && recovery.is_none()
+            && require_model_pin.is_none()
         {
             return Ok(None);
         }
@@ -204,6 +218,7 @@ impl Config {
             }
             _ => bail!("unsupported Worker mode"),
         };
+        let require_model_pin = model_pin_policy(&mode, require_model_pin.as_deref())?;
         #[cfg(not(any(target_os = "linux", windows)))]
         ensure!(
             matches!(&mode, Mode::Chat),
@@ -256,6 +271,7 @@ impl Config {
             max_tokens,
             mode,
             recovery,
+            require_model_pin,
         }))
     }
 }
@@ -728,6 +744,7 @@ impl Worker {
                "owner_activation_in_progress":owner_activation_busy,
                "owner_activation_guard":owner_guard,
                "owner_shared_lease":admission.shared_lease_observation(),
+               "model_pin_required":self.0.config.require_model_pin,
                "shared_usage_observation":self.0.engine.shared_usage_observation(),
                "scope":"authenticated loopback Worker only; closed on restart or local owner pause"});
         match &self.0.config.mode {
@@ -881,7 +898,10 @@ async fn models(State(worker): State<Worker>) -> Json<Value> {
             "burncloud_serving_profile_sha256":profile
         }]))),
     };
-    Json(json!({"object":"list","ready":ready,"burncloud_readiness_schema":schema,"data":data}))
+    Json(
+        json!({"object":"list","ready":ready,"burncloud_readiness_schema":schema,
+        "burncloud_model_pin_required":worker.0.config.require_model_pin,"data":data}),
+    )
 }
 fn checked_request(mut b: Value, model: &str, cap: u64) -> Result<Value> {
     let obj = b.as_object().context("expected JSON object")?;
@@ -968,6 +988,12 @@ fn checked_request(mut b: Value, model: &str, cap: u64) -> Result<Value> {
     Ok(b)
 }
 async fn chat(State(worker): State<Worker>, headers: HeaderMap, raw: Bytes) -> Response {
+    if worker.0.config.require_model_pin && !headers.contains_key(MODEL_PIN_HEADER) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error":{"message":"Worker chat model pin required","type":"invalid_request_error","code":"worker_artifact_pin_required"}})),
+        ).into_response();
+    }
     if let Err(status) = check_model_pin(&headers, &worker.0.config.digest) {
         let (message, code) = if status == StatusCode::CONFLICT {
             (
@@ -1446,6 +1472,25 @@ mod tests {
             "expected_owner_guard":{"schema":1,"instance_id":id,"revision":"0"}}))
             .is_err()
         );
+    }
+
+    #[test]
+    fn strict_model_pin_policy_is_explicit_and_embedding_never_weakens() {
+        let chat = Mode::Chat;
+        let embed = Mode::Embedding {
+            dimensions: 384,
+            profile: format!("sha256:{}", "a".repeat(64)),
+        };
+        assert!(!model_pin_policy(&chat, None).unwrap());
+        assert!(!model_pin_policy(&chat, Some("false")).unwrap());
+        assert!(model_pin_policy(&chat, Some("true")).unwrap());
+        assert!(model_pin_policy(&embed, None).unwrap());
+        assert!(model_pin_policy(&embed, Some("true")).unwrap());
+        assert!(model_pin_policy(&embed, Some("false")).is_err());
+        for bad in ["", "1", "True", "true ", "optional"] {
+            assert!(model_pin_policy(&chat, Some(bad)).is_err());
+            assert!(model_pin_policy(&embed, Some(bad)).is_err());
+        }
     }
 
     #[test]

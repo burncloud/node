@@ -858,12 +858,13 @@ function validSharedConsent(report) {
   if(report?.scope!=='authenticated loopback Worker only; closed on restart or local owner pause'||
      typeof report.accepting_shared_work!=='boolean'||typeof report.ready!=='boolean'||
      (report.ready&&!report.accepting_shared_work)||typeof report.owner_activation_in_progress!=='boolean'||
-     typeof report.model!=='string'||
+     typeof report.model_pin_required!=='boolean'||typeof report.model!=='string'||
      !/^(?:[a-z0-9][a-z0-9._-]{0,127}\/)?[a-z0-9][a-z0-9._-]{0,127}:[a-z0-9][a-z0-9._-]{0,127}$/.test(report.model)||
      report.model.startsWith('library/')||report.model.startsWith('registry.ollama.ai/')||
      !['chat','embedding'].includes(report.modality))return null;
   let profile=null;
   if(report.modality==='embedding'){
+    if(!report.model_pin_required)return null;
     const dims=report.embedding_dimensions,cap=report.embedding_input_token_cap,digest=report.serving_profile_sha256;
     if(!Number.isSafeInteger(dims)||dims<1||dims>4096||!Number.isSafeInteger(cap)||cap<16||cap>4096||
        typeof digest!=='string'||!/^sha256:[0-9a-f]{64}$/.test(digest)||
@@ -875,14 +876,14 @@ function validSharedConsent(report) {
   if(!lease)return null;
   if(busy) {
     if(g!==null)return null;
-    return {accepting:report.accepting_shared_work,ready:report.ready,busy,model:report.model,modality:report.modality,profile,lease,guard:null};
+    return {accepting:report.accepting_shared_work,ready:report.ready,busy,model:report.model,modality:report.modality,profile,lease,pinRequired:report.model_pin_required,guard:null};
   }
   if(!g||typeof g!=='object'||Object.keys(g).length!==4||g.schema!==1||
      typeof g.instance_id!=='string'||!/^[0-9a-f]{32}$/.test(g.instance_id)||
      typeof g.model_sha256!=='string'||!/^sha256:[0-9a-f]{64}$/.test(g.model_sha256)||
      typeof g.revision!=='string'||!/^(0|[1-9][0-9]{0,19})$/.test(g.revision)||
      (g.revision.length===20&&g.revision>'18446744073709551615'))return null;
-  return {accepting:report.accepting_shared_work,ready:report.ready,busy,model:report.model,modality:report.modality,profile,lease,
+  return {accepting:report.accepting_shared_work,ready:report.ready,busy,model:report.model,modality:report.modality,profile,lease,pinRequired:report.model_pin_required,
     guard:{schema:1,instance_id:g.instance_id,revision:g.revision,model_sha256:g.model_sha256}};
 }
 function mayChooseSharedLease() {
@@ -913,6 +914,7 @@ function renderSharedConsent() {
   $('sharedConsentTarget').textContent=s?(t('已配置模型|Configured model')+': '+s.model+
     ' · '+(s.modality==='chat'?t('对话|Chat'):t('向量|Embedding'))+
     (s.guard?' · '+s.guard.model_sha256:'')+
+    ' · '+(s.pinRequired?t('请求必须附权重摘要|Request weight pin required'):t('兼容旧接口：请求摘要可省略|Legacy mode: request pin optional'))+
     (s.profile?' · '+t('维数|Dimensions')+' '+s.profile.dims+' · '+t('输入上限|Input cap')+' '+s.profile.cap+
       ' · '+t('服务配置摘要|Serving profile')+' '+s.profile.digest+
       ' · '+t('恢复读取|Recovery')+' '+(s.profile.recovery?t('开启|On'):t('关闭|Off')):'')):'';
@@ -935,6 +937,7 @@ async function setSharedConsent(accepting) {
   const s=sharedConsentSnapshot,seconds=accepting?selectedSharedLease():null;
   const prompt=accepting?
     t('确认授权本机认证 Worker 接收共享任务？这将校验并预热已配置模型，不代表公网接入或收益。|Authorize this authenticated local Worker to accept shared jobs? This verifies and warms the configured model, not public access or earnings.')+'\n'+t('本次最长共享分钟数（包含校验、预热，不自动续期）|Maximum sharing minutes (includes verification and warm-up, no renewal)')+': '+seconds/60+'\n'+s.model+'\n'+s.guard.model_sha256+
+      '\n'+(s.pinRequired?t('每次共享请求必须附正确权重摘要。|Every shared request requires the correct weight pin.'):t('兼容旧接口：请求摘要可省略；不适合已校验路由验收。|Legacy compatibility: request pin optional; not pin-verified routing acceptance.'))+
       (s.profile?'\n'+t('服务配置摘要|Serving profile')+' '+s.profile.digest+'\n'+t('维数|Dimensions')+' '+s.profile.dims+' · '+t('输入上限|Input cap')+' '+s.profile.cap+
         ' · '+t('恢复读取|Recovery')+' '+(s.profile.recovery?t('开启|On'):t('关闭|Off')):''):
     t('确认关闭共享接单？已接任务可继续，不代表释放显存。|Close shared intake? Admitted jobs may continue; this does not prove GPU memory release.');

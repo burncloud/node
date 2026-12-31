@@ -329,6 +329,27 @@ clears the lease; the existing explicitly invoked owner API without a
 duration remains manual. No automatic renewal, persisted consent,
 remote management, billing or earnings are implied.
 
+#### Require an exact request pin
+
+For a pin-aware chat Router, the owner can explicitly configure
+`BURNCLOUD_WORKER_REQUIRE_MODEL_PIN=true` **before starting Node**. This
+adds an independent admission requirement: an authenticated request
+missing `X-BurnCloud-Model-SHA256` returns HTTP 400
+`worker_artifact_pin_required` before admission; malformed/duplicate pins
+remain 400 and a canonical mismatched pin remains 409
+`worker_artifact_pin_mismatch`. The locally verified configured model
+and owner consent are still mandatory. Readiness advertises
+`burncloud_model_pin_required` and owner-local status
+`model_pin_required`. The UI explicitly distinguishes mandatory pin
+mode from legacy optional-pin compatibility when enabling a session.
+Unset or explicit `false` retains legacy chat compatibility; embedding
+always requires the artifact and serving profile pins, so an explicit
+`false` for embedding is refused at startup. Other values fail closed.
+A Router must independently pin the model, compare the ready digest and
+send the exact header on every request. Alias-only readiness is not
+pin-verified dispatch; this is not public or actual remote Router
+acceptance and does not authenticate hardware or money.
+
 #### Graphical owner control
 
 Open the local manager and explicitly read the shared job observation first.

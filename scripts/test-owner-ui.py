@@ -80,7 +80,7 @@ def check_shared_usage_ui(browser, server, out):
     server.env.update(BURNCLOUD_WORKER_PORT="0", BURNCLOUD_WORKER_MODEL=alias,
                       BURNCLOUD_WORKER_SHA256="sha256:" + base["CHAT_SHA"],
                       BURNCLOUD_WORKER_KEY_FILE=str(key_path),
-                      BURNCLOUD_WORKER_MAX_TOKENS="32")
+                      BURNCLOUD_WORKER_MAX_TOKENS="32", BURNCLOUD_WORKER_REQUIRE_MODEL_PIN="true")
     server.start()
     helper = runpy.run_path(str(Path(__file__).with_name("test-router-worker.py")))
     worker = helper["locate_worker"](server)
@@ -144,6 +144,7 @@ def check_shared_usage_ui(browser, server, out):
                     r.right <= box.right + 1 && r.right <= window.innerWidth + 1);
             }"""), "rendered model pin overflows its visible width"
         check_pin_wrap()
+        expect(page.locator("#sharedConsentTarget")).to_contain_text("Request weight pin required")
         page.set_viewport_size({"width": 390, "height": 844})
         check_pin_wrap()
         page.set_viewport_size({"width": 1280, "height": 800})
@@ -155,6 +156,7 @@ def check_shared_usage_ui(browser, server, out):
         assert requests == ["GET"] and not consent_posts
         assert alias in prompts[-1] and base["CHAT_SHA"] in prompts[-1]
         assert "Maximum sharing minutes (includes verification and warm-up, no renewal): 30" in prompts[-1]
+        assert "Every shared request requires the correct weight pin." in prompts[-1]
         dialog_choice["accept"] = True
         server.checked("/api/admission", {"accepting_new_work": False})
         server.checked("/api/admission", {"accepting_new_work": True})
@@ -268,7 +270,7 @@ def check_shared_usage_ui(browser, server, out):
         return {"method": "GET", "read_count": requests.count("GET"), "actual_chat_jobs": 1,
                 "owner_consent_post_count": len(consent_posts), "dismissed_no_post": True,
                 "stale_guard_refused_without_reopen": True, "fresh_guard_activated": True,
-                "shared_only_pause_kept_local_intake": True, "guard_not_rendered": True, "full_pin_wrap_desktop_and_mobile": True,
+                "shared_only_pause_kept_local_intake": True, "guard_not_rendered": True, "full_pin_wrap_desktop_and_mobile": True, "strict_model_pin_visible_and_confirmed": True,
                 "default_bounded_lease_seconds": 1800, "explicit_selected_lease_seconds": 900,
                 "bounded_lease_confirmed_by_local_status": True, "pause_cleared_lease": True,
                 "screenshot_scope": "active bounded local CPU sharing before explicit pause",
