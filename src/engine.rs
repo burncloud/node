@@ -818,7 +818,9 @@ async fn generate(engine: &mut ExternalProcess, j: &Job) -> Result<Value> {
     let o = &j.options;
     let prompt = match prompt::build_external(&j.model, b)? {
         prompt::ExternalPrompt::Text(s) => s,
-        prompt::ExternalPrompt::Messages(messages) => engine.template(messages).await?,
+        prompt::ExternalPrompt::Messages(messages) => {
+            engine.template(messages, b["think"].as_bool()).await?
+        }
     };
     let mut tokens = Vec::new();
     if let Some(context) = b.get("context").filter(|x| !x.is_null()) {
