@@ -1102,6 +1102,49 @@ impl LockedTransfer<'_> {
     }
 }
 
+/// The terminal API receipt carries exactly the verified accounting for its
+/// own request. Only numeric observations, the already-known catalog pin,
+/// alias and opaque local task ID leave the progress object. Never copy source
+/// identifiers, raw errors or peer addresses into this projection.
+fn pinned_model_accounting(
+    observed: &Value,
+    model: &str,
+    digest: &str,
+    bytes: u64,
+    task: &str,
+) -> Result<Value> {
+    ensure!(
+        observed["status"] == "success"
+            && observed["model"] == model
+            && observed["digest"] == digest
+            && observed["total"] == bytes
+            && observed["completed"] == bytes
+            && observed["local_resource_task_id"] == task
+            && task.len() == 64
+            && task
+                .bytes()
+                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()),
+        "invalid owned model transfer identity"
+    );
+    let number = |key: &str| {
+        observed[key]
+            .as_u64()
+            .context("invalid owned model transfer accounting")
+    };
+    let peer = number("peer_bytes")?;
+    let reused = number("reused_bytes")?;
+    let origin = number("origin_bytes")?;
+    ensure!(
+        origin == 0 && peer.checked_add(reused) == Some(bytes),
+        "invalid pinned model transfer byte accounting"
+    );
+    Ok(
+        json!({"schema":1,"model":model,"digest":digest,"total":bytes,"completed":bytes,
+        "local_resource_task_id":task,"peer_bytes":peer,"origin_bytes":origin,"reused_bytes":reused,
+        "elapsed_ms":number("elapsed_ms")?,"speed_bps":number("speed_bps")?}),
+    )
+}
+
 impl Network {
     pub async fn fetch(
         &self,
@@ -1161,20 +1204,28 @@ impl Network {
         };
         let mut stage = ModelReceiveStage::Preflight;
         let result: Result<()> = async {
-            self.run_with_lock(
-                store,
-                &m,
-                list,
-                None,
-                &tx,
-                LockedTransfer {
-                    _guard: &lock,
-                    resource_task_id: resource_task_id.as_deref(),
-                    independently_pinned_receive: pin.is_some(),
-                    stage: Some(&mut stage),
-                },
-            )
-            .await?;
+            let observed = self
+                .run_with_lock(
+                    store,
+                    &m,
+                    list,
+                    None,
+                    &tx,
+                    LockedTransfer {
+                        _guard: &lock,
+                        resource_task_id: resource_task_id.as_deref(),
+                        independently_pinned_receive: pin.is_some(),
+                        stage: Some(&mut stage),
+                    },
+                )
+                .await?;
+            // Bind the final receipt to this exact owned transfer, not the
+            // network-wide last-progress slot, which a distinct weight can
+            // overwrite while this manifest is being committed.
+            let accounting = resource_task_id
+                .as_deref()
+                .map(|id| pinned_model_accounting(&observed, &m.name, &c.digest, c.size, id))
+                .transpose()?;
             stage = ModelReceiveStage::Registration;
             crate::starter_notice::fill_if_empty(&mut m.license, &m.digest, m.size);
             tx.send(json!({"status":"writing manifest"})).await?;
@@ -1186,10 +1237,13 @@ impl Network {
                 "not-independently-pinned"
             };
             stage = ModelReceiveStage::Receipt;
-            tx.send(json!({"status":"success","digest":c.digest,"bytes":c.size,
+            let mut receipt = json!({"status":"success","digest":c.digest,"bytes":c.size,
                 "independent_pin_verified":pin.is_some(),"auto_seed":auto_seed,
-                "local_resource_task_id":resource_task_id}))
-                .await?;
+                "local_resource_task_id":resource_task_id});
+            if let Some(accounting) = accounting {
+                receipt["transfer_accounting"] = accounting;
+            }
+            tx.send(receipt).await?;
             Ok(())
         }
         .await;
@@ -1258,6 +1312,7 @@ impl Network {
             },
         )
         .await
+        .map(|_| ())
     }
 
     /// Explicit tickets must refer to the registry content. Stored contacts
@@ -1357,6 +1412,7 @@ impl Network {
             },
         )
         .await
+        .map(|_| ())
     }
 
     /// Every entry point obtains the digest-wide file lock. The caller can
@@ -1369,7 +1425,7 @@ impl Network {
         origin: Option<Origin>,
         tx: &Sender<Value>,
         mut transfer: LockedTransfer<'_>,
-    ) -> Result<()> {
+    ) -> Result<Value> {
         let s = &self.service.0;
         s.require()?;
         let c = list.first().context("missing ticket")?.content.clone();
@@ -1610,7 +1666,7 @@ impl Network {
             Ok::<(), anyhow::Error>(())
         };
         tokio::select! {
-            result=job=>{result?;p.finished=true;Ok(())}
+            result=job=>{result?;p.finished=true;Ok(p.update("success"))}
             _=tx.closed()=>bail!("download cancelled")
         }
     }
@@ -1619,6 +1675,38 @@ impl Network {
 mod tests {
     use super::*;
     use crate::p2p::piece_len;
+    #[test]
+    fn pinned_terminal_accounting_is_exact_and_redacted() -> Result<()> {
+        let task = "a".repeat(64);
+        let mut v = json!({"status":"success","model":"fixture:latest","digest":"sha256:fixture","total":100,
+            "completed":100,"local_resource_task_id":task,"peer_bytes":70,"origin_bytes":0,"reused_bytes":30,
+            "elapsed_ms":42,"speed_bps":125,"sources":[{"node_id":"not-for-receipt","grant":"not-for-receipt"}]});
+        let proof = pinned_model_accounting(&v, "fixture:latest", "sha256:fixture", 100, &task)?;
+        assert_eq!(proof.as_object().unwrap().len(), 11);
+        assert!(!proof.to_string().contains("not-for-receipt"));
+        for (key, bad) in [
+            ("origin_bytes", json!(1)),
+            ("peer_bytes", json!(71)),
+            ("reused_bytes", json!(u64::MAX)),
+            ("completed", json!(99)),
+            ("local_resource_task_id", json!("b".repeat(64))),
+            ("model", json!("another:latest")),
+            ("digest", json!("sha256:other")),
+            ("elapsed_ms", json!(null)),
+            ("speed_bps", json!("unknown")),
+            ("status", json!("interrupted")),
+        ] {
+            let prev = v[key].clone();
+            v[key] = bad;
+            assert!(
+                pinned_model_accounting(&v, "fixture:latest", "sha256:fixture", 100, &task)
+                    .is_err(),
+                "accepted {key}"
+            );
+            v[key] = prev;
+        }
+        Ok(())
+    }
     #[test]
     fn hash_cannot_be_moved_between_pieces() {
         let table = [

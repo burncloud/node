@@ -462,11 +462,71 @@ fn driver_branch(version: &str) -> Option<u32> {
 /// This is not a CUDA driver compatibility or actual engine-offload proof.
 #[cfg(feature = "inference")]
 pub(crate) fn single_cuda_candidate(hardware: &Hardware) -> bool {
-    hardware.gpu_observation == "nvidia-smi-observed"
-        && !hardware.gpu_visibility_filtered
-        && matches!(hardware.gpus.as_slice(), [gpu] if
-            supported_device(gpu) && gpu.free_bytes > 0
-            && driver_branch(&gpu.driver).is_some_and(|v| v >= CUDA13_5_PLANNING_DRIVER_BRANCH))
+    cuda_candidate_reason(hardware) == "cuda-candidate-observed"
+}
+
+/// Narrow, read-only reasons for the existing conservative fresh-engine
+/// guard. An unavailable observation must not be called incompatible.
+#[cfg(feature = "inference")]
+pub(crate) fn cuda_candidate_reason(hardware: &Hardware) -> &'static str {
+    if hardware.gpu_visibility_filtered {
+        return "gpu-visibility-filtered";
+    }
+    match hardware.gpu_observation {
+        "nvidia-smi-observed" => {}
+        "nvidia-smi-probe-busy" => return "gpu-probe-busy",
+        "nvidia-smi-unavailable" => return "gpu-probe-tool-unavailable",
+        _ => return "gpu-probe-failed-or-unverified",
+    }
+    let gpu = match hardware.gpus.as_slice() {
+        [] => return "no-nvidia-device-observed",
+        [gpu] => gpu,
+        _ => return "multiple-devices-unselected",
+    };
+    if !supported_device(gpu) {
+        return "gpu-selection-or-capability-unverified";
+    }
+    match driver_branch(&gpu.driver) {
+        None => return "driver-version-unobserved",
+        Some(v) if v < CUDA13_5_PLANNING_DRIVER_BRANCH => return "driver-branch-below-required",
+        _ => {}
+    }
+    if gpu.free_bytes == 0 {
+        return "no-free-gpu-memory";
+    }
+    "cuda-candidate-observed"
+}
+
+/// Estimate the complete fixed 4B CUDA path before any engine exists. Host
+/// headroom and device observation do not depend on an active engine. This
+/// does not replace either device probe at startup or actual GPU offload.
+#[cfg(feature = "inference")]
+pub(crate) fn fixed_cuda_cold_hardware(hardware: &Hardware) -> serde_json::Value {
+    use serde_json::json;
+    let fixed = PROFILES[2];
+    let device = cuda_candidate_reason(hardware);
+    let gpu_bytes = match hardware.gpus.as_slice() {
+        [gpu]
+            if hardware.gpu_observation == "nvidia-smi-observed"
+                && !hardware.gpu_visibility_filtered
+                && supported_device(gpu) =>
+        {
+            Some(gpu.free_bytes)
+        }
+        _ => None,
+    };
+    let host = hardware.memory_available_bytes;
+    let headroom_pass =
+        |available: Option<u64>, required: u64| available.is_some_and(|v| v >= required);
+    let eligible = device == "cuda-candidate-observed"
+        && headroom_pass(gpu_bytes, fixed.min_gpu_headroom_bytes)
+        && headroom_pass(host, fixed.min_host_headroom_bytes);
+    json!({"schema":1,"profile":fixed.id,"backend":"cuda13",
+        "status":if eligible {"cold-hardware-estimate-observed"} else {"cold-hardware-ineligible-or-unobserved"},
+        "device_reason":device,"driver_branch_minimum":CUDA13_5_PLANNING_DRIVER_BRANCH,
+        "available_gpu_bytes":gpu_bytes,"required_gpu_bytes":fixed.min_gpu_headroom_bytes,
+        "available_host_bytes":host,"required_host_bytes":fixed.min_host_headroom_bytes,
+        "actual_gpu_execution_verified":false,"observation_is_snapshot":true})
 }
 
 fn recommend(hardware: &Hardware, profile: Profile) -> Recommendation {
@@ -672,6 +732,86 @@ mod tests {
         gpu.free_bytes = profile.min_gpu_headroom_bytes;
         gpu.compute_capability = "7.5".into();
         assert!(!supported_gpu(&gpu, profile));
+    }
+
+    #[cfg(feature = "inference")]
+    #[test]
+    fn fixed_cuda_cold_hardware_distinguishes_unknown_driver_and_low_headroom() {
+        let mut hw = Hardware {
+            os: "windows",
+            architecture: "x86_64",
+            logical_cpus: Some(8),
+            inference_build: true,
+            cpu_preflight: Some(false),
+            gpu_offload_supported: Some(false),
+            cuda_build_targets: None,
+            memory_total_bytes: Some(16 * GIB),
+            memory_available_bytes: Some(4 * GIB),
+            cgroup_headroom_bytes: None,
+            cgroup_memory_observation: "fixture",
+            gpu_observation: "nvidia-smi-observed",
+            gpu_visibility_filtered: false,
+            gpus: parse_gpus("0, NVIDIA RTX 3060, 12288, 6144, 8.6, 621.24, [N/A]").unwrap(),
+        };
+        let observed = |hw: &Hardware, reason, status| {
+            assert_eq!(cuda_candidate_reason(hw), reason);
+            assert_eq!(
+                single_cuda_candidate(hw),
+                reason == "cuda-candidate-observed"
+            );
+            let view = fixed_cuda_cold_hardware(hw);
+            assert_eq!(view["device_reason"], reason);
+            assert_eq!(view["status"], status);
+            assert_eq!(view["actual_gpu_execution_verified"], false);
+            assert_eq!(view["required_gpu_bytes"], 6 * GIB);
+            assert_eq!(view["required_host_bytes"], 4 * GIB);
+            assert!(view["observation_is_snapshot"].as_bool().unwrap());
+        };
+        let yes = "cold-hardware-estimate-observed";
+        let no = "cold-hardware-ineligible-or-unobserved";
+        observed(&hw, "cuda-candidate-observed", yes);
+        hw.gpus[0].free_bytes = 6 * GIB - 1;
+        observed(&hw, "cuda-candidate-observed", no);
+        hw.gpus[0].free_bytes = 0;
+        observed(&hw, "no-free-gpu-memory", no);
+        hw.gpus[0].free_bytes = 6 * GIB;
+        hw.memory_available_bytes = None;
+        observed(&hw, "cuda-candidate-observed", no);
+        hw.memory_available_bytes = Some(4 * GIB - 1);
+        observed(&hw, "cuda-candidate-observed", no);
+        hw.memory_available_bytes = Some(4 * GIB);
+        hw.gpus[0].driver = "619.99".into();
+        observed(&hw, "driver-branch-below-required", no);
+        hw.gpus[0].driver = "N/A".into();
+        observed(&hw, "driver-version-unobserved", no);
+        hw.gpus[0].driver = "621.24".into();
+        hw.gpus[0].mig_mode = "Enabled".into();
+        observed(&hw, "gpu-selection-or-capability-unverified", no);
+        hw.gpus[0].mig_mode = "[N/A]".into();
+        let mut other = hw.gpus[0].clone();
+        other.index = 1;
+        hw.gpus.push(other);
+        observed(&hw, "multiple-devices-unselected", no);
+        hw.gpus.pop();
+        hw.gpu_visibility_filtered = true;
+        observed(&hw, "gpu-visibility-filtered", no);
+        assert!(fixed_cuda_cold_hardware(&hw)["available_gpu_bytes"].is_null());
+        hw.gpu_visibility_filtered = false;
+        for (state, reason) in [
+            ("nvidia-smi-probe-busy", "gpu-probe-busy"),
+            ("nvidia-smi-unavailable", "gpu-probe-tool-unavailable"),
+            (
+                "nvidia-smi-unavailable-or-invalid",
+                "gpu-probe-failed-or-unverified",
+            ),
+        ] {
+            hw.gpu_observation = state;
+            observed(&hw, reason, no);
+            assert!(fixed_cuda_cold_hardware(&hw)["available_gpu_bytes"].is_null());
+        }
+        hw.gpu_observation = "nvidia-smi-observed";
+        hw.gpus.clear();
+        observed(&hw, "no-nvidia-device-observed", no);
     }
 
     #[test]

@@ -6,10 +6,13 @@ official bundle budget. It neither creates directories nor discloses their
 paths. For an empty cache the calculation includes two coexisting copies
 of every official archive, per-resource table/metadata allowance, all
 catalogued extracted member sizes, and an extraction allowance. If locations
-share a filesystem (Unix device ID or canonical Windows drive grouping),
+share a filesystem (Unix device ID or Windows directory-handle volume serial),
 both demand estimates count together; available capacity is checked at
 each caller location. These are conservative snapshots, not reservations or
-physical-storage independence evidence.
+physical-storage independence evidence. Windows resolves ordinary local
+paths, opens a metadata-only directory handle and groups by volume serial,
+not by the DOS drive letter. Unavailable serial observations fail closed;
+equal serials group conservatively, including any collisions.
 
 Existing verified archives/checkpoints are never discarded or presumed
 allocated merely from sparse file length. A warm cache is marked deferred:

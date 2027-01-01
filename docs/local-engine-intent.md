@@ -37,3 +37,22 @@ authenticated revocation/renewal, resource manifest selection, price
 agreement, and website deep-link recovery remain external contract
 integration. The local guard must not be presented as the central
 Assignment/Authorization or a proof of D05/D06 production acceptance.
+
+## Source registration and new acquisition handoff
+
+A browser registration may not run during an active installation, including
+preflight, acquisition, cancellation or finalization. A bounded private
+registry commit owns a separate process-local slot; duplicate registration
+and a new install both refuse until the slot is released, without holding a
+synchronous lock during file I/O. The browser disables competing controls;
+server-side exclusion remains authoritative for stale tabs. The existing
+local intent guard remains required for actual installs. Immediately before
+new archive acquisition the previously captured source registration is
+compared against the most recent committed owner-local generation and exact
+links. A changed, missing or unverified source refuses before payload. An
+uncommitted interrupted registration does not replace the last committed
+generation. Explicit independently configured sources and existing verified
+installations retain their separate boundaries. No existing files are
+deleted or automatic authorization created. A local snapshot is not atomic
+against a hostile concurrent filesystem editor, nor is it remote revocation
+or real authenticated resource authority (D12).

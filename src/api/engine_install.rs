@@ -50,6 +50,7 @@ struct JobState {
     accepted_from: Option<u32>,
     serial: u32,
     active: bool,
+    source_registration_active: bool,
     cancel: Option<watch::Sender<bool>>,
     status: Value,
     failure: Option<FailureReceipt>,
@@ -87,6 +88,7 @@ impl JobState {
         } else {
             self.status.clone()
         };
+        value["source_registration_active"] = json!(self.source_registration_active);
         value["owner_intent_guard"] = self.instance.as_ref().map_or(
             Value::Null,
             |id| json!({"schema":1,"instance_id":id,"previous_job_id":self.serial}),
@@ -118,7 +120,8 @@ impl Jobs {
             receipt["existing_job"] = json!(true);
             return Start::Existing(receipt, state.active);
         }
-        if state.active || guard.previous_job_id != state.serial {
+        if state.active || state.source_registration_active || guard.previous_job_id != state.serial
+        {
             return Start::Conflict;
         }
         let Some(id) = state.serial.checked_add(1) else {
@@ -158,6 +161,28 @@ impl Jobs {
         }
     }
 
+    /// Source registration is an explicit local action separate from an
+    /// active installation. Serialize the bounded registry commit against
+    /// starting a browser install, and require the owner to cancel/wait first.
+    pub(super) fn register_when_idle<T>(
+        &self,
+        register: impl FnOnce() -> anyhow::Result<T>,
+    ) -> anyhow::Result<T> {
+        {
+            let mut state = self.lock();
+            anyhow::ensure!(
+                !state.active && !state.source_registration_active,
+                "wait for or cancel the active engine installation or registration"
+            );
+            state.source_registration_active = true;
+        }
+        // Do not hold the synchronous shared lock through filesystem I/O.
+        // The owned flag is released on success, error or unwind; a second
+        // registration/new install cannot enter during this local commit.
+        let _registration = SourceRegistration(self);
+        register()
+    }
+
     pub(super) fn diagnostic(&self) -> Option<Value> {
         self.lock().failure.map(FailureReceipt::public)
     }
@@ -185,6 +210,13 @@ impl Jobs {
     #[cfg(test)]
     fn cancel(&self, id: u32) -> bool {
         self.cancel_confirmed(id, &self.fresh_guard())
+    }
+}
+
+struct SourceRegistration<'a>(&'a Jobs);
+impl Drop for SourceRegistration<'_> {
+    fn drop(&mut self) {
+        self.0.lock().source_registration_active = false;
     }
 }
 
@@ -501,6 +533,46 @@ mod tests {
         assert_eq!(jobs.snapshot()["phase"], "interrupted");
         assert_eq!(jobs.diagnostic().unwrap()["stage"], "preflight");
         assert!(jobs.begin("cpu", 3).is_some());
+    }
+
+    #[test]
+    fn source_registration_and_new_install_are_mutually_exclusive() -> anyhow::Result<()> {
+        let jobs = Jobs::default();
+        let (job, _) = jobs.begin("cuda13", 1).unwrap();
+        assert!(
+            jobs.register_when_idle::<()>(|| panic!("registration ran during install"))
+                .is_err()
+        );
+        assert!(job.begin_acquisition());
+        assert!(
+            jobs.register_when_idle::<()>(|| panic!("registration ran during acquisition"))
+                .is_err()
+        );
+        assert!(job.finalize());
+        assert!(
+            jobs.register_when_idle::<()>(|| panic!("registration ran during finalization"))
+                .is_err()
+        );
+        job.finish("complete", None);
+        let credential_free = jobs.register_when_idle(|| {
+            assert_eq!(jobs.snapshot()["source_registration_active"], true);
+            assert!(jobs.begin("cpu", 2).is_none());
+            assert!(
+                jobs.register_when_idle::<()>(|| panic!("competing registration ran"))
+                    .is_err()
+            );
+            Ok(3_u64)
+        })?;
+        assert_eq!(credential_free, 3);
+        assert_eq!(jobs.snapshot()["source_registration_active"], false);
+        assert!(
+            jobs.register_when_idle::<()>(|| anyhow::bail!("synthetic write failure"))
+                .is_err()
+        );
+        let (job, _) = jobs.begin("cpu", 2).unwrap();
+        drop(job);
+        assert!(jobs.register_when_idle(|| Ok(())).is_ok());
+        Ok(())
     }
 
     #[test]

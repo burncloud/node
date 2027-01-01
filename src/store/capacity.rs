@@ -30,6 +30,44 @@ pub(crate) fn caller_available_bytes(parent: &Path) -> Result<u64> {
     }
 }
 
+// A full cold deployment needs engine archive scratch, expansion and model
+// space. Group equal local capacity locations, then check each caller's
+// observed free space against the sum (not just its own allocation). No
+// existing cache bytes are credited in this advisory cold estimate.
+#[cfg(any(feature = "inference", test))]
+pub(crate) fn combined_cold_budget(
+    required: [u64; 3],
+    available: [u64; 3],
+    groups: [usize; 3],
+) -> Result<Value> {
+    let roles = ["engine-cache", "engine-install", "model-cache"];
+    let mut sums = [0_u64; 3];
+    let mut total = 0_u64;
+    for (i, group) in groups.iter().copied().enumerate() {
+        ensure!(
+            group <= i && groups[group] == group && required[i] > 0,
+            "invalid cold capacity group"
+        );
+        sums[group] = sums[group]
+            .checked_add(required[i])
+            .context("cold group storage overflow")?;
+        total = total
+            .checked_add(required[i])
+            .context("combined cold storage overflow")?;
+    }
+    let enough = (0..3).all(|i| available[i] >= sums[groups[i]]);
+    let legs: Vec<_> = (0..3)
+        .map(|i| {
+            json!({"role":roles[i],"group":groups[i],"required_bytes":required[i],
+                "available_bytes":available[i],"group_required_bytes":sums[groups[i]]})
+        })
+        .collect();
+    Ok(json!({
+        "status":if enough {"cold-combined-capacity-observed"} else {"cold-combined-insufficient"},
+        "cold_total_required_bytes":total,"legs":legs,"space_is_snapshot":true,"cache_credit_bytes":0
+    }))
+}
+
 fn check_capacity(required: u64, available: u64) -> Result<()> {
     if available < required {
         return Err(crate::diagnostics::DeploymentCode::Storage.error(format!(
@@ -83,6 +121,36 @@ pub(crate) fn preflight(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn combined_cold_budget_checks_all_three_resources_in_same_capacity_group() -> Result<()> {
+        let req = [100, 200, 400];
+        // Every standalone operation fits, but their same-volume sum does not.
+        let bad = combined_cold_budget(req, [699, 700, 900], [0, 0, 0])?;
+        assert_eq!(bad["status"], "cold-combined-insufficient");
+        assert_eq!(bad["cold_total_required_bytes"], 700);
+        assert_eq!(bad["legs"][2]["group_required_bytes"], 700);
+        assert_eq!(bad["cache_credit_bytes"], 0);
+        assert_eq!(
+            combined_cold_budget(req, [700, 700, 700], [0, 0, 0])?["status"],
+            "cold-combined-capacity-observed"
+        );
+        let mixed = combined_cold_budget(req, [500, 200, 500], [0, 1, 0])?;
+        assert_eq!(mixed["status"], "cold-combined-capacity-observed");
+        assert_eq!(mixed["legs"][0]["group_required_bytes"], 500);
+        assert_eq!(mixed["legs"][1]["group_required_bytes"], 200);
+        assert_eq!(
+            combined_cold_budget(req, [500, 199, 500], [0, 1, 0])?["status"],
+            "cold-combined-insufficient"
+        );
+        assert_eq!(
+            combined_cold_budget(req, req, [0, 1, 2])?["status"],
+            "cold-combined-capacity-observed"
+        );
+        assert!(combined_cold_budget([u64::MAX, 1, 1], [u64::MAX; 3], [0, 0, 0]).is_err());
+        assert!(combined_cold_budget(req, [u64::MAX; 3], [1, 1, 2]).is_err());
+        assert!(combined_cold_budget(req, [u64::MAX; 3], [0, 0, 1]).is_err());
+        Ok(())
+    }
     #[test]
     fn cold_model_capacity_uses_actual_filesystem_without_allocating() -> Result<()> {
         let root = tempfile::tempdir()?;

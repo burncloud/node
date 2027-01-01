@@ -216,32 +216,59 @@ pub(super) fn same_archive_capacity_group(first: &Path, second: &Path) -> Result
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        Ok(fs::metadata(first)?.dev() == fs::metadata(second)?.dev())
+        let first = fs::metadata(first)?;
+        let second = fs::metadata(second)?;
+        ensure!(
+            first.is_dir() && second.is_dir(),
+            "archive capacity requires directories"
+        );
+        Ok(first.dev() == second.dev())
     }
     #[cfg(windows)]
     {
-        use std::path::{Component, Prefix};
-        let drive = |path: &Path| -> Result<u8> {
-            let canonical = fs::canonicalize(path)?;
-            match canonical.components().next() {
-                Some(Component::Prefix(p)) => match p.kind() {
-                    Prefix::Disk(d) | Prefix::VerbatimDisk(d) => Ok(d.to_ascii_uppercase()),
-                    _ => anyhow::bail!("archive capacity requires an ordinary local Windows drive"),
-                },
-                _ => anyhow::bail!("archive capacity requires an ordinary local Windows drive"),
-            }
+        use std::{
+            os::windows::fs::OpenOptionsExt,
+            path::{Component, Prefix},
         };
-        // Canonical local DOS drive grouping is only a planning heuristic.
-        // Alternate drive aliases are not proof of distinct physical storage;
-        // each actual publication is independently capacity-checked again.
-        Ok(drive(first)? == drive(second)?)
+        let volume = |path: &Path| -> Result<u64> {
+            let canonical = fs::canonicalize(path)?;
+            ensure!(
+                matches!(canonical.components().next(), Some(Component::Prefix(p))
+                if matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))),
+                "archive capacity requires an ordinary local Windows drive"
+            );
+            // A DOS drive letter is an alias, not a volume identity. Open
+            // the actual local directory for metadata only, without requiring
+            // directory-listing, write or delete access. Canonical paths for
+            // alternate drive aliases on the same volume must still group.
+            let directory = fs::OpenOptions::new()
+                .access_mode(0x80) // FILE_READ_ATTRIBUTES only
+                .share_mode(1 | 2 | 4)
+                .custom_flags(0x0200_0000 | 0x0020_0000) // BACKUP_SEMANTICS | OPEN_REPARSE_POINT
+                .open(&canonical)?;
+            let info = winapi_util::file::information(&directory)?;
+            ensure!(
+                info.file_attributes() & 0x10 != 0 && info.file_attributes() & 0x400 == 0,
+                "archive capacity requires an ordinary local directory"
+            );
+            let serial = info.volume_serial_number();
+            ensure!(
+                serial != 0,
+                "archive capacity volume observation unavailable"
+            );
+            Ok(serial)
+        };
+        // Equal serials conservatively group even in case of collision. A
+        // different logical volume alone does not prove independent physical
+        // resources (quotas, thin provisioning, or shared physical disk).
+        Ok(volume(first)? == volume(second)?)
     }
 }
 
-/// Two simultaneous copies may live on separate storage (for example TEMP
-/// and the receiver cache). Same-device / same canonical-drive plans include
-/// their sum. Different drive prefixes on Windows do not prove physical
-/// independence, so the later actual copy always rechecks available space.
+/// Two simultaneous copies may live on separate logical volumes (for example
+/// TEMP and the receiver cache). Same-device / same-volume plans include
+/// their sum. Actual publication still checks capacity: separate logical
+/// volumes alone do not prove independent physical storage or quotas.
 /// Query both locations since caller quotas may differ. The piece table
 /// belongs to the first location.
 fn archive_two_copy_plan(
@@ -738,6 +765,28 @@ pub(super) fn registered_source(
     }
     let guard = open_private_dir(root, false)?;
     registered_from_guard(selection, &guard)
+}
+
+/// Last local authorization snapshot before new archive payload. Do not use
+/// the captured links if another committed generation is now current or the
+/// registry is missing/invalid. This is not remote source revocation and
+/// cannot serialize against a hostile same-user concurrent filesystem edit.
+pub(super) fn require_current_registration(
+    selection: &Selection,
+    captured: &RegisteredSource,
+) -> Result<()> {
+    use crate::diagnostics::DeploymentCode;
+    let current = captured
+        .path
+        .parent()
+        .and_then(|root| registered_source(selection, root).ok().flatten());
+    if !current.is_some_and(|c| {
+        c.generation == captured.generation && c.path == captured.path && c.links == captured.links
+    }) {
+        return Err(DeploymentCode::SourceChanged
+            .error("official engine source registration changed before acquisition"));
+    }
+    Ok(())
 }
 
 pub(super) fn register_source(
@@ -1557,6 +1606,17 @@ mod tests {
         );
         assert_eq!(tiny["second"]["space_is_snapshot"], true);
         assert!(fs::read_dir(&a)?.next().is_none() && fs::read_dir(&b)?.next().is_none());
+        let sentinel = root.path().join("not-a-directory");
+        fs::write(&sentinel, b"preserve")?;
+        assert!(same_archive_capacity_group(&a, &sentinel).is_err());
+        assert!(same_archive_capacity_group(&a, &root.path().join("absent")).is_err());
+        assert_eq!(fs::read(&sentinel)?, b"preserve");
+        // Nested differently named directories are on the same volume. No
+        // alias/mount creation or changes to the test machine are required.
+        let nested = b.join("中文 and spaces");
+        fs::create_dir(&nested)?;
+        assert!(same_archive_capacity_group(&a, &nested)?);
+        assert!(fs::read_dir(nested)?.next().is_none());
         Ok(())
     }
 
@@ -1785,13 +1845,21 @@ mod tests {
         let recorded = registered_source(&selection, &root)?.unwrap();
         assert_eq!(recorded.generation, 1);
         assert_eq!(recorded.links, links);
-        let old = recorded.path;
+        require_current_registration(&selection, &recorded)?;
+        let old = recorded.path.clone();
         let next = make_ticket('b')?;
         assert_eq!(register_source(&selection, &root, next.as_bytes())?, (2, 1));
+        let current = registered_source(&selection, &root)?.unwrap();
+        assert_eq!(current.links, vec![next.clone()]);
         assert_eq!(
-            registered_source(&selection, &root)?.unwrap().links,
-            vec![next.clone()]
+            crate::diagnostics::DeploymentCode::observed(
+                &require_current_registration(&selection, &recorded)
+                    .expect_err("stale registration accepted"),
+                crate::diagnostics::DeploymentCode::LocalSetup
+            ),
+            crate::diagnostics::DeploymentCode::SourceChanged
         );
+        require_current_registration(&selection, &current)?;
         assert_eq!(read_tickets(&old)?, links);
         let guard = open_private_dir(&root, false)?;
         // An interrupted registration leaves an uncommitted immutable file.
@@ -1805,6 +1873,7 @@ mod tests {
                 .generation,
             2
         );
+        require_current_registration(&selection, &current)?;
         assert_eq!(
             register_source(&selection, &root, first.as_bytes())?,
             (4, 1)
@@ -1819,6 +1888,7 @@ mod tests {
         write_private_new(&generation_path(&guard.path, 5, "tickets"), next.as_bytes())?;
         write_private_new(&generation_path(&guard.path, 5, "commit"), b"bad")?;
         assert!(registered_source(&selection, &root).is_err());
+        assert!(require_current_registration(&selection, &current).is_err());
         assert_eq!(read_tickets(&old)?, links);
         Ok(())
     }

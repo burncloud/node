@@ -625,6 +625,79 @@ async fn require_fresh_cuda_device(backend: Backend) -> Result<()> {
     Ok(())
 }
 
+fn observe_combined_cold_space(
+    selection: &Selection,
+    cache: &Path,
+    dest: &Path,
+    model_parent: &Path,
+    model_bytes: u64,
+) -> Result<serde_json::Value> {
+    let locations = [
+        storage_ancestor(cache)?,
+        storage_ancestor(dest.parent().context("missing engine destination parent")?)?,
+        storage_ancestor(model_parent)?,
+    ];
+    let mut groups = [0, 1, 2];
+    let mut available = [0_u64; 3];
+    for (i, location) in locations.iter().enumerate() {
+        available[i] = crate::p2p::once::available_workspace_bytes(location)?;
+        for (j, other) in locations.iter().take(i).enumerate() {
+            if peer::same_archive_capacity_group(location, other)? {
+                groups[i] = groups[j];
+                break;
+            }
+        }
+        for (j, other) in locations.iter().take(i).enumerate() {
+            ensure!(
+                (groups[i] == groups[j]) == peer::same_archive_capacity_group(location, other)?,
+                "inconsistent capacity group observation"
+            );
+        }
+    }
+    let metadata = 33_u64
+        .checked_mul(model_bytes.div_ceil(1024 * 1024))
+        .context("model metadata estimate overflow")?;
+    let required = [
+        cold_engine_cache_bytes(selection)?,
+        engine_expansion_bytes(selection)?,
+        crate::store::capacity::required_bytes(model_bytes, metadata)?,
+    ];
+    let mut plan = crate::store::capacity::combined_cold_budget(required, available, groups)?;
+    let payload = selection
+        .assets
+        .iter()
+        .try_fold(model_bytes, |total, asset| {
+            total
+                .checked_add(asset.bytes)
+                .context("fixed deployment payload overflow")
+        })?;
+    plan["schema"] = json!(1);
+    plan["profile"] = json!("qwen3-4b");
+    plan["backend"] = json!("cuda13");
+    plan["payload_bytes"] = json!(payload);
+    plan["grouping_basis"] = json!(if cfg!(windows) {
+        "local-volume-serial"
+    } else {
+        "filesystem-device-id"
+    });
+    Ok(plan)
+}
+
+/// Read-only worst-case cold estimate for the exact local CUDA catalog and
+/// fixed Qwen profile. It does not authorize acquisition, reserve space or
+/// replace the phase-specific preflights. Warm data is never assumed free.
+pub(crate) fn fixed_cuda_cold_space(model_parent: &Path) -> Result<serde_json::Value> {
+    let selection = Selection::current(Backend::Cuda13)?;
+    let dest = serve_destination(None, Backend::Cuda13)?;
+    let cache = engine_peer_cache_path(
+        Backend::Cuda13,
+        crate::config::var_os("BURNCLOUD_ENGINE_PEER_CACHE_DIR").map(PathBuf::from),
+    )?;
+    let profile =
+        crate::hardware::profile("qwen3-4b").context("fixed model profile unavailable")?;
+    observe_combined_cold_space(&selection, &cache, &dest, model_parent, profile.bytes)
+}
+
 fn preflight_engine_view(
     backend: Backend,
     hardware: &crate::hardware::Hardware,
@@ -638,6 +711,7 @@ fn preflight_engine_view(
     let storage = observe_engine_storage(&selection, &cache, &dest)?;
     Ok(json!({
         "device":device_preflight(backend,hardware),
+        "device_reason":backend.is_cuda().then(||crate::hardware::cuda_candidate_reason(hardware)),
         "storage":match storage {
             Some(estimate)=>estimate.public()?,
             None=>json!({"status":"existing-install-unverified","space_is_snapshot":true}),
@@ -716,6 +790,7 @@ impl BrowserInstall {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(e.into()),
         }
+        peer::require_current_registration(&self.selection, &self.registered)?;
         let receipt = peer::receive_links_observed(
             &self.selection,
             self.registered.links.clone(),
@@ -927,6 +1002,7 @@ pub(crate) fn ui_plan(
                 preflight_engine_view(backend, hardware).unwrap_or_else(|_| {
                     json!({
                         "device":device_preflight(backend,hardware),
+                        "device_reason":backend.is_cuda().then(||crate::hardware::cuda_candidate_reason(hardware)),
                         "storage":{"status":"unavailable","space_is_snapshot":true},
                         "scope":"read-only conservative local deployment preflight unavailable"
                     })
@@ -1199,6 +1275,7 @@ async fn ensure_installed_from_selected_source(
             ));
         }
         let (receipt, generation) = if let Some(registered) = registered {
+            peer::require_current_registration(&selection, &registered)?;
             let receipt = peer::receive_links(
                 &selection,
                 registered.links,
@@ -2563,6 +2640,35 @@ mod tests {
         assert_eq!(e.public()?["status"], "warm-cache-deferred");
         e.install_available -= 1;
         assert_eq!(e.public()?["status"], "insufficient");
+        Ok(())
+    }
+
+    #[test]
+    fn combined_fixed_cuda_cold_probe_is_read_only_for_three_destinations() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let root = root.path().canonicalize()?;
+        let cache = root.join("private-engine-cache");
+        let dest = root.join("private-engine-install");
+        let model = root.join("private-model-cache");
+        let s = Selection::for_platform("windows", "x86_64", Backend::Cuda13)?;
+        let plan = observe_combined_cold_space(&s, &cache, &dest, &model, 2_497_280_256)?;
+        assert_eq!(plan["payload_bytes"], 3_154_468_385_u64);
+        let legs = plan["legs"].as_array().context("three capacity legs")?;
+        assert_eq!(legs.len(), 3);
+        assert!(legs.iter().all(|leg| leg["group"] == 0
+            && leg["group_required_bytes"] == plan["cold_total_required_bytes"]));
+        assert_eq!(legs[0]["required_bytes"], cold_engine_cache_bytes(&s)?);
+        assert_eq!(legs[1]["required_bytes"], engine_expansion_bytes(&s)?);
+        assert_eq!(
+            legs[2]["required_bytes"],
+            crate::store::capacity::required_bytes(
+                2_497_280_256,
+                33 * 2_497_280_256_u64.div_ceil(1024 * 1024)
+            )?
+        );
+        assert!(plan["cold_total_required_bytes"].as_u64().unwrap() > 3_154_468_385);
+        assert!(!plan.to_string().contains("private-"));
+        assert_eq!(fs::read_dir(&root)?.count(), 0);
         Ok(())
     }
 

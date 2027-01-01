@@ -884,6 +884,12 @@ async fn pinned_receive_stream_reports_stall_and_cancel_resume_retains_local_tas
         )
         .await?;
     assert_eq!(resumed["local_resource_task_id"], task_id);
+    let owned = &resumed["transfer_accounting"];
+    assert_eq!(owned["local_resource_task_id"], task_id);
+    assert_eq!(owned["reused_bytes"], 4 * MIB as u64);
+    assert_eq!(owned["peer_bytes"], data.len() as u64 - 4 * MIB as u64);
+    assert_eq!(owned["origin_bytes"], 0);
+    assert_eq!(owned["completed"], data.len() as u64);
     let status = receiver.status().await?;
     assert_eq!(status["last"]["local_resource_task_id"], task_id);
     assert_eq!(status["last"]["reused_bytes"], 4 * MIB as u64);
@@ -2258,6 +2264,35 @@ async fn receive_native_engine_archive(relay: Option<iroh::RelayUrl>) -> Result<
             assert_eq!(joined["job_id"], id);
             let active_guard = read_guard().await?;
             assert_eq!(active_guard["previous_job_id"], id);
+            // Real same-origin source registration must not change the
+            // captured authorization while an install owns its local slot.
+            let competing_source = client
+                .post(&endpoint)
+                .header("Origin", url.as_str())
+                .json(&request("vulkan", true))
+                .send()
+                .await?;
+            assert_eq!(competing_source.status(), StatusCode::BAD_REQUEST);
+            let refused: Value = competing_source.json().await?;
+            assert_eq!(
+                refused,
+                json!({"error":"official engine source registration refused"})
+            );
+            let current_plan: Value = client
+                .get(format!("{url}/api/recommendations"))
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+            assert!(
+                current_plan["official_engine_plan"]["choices"]
+                    .as_array()
+                    .context("engine choices")?
+                    .iter()
+                    .any(|c| c["backend"] == "vulkan" && c["source_generation"] == 1)
+            );
+            assert_eq!(read_guard().await?, active_guard);
             for body in [
                 install_body(2, true, &accepted_guard),
                 install_body(1, true, &active_guard),
@@ -3320,6 +3355,100 @@ async fn concurrent_same_weight_install_is_single_transaction_and_warm_verify_is
 }
 
 #[tokio::test]
+async fn distinct_pinned_receipts_keep_exact_accounting_when_global_last_changes() -> Result<()> {
+    // Two actual native, authorized test sources, separate synthetic weights;
+    // no WAN/real model/owner credential or GPU claim. A global last-progress
+    // slot can represent only one request, whereas both receipts must bind.
+    let tmp = tempdir()?;
+    let receiver = Daemon::with_mode(
+        &tmp.path().join("receiver"),
+        None,
+        None,
+        None,
+        Some("receive-direct"),
+    )
+    .await?;
+    let a = weights(5);
+    let b = weights(9);
+    let ha = digest(&a);
+    let hb = digest(&b);
+    assert_ne!(ha, hb);
+    let sa = Arc::new(AtomicU64::new(0));
+    let sb = Arc::new(AtomicU64::new(0));
+    let (seed_a, ticket_a, cap_a, mut sessions_a) = native_seed_fault_counted(
+        a.clone(),
+        None,
+        SeedFault::None,
+        Arc::new(AtomicU64::new(0)),
+        Some(sa.clone()),
+    )
+    .await?;
+    let (seed_b, ticket_b, cap_b, mut sessions_b) = native_seed_fault_counted(
+        b.clone(),
+        None,
+        SeedFault::None,
+        Arc::new(AtomicU64::new(0)),
+        Some(sb.clone()),
+    )
+    .await?;
+    let ra = json!({"model":"owned-a","tickets":[ticket_a],"replace":false,"stream":false,"expected_digest":ha,"expected_bytes":a.len()});
+    let rb = json!({"model":"owned-b","tickets":[ticket_b],"replace":false,"stream":false,"expected_digest":hb,"expected_bytes":b.len()});
+    let (got_a, got_b) = tokio::join!(
+        receiver.post("p2p/fetch", ra),
+        receiver.post("p2p/fetch", rb)
+    );
+    let got_a = got_a?;
+    let got_b = got_b?;
+    for (receipt, name, pin, expected, sent) in [
+        (&got_a, "owned-a:latest", &ha, a.len() as u64, sa),
+        (&got_b, "owned-b:latest", &hb, b.len() as u64, sb),
+    ] {
+        assert_eq!(receipt["status"], "success");
+        assert_eq!(receipt["independent_pin_verified"], true);
+        let v = &receipt["transfer_accounting"];
+        assert_eq!(v["schema"], 1);
+        assert_eq!(v["model"], name);
+        assert_eq!(v["digest"], *pin);
+        assert_eq!(v["total"], expected);
+        assert_eq!(v["completed"], expected);
+        assert_eq!(v["peer_bytes"], expected);
+        assert_eq!(v["origin_bytes"], 0);
+        assert_eq!(v["reused_bytes"], 0);
+        assert_eq!(
+            v["local_resource_task_id"],
+            receipt["local_resource_task_id"]
+        );
+        assert_eq!(v.as_object().context("typed receipt")?.len(), 11);
+        assert_eq!(sent.load(Ordering::Relaxed), expected);
+        receiver.verify(name, pin).await?;
+    }
+    let state = receiver.status().await?;
+    let ida = &got_a["local_resource_task_id"];
+    let idb = &got_b["local_resource_task_id"];
+    assert_ne!(ida, idb);
+    assert!(
+        state["last"]["local_resource_task_id"] == *ida
+            || state["last"]["local_resource_task_id"] == *idb
+    );
+    assert_eq!(state["active"], json!([]));
+    assert_eq!(state["downloaded"], (a.len() + b.len()) as u64);
+    assert_eq!(state["uploaded"], 0);
+    sessions_a.abort_all();
+    sessions_b.abort_all();
+    seed_a.close().await;
+    seed_b.close().await;
+    receiver.kill().await?;
+    assert_no_test_capability(tmp.path(), &ticket_a, &cap_a)?;
+    assert_no_test_capability(tmp.path(), &ticket_b, &cap_b)?;
+    eprintln!(
+        "independent terminal receipts: {} + {} direct peer bytes; unrelated global last slot did not bind both",
+        a.len(),
+        b.len()
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn abrupt_exit_resumes_only_verified_pieces() -> Result<()> {
     // D14 engineering fixture: use the same controlled synthetic GGUF and
     // actual process restart, but preserve >=64 MiB even after corrupting
@@ -3400,6 +3529,12 @@ async fn abrupt_exit_resumes_only_verified_pieces() -> Result<()> {
     assert_eq!(last["local_resource_task_id"], original_task);
     let reused = last["reused_bytes"].as_u64().context("no resume counter")?;
     assert_eq!(reused, verified as u64);
+    let owned = &result["transfer_accounting"];
+    assert_eq!(owned["local_resource_task_id"], original_task);
+    assert_eq!(owned["reused_bytes"], reused);
+    assert_eq!(owned["peer_bytes"], data.len() as u64 - reused);
+    assert_eq!(owned["origin_bytes"], 0);
+    assert_eq!(owned["completed"], data.len() as u64);
     assert!(!part.exists() && !map.exists());
     assert_eq!(
         last["peer_bytes"].as_u64().unwrap() + reused,

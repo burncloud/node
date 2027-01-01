@@ -39,3 +39,56 @@ GPU, WAN, commercial deployment, browser-to-installed-device authentication
 or D06 automatic authority proof. An authenticated account/device/intent,
 service-side policy and explicit price/consent contract remain external
 integration prerequisites (D04/D05/D12).
+
+## Read-only complete cold CUDA deployment capacity (D03/D04)
+
+For the exact available local CUDA catalog, the hardware/model panel now
+combines the fixed official engine pair and Qwen3-4B model. It shows the
+actual pinned payload total and separate conservative archive scratch,
+engine expansion and model-cache budgets, including metadata allowances.
+Locations observed on a common filesystem device (Unix) or local directory-handle
+volume serial (Windows) must satisfy the **sum** of the group at every
+caller-available-space observation. Three individually feasible allocations
+do not imply that their same-volume sum fits. Equal serials are grouped conservatively even if they collide; different
+logical volumes are not proof of independent physical storage. No paths or credentials
+are exposed, no directories are created by the plan, and no logical
+checkpoint sizes or existing unverified bytes are credited.
+
+The combined view is a worst-case **cold** planning snapshot, not a
+reservation or an authorization. Explicit standalone engine installation
+keeps its independent preflight; an existing or sparse resume is not
+required to allocate another full cold cache solely to resume. Each actual
+phase must recheck capacity and verify its pinned resource. The existing
+separate source and engine-startup controls remain unchanged. A future
+automatic authenticated combined deployment must re-evaluate this plan
+and stop before cold acquisition if insufficient. The advisory view and
+synthetic three-location controls are not evidence of commercial D06 or a
+one-click signed Windows first launch.
+
+## Terminal P2P receipt binding (D17/D22)
+
+Each independently pinned model fetch now returns its own exact redacted
+terminal accounting after manifest commit, checked against model identity,
+resource-task ID, verified bytes and zero origin. A distinct weight may finish
+concurrently and overwrite the network-wide `last` diagnostic slot. That
+slot is not authoritative for a particular deployment. The starter browser
+accepts only the typed terminal receipt from its own request with the same
+observed task ID; missing, changed, mismatched or non-zero-origin evidence
+stops deployment. The projection does not contain source identities, raw
+errors or credentials. No new authorization is issued. Controlled concurrent
+local receiver tests use two synthetic verified weights; no WAN, GPU, service
+issuer or commercial acceptance follows from that component test.
+
+## Complete fixed 4B hardware estimate before engine install
+
+The read-only complete-cold plan distinguishes probe busy/missing/invalid,
+no observed device, visibility filters, ambiguous device choice, unverified
+compute/MIG range, unknown versus below-threshold driver, and no available
+GPU memory. The fixed CUDA 4B sample additionally checks at least 6 GiB
+observed free GPU memory and 4 GiB observed host headroom even without an
+active engine. Neither threshold estimates model compatibility or reserves
+capacity. A missing observation is not labelled incompatible. The UI shows
+why the complete cold path should not begin, and separately displays the
+standalone engine preflight. No new source authorization or fallback is
+created; real engine start, weight verification and full GPU offload remain
+required. No driver, OS or device setting is changed.

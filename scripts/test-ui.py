@@ -161,6 +161,89 @@ def test(args, base, runtime, capture_dir=None):
             page.locator('#smartRefresh').click()
             expect(page.locator('[data-engine-backend="cpu"]')).to_contain_text('Current verified external engine')
             passed('invalid engine plan fails closed and actual local plan recovers')
+            # The complete cold budget is an advisory for all three files;
+            # this synthetic plan proves the browser recomputes shared-volume
+            # sums and cannot show sufficient from disjoint standalone checks.
+            count = page.evaluate('''() => {
+                const archive=657188129,model=starterPins['qwen3-4b'].bytes;
+                const req=[2*archive+100,500,model+16*1024*1024+33*Math.ceil(model/(1024*1024))];
+                const total=req.reduce((a,n)=>a+n,0),choice={backend:'cuda13',archive_bytes:archive};
+                const v={schema:1,profile:'qwen3-4b',backend:'cuda13',payload_bytes:archive+model,
+                    status:'cold-combined-insufficient',cold_total_required_bytes:total,space_is_snapshot:true,
+                    cache_credit_bytes:0,grouping_basis:'local-volume-serial',
+                    legs:['engine-cache','engine-install','model-cache'].map((role,i)=>(
+                        {role,group:0,required_bytes:req[i],available_bytes:total-1,group_required_bytes:total}))};
+                const view=el('div','');
+                showFixedCudaColdSpace({choices:[choice],fixed_cuda_cold_space:v},view);
+                if(view.firstElementChild.dataset.fixedCudaColdSpace!=='cold-combined-insufficient'||
+                    !view.textContent.includes('Insufficient space for complete cold deployment'))throw Error('combined shortage not shown');
+                let n=1;
+                for(const leg of v.legs)leg.available_bytes=total;
+                v.status='cold-combined-capacity-observed';view.replaceChildren();
+                showFixedCudaColdSpace({choices:[choice],fixed_cuda_cold_space:v},view);
+                if(view.firstElementChild.dataset.fixedCudaColdSpace!=='cold-combined-capacity-observed')throw Error('combined capacity not shown');n++;
+                v.legs[1].group_required_bytes-=1;view.replaceChildren();
+                showFixedCudaColdSpace({choices:[choice],fixed_cuda_cold_space:v},view);
+                if(view.firstElementChild.dataset.fixedCudaColdSpace!=='unavailable')throw Error('inconsistent group sum accepted');n++;
+                return n;
+            }''')
+            assert count==3 and api(base, '/api/engine/install')['phase']=='idle'
+            cuda_hardware_controls=page.evaluate('''() => {
+                const v={schema:1,profile:'qwen3-4b',backend:'cuda13',status:'cold-hardware-estimate-observed',
+                    device_reason:'cuda-candidate-observed',driver_branch_minimum:620,available_gpu_bytes:6*1024**3,required_gpu_bytes:6*1024**3,
+                    available_host_bytes:4*1024**3,required_host_bytes:4*1024**3,actual_gpu_execution_verified:false,observation_is_snapshot:true};
+                const view=el('div','');showFixedCudaColdHardware(view,v);
+                if(view.dataset.fixedCudaColdHardware!=='cold-hardware-estimate-observed'||!view.textContent.includes('real full-GPU inference still required'))throw Error('hardware estimate not shown');
+                let n=1;
+                for(const reason of Object.keys(cudaDeviceReasons).filter(r=>r!=='cuda-candidate-observed')){
+                    const bad={...v,device_reason:reason,status:'cold-hardware-ineligible-or-unobserved'};view.replaceChildren();showFixedCudaColdHardware(view,bad);
+                    if(view.dataset.fixedCudaColdHardware!==bad.status||!view.textContent.includes('do not begin full cold deployment'))throw Error('reason missing');n++;
+                }
+                for(const bad of [{...v,available_gpu_bytes:6*1024**3-1},{...v,available_host_bytes:null},{...v,actual_gpu_execution_verified:true},{...v,device_reason:'untrusted'}]){
+                    view.replaceChildren();showFixedCudaColdHardware(view,bad);
+                    if(view.dataset.fixedCudaColdHardware!=='unavailable')throw Error('inconsistent preflight accepted');n++;
+                }
+                if(enginePreflightAllows({backend:'cuda13',local_preflight:{device:'cuda-candidate-observed',device_reason:'driver-branch-below-required',storage:{status:'cold-capacity-observed',cache_required_if_cold:1,install_required:1,cache_available:2,install_available:2,same_capacity_group:true,space_is_snapshot:true}}}))throw Error('inconsistent device allowed');n++;
+                return n;
+            }''')
+            assert cuda_hardware_controls==16
+            passed('fixed CUDA cold hardware preflight displays specific refusal without claiming GPU readiness')
+            blocked_registration=page.evaluate('''() => {
+                const old=[engineSourceBusy,engineInstallBusy,engineInstallPhase,engineRegistrationObserved];let n=0;
+                try {
+                    engineSourceBusy=false;engineInstallBusy=false;engineRegistrationObserved=false;
+                    for(const phase of ['unknown','acquiring','cancelling','finalizing']){
+                        engineInstallPhase=phase;if(!sourceRegistrationBlocked())throw Error('active install source rotation permitted');n++;
+                    }
+                    engineInstallPhase='idle';if(sourceRegistrationBlocked())throw Error('idle source registration refused');n++;
+                    engineInstallBusy=true;if(!sourceRegistrationBlocked())throw Error('pending install source rotation permitted');n++;
+                    engineInstallBusy=false;engineSourceBusy=true;if(!sourceRegistrationBlocked())throw Error('competing source registration permitted');n++;
+                    engineSourceBusy=false;engineRegistrationObserved=true;if(!sourceRegistrationBlocked())throw Error('other tab registration permitted');n++;
+                    return n;
+                } finally {[engineSourceBusy,engineInstallBusy,engineInstallPhase,engineRegistrationObserved]=old;}
+            }''')
+            assert blocked_registration==8
+            passed('source registration and installation controls are mutually exclusive while active')
+            # A terminal receipt carries its own transfer accounting; the
+            # network-wide 'last' is allowed to represent another request.
+            binding_controls=page.evaluate('''() => {
+                const p={model:'fixture:latest',sha256:'a'.repeat(64),bytes:100},task='b'.repeat(64);
+                const receipt={status:'success',independent_pin_verified:true,digest:'sha256:'+p.sha256,bytes:100,
+                    local_resource_task_id:task,transfer_accounting:{schema:1,model:p.model,digest:'sha256:'+p.sha256,total:100,
+                    completed:100,local_resource_task_id:task,peer_bytes:70,reused_bytes:30,origin_bytes:0,elapsed_ms:1000,speed_bps:70}};
+                if(!starterTransferProof(receipt,p,task))throw Error('exact owned receipt refused');
+                let n=1;
+                const check=(mutate)=>{const copy=structuredClone(receipt);mutate(copy);if(starterTransferProof(copy,p,task))throw Error('bad owned receipt accepted');n++;};
+                check(v=>delete v.transfer_accounting);check(v=>v.transfer_accounting.local_resource_task_id='c'.repeat(64));
+                check(v=>v.local_resource_task_id='c'.repeat(64));check(v=>v.transfer_accounting.origin_bytes=1);
+                check(v=>v.transfer_accounting.peer_bytes=71);check(v=>v.transfer_accounting.model='foreign:latest');
+                check(v=>v.transfer_accounting.sources=[]);check(v=>v.transfer_accounting.elapsed_ms=null);
+                if(starterTransferProof({last:receipt.transfer_accounting},p,task)||starterTransferProof(receipt,p,null))throw Error('global or missing binding accepted');n+=2;
+                return n;
+            }''')
+            assert binding_controls==11
+            passed('per-request terminal P2P accounting binds pin, source bytes and task without global last')
+            passed('combined fixed three-resource cold budget shared-volume shortage and invalid plan; no transfer')
             # Exercise explicit browser registration without real private
             # tickets, source mutation or network: this isolated test service
             # has P2P disabled. Plan presentation is synthetic, API denial real.

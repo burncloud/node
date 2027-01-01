@@ -152,6 +152,7 @@ fn engine_source_registration_requires_unambiguous_consent_json() {
 #[cfg(feature = "inference")]
 async fn engine_source_register(
     State(app): State<App>,
+    axum::Extension(jobs): axum::Extension<engine_install::Jobs>,
     headers: axum::http::HeaderMap,
     raw: Bytes,
 ) -> Response {
@@ -185,7 +186,12 @@ async fn engine_source_register(
     // Never expose parser errors, home paths, capability strings, or
     // raw request bodies. Registering source metadata opens no connection.
     match tokio::task::spawn_blocking(move || {
-        crate::external_engine::install::register_browser_source(&request.backend, &request.tickets)
+        jobs.register_when_idle(|| {
+            crate::external_engine::install::register_browser_source(
+                &request.backend,
+                &request.tickets,
+            )
+        })
     })
     .await
     {
@@ -361,9 +367,19 @@ pub fn router(
                         Some(gpu_offload_supported), Some(inference_available)
                     ).await;
                     #[cfg(feature = "inference")]
-                    let plan = crate::external_engine::install::ui_plan(
+                    let mut plan = crate::external_engine::install::ui_plan(
                         &report.hardware, running_backend.as_deref(), allow_persistent_sources
                     ).unwrap_or_else(|_| json!({"schema":1,"status":"unavailable"}));
+                    #[cfg(feature = "inference")]
+                    if plan["choices"].as_array().is_some_and(|choices|
+                        choices.iter().any(|choice| choice["backend"] == "cuda13"))
+                    {
+                        plan["fixed_cuda_cold_hardware"] = crate::hardware::fixed_cuda_cold_hardware(&report.hardware);
+                        plan["fixed_cuda_cold_space"] = crate::hardware::profile("qwen3-4b")
+                            .and_then(|p| app.store.path(&p.digest()).ok())
+                            .and_then(|path| crate::external_engine::install::fixed_cuda_cold_space(path.parent()?).ok())
+                            .unwrap_or_else(|| json!({"schema":1,"status":"unavailable"}));
+                    }
                     #[cfg(not(feature = "inference"))]
                     let plan = json!({"schema":1,"status":"peer_only"});
                     report.official_engine_plan = Some(plan);

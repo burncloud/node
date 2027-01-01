@@ -112,6 +112,8 @@ NSIS 参考：[!uninstfinalize / !finalize](https://nsis.sourceforge.io/Docs/Cha
 
 参考：[Microsoft SignTool](https://learn.microsoft.com/en-us/windows/win32/seccrypto/signtool) 与 [Get-AuthenticodeSignature](https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.security/get-authenticodesignature)。
 
+正式签名后与官网/Console 的四字段发行记录及原件交接见 [Node → Console D02 交接](console-release-handoff.md)。未签或未获批准时保持官网发行记录为 `null`。
+
 #### 独立三件签名校验入口（只读、不执行安装）
 
 从获授权签名服务的独立记录取得三个角色各自的签后 SHA-256、精确字节数、
