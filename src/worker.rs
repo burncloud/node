@@ -1395,6 +1395,87 @@ async fn models(State(worker): State<Worker>) -> Json<Value> {
     }
     Json(result)
 }
+// serde_json::Value alone overwrites duplicate object members. Reject
+// ambiguous wire input (including nested template assertions) before
+// validating the closed shared request or consuming an attempt/admission.
+struct UniqueChatValue(Value);
+impl<'de> Deserialize<'de> for UniqueChatValue {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        use serde::de::{Error as _, MapAccess, SeqAccess, Visitor};
+        struct UniqueVisitor;
+        impl<'de> Visitor<'de> for UniqueVisitor {
+            type Value = UniqueChatValue;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("unambiguous JSON value")
+            }
+            fn visit_bool<E: serde::de::Error>(
+                self,
+                v: bool,
+            ) -> std::result::Result<Self::Value, E> {
+                Ok(UniqueChatValue(Value::Bool(v)))
+            }
+            fn visit_i64<E: serde::de::Error>(self, v: i64) -> std::result::Result<Self::Value, E> {
+                Ok(UniqueChatValue(Value::Number(v.into())))
+            }
+            fn visit_u64<E: serde::de::Error>(self, v: u64) -> std::result::Result<Self::Value, E> {
+                Ok(UniqueChatValue(Value::Number(v.into())))
+            }
+            fn visit_f64<E: serde::de::Error>(self, v: f64) -> std::result::Result<Self::Value, E> {
+                let number = serde_json::Number::from_f64(v)
+                    .ok_or_else(|| E::custom("nonfinite JSON number"))?;
+                Ok(UniqueChatValue(Value::Number(number)))
+            }
+            fn visit_str<E: serde::de::Error>(
+                self,
+                v: &str,
+            ) -> std::result::Result<Self::Value, E> {
+                Ok(UniqueChatValue(Value::String(v.to_owned())))
+            }
+            fn visit_string<E: serde::de::Error>(
+                self,
+                v: String,
+            ) -> std::result::Result<Self::Value, E> {
+                Ok(UniqueChatValue(Value::String(v)))
+            }
+            fn visit_unit<E: serde::de::Error>(self) -> std::result::Result<Self::Value, E> {
+                Ok(UniqueChatValue(Value::Null))
+            }
+            fn visit_seq<A: SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                let mut out = Vec::new();
+                while let Some(v) = seq.next_element::<UniqueChatValue>()? {
+                    out.push(v.0);
+                }
+                Ok(UniqueChatValue(Value::Array(out)))
+            }
+            fn visit_map<A: MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                let mut out = serde_json::Map::new();
+                while let Some(k) = map.next_key::<String>()? {
+                    if out.contains_key(&k) {
+                        return Err(A::Error::custom("duplicate JSON member"));
+                    }
+                    out.insert(k, map.next_value::<UniqueChatValue>()?.0);
+                }
+                Ok(UniqueChatValue(Value::Object(out)))
+            }
+        }
+        deserializer.deserialize_any(UniqueVisitor)
+    }
+}
+
+fn parse_shared_chat(raw: &[u8]) -> Option<Value> {
+    serde_json::from_slice::<UniqueChatValue>(raw)
+        .ok()
+        .map(|value| value.0)
+}
+
 fn checked_request(mut b: Value, model: &str, cap: u64) -> Result<Value> {
     let obj = b.as_object().context("expected JSON object")?;
     for k in obj.keys() {
@@ -1417,6 +1498,8 @@ fn checked_request(mut b: Value, model: &str, cap: u64) -> Result<Value> {
                     | "n"
                     | "think"
                     | "response_format"
+                    | "chat_template_kwargs"
+                    | "modalities"
             ),
             "unsupported Worker chat field"
         );
@@ -1427,6 +1510,20 @@ fn checked_request(mut b: Value, model: &str, cap: u64) -> Result<Value> {
     ensure!(
         obj.get("think").is_none_or(|v| v.as_bool() == Some(false)),
         "shared Worker requires non-thinking mode"
+    );
+    // Router's fixed Qwen metering adapter explicitly sends this exact
+    // non-thinking assertion. It is not a template customization surface:
+    // consume the closed shape and keep our independent hard-thinking
+    // policy. The public text adapter can likewise assert text modality
+    // without changing the bytes presented to the pinned tokenizer.
+    ensure!(
+        obj.get("chat_template_kwargs")
+            .is_none_or(|v| v == &json!({"enable_thinking":false})),
+        "shared Worker only accepts the exact hard non-thinking template assertion"
+    );
+    ensure!(
+        obj.get("modalities").is_none_or(|v| v == &json!(["text"])),
+        "shared Worker supports only exact text modality"
     );
     ensure!(
         obj.get("response_format")
@@ -1493,6 +1590,8 @@ fn checked_request(mut b: Value, model: &str, cap: u64) -> Result<Value> {
     };
     ensure!(n > 0 && n <= cap, "Worker token limit exceeded");
     b.as_object_mut().unwrap().remove("service_tier");
+    b.as_object_mut().unwrap().remove("chat_template_kwargs");
+    b.as_object_mut().unwrap().remove("modalities");
     b.as_object_mut().unwrap().remove("max_completion_tokens");
     b["max_tokens"] = json!(n);
     b["think"] = json!(false);
@@ -1526,8 +1625,7 @@ async fn chat(State(worker): State<Worker>, headers: HeaderMap, raw: Bytes) -> R
         )
             .into_response();
     }
-    let b = match serde_json::from_slice(&raw)
-        .ok()
+    let b = match parse_shared_chat(&raw)
         .and_then(|b| checked_request(b, &worker.0.config.model, worker.0.config.max_tokens).ok())
         .filter(|b| {
             !crate::qwen_profile::fixed(&worker.0.config.digest)
@@ -2476,6 +2574,71 @@ mod tests {
         bad["max_tokens"] = json!(1);
         bad["max_completion_tokens"] = json!(1);
         assert!(checked_request(bad, model, 32).is_err());
+    }
+
+    #[test]
+    fn shared_chat_wire_rejects_duplicate_nested_members_and_nonfinite_values() {
+        let good = br#"{"model":"m","temperature":0.25,"chat_template_kwargs":{"enable_thinking":false},"messages":[{"role":"user","content":"abc"}],"modalities":["text"]}"#;
+        assert_eq!(
+            parse_shared_chat(good),
+            serde_json::from_slice::<Value>(good).ok()
+        );
+        for invalid in [
+            &br#"{"model":"m","model":"m"}"#[..],
+            &br#"{"chat_template_kwargs":{"enable_thinking":true,"enable_thinking":false}}"#[..],
+            &br#"{"messages":[{"role":"system","role":"user","content":"a"}]}"#[..],
+            &br#"{"messages":[{"role":"user","content":"a","content":"b"}]}"#[..],
+            &br#"{"temperature":NaN}"#[..],
+            &br#"{"temperature":1e309}"#[..],
+            &br#"{"a":1} {"b":2}"#[..],
+        ] {
+            assert!(parse_shared_chat(invalid).is_none());
+        }
+    }
+
+    #[test]
+    fn router_exact_qwen_template_and_text_assertions_are_not_customization() {
+        let model = "router-contract:latest";
+        let base = json!({"model":model,"messages":[{"role":"user","content":"7 times 8"}],
+            "max_tokens":64,"stream":true,"stream_options":{"include_usage":true},
+            "service_tier":"default"});
+        let plain = checked_request(base.clone(), model, 64).unwrap();
+        let mut compatible = base.clone();
+        compatible["chat_template_kwargs"] = json!({"enable_thinking":false});
+        compatible["modalities"] = json!(["text"]);
+        let normalized = checked_request(compatible, model, 64).unwrap();
+        assert_eq!(normalized, plain);
+        assert_eq!(normalized["think"], false);
+        assert_eq!(normalized["truncate"], false);
+        for invalid in [
+            json!(null),
+            json!(false),
+            json!({}),
+            json!({"enable_thinking":true}),
+            json!({"enable_thinking":"false"}),
+            json!({"enable_thinking":false,"extra":1}),
+            json!({"other":false}),
+        ] {
+            let mut request = base.clone();
+            request["chat_template_kwargs"] = invalid;
+            assert!(checked_request(request, model, 64).is_err());
+        }
+        for invalid in [
+            json!(null),
+            json!("text"),
+            json!([]),
+            json!(["audio"]),
+            json!(["text", "audio"]),
+            json!(["text", "text"]),
+        ] {
+            let mut request = base.clone();
+            request["modalities"] = invalid;
+            assert!(checked_request(request, model, 64).is_err());
+        }
+        let mut contradiction = base;
+        contradiction["chat_template_kwargs"] = json!({"enable_thinking":false});
+        contradiction["think"] = json!(true);
+        assert!(checked_request(contradiction, model, 64).is_err());
     }
 
     #[test]

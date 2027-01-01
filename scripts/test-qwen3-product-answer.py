@@ -241,26 +241,64 @@ def shared_corpus(server, key, name):
     prior_rows=frozen["rows"]
     require(len(vectors)==len(prior_rows)==7,"expected seven synthetic reference rows")
     references={row["case"]:v for row,v in zip(prior_rows,vectors)}
+    # Retain the immutable seven historical vectors as controls, but do not
+    # demand a particular JSON whitespace from a newly sampled real CPU.
+    # Independently re-encode each actual raw response and exact live history
+    # with the pinned upstream tokenizer (test-only, no runtime dependency).
+    from tokenizers import Tokenizer, __version__ as tokenizer_version
+    tokenizer_path=Path(os.environ["BURNCLOUD_TEST_QWEN_TOKENIZER"])
+    require(tokenizer_version=="0.22.1" and tokenizer_path.stat().st_size==11422654
+            and sha(tokenizer_path)==frozen["tokenizer_sha256"],
+            "independent tokenizer version or pin differs")
+    tokenizer=Tokenizer.from_file(str(tokenizer_path))
+    def reference_ids(messages,raw):
+        require(all(type(m) is dict and set(m)=={"role","content"} and
+                    m["role"] in ("user","assistant") and type(m["content"]) is str
+                    and not re.search(r"<\|[^>]*\|>|</?think>",m["content"],re.I)
+                    for m in messages),"invalid closed synthetic reference messages")
+        rendered="".join("<|im_start|>"+m["role"]+"\n"+m["content"]+"<|im_end|>\n" for m in messages)
+        rendered+="<|im_start|>assistant\n<think>\n\n</think>\n\n"
+        return tokenizer.encode(rendered,add_special_tokens=False).ids,tokenizer.encode(raw,add_special_tokens=False).ids
+    for vector in vectors:
+        ins,outs=reference_ids(vector["messages"],vector["answer"])
+        require(ins==vector["input_ids"] and outs==vector["output_ids"],
+                "independent tokenizer fails immutable historical IDs")
     def body(messages,tokens=64,**extra):
         return {"model":name,"messages":messages,"temperature":0,"seed":0,"top_p":1,
                 "stream":False,"max_tokens":tokens,"response_format":{"type":"json_object"},
                 **extra}
-    def ask(label,messages,expected,**extra):
-        request=body(messages,**extra)
+    def router_wire(messages, *, stream=False):
+        # Router main #181 requests internal usage for SSE; its T06 #184
+        # adapter inserts exactly this non-thinking template assertion.
+        # Test that actual Node normalizes only these closed assertions,
+        # not a user-controlled template or different tokenizer input.
+        request=body(messages,stream=stream,service_tier="default",
+                     chat_template_kwargs={"enable_thinking":False},modalities=["text"])
+        request.pop("response_format")
+        if stream: request["stream_options"]={"include_usage":True}
+        return request
+
+    def ask(label,messages,expected,router_compatible=False,**extra):
+        request=router_wire(messages) if router_compatible else body(messages,**extra)
         status,reply=shared_request(worker,key,name,request)
         raw,used=locked_reply(status,reply,name,expected,request["max_tokens"])
         observation=fixed_token_observation(reply,request["max_tokens"],"stop")
         vector=references[label]
-        # Do not normalize an actual answer to fit a known vector. A changed
-        # raw string requires a freshly independent reference before claiming
-        # fixed corpus agreement.
-        require(messages==vector["messages"] and raw==vector["answer"],
-                "fixed raw reference text differs; independent recount required")
-        require(reply["usage"]["prompt_tokens"]==len(vector["input_ids"])
-                and used==len(vector["output_ids"]),
-                "fixed shared usage differs from independent exact visible reference")
+        # Exact user prompts and conversational roles remain locked.
+        # Prior assistant responses may differ only in JSON representation;
+        # their actual bytes, never a normalized or historical substitute,
+        # must enter the independent tokenizer for the next request.
+        require(len(messages)==len(vector["messages"]) and all(
+            m["role"]==v["role"] and (m["content"]==v["content"] if m["role"]=="user" else
+                                     json.loads(m["content"])==json.loads(v["content"]))
+            for m,v in zip(messages,vector["messages"])),"locked synthetic history differs")
+        ins,outs=reference_ids(messages,raw)
+        require(reply["usage"]["prompt_tokens"]==len(ins) and used==len(outs),
+                "actual shared usage differs from independently re-encoded raw reference")
         return {"case":label,"input":messages,"output":raw,"output_tokens":used,
                 "reported_input_tokens":reply["usage"]["prompt_tokens"],
+                "independent_input_tokens":len(ins),"independent_visible_tokens":len(outs),
+                "historical_raw_equal":raw==vector["answer"],
                 "token_observation":observation,
                 "max_tokens":request["max_tokens"],"finish_reason":"stop","pass":True}
     a=[{"role":"user","content":"只输出一个 JSON 对象，键 code 的值是字符串 AMBER731。不要解释。"}]
@@ -278,25 +316,36 @@ def shared_corpus(server, key, name):
     # Exact raw synthetic vector from historical #243 plus independent
     # pinned HF tokenizer. Sampled work remains separately observable; no
     # normalization, implicit stop subtraction or actual Router claim.
-    reference=ask("router-reference-math56",[{"role":"user","content":"只输出 JSON，answer 为 7×8 的数值。"}],{"answer":56})
+    reference=ask("router-reference-math56",[{"role":"user","content":"只输出 JSON，answer 为 7×8 的数值。"}],{"answer":56},router_compatible=True)
     vector=references["router-reference-math56"]
     reference_count={"scope":"exact raw synthetic HF reference, not actual Router or billing validation",
-        "router_reference_input_tokens":len(vector["input_ids"]),
+        "router_reference_input_tokens":reference["independent_input_tokens"],
         "actual_engine_input_tokens":reference["reported_input_tokens"],"input_count_matches":True,
         "actual_engine_sampled_output_tokens":reference["token_observation"]["sampled_output_tokens"],
         "actual_reported_visible_output_tokens":reference["output_tokens"],
-        "router_reference_visible_output_tokens":len(vector["output_ids"]),
+        "router_reference_visible_output_tokens":reference["independent_visible_tokens"],
         "reference_output_comparable":True,"output_count_matches":True}
     cases.append(reference)
-    raw,sse_usage,sse_obs=shared_stream(worker,key,name,body(reference["input"],stream=True,
-        stream_options={"include_usage":True}))
-    require(raw==reference["output"] and sse_usage["prompt_tokens"]==reference["reported_input_tokens"]
-            and sse_usage["completion_tokens"]==reference["output_tokens"]
-            and sse_usage["total_tokens"]==reference["reported_input_tokens"]+reference["output_tokens"]
-            and sse_obs==reference["token_observation"],
-            "fixed real JSON and SSE visible text or dual count differs")
+    raw,sse_usage,sse_obs=shared_stream(worker,key,name,router_wire(reference["input"],stream=True))
+    # Independently prove the actual assembled SSE response, even if the
+    # separate real inference chooses different valid JSON whitespace.
+    # Never normalize the response or reuse JSON's count for different bytes.
+    sse_reply={"model":name,"choices":[{"message":{"role":"assistant","content":raw},
+               "finish_reason":"stop"}],"usage":sse_usage,"burncloud_token_observation":sse_obs}
+    locked_reply(200,sse_reply,name,{"answer":56},64)
+    fixed_token_observation(sse_reply,64,"stop")
+    sse_in,sse_out=reference_ids(reference["input"],raw)
+    require(sse_usage["prompt_tokens"]==len(sse_in)==reference["reported_input_tokens"]
+            and sse_usage["completion_tokens"]==len(sse_out)
+            and sse_usage["total_tokens"]==len(sse_in)+len(sse_out),
+            "actual fixed SSE visible text independent tokenizer count differs")
     stream_proof={"scope":"actual same-host fixed CPU SSE; no Router, billing or GPU",
-        "raw_string_equal":True,"usage_and_sampled_observation_equal":True,
+        "raw_string_equal":raw==reference["output"],
+        "usage_and_sampled_observation_equal":(sse_usage["completion_tokens"]==reference["output_tokens"] and sse_obs==reference["token_observation"]),
+        "independent_sse_recount_matches":True,"sse_raw":raw,
+        "independent_sse_input_tokens":len(sse_in),"independent_sse_visible_tokens":len(sse_out),
+        "router_181_184_exact_text_and_non_thinking_assertions":True,
+        "response_format_and_explicit_think_absent":True,
         "reported_input_tokens":sse_usage["prompt_tokens"],
         "reported_visible_output_tokens":sse_usage["completion_tokens"],
         "token_observation":sse_obs}
@@ -306,6 +355,12 @@ def shared_corpus(server, key, name):
         ("wrong-model",body(a,model="not-the-pinned-model:latest")),
         ("wrong-format",body(a,response_format={"type":"bogus"})),
         ("thinking",body(a,think=True)),
+        ("template-thinking",body(a,chat_template_kwargs={"enable_thinking":True})),
+        ("template-unknown",body(a,chat_template_kwargs={"enable_thinking":False,"extra":1})),
+        ("template-null",body(a,chat_template_kwargs=None)),
+        ("modalities-audio",body(a,modalities=["text","audio"])),
+        ("modalities-empty",body(a,modalities=[])),
+        ("modalities-duplicate",body(a,modalities=["text","text"])),
         ("excess-output",body(a,tokens=129)),
         ("oversized-text",body([{"role":"user","content":"unrelated word "*40000}],tokens=1)),
         ("excess-context",body([{"role":"user","content":"x "*4200}],tokens=1)),
@@ -325,6 +380,21 @@ def shared_corpus(server, key, name):
             require("input and requested output exceed fixed Qwen context budget" in reply["error"]["message"],
                     "combined fixed context budget was not explicitly refused")
         refused.append({"case":label,"http_status":status,"error":True})
+    # Send raw duplicate nested members; ordinary json.dumps cannot
+    # preserve ambiguity. Reject before credit or admission, not by letting
+    # the last member silently overwrite the first.
+    raw=json.dumps(router_wire(a),ensure_ascii=False,separators=(",",":")).replace(
+        '"enable_thinking":false','"enable_thinking":true,"enable_thinking":false')
+    require(raw.count('"enable_thinking"')==2,"duplicate fixture not constructed")
+    duplicate=urllib.request.Request(worker+"/v1/chat/completions",data=raw.encode(),
+        headers={"Content-Type":"application/json","Authorization":"Bearer "+key,
+                 "X-BurnCloud-Model-SHA256":"sha256:"+MODEL_SHA})
+    try:
+        with opener.open(duplicate,timeout=10):
+            require(False,"duplicate nested template assertion accepted")
+    except urllib.error.HTTPError as error:
+        require(error.code==400,"duplicate nested assertion did not return HTTP400")
+    refused.append({"case":"duplicate-nested-template-assertion","http_status":400,"error":True})
     after=server.checked("/api/worker/consent")
     require(after.get("ready") is True and after["shared_usage_observation"]==before,
             "invalid requests changed shared usage or lost resident readiness")
@@ -336,9 +406,10 @@ def shared_corpus(server, key, name):
     require(type(truncated) is str and not re.search(r"</?think>",truncated,re.I),"unexpected thinking in truncated output")
     limited=fixed_token_observation(reply,1,"length")
     vector=references["truncation-length"]
-    require(limit["messages"]==vector["messages"] and truncated==vector["answer"]
-            and reply["usage"]["prompt_tokens"]==len(vector["input_ids"])
-            and reply["usage"]["completion_tokens"]==len(vector["output_ids"]),
+    ins,outs=reference_ids(limit["messages"],truncated)
+    require(limit["messages"]==vector["messages"] and len(outs)==1
+            and reply["usage"]["prompt_tokens"]==len(ins)
+            and reply["usage"]["completion_tokens"]==len(outs),
             "fixed length raw reference or visible recount differs")
     return {"scope":"actual same-host pinned CPU shared Worker; synthetic A/B request histories only, not independent tenants, GPU or Router",
             "cases":cases,"refusals":refused,"invalid_requests_not_counted":True,"ready_preserved":True,
