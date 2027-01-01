@@ -269,6 +269,7 @@ def main():
     scripts = Path(__file__).resolve().parent
     base = runpy.run_path(str(scripts / 'test-runtime-resilience.py'))
     ui = runpy.run_path(str(scripts / 'test-ui.py'))
+    engine_startup = base['engine_startup_diagnostic'](a.binary, a.embed)
     with tempfile.TemporaryDirectory(prefix='.burncloud-win-ui-', dir=a.evidence_dir.parent) as tmp:
         capture_dir = Path(tmp) / 'screenshots'
         capture_dir.mkdir()
@@ -292,6 +293,8 @@ def main():
                 sha(a.pilot_report) == native['pilot_report_sha256'],
                 'native executable, browser or prerequisite changed')
         validate_captures(report, capture_dir)
+        report['engine_startup_diagnostic'] = engine_startup
+        report['checks'].append('actual pinned official CPU loader refusal, redacted diagnostic and verified recovery')
         report['native_candidate'] = native
         report['browser_executable_sha256'] = browser_sha
         report['scope'] = ('actual native Windows CPU Chromium browser, isolated loopback service; '

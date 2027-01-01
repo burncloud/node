@@ -23,6 +23,7 @@ use sha2::{Digest, Sha256};
 #[cfg(unix)]
 use std::io::Read;
 use std::{
+    collections::HashSet,
     path::Path,
     sync::Arc,
     time::{Duration, Instant, SystemTime},
@@ -390,6 +391,84 @@ impl Drop for PendingActivation {
         }
     }
 }
+// Router's public relay-http dispatch sends this UUID in the authenticated
+// request. It is only an attempt correlation value, never an authorization
+// credential, stable node identity or payment receipt.
+const CLIENT_TRACE_HEADER: &str = "x-client-request-id";
+const MAX_PROCESS_TRACES: usize = 131_072;
+
+struct ClientTrace {
+    bytes: [u8; 16],
+    header: header::HeaderValue,
+}
+
+fn client_trace(headers: &HeaderMap) -> Result<Option<ClientTrace>> {
+    let mut values = headers.get_all(CLIENT_TRACE_HEADER).iter();
+    let Some(value) = values.next() else {
+        return Ok(None);
+    };
+    ensure!(values.next().is_none(), "duplicate client attempt");
+    let raw = value.to_str().context("invalid client attempt")?;
+    // Router's gen_random_uuid() traces are canonical lower-case UUID v4.
+    // Refuse ambiguous forms, user-supplied text and repeated header values.
+    ensure!(
+        raw.len() == 36
+            && raw.as_bytes().iter().enumerate().all(|(i, b)| {
+                if matches!(i, 8 | 13 | 18 | 23) {
+                    *b == b'-'
+                } else {
+                    b.is_ascii_digit() || (b'a'..=b'f').contains(b)
+                }
+            })
+            && raw.as_bytes()[14] == b'4'
+            && matches!(raw.as_bytes()[19], b'8' | b'9' | b'a' | b'b'),
+        "invalid client attempt"
+    );
+    let compact = raw.replace('-', "");
+    let mut bytes = [0; 16];
+    hex::decode_to_slice(compact, &mut bytes)?;
+    Ok(Some(ClientTrace {
+        bytes,
+        header: value.clone(),
+    }))
+}
+
+#[derive(Default)]
+struct ProcessTraces {
+    seen: HashSet<[u8; 16]>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum TraceRefusal {
+    Duplicate,
+    Capacity,
+}
+
+impl ProcessTraces {
+    fn reserve(&mut self, id: [u8; 16], limit: usize) -> std::result::Result<(), TraceRefusal> {
+        // No eviction/reuse during the same process, even when the owner
+        // closes and reopens consent. A fresh process is NOT proof of
+        // durable exactly-once execution; the Router must preserve its own
+        // attempt history. Fail closed at the explicit memory bound.
+        if self.seen.contains(&id) {
+            return Err(TraceRefusal::Duplicate);
+        }
+        if self.seen.len() >= limit {
+            return Err(TraceRefusal::Capacity);
+        }
+        self.seen.insert(id);
+        Ok(())
+    }
+}
+
+fn trace_refused(status: StatusCode, code: &'static str, message: &'static str) -> Response {
+    (
+        status,
+        Json(json!({"error":{"message":message,"type":"invalid_request_error","code":code}})),
+    )
+        .into_response()
+}
+
 struct Inner {
     config: Config,
     owner_instance_id: String,
@@ -398,6 +477,7 @@ struct Inner {
     active: RwLock<Option<Active>>,
     activation: Mutex<()>,
     recovery: Mutex<Cache>,
+    chat_traces: Mutex<ProcessTraces>,
 }
 #[derive(Clone)]
 pub struct Worker(Arc<Inner>);
@@ -446,6 +526,7 @@ impl Worker {
             active: RwLock::new(None),
             activation: Mutex::new(()),
             recovery: Mutex::new(Cache::default()),
+            chat_traces: Mutex::new(ProcessTraces::default()),
         }));
         if recovery_enabled {
             let weak = Arc::downgrade(&worker.0);
@@ -1175,17 +1256,91 @@ async fn chat(State(worker): State<Worker>, headers: HeaderMap, raw: Bytes) -> R
             );
         }
     };
+    let trace = match client_trace(&headers) {
+        Ok(trace) => trace,
+        Err(_) => {
+            return trace_refused(
+                StatusCode::BAD_REQUEST,
+                "worker_attempt_invalid",
+                "invalid or duplicate client attempt header",
+            );
+        }
+    };
     let Ok(a) = worker.current().await else {
         return unavailable();
+    };
+    let correlation = if let Some(trace) = trace {
+        // This snapshot is available only for the verified resident epoch;
+        // do not synthesize a profile or a physical identity from the trace.
+        let Some(profile) = worker.0.engine.verified_serving_profile(&a.model, a.epoch) else {
+            return unavailable();
+        };
+        let Some(profile_pin) = profile["profile_sha256"]
+            .as_str()
+            .filter(|p| canonical_pin(p))
+        else {
+            return unavailable();
+        };
+        let (Ok(model_header), Ok(profile_header), Ok(instance), Ok(epoch)) = (
+            header::HeaderValue::from_str(&a.model.digest),
+            header::HeaderValue::from_str(profile_pin),
+            header::HeaderValue::from_str(&worker.0.owner_instance_id),
+            header::HeaderValue::from_str(&a.epoch.to_string()),
+        ) else {
+            return unavailable();
+        };
+        match worker
+            .0
+            .chat_traces
+            .lock()
+            .await
+            .reserve(trace.bytes, MAX_PROCESS_TRACES)
+        {
+            Ok(()) => Some((trace.header, model_header, profile_header, instance, epoch)),
+            Err(TraceRefusal::Duplicate) => {
+                return trace_refused(
+                    StatusCode::CONFLICT,
+                    "worker_attempt_replayed",
+                    "client attempt already observed in this Worker process; do not repeat",
+                );
+            }
+            Err(TraceRefusal::Capacity) => {
+                return trace_refused(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "worker_attempt_capacity",
+                    "process-local attempt tracking capacity exhausted; Worker refuses new correlated work",
+                );
+            }
+        }
+    } else {
+        None
     };
     let app = App {
         store: worker.0.store.clone(),
         engine: worker.0.engine.clone(),
         worker: None,
     };
-    crate::protocol::infer_shared(app, a.model, b, &worker.0.config.model, a.epoch)
-        .await
-        .unwrap_or_else(|e| api::failure(CHAT, e))
+    let mut response =
+        crate::protocol::infer_shared(app, a.model, b, &worker.0.config.model, a.epoch)
+            .await
+            .unwrap_or_else(|e| api::failure(CHAT, e));
+    if response.status().is_success()
+        && let Some((trace, model, profile, instance, epoch)) = correlation
+    {
+        // Bind the response head to the admitted resident context; a 200
+        // SSE head is not a completed/chargeable inference. The actual
+        // protocol terminal and owner counters remain independent evidence.
+        response.headers_mut().insert(CLIENT_TRACE_HEADER, trace);
+        response.headers_mut().insert(MODEL_PIN_HEADER, model);
+        response.headers_mut().insert(PROFILE_PIN_HEADER, profile);
+        response
+            .headers_mut()
+            .insert("x-burncloud-worker-instance", instance);
+        response
+            .headers_mut()
+            .insert("x-burncloud-worker-consent-epoch", epoch);
+    }
+    response
 }
 fn checked_embedding_request(mut b: Value, model: &str, dimensions: u64) -> Result<Value> {
     let obj = b.as_object().context("expected JSON object")?;
@@ -1570,6 +1725,50 @@ pub struct Consent {
     expected_owner_guard: Option<OwnerActivationGuard>,
     #[serde(default, deserialize_with = "deserialize_owner_lease")]
     lease_seconds: Option<u64>,
+}
+
+#[cfg(test)]
+mod trace_tests {
+    use super::*;
+
+    #[test]
+    fn accepts_only_canonical_router_uuid_and_refuses_ambiguous_headers() {
+        let mut h = HeaderMap::new();
+        assert!(client_trace(&h).unwrap().is_none());
+        let valid = "12345678-1234-4abc-8abc-123456789abc";
+        h.insert(CLIENT_TRACE_HEADER, valid.parse().unwrap());
+        assert_eq!(
+            client_trace(&h).unwrap().unwrap().header.to_str().unwrap(),
+            valid
+        );
+        for invalid in [
+            "12345678-1234-4ABC-8abc-123456789abc",
+            "12345678-1234-1abc-8abc-123456789abc",
+            "12345678-1234-4abc-7abc-123456789abc",
+            "not-a-uuid",
+            "1234567812344abc8abc123456789abc",
+        ] {
+            h.insert(CLIENT_TRACE_HEADER, invalid.parse().unwrap());
+            assert!(client_trace(&h).is_err());
+        }
+        h.insert(CLIENT_TRACE_HEADER, valid.parse().unwrap());
+        h.append(CLIENT_TRACE_HEADER, valid.parse().unwrap());
+        assert!(client_trace(&h).is_err());
+    }
+
+    #[test]
+    fn process_trace_refuses_replay_and_has_no_evicting_capacity_bypass() {
+        let mut book = ProcessTraces::default();
+        assert_eq!(book.reserve([1; 16], 2), Ok(()));
+        assert_eq!(book.reserve([1; 16], 2), Err(TraceRefusal::Duplicate));
+        assert_eq!(book.reserve([2; 16], 2), Ok(()));
+        assert_eq!(book.reserve([3; 16], 2), Err(TraceRefusal::Capacity));
+        assert_eq!(book.reserve([1; 16], 2), Err(TraceRefusal::Duplicate));
+        assert_eq!(book.seen.len(), 2);
+        // Restart deliberately loses process-local observations; this is
+        // not durable exactly-once authority.
+        assert_eq!(ProcessTraces::default().reserve([1; 16], 2), Ok(()));
+    }
 }
 
 #[cfg(test)]

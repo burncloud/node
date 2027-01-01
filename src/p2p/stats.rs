@@ -50,10 +50,33 @@ pub(super) struct Stats {
     pub downloaded: AtomicU64,
     next: AtomicU64,
     history: Arc<Mutex<History>>,
+    model_failure: Mutex<Option<crate::diagnostics::ModelTransferFailure>>,
     upload_next: AtomicU64,
     upload_history: Arc<Mutex<UploadHistory>>,
 }
 impl Stats {
+    pub(crate) fn record_model_failure(
+        &self,
+        id: &str,
+        phase: crate::diagnostics::ModelReceiveStage,
+        error: &anyhow::Error,
+        interrupted: bool,
+    ) {
+        if let Some(failure) =
+            crate::diagnostics::ModelTransferFailure::observed(id, phase, error, interrupted)
+        {
+            *self.model_failure.lock().unwrap() = Some(failure);
+        }
+    }
+    pub(crate) fn clear_model_failure(&self, id: &str) {
+        let mut f = self.model_failure.lock().unwrap();
+        if f.as_ref().is_some_and(|old| old.same_task(id)) {
+            *f = None;
+        }
+    }
+    pub(crate) fn model_failure(&self) -> Option<crate::diagnostics::ModelTransferFailure> {
+        self.model_failure.lock().unwrap().clone()
+    }
     pub fn snapshots(&self) -> (Vec<Value>, Option<Value>) {
         let s = self.history.lock().unwrap();
         let active = s
@@ -108,10 +131,17 @@ impl Stats {
         json!({"active":active,"recent_closed":last})
     }
 
-    pub fn begin(&self, name: &str, digest: &str, size: u64) -> Progress {
+    pub fn begin(
+        &self,
+        name: &str,
+        digest: &str,
+        size: u64,
+        resource_task_id: Option<&str>,
+    ) -> Progress {
         let start = Instant::now();
         let progress = Progress {
             id: self.next.fetch_add(1, Ordering::Relaxed),
+            resource_task_id: resource_task_id.map(str::to_owned),
             history: self.history.clone(),
             start,
             phases: Arc::new(TransferPhases::new(start)),
@@ -125,6 +155,8 @@ impl Stats {
             retries: 0,
             hedges: 0,
             preferred_source_choices: 0,
+            serial_source_handoffs: 0,
+            last_serial_handoff_ms: None,
             finished: false,
         };
         progress.update("finding peers");
@@ -269,6 +301,7 @@ impl Drop for UploadPiece {
 
 pub(super) struct Progress {
     id: u64,
+    resource_task_id: Option<String>,
     history: Arc<Mutex<History>>,
     start: Instant,
     pub phases: Arc<TransferPhases>,
@@ -282,6 +315,8 @@ pub(super) struct Progress {
     pub retries: u32,
     pub hedges: u32,
     pub preferred_source_choices: u32,
+    pub serial_source_handoffs: u32,
+    last_serial_handoff_ms: Option<u64>,
     pub finished: bool,
 }
 /// Relative monotonic observations, independent of verified-byte accounting.
@@ -708,6 +743,13 @@ impl VerifiedRouteWindow {
 }
 
 impl Progress {
+    /// A deliberate single-stream change to a separately table-verified
+    /// peer. This is not a claim that the previous peer was offline, nor
+    /// a completed piece or transport-error retry.
+    pub fn record_serial_handoff(&mut self) {
+        self.serial_source_handoffs = self.serial_source_handoffs.saturating_add(1);
+        self.last_serial_handoff_ms = Some(self.start.elapsed().as_millis() as u64);
+    }
     /// Record only a successfully verified, newly written piece.
     pub fn record_peer(&mut self, node: String, attempt: usize, route: &str, bytes: u64) {
         let (ordinal, samples) = self
@@ -739,8 +781,10 @@ impl Progress {
         let elapsed = self.start.elapsed().as_secs_f64().max(0.001);
         let elapsed_ms = self.start.elapsed().as_millis() as u64;
         let v = json!({"model":self.model,"digest":self.digest,"total":self.size,"completed":transfer+self.reused,
+            "local_resource_task_id":self.resource_task_id,
             "peer_bytes":peer_bytes,"origin_bytes":self.origin,"reused_bytes":self.reused,
-            "retries":self.retries,"hedges":self.hedges,"preferred_source_choices":self.preferred_source_choices,"sources":sources,"peers":sources.len(),"speed_bps":(transfer as f64/elapsed) as u64,
+            "retries":self.retries,"hedges":self.hedges,"preferred_source_choices":self.preferred_source_choices,
+            "serial_source_handoffs":self.serial_source_handoffs,"last_serial_handoff_ms":self.last_serial_handoff_ms,"sources":sources,"peers":sources.len(),"speed_bps":(transfer as f64/elapsed) as u64,
             "elapsed_ms":elapsed_ms,"status":status,"phases":self.phases.snapshot(),
             "verified_route_health":self.verified.snapshot(elapsed_ms)});
         self.history.lock().unwrap().active.insert(
@@ -772,7 +816,7 @@ mod tests {
     #[test]
     fn recovery_decisions_are_bound_to_published_retry_frame() {
         let stats = Stats::default();
-        let mut progress = stats.begin("synthetic", "sha256:fixture", 128);
+        let mut progress = stats.begin("synthetic", "sha256:fixture", 128, None);
         progress.phases.peer_recovery_failure(
             0,
             true,
@@ -908,7 +952,7 @@ mod tests {
     #[test]
     fn verified_window_does_not_publish_uncommitted_progress() {
         let stats = Stats::default();
-        let mut p = stats.begin("model", "digest", 100);
+        let mut p = stats.begin("model", "digest", 100, None);
         p.record_peer("synthetic".into(), 0, "direct", 10);
         let (active, _) = stats.snapshots();
         assert_eq!(active[0]["peer_bytes"], 0);
@@ -922,7 +966,7 @@ mod tests {
     #[test]
     fn live_phases_do_not_masquerade_as_verified_contributors() {
         let stats = Stats::default();
-        let mut p = stats.begin("model", "digest", 100);
+        let mut p = stats.begin("model", "digest", 100, None);
         let phases = p.phases.clone();
         phases.handshake();
         phases.verified_table();
@@ -983,7 +1027,7 @@ mod tests {
     #[test]
     fn route_switch_does_not_relabel_prior_verified_bytes() {
         let stats = Stats::default();
-        let mut p = stats.begin("model", "digest", 100);
+        let mut p = stats.begin("model", "digest", 100, None);
         p.reused = 11;
         p.origin = 13;
         p.record_peer("a".into(), 1, "relay", 20);
@@ -1015,7 +1059,7 @@ mod tests {
     #[test]
     fn unknown_route_sample_is_not_attributed_to_direct_or_relay() {
         let stats = Stats::default();
-        let mut p = stats.begin("model", "digest", 100);
+        let mut p = stats.begin("model", "digest", 100, None);
         p.record_peer("a".into(), 0, "direct", 4);
         p.record_peer("a".into(), 0, "unknown", 6);
         p.record_peer("a".into(), 0, "direct", 10);

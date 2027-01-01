@@ -19,6 +19,7 @@ from pathlib import Path
 import re
 import signal
 import statistics
+import struct
 import subprocess
 import tempfile
 import threading
@@ -191,6 +192,66 @@ def isolated(binary, queue):
             yield server, runtime
         finally:
             server.stop()
+
+
+def engine_startup_diagnostic(binary, embed):
+    """Actual pinned official CPU loader failure, not synthetic HTTP or GPU.
+    Deliberately load a structurally valid but non-runnable tiny GGUF in a new
+    private fixture store. An existing embedding stays usable, and only a
+    successful new engine start clears the last startup failure.
+    """
+    require(file_sha(embed) == EMBED_SHA, "unexpected embedding fixture")
+    with isolated(binary, 2) as (server, runtime):
+        require(server.external_engine is not None and
+                runtime["gpu_offload_supported"] is False, "exact CPU fixture required")
+        server.install("verified-vector", embed, EMBED_SHA)
+        payload = {"model":"verified-vector","input":"hello world","keep_alive":"30m",
+                   "options":{"num_gpu":0,"num_thread":1}}
+        vector = server.checked("/api/embed",payload)
+        require(len(vector["embeddings"]) == 1 and len(vector["embeddings"][0]) == 384,
+                "missing warm embedding")
+        require(server.checked("/api/diagnostics")["engine_start_failure"] is None,
+                "unexpected prior startup failure")
+        # Valid single-file header, data and dimensions, but no real required
+        # llama architecture metadata, tensors or tokenizer. No bad executable.
+        text = lambda v: struct.pack("<Q",len(v))+v
+        raw = (b"GGUF"+struct.pack("<IQQ",3,1,1)+text(b"general.architecture")+
+               struct.pack("<I",8)+text(b"llama")+text(b"test.weight")+
+               struct.pack("<IQIQ",1,8,0,0))
+        raw += bytes((-len(raw)) % 32 + 32)
+        fixture = server.root / "synthetic-private-startup-failure.gguf"
+        fixture.write_bytes(raw)
+        server.install("synthetic-private-startup-failure",fixture,hashlib.sha256(raw).hexdigest())
+        status, response = server.request("/api/generate",{
+            "model":"synthetic-private-startup-failure","prompt":"synthetic-private-prompt",
+            "stream":False,"options":{"num_gpu":0,"num_thread":1,"num_predict":1}})
+        require(status == 400 and isinstance(response.get("error"),str),
+                "invalid model loader unexpectedly succeeded")
+        observed = server.checked("/api/diagnostics")
+        diagnostic = observed["engine_start_failure"]
+        require(diagnostic == {"local_attempt":2,"stage":"readiness",
+                "code":"engine-readiness-failed",
+                "next_step":"check-verified-engine-model-and-local-resources"},
+                "actual external loader refusal not classified")
+        serialized = json.dumps(observed)
+        require(all(x not in serialized for x in ("synthetic-private","127.0.0.1",str(server.root))) and
+                observed["engine_install_failure"] is None and observed["model_transfer_failure"] is None,
+                "diagnostic exported raw identity or wrong failure class")
+        require(all("synthetic-private" not in m["name"] for m in server.checked("/api/ps")["models"]),
+                "failed loader was advertised as resident")
+        warmed = server.checked("/api/embed",payload)
+        require(len(warmed["embeddings"][0]) == 384 and
+                server.checked("/api/diagnostics")["engine_start_failure"] == diagnostic,
+                "cached inference unexpectedly cleared last actual startup failure")
+        server.checked("/api/generate",{"model":"verified-vector","keep_alive":0,"stream":False})
+        recovered = server.checked("/api/embed",payload)
+        require(len(recovered["embeddings"][0]) == 384 and
+                server.checked("/api/diagnostics")["engine_start_failure"] is None,
+                "successful new engine start did not clear old failure")
+        return {"scope":"actual isolated official CPU engine; no GPU, WAN or production",
+                "http_failure":status,"diagnostic":diagnostic,"no_failed_residency":True,
+                "warm_valid_model_preserved":True,"new_verified_start_cleared":True,
+                "no_private_fields":True}
 
 
 def native_payload(tokens, stream=False):

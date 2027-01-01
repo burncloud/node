@@ -154,6 +154,27 @@ impl Daemon {
         relays: Option<&str>,
         layout: Option<&str>,
     ) -> Result<Self> {
+        Self::with_layout_and_parallelism(
+            root,
+            registry,
+            download,
+            upload,
+            mode,
+            relays,
+            (layout, 2),
+        )
+        .await
+    }
+
+    async fn with_layout_and_parallelism(
+        root: &Path,
+        registry: Option<&str>,
+        download: Option<usize>,
+        upload: Option<usize>,
+        mode: Option<&str>,
+        relays: Option<&str>,
+        (layout, parallelism): (Option<&str>, usize),
+    ) -> Result<Self> {
         let mut cmd = Self::command();
         if let Some(layout) = layout {
             cmd.env("BURNCLOUD_P2P_EXPERIMENTAL_LAYOUT", layout);
@@ -161,7 +182,7 @@ impl Daemon {
         cmd.arg("serve")
             .env("BURNCLOUD_HOST", "127.0.0.1:0")
             .env("BURNCLOUD_MODELS", root)
-            .env("BURNCLOUD_P2P_PARALLELISM", "2")
+            .env("BURNCLOUD_P2P_PARALLELISM", parallelism.to_string())
             .env(
                 "BURNCLOUD_REGISTRY",
                 registry.unwrap_or("http://127.0.0.1:0"),
@@ -356,6 +377,30 @@ async fn receive_only_rejects_fixed_port_and_saved_source_configuration() -> Res
 }
 
 fn assert_no_test_capability(root: &Path, ticket: &str, cap: &str) -> Result<()> {
+    audit_test_capability(root, ticket, cap, None)
+}
+
+// One cancellation/resume regression must keep the same daemon alive to
+// prove that its in-memory diagnostic is cleared. Windows holds a mandatory
+// byte-range lock on the daemon's empty coordination file. Prove that exact
+// file contains zero bytes while live, read every other leaf, and after the
+// owned daemon exits audit every file (including the lock) for BOTH grants.
+fn assert_no_test_capability_live(root: &Path, ticket: &str, cap: &str) -> Result<()> {
+    let lock = root.join(".daemon.lock");
+    let meta = std::fs::symlink_metadata(&lock)?;
+    ensure!(
+        meta.is_file() && !meta.file_type().is_symlink() && meta.len() == 0,
+        "live daemon coordination file must be an empty ordinary file"
+    );
+    audit_test_capability(root, ticket, cap, Some(&lock))
+}
+
+fn audit_test_capability(
+    root: &Path,
+    ticket: &str,
+    cap: &str,
+    empty_live_lock: Option<&Path>,
+) -> Result<()> {
     for entry in std::fs::read_dir(root)? {
         let entry = entry?;
         let p = entry.path();
@@ -365,17 +410,49 @@ fn assert_no_test_capability(root: &Path, ticket: &str, cap: &str) -> Result<()>
             "unexpected generated test path link"
         );
         if meta.is_dir() {
-            assert_no_test_capability(&p, ticket, cap)?;
+            audit_test_capability(&p, ticket, cap, empty_live_lock)?;
         } else if meta.is_file() {
+            if empty_live_lock == Some(p.as_path()) {
+                ensure!(
+                    meta.len() == 0,
+                    "live daemon lock unexpectedly contains bytes"
+                );
+                continue;
+            }
             ensure!(
                 meta.len() <= 128 * MIB as u64,
                 "unexpected oversized test output"
             );
-            let bytes = std::fs::read(&p)?;
+            let kind = if p.file_name().is_some_and(|name| name == ".daemon.lock") {
+                "daemon lock"
+            } else if p.extension().is_some_and(|ext| ext == "lock") {
+                "transfer lock"
+            } else {
+                "ordinary test cache file"
+            };
+            let bytes = std::fs::read(&p)
+                .with_context(|| format!("read {kind} during persistence audit"))?;
             assert!(!bytes.windows(ticket.len()).any(|x| x == ticket.as_bytes()));
             assert!(!bytes.windows(cap.len()).any(|x| x == cap.as_bytes()));
         }
     }
+    Ok(())
+}
+
+#[test]
+fn live_persistence_audit_requires_exact_empty_coordination_file() -> Result<()> {
+    let dir = tempdir()?;
+    let root = dir.path();
+    let lock = root.join(".daemon.lock");
+    std::fs::write(&lock, [])?;
+    std::fs::create_dir(root.join("nested"))?;
+    std::fs::write(
+        root.join("nested").join(".daemon.lock"),
+        b"ordinary fixture",
+    )?;
+    assert_no_test_capability_live(root, "synthetic-ticket", "synthetic-cap")?;
+    std::fs::write(&lock, b"not empty")?;
+    assert!(assert_no_test_capability_live(root, "synthetic-ticket", "synthetic-cap").is_err());
     Ok(())
 }
 
@@ -396,6 +473,10 @@ enum SeedFault {
     WrongHash,
     ColdProbe,
     SlowCapacityProbe,
+    PendingAfterFirst,
+    DelayedTable,
+    DelayedTablePaced,
+    DeniedTable,
 }
 async fn native_seed(
     data: Bytes,
@@ -408,6 +489,16 @@ async fn native_seed_fault(
     relay: Option<iroh::RelayUrl>,
     fault: SeedFault,
     first_piece_attempts: Arc<AtomicU64>,
+) -> Result<(iroh::Endpoint, String, String, tokio::task::JoinSet<()>)> {
+    native_seed_fault_counted(data, relay, fault, first_piece_attempts, None).await
+}
+
+async fn native_seed_fault_counted(
+    data: Bytes,
+    relay: Option<iroh::RelayUrl>,
+    fault: SeedFault,
+    first_piece_attempts: Arc<AtomicU64>,
+    sent_bytes: Option<Arc<AtomicU64>>,
 ) -> Result<(iroh::Endpoint, String, String, tokio::task::JoinSet<()>)> {
     use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
     use iroh::{
@@ -481,6 +572,7 @@ async fn native_seed_fault(
                     let Some(incoming)=incoming else {break};
                     let data=seed_data.clone(); let table=table.clone(); let cap=cap.clone();
                     let first_piece_attempts=first_piece_attempts.clone();
+                    let sent_bytes=sent_bytes.clone();
                     clients.spawn(async move {
                         let Ok(Ok(conn))=timeout(TIMEOUT,incoming).await else {return};
                         let mut streams=JoinSet::new();
@@ -491,6 +583,7 @@ async fn native_seed_fault(
                                     let Ok((mut send,mut recv))=incoming else {break};
                                     let cap=cap.clone(); let data=data.clone(); let table=table.clone();
                                     let first_piece_attempts=first_piece_attempts.clone();
+                                    let sent_bytes=sent_bytes.clone();
                                     streams.spawn(async move {
                                         let request=timeout(TIMEOUT,recv.read_to_end(68)).await??;
                                         let body=if request==cap.as_bytes(){Some(table)} else if request.len()==68 && request.starts_with(cap.as_bytes()) {
@@ -498,7 +591,32 @@ async fn native_seed_fault(
                                             i.checked_mul(PIECE).filter(|&start|start<data.len()).map(|start|data.slice(start..(start+PIECE).min(data.len())))
                                         } else {None};
                                         if let Some(b)=body {
+                                            if request.len()==64 && matches!(fault, SeedFault::DeniedTable) {
+                                                send.write_all(&[1]).await?;
+                                                send.finish()?;
+                                                return Ok(());
+                                            }
+                                            if request.len()==64 && matches!(fault, SeedFault::DelayedTable | SeedFault::DelayedTablePaced) {
+                                                // Give the initial source time to deliver its
+                                                // first piece and enter PENDING on the next.
+                                                sleep(Duration::from_secs(3)).await;
+                                            }
+                                            if request.len()==68 && matches!(fault, SeedFault::PendingAfterFirst) &&
+                                                request[64..]!=[0,0,0,0] {
+                                                // A legitimate protocol heartbeat says that the
+                                                // sender is waiting; it is not verified progress.
+                                                // Keep the stream pending until the receiver cancels.
+                                                loop {
+                                                    send.write_all(&[2]).await?;
+                                                    sleep(Duration::from_secs(8)).await;
+                                                }
+                                            }
                                             send.write_all(&[0]).await?;
+                                            if request.len()==68 && matches!(fault, SeedFault::DelayedTablePaced) {
+                                                // Owner-controlled slow source preparation, not
+                                                // emulated real ISP bandwidth or packet loss.
+                                                sleep(Duration::from_millis(5_500)).await;
+                                            }
                                             // The cold-probe fixture holds the first body past the
                                             // former 750ms spare grace. Counter states 1 (first
                                             // request) and 2 (body prepared); 100+ records an
@@ -564,6 +682,9 @@ async fn native_seed_fault(
                                                 }
                                             }
                                             send.write_all(&b).await?;
+                                            if request.len()==68 && let Some(counter)=sent_bytes {
+                                                counter.fetch_add(b.len() as u64, Ordering::Relaxed);
+                                            }
                                         } else { send.write_all(&[1]).await?; }
                                         send.finish()?;
                                         Ok::<_,anyhow::Error>(())
@@ -638,6 +759,428 @@ async fn cold_single_seed_verifies_one_piece_before_opening_extra_streams() -> R
     receiver.kill().await?;
     assert_no_test_capability(tmp.path(), &ticket, &cap)?;
     sessions.abort_all();
+    Ok(())
+}
+
+#[tokio::test]
+async fn pinned_receive_stream_reports_stall_and_cancel_resume_retains_local_task() -> Result<()> {
+    let data = weights(9);
+    let hash = digest(&data);
+    let (_seed, ticket, cap, mut pending_sessions) = native_seed_fault(
+        data.clone(),
+        None,
+        SeedFault::PendingAfterFirst,
+        Arc::new(AtomicU64::new(0)),
+    )
+    .await?;
+    let tmp = tempdir()?;
+    let receiver = Daemon::with_mode(tmp.path(), None, None, None, Some("receive-direct")).await?;
+    let mut response = receiver
+        .client
+        .post(format!("{}/api/p2p/fetch", receiver.url))
+        .timeout(Duration::from_secs(100))
+        .json(
+            &json!({"model":"stalled-resource","tickets":[ticket],"expected_digest":hash,
+            "expected_bytes":data.len(),"stream":true}),
+        )
+        .send()
+        .await?
+        .error_for_status()?;
+    let mut line_buffer = Vec::new();
+    let mut task_id = None;
+    let mut last_published_gap = 0u64;
+    let mut observed_stall = false;
+    let start = Instant::now();
+    timeout(Duration::from_secs(75), async {
+        'read: while let Some(chunk) = response.chunk().await? {
+            line_buffer.extend_from_slice(&chunk);
+            ensure!(
+                line_buffer.len() <= 1024 * 1024,
+                "unexpected unbounded progress frame"
+            );
+            while let Some(end) = line_buffer.iter().position(|b| *b == b'\n') {
+                let line: Vec<u8> = line_buffer.drain(..=end).collect();
+                let frame: Value = serde_json::from_slice(&line)?;
+                ensure!(frame["error"].is_null(), "stalled test unexpectedly failed");
+                if let Some(id) = frame["local_resource_task_id"].as_str() {
+                    if let Some(ref old) = task_id {
+                        assert_eq!(old, id);
+                    } else {
+                        task_id = Some(id.to_owned());
+                    }
+                }
+                if frame["peer_bytes"] == 4 * MIB as u64 {
+                    assert_eq!(frame["completed"], 4 * MIB as u64);
+                    assert_eq!(frame["origin_bytes"], 0);
+                    let gap = frame["verified_route_health"]["current_gap_ms"]
+                        .as_u64()
+                        .context("missing live gap")?;
+                    assert!(gap >= last_published_gap);
+                    last_published_gap = gap;
+                    if gap >= 55_000 {
+                        ensure!(
+                            gap <= 60_000,
+                            "interactive observation missed 60 second bound"
+                        );
+                        observed_stall = true;
+                        break 'read;
+                    }
+                }
+            }
+        }
+        Ok::<_, anyhow::Error>(())
+    })
+    .await??;
+    ensure!(observed_stall, "no live verified-byte stall observation");
+    let task_id = task_id.context("missing local resource task identity")?;
+    // Dropping the actual stream cancels this receiver job, not its cache.
+    drop(response);
+    timeout(Duration::from_secs(10), async {
+        loop {
+            if receiver.status().await?["active"] == json!([]) {
+                break;
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+        Ok::<_, anyhow::Error>(())
+    })
+    .await??;
+    // Model failure is recorded by the enclosing installation transaction
+    // immediately after the download progress entry is retired.
+    timeout(Duration::from_secs(5), async {
+        loop {
+            let report: Value = receiver
+                .client
+                .get(format!("{}/api/diagnostics", receiver.url))
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+            let failure = &report["model_transfer_failure"];
+            if !failure.is_null() {
+                assert_eq!(failure["local_resource_task_id"], task_id);
+                assert_eq!(failure["stage"], "acquisition");
+                assert_eq!(failure["code"], "request-interrupted");
+                assert_eq!(failure["next_step"], "refresh-status-before-resuming");
+                break;
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+        Ok::<_, anyhow::Error>(())
+    })
+    .await??;
+    assert!(!receiver.blob(&hash).exists());
+    assert!(receiver.blob(&hash).with_extension("swarm.part").is_file());
+    assert_no_test_capability_live(tmp.path(), &ticket, &cap)?;
+    pending_sessions.abort_all();
+    let (_new_seed, new_ticket, new_cap, mut new_sessions) =
+        native_loopback_seed(data.clone()).await?;
+    let resumed = receiver
+        .post(
+            "p2p/fetch",
+            json!({"model":"stalled-resource","tickets":[new_ticket],
+        "expected_digest":hash,"expected_bytes":data.len(),"stream":false}),
+        )
+        .await?;
+    assert_eq!(resumed["local_resource_task_id"], task_id);
+    let status = receiver.status().await?;
+    assert_eq!(status["last"]["local_resource_task_id"], task_id);
+    assert_eq!(status["last"]["reused_bytes"], 4 * MIB as u64);
+    assert_eq!(
+        status["last"]["peer_bytes"],
+        data.len() as u64 - 4 * MIB as u64
+    );
+    assert_eq!(status["last"]["origin_bytes"], 0);
+    let diagnostic: Value = receiver
+        .client
+        .get(format!("{}/api/diagnostics", receiver.url))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert!(diagnostic["model_transfer_failure"].is_null());
+    receiver.verify("stalled-resource", &hash).await?;
+    assert_eq!(
+        tokio::fs::read(receiver.blob(&hash)).await?.as_slice(),
+        data.as_ref()
+    );
+    eprintln!(
+        "controlled live stall: {} ms gap, cancel and fresh authorized source retained task and reused {} bytes, final SHA verified, elapsed {:.2}s",
+        last_published_gap,
+        4 * MIB,
+        start.elapsed().as_secs_f64()
+    );
+    receiver.kill().await?;
+    assert_no_test_capability(tmp.path(), &ticket, &cap)?;
+    assert_no_test_capability(tmp.path(), &new_ticket, &new_cap)?;
+    new_sessions.abort_all();
+    Ok(())
+}
+
+#[tokio::test]
+async fn serial_pinned_fetch_switches_stalled_peer_without_expanding_streams() -> Result<()> {
+    let data = weights(13);
+    let hash = digest(&data);
+    let primary_bytes = Arc::new(AtomicU64::new(0));
+    let alternate_bytes = Arc::new(AtomicU64::new(0));
+    let (_primary, first, cap1, mut first_sessions) = native_seed_fault_counted(
+        data.clone(),
+        None,
+        SeedFault::PendingAfterFirst,
+        Arc::new(AtomicU64::new(0)),
+        Some(primary_bytes.clone()),
+    )
+    .await?;
+    let (_alternate, second, cap2, mut second_sessions) = native_seed_fault_counted(
+        data.clone(),
+        None,
+        SeedFault::DelayedTable,
+        Arc::new(AtomicU64::new(0)),
+        Some(alternate_bytes.clone()),
+    )
+    .await?;
+    let root = tempdir()?;
+    let receiver = Daemon::with_layout_and_parallelism(
+        root.path(),
+        None,
+        None,
+        None,
+        Some("receive-direct"),
+        None,
+        (None, 1),
+    )
+    .await?;
+    let start = Instant::now();
+    let result = receiver
+        .post(
+            "p2p/fetch",
+            json!({"model":"serial-alternate","tickets":[first,second],
+        "expected_digest":hash,"expected_bytes":data.len(),"stream":false}),
+        )
+        .await?;
+    assert_eq!(result["status"], "success");
+    assert_eq!(result["independent_pin_verified"], true);
+    let status = receiver.status().await?;
+    let last = &status["last"];
+    assert_eq!(status["parallelism"], 1);
+    assert_eq!(last["serial_source_handoffs"], 1);
+    let handoff = last["last_serial_handoff_ms"]
+        .as_u64()
+        .context("missing serial handoff time")?;
+    ensure!(
+        (30_000..=45_000).contains(&handoff),
+        "handed over outside bounded observation: {handoff}"
+    );
+    assert_eq!(last["peer_bytes"], data.len() as u64);
+    assert_eq!(last["origin_bytes"], 0);
+    assert_eq!(last["reused_bytes"], 0);
+    assert_eq!(last["hedges"], 0);
+    assert_eq!(last["retries"], 1);
+    assert_eq!(last["peers"], 2);
+    assert_eq!(last["phases"]["verified_table_sources"], 2);
+    assert_eq!(
+        last["phases"]["peer_payload_observation"]["peak_piece_requests"],
+        1
+    );
+    assert_eq!(
+        last["phases"]["peer_payload_observation"]["active_piece_requests"],
+        0
+    );
+    assert_eq!(primary_bytes.load(Ordering::Relaxed), 4 * MIB as u64);
+    assert_eq!(
+        alternate_bytes.load(Ordering::Relaxed),
+        data.len() as u64 - 4 * MIB as u64
+    );
+    let max_gap = last["verified_route_health"]["max_gap_ms"]
+        .as_u64()
+        .context("missing verified progress gap")?;
+    ensure!(
+        max_gap <= 60_000,
+        "automatic alternate exceeded verified progress gap: {max_gap}"
+    );
+    receiver.verify("serial-alternate", &hash).await?;
+    assert_eq!(
+        tokio::fs::read(receiver.blob(&hash)).await?.as_slice(),
+        data.as_ref()
+    );
+    eprintln!(
+        "controlled serial handoff at {handoff}ms, maximum verified gap {max_gap}ms, peak streams 1, exact {} bytes, zero origin, total {:.2}s",
+        data.len(),
+        start.elapsed().as_secs_f64()
+    );
+    receiver.kill().await?;
+    assert_no_test_capability(root.path(), &first, &cap1)?;
+    assert_no_test_capability(root.path(), &second, &cap2)?;
+    first_sessions.abort_all();
+    second_sessions.abort_all();
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "explicit 300+ second controlled serial-handoff profile; run by exact name, not every ordinary build"]
+async fn serial_pinned_handoff_long_paced_alternate_profile() -> Result<()> {
+    // A bounded same-host long run, not real carrier/WAN or GPU acceptance.
+    // 216 MiB + tail: the first source serves 4 MiB then PENDING;
+    // the alternate supplies the remaining pieces, paced at 5.5s each.
+    let data = weights(216);
+    let hash = digest(&data);
+    let primary_bytes = Arc::new(AtomicU64::new(0));
+    let alternate_bytes = Arc::new(AtomicU64::new(0));
+    let (_primary, first, cap1, mut first_sessions) = native_seed_fault_counted(
+        data.clone(),
+        None,
+        SeedFault::PendingAfterFirst,
+        Arc::new(AtomicU64::new(0)),
+        Some(primary_bytes.clone()),
+    )
+    .await?;
+    let (_alternate, second, cap2, mut second_sessions) = native_seed_fault_counted(
+        data.clone(),
+        None,
+        SeedFault::DelayedTablePaced,
+        Arc::new(AtomicU64::new(0)),
+        Some(alternate_bytes.clone()),
+    )
+    .await?;
+    let root = tempdir()?;
+    let receiver = Daemon::with_layout_and_parallelism(
+        root.path(),
+        None,
+        None,
+        None,
+        Some("receive-direct"),
+        None,
+        (None, 1),
+    )
+    .await?;
+    let start = Instant::now();
+    let request = receiver
+        .client
+        .post(format!("{}/api/p2p/fetch", receiver.url))
+        .timeout(Duration::from_secs(420))
+        .json(
+            &json!({"model":"serial-long-alternate","tickets":[first,second],"expected_digest":hash,
+            "expected_bytes":data.len(),"stream":false}),
+        );
+    let run = tokio::spawn(async move { request.send().await });
+    let mut samples = Vec::<(u64, u64)>::new();
+    while !run.is_finished() {
+        let p = receiver.status().await?;
+        let f = &p["active"][0];
+        if let (Some(ms), Some(peer)) = (
+            f["verified_route_health"]["observed_elapsed_ms"].as_u64(),
+            f["peer_bytes"].as_u64(),
+        ) && samples.last().is_none_or(|(previous, _)| ms > *previous)
+        {
+            samples.push((ms, peer));
+            assert_eq!(f["origin_bytes"], 0);
+            assert!(
+                f["phases"]["peer_payload_observation"]["peak_piece_requests"]
+                    .as_u64()
+                    .unwrap_or(0)
+                    <= 1
+            );
+            if ms >= 300_000 {
+                assert!(f["verified_route_health"]["recent_bps"].as_u64().unwrap() >= 524_288);
+            }
+        }
+        ensure!(
+            start.elapsed() < Duration::from_secs(415),
+            "controlled long transfer exceeded bound"
+        );
+        sleep(Duration::from_secs(10)).await;
+    }
+    let response = run.await??.error_for_status()?;
+    let result: Value = response.json().await?;
+    assert_eq!(result["status"], "success");
+    let status = receiver.status().await?;
+    let last = &status["last"];
+    let elapsed = last["elapsed_ms"]
+        .as_u64()
+        .context("missing actual duration")?;
+    ensure!(
+        (300_000..=420_000).contains(&elapsed),
+        "long profile duration mismatch: {elapsed}"
+    );
+    assert_eq!(last["serial_source_handoffs"], 1);
+    assert_eq!(last["retries"], 1);
+    assert_eq!(last["hedges"], 0);
+    assert_eq!(last["peer_bytes"], data.len() as u64);
+    assert_eq!(last["origin_bytes"], 0);
+    assert_eq!(last["reused_bytes"], 0);
+    assert_eq!(
+        last["phases"]["peer_payload_observation"]["peak_piece_requests"],
+        1
+    );
+    assert_eq!(
+        last["phases"]["peer_payload_observation"]["active_piece_requests"],
+        0
+    );
+    let h = &last["verified_route_health"];
+    let max_gap = h["max_gap_ms"]
+        .as_u64()
+        .context("missing max verified gap")?;
+    let rate = (data.len() as u64) * 1000 / elapsed;
+    ensure!(
+        rate >= 524_288 && max_gap <= 60_000 && h["recent_bps"].as_u64().unwrap() >= 524_288,
+        "strict controlled rate/gap not met"
+    );
+    samples.push((elapsed, data.len() as u64));
+    let mut min_rolling = u64::MAX;
+    let mut windows = 0;
+    for i in 0..samples.len() {
+        let (end, bytes) = samples[i];
+        if end < 300_000 {
+            continue;
+        }
+        if let Some(&(begin, previous)) = samples[..i]
+            .iter()
+            .rev()
+            .find(|(t, _)| end.saturating_sub(*t) >= 120_000)
+        {
+            let duration = end - begin;
+            ensure!(
+                duration <= 145_000 && bytes >= previous,
+                "invalid independent rolling sample"
+            );
+            let speed = (bytes - previous) * 1000 / duration;
+            min_rolling = min_rolling.min(speed);
+            windows += 1;
+            ensure!(
+                speed >= 524_288,
+                "independent 120s controlled rate below threshold: {speed}"
+            );
+        }
+    }
+    ensure!(
+        windows >= 2,
+        "too few independently recomputed long-window observations"
+    );
+    assert_eq!(primary_bytes.load(Ordering::Relaxed), 4 * MIB as u64);
+    assert_eq!(
+        alternate_bytes.load(Ordering::Relaxed),
+        data.len() as u64 - 4 * MIB as u64
+    );
+    receiver.verify("serial-long-alternate", &hash).await?;
+    eprintln!(
+        "controlled paced serial handoff: elapsed_ms={elapsed} overall_bps={rate} min_independent_rolling_bps={min_rolling} windows={windows} max_gap_ms={max_gap} peer_bytes={} origin=0 peak_streams=1",
+        data.len()
+    );
+    receiver.kill().await?;
+    for file in std::fs::read_dir(root.path().join("blobs"))? {
+        let entry = file?;
+        if entry.metadata()?.len() <= 128 * MIB as u64 {
+            let bytes = std::fs::read(entry.path())?;
+            assert!(!bytes.windows(first.len()).any(|x| x == first.as_bytes()));
+            assert!(!bytes.windows(second.len()).any(|x| x == second.as_bytes()));
+            assert!(!bytes.windows(cap1.len()).any(|x| x == cap1.as_bytes()));
+            assert!(!bytes.windows(cap2.len()).any(|x| x == cap2.as_bytes()));
+        }
+    }
+    first_sessions.abort_all();
+    second_sessions.abort_all();
     Ok(())
 }
 
@@ -764,6 +1307,34 @@ async fn single_seed_repeated_short_fin_is_bounded_and_wrong_hash_never_retried(
         assert_eq!(attempts.load(Ordering::Relaxed), maximum);
         let status = receiver.status().await?;
         let last = &status["last"];
+        let diagnostic: Value = receiver
+            .client
+            .get(format!("{}/api/diagnostics", receiver.url))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        let failure = &diagnostic["model_transfer_failure"];
+        assert_eq!(
+            failure["local_resource_task_id"],
+            last["local_resource_task_id"]
+        );
+        assert_eq!(failure["stage"], "acquisition");
+        if matches!(fault, SeedFault::WrongHash) {
+            assert_eq!(failure["code"], "integrity-rejected");
+            assert_eq!(
+                failure["next_step"],
+                "verify-pinned-resource-and-retain-cache"
+            );
+        } else {
+            assert_eq!(failure["code"], "acquisition-failed");
+        }
+        let public = diagnostic.to_string();
+        assert!(
+            !public.contains(&ticket) && !public.contains(&cap) && !public.contains(&receiver.url)
+        );
+        assert_eq!(failure.as_object().unwrap().len(), 4);
         // Only piece zero is intentionally corrupted. A different in-flight
         // piece may legitimately complete before the sender is refused.
         // Reconcile every marked piece against the exact original fixture.
@@ -798,6 +1369,146 @@ async fn single_seed_repeated_short_fin_is_bounded_and_wrong_hash_never_retried(
         assert_eq!(raw["body_deadlines"], 0);
         receiver.kill().await?;
         assert_no_test_capability(tmp.path(), &ticket, &cap)?;
+        sessions.abort_all();
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn single_seed_pinned_html_is_quarantined_before_model_publication() -> Result<()> {
+    let data = Bytes::from_static(b"<html>synthetic invalid model masquerading as GGUF</html>");
+    let hash = digest(&data);
+    let (_seed, ticket, cap, mut sessions) = native_loopback_seed(data.clone()).await?;
+    let root = tempdir()?;
+    let receiver = Daemon::with_mode(root.path(), None, None, None, Some("receive-direct")).await?;
+    assert!(
+        receiver
+            .post(
+                "p2p/fetch",
+                json!({"model":"not-a-model","tickets":[ticket],
+        "expected_digest":hash,"expected_bytes":data.len(),"stream":false})
+            )
+            .await
+            .is_err()
+    );
+    assert!(
+        !receiver.blob(&hash).exists(),
+        "non-GGUF bytes became an available final model blob"
+    );
+    let part = receiver.blob(&hash).with_extension("swarm.part");
+    assert_eq!(tokio::fs::read(part).await?.as_slice(), data.as_ref());
+    let status = receiver.status().await?;
+    assert_eq!(status["last"]["status"], "interrupted");
+    assert_eq!(status["last"]["origin_bytes"], 0);
+    assert_eq!(status["shares"], json!([]));
+    let tags: Value = receiver
+        .client
+        .get(format!("{}/api/tags", receiver.url))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(tags["models"], json!([]));
+    let report: Value = receiver
+        .client
+        .get(format!("{}/api/diagnostics", receiver.url))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(report["model_transfer_failure"]["stage"], "verification");
+    assert_eq!(
+        report["model_transfer_failure"]["code"],
+        "integrity-rejected"
+    );
+    assert_eq!(
+        report["model_transfer_failure"]["local_resource_task_id"],
+        status["last"]["local_resource_task_id"]
+    );
+    receiver.kill().await?;
+    assert_no_test_capability(root.path(), &ticket, &cap)?;
+    sessions.abort_all();
+    Ok(())
+}
+
+#[tokio::test]
+async fn single_seed_model_diagnostic_distinguishes_declined_and_unreachable_tables() -> Result<()>
+{
+    for refused in [true, false] {
+        let data = weights(3);
+        let hash = digest(&data);
+        let (seed, ticket, cap, mut sessions) = native_seed_fault(
+            data.clone(),
+            None,
+            if refused {
+                SeedFault::DeniedTable
+            } else {
+                SeedFault::None
+            },
+            Arc::new(AtomicU64::new(0)),
+        )
+        .await?;
+        if !refused {
+            sessions.abort_all();
+            seed.close().await;
+        }
+        let root = tempdir()?;
+        let receiver =
+            Daemon::with_mode(root.path(), None, None, None, Some("receive-direct")).await?;
+        assert!(
+            receiver
+                .post(
+                    "p2p/fetch",
+                    json!({"model":"diagnostic-fixture","tickets":[ticket],
+            "expected_digest":hash,"expected_bytes":data.len(),"stream":false})
+                )
+                .await
+                .is_err()
+        );
+        let state = receiver.status().await?;
+        assert_eq!(state["downloaded"], 0);
+        assert_eq!(state["last"]["origin_bytes"], 0);
+        assert!(!receiver.blob(&hash).exists());
+        let report: Value = receiver
+            .client
+            .get(format!("{}/api/diagnostics", receiver.url))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        let fail = &report["model_transfer_failure"];
+        assert_eq!(
+            fail["local_resource_task_id"],
+            state["last"]["local_resource_task_id"]
+        );
+        assert_eq!(fail["stage"], "discovery");
+        assert_eq!(
+            fail["code"],
+            if refused {
+                "source-refused"
+            } else {
+                "source-unreachable"
+            }
+        );
+        assert_eq!(
+            fail["next_step"],
+            if refused {
+                "check-current-owner-authorization"
+            } else {
+                "check-approved-source-online"
+            }
+        );
+        assert_eq!(fail.as_object().unwrap().len(), 4);
+        assert!(
+            !report.to_string().contains(&ticket)
+                && !report.to_string().contains(&cap)
+                && !report.to_string().contains(&receiver.url)
+        );
+        receiver.kill().await?;
+        assert_no_test_capability(root.path(), &ticket, &cap)?;
         sessions.abort_all();
     }
     Ok(())
@@ -2214,6 +2925,159 @@ async fn two_senders_cli_and_revocation_survive_restart() -> Result<()> {
 }
 
 #[tokio::test]
+async fn concurrent_same_weight_install_is_single_transaction_and_warm_verify_is_offline()
+-> Result<()> {
+    // D17 controlled native process/network proof, not the real fixed 4B
+    // cold-start time. Slow the receiver so the second request races an
+    // established, partially completed download.
+    let tmp = tempdir()?;
+    let target = tmp.path().join("receiver");
+    let data = weights(17);
+    let hash = digest(&data);
+    let sent = Arc::new(AtomicU64::new(0));
+    let (seed, ticket, cap, mut sessions) = native_seed_fault_counted(
+        data.clone(),
+        None,
+        SeedFault::None,
+        Arc::new(AtomicU64::new(0)),
+        Some(sent.clone()),
+    )
+    .await?;
+    let receiver =
+        Daemon::with_mode(&target, None, Some(2 * MIB), None, Some("receive-direct")).await?;
+    let fetch = json!({"model":"single-install","tickets":[ticket],"stream":false,
+        "replace":false,"expected_digest":hash,"expected_bytes":data.len()});
+    let request = receiver
+        .client
+        .post(format!("{}/api/p2p/fetch", receiver.url))
+        .json(&fetch);
+    let first = tokio::spawn(async move { request.send().await });
+    timeout(TIMEOUT, async {
+        loop {
+            ensure!(
+                !first.is_finished(),
+                "first acquisition ended before overlapping request"
+            );
+            let active = receiver.status().await?["active"].clone();
+            if active[0]["completed"]
+                .as_u64()
+                .is_some_and(|n| n >= (4 * MIB) as u64 && n < data.len() as u64)
+            {
+                break;
+            }
+            sleep(Duration::from_millis(25)).await;
+        }
+        Ok::<_, anyhow::Error>(())
+    })
+    .await??;
+    for alias in ["single-install", "another-alias-of-the-same-weight"] {
+        let mut duplicate = fetch.clone();
+        duplicate["model"] = json!(alias);
+        let response = receiver
+            .client
+            .post(format!("{}/api/p2p/fetch", receiver.url))
+            .json(&duplicate)
+            .send()
+            .await?;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let v: Value = response.json().await?;
+        assert_eq!(v["code"], "weight_transfer_in_progress");
+        assert!(v.get("tickets").is_none());
+    }
+    let first = first.await??;
+    assert_eq!(first.status(), StatusCode::OK);
+    let receipt: Value = first.json().await?;
+    assert_eq!(receipt["status"], "success");
+    assert_eq!(receipt["independent_pin_verified"], true);
+    let task = receipt["local_resource_task_id"]
+        .as_str()
+        .context("missing local task")?;
+    assert_eq!(task.len(), 64);
+    let done = receiver.status().await?;
+    assert_eq!(done["active"], json!([]));
+    assert_eq!(done["downloaded"], data.len() as u64);
+    assert_eq!(done["last"]["peer_bytes"], data.len() as u64);
+    assert_eq!(done["last"]["local_resource_task_id"], task);
+    assert_eq!(done["last"]["origin_bytes"], 0);
+    assert_eq!(done["last"]["reused_bytes"], 0);
+    assert_eq!(sent.load(Ordering::Relaxed), data.len() as u64);
+    assert_eq!(
+        tokio::fs::read(receiver.blob(&hash))
+            .await
+            .context("read the completed verified test blob")?
+            .as_slice(),
+        data.as_ref()
+    );
+    receiver.verify("single-install", &hash).await?;
+    let missing_alias = receiver
+        .client
+        .post(format!("{}/api/show", receiver.url))
+        .json(&json!({"model":"another-alias-of-the-same-weight"}))
+        .send()
+        .await?;
+    assert_eq!(missing_alias.status(), StatusCode::NOT_FOUND);
+
+    // A completed install isn't overwritten by a repeated acquisition.
+    // Verify using the local read-only verification operation, never replay
+    // the old capability to authorize a new request. Both processes restart/
+    // stop independently; the pinned local bytes remain available.
+    let again = receiver
+        .client
+        .post(format!("{}/api/p2p/fetch", receiver.url))
+        .json(&fetch)
+        .send()
+        .await?;
+    assert_eq!(again.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(sent.load(Ordering::Relaxed), data.len() as u64);
+    sessions.abort_all();
+    seed.close().await;
+    receiver
+        .kill()
+        .await
+        .context("stop the first test receiver before persistence audit")?;
+    // Windows enforces byte-range locks on the daemon/transfer lock files.
+    // Inspect every persisted file after the owned process has exited,
+    // rather than reading an actively locked file or skipping it.
+    assert_no_test_capability(tmp.path(), &ticket, &cap)
+        .context("first stopped receiver persistence audit")?;
+    let receiver = Daemon::with_mode(&target, None, None, None, Some("receive-direct")).await?;
+    let warm = receiver
+        .post("verify", json!({"model":"single-install"}))
+        .await?;
+    assert_eq!(warm["verified"], true);
+    assert_eq!(warm["digest"], hash);
+    assert_eq!(warm["size"], data.len() as u64);
+    let warm_status = receiver.status().await?;
+    assert_eq!(warm_status["downloaded"], 0);
+    assert_eq!(warm_status["uploaded"], 0);
+    assert_eq!(warm_status["active"], json!([]));
+    assert!(warm_status["last"].is_null());
+    // Reject a tampered warm copy without seeking a source or activating it.
+    damage(&receiver.blob(&hash), 4 * MIB + 64)
+        .await
+        .context("tamper only the test-owned warm blob")?;
+    let invalid = receiver
+        .client
+        .post(format!("{}/api/verify", receiver.url))
+        .json(&json!({"model":"single-install"}))
+        .send()
+        .await?;
+    assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(receiver.status().await?["downloaded"], 0);
+    receiver
+        .kill()
+        .await
+        .context("stop the warm test receiver before persistence audit")?;
+    assert_no_test_capability(tmp.path(), &ticket, &cap)
+        .context("restarted stopped receiver persistence audit")?;
+    eprintln!(
+        "concurrent same-weight install: one transaction, {} new direct bytes, zero origin; restarted warm verification: zero new payload; corrupted warm bytes refused",
+        data.len()
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn abrupt_exit_resumes_only_verified_pieces() -> Result<()> {
     // D14 engineering fixture: use the same controlled synthetic GGUF and
     // actual process restart, but preserve >=64 MiB even after corrupting
@@ -2233,7 +3097,7 @@ async fn abrupt_exit_resumes_only_verified_pieces() -> Result<()> {
         .post(format!("{}/api/p2p/fetch", receiver.url))
         .json(&fetch);
     let download = tokio::spawn(async move { request.send().await });
-    timeout(TIMEOUT, async {
+    let original_task = timeout(TIMEOUT, async {
         loop {
             ensure!(
                 !download.is_finished(),
@@ -2242,11 +3106,14 @@ async fn abrupt_exit_resumes_only_verified_pieces() -> Result<()> {
             let s = receiver.status().await?;
             let bytes = s["active"][0]["completed"].as_u64().unwrap_or(0);
             if bytes >= 68 * MIB as u64 && bytes < data.len() as u64 {
-                break;
+                let id = s["active"][0]["local_resource_task_id"]
+                    .as_str()
+                    .context("missing durable local resource task ID")?;
+                ensure!(id.len() == 64, "invalid local resource task ID");
+                break Ok::<_, anyhow::Error>(id.to_owned());
             }
             sleep(Duration::from_millis(30)).await;
         }
-        Ok::<_, anyhow::Error>(())
     })
     .await??;
     assert!(!receiver.blob(&hash).exists());
@@ -2281,14 +3148,14 @@ async fn abrupt_exit_resumes_only_verified_pieces() -> Result<()> {
         tokio::fs::copy(path, blobs.join(path.file_name().unwrap())).await?;
     }
     let receiver = Daemon::start(&target, None, None).await?;
-    assert_eq!(
-        receiver.post("p2p/fetch", fetch).await?["status"],
-        "success"
-    );
+    let result = receiver.post("p2p/fetch", fetch).await?;
+    assert_eq!(result["status"], "success");
+    assert_eq!(result["local_resource_task_id"], original_task);
     receiver.verify("resumed", &hash).await?;
     let status = receiver.status().await?;
     assert_eq!(status["active"], json!([]));
     let last = &status["last"];
+    assert_eq!(last["local_resource_task_id"], original_task);
     let reused = last["reused_bytes"].as_u64().context("no resume counter")?;
     assert_eq!(reused, verified as u64);
     assert!(!part.exists() && !map.exists());

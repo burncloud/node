@@ -7,6 +7,7 @@ use super::{
     tickets,
 };
 use crate::{
+    diagnostics::ModelReceiveStage,
     store::{Origin, hash_file},
     transport::{Peer, PeerPieceBodyDeadline, RecoverablePeerStream},
 };
@@ -217,11 +218,28 @@ impl Partial {
         self.map.flush().await?;
         Ok(())
     }
-    async fn commit(mut self, store: &Store, c: &Content, keep_part: bool) -> Result<()> {
+    async fn commit(
+        mut self,
+        store: &Store,
+        c: &Content,
+        keep_part: bool,
+        model_payload: bool,
+    ) -> Result<()> {
         self.data.sync_all().await?;
         self.data.seek(SeekFrom::Start(0)).await?;
         let digest = format!("sha256:{:x}", hash_file(&mut self.data).await?.finalize());
-        ensure!(digest == c.digest, "final model SHA-256 mismatch");
+        if digest != c.digest {
+            return Err(
+                crate::diagnostics::DeploymentCode::Integrity.error("final model SHA-256 mismatch")
+            );
+        }
+        // A valid checksum can pin invalid GGUF bytes. Never publish a
+        // malformed, split or HTML model into the finished blob namespace.
+        // Engine archives and reviewed data-only files use a separate
+        // isolated cache and their own exact structural verification.
+        if model_payload {
+            verify_gguf_payload(&self.part).await?;
+        }
         let _guard = store.writes.lock().await;
         store.require_worker_weight_mutable(&c.digest)?;
         // Windows rename/delete must not race with a retained Tokio file handle.
@@ -243,6 +261,25 @@ impl Partial {
             let _ = fs::remove_file(self.final_path.with_extension("partial")).await;
         }
         Ok(())
+    }
+}
+
+async fn verify_gguf_payload(path: &std::path::Path) -> Result<()> {
+    let path = path.to_owned();
+    match tokio::task::spawn_blocking(move || crate::store::inspect(&path)).await? {
+        Ok(_) => Ok(()),
+        Err(error)
+            if error.downcast_ref::<std::io::Error>().is_some_and(|io| {
+                !matches!(
+                    io.kind(),
+                    std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::InvalidData
+                )
+            }) =>
+        {
+            Err(error)
+        }
+        Err(_) => Err(crate::diagnostics::DeploymentCode::Integrity
+            .error("verified bytes are not a supported complete GGUF")),
     }
 }
 
@@ -644,6 +681,10 @@ struct PieceJob<'a> {
     index: &'a [u8],
     tx: &'a Sender<Value>,
     phases: &'a TransferPhases,
+    // Only independently pinned model receives need the first-edition
+    // interactive no-progress heartbeat. Other engineering probes keep
+    // their existing transfer framing and long body deadline.
+    report_stall: bool,
 }
 
 impl PieceJob<'_> {
@@ -711,6 +752,17 @@ impl PieceJob<'_> {
             .send(p.update("downloading verified pieces"))
             .await?;
         let mut last_error = None;
+        let mut next_observation = Instant::now() + Duration::from_secs(4);
+        // With parallelism=1 the ordinary tail hedge cannot run. A peer
+        // emitting PENDING or slow raw payload can otherwise occupy the one
+        // stream for minutes even though another authorized peer has already
+        // proved the same piece table. Keep the cap strictly at one, cancel
+        // the old read before requesting the same piece on a verified alternate.
+        let serial_handoff_enabled =
+            self.report_stall && parallel == 1 && self.shared.down.rate == 0;
+        let mut handed_off = HashSet::new();
+        let mut serial_preferred: Option<usize> = None;
+        const MAX_SERIAL_HANDOFFS: u32 = 8;
         loop {
             while inflight.len() < parallel && !tasks.is_empty() {
                 let allow_extra = !discovering || Instant::now() >= spare_grace;
@@ -719,9 +771,17 @@ impl PieceJob<'_> {
                         slot.observe_route(&peer.route());
                     }
                 }
-                let Some((src, preferred)) =
-                    ranked_next_source(&mut slots, cursor, allow_extra, Instant::now())
-                else {
+                let selected = serial_preferred
+                    .filter(|&i| {
+                        slots
+                            .get(i)
+                            .is_some_and(|s| s.seed && !s.bad && s.active == 0)
+                    })
+                    .map(|i| (i, false))
+                    .or_else(|| {
+                        ranked_next_source(&mut slots, cursor, allow_extra, Instant::now())
+                    });
+                let Some((src, preferred)) = selected else {
                     break;
                 };
                 if let Some(i) = tasks.pop_front() {
@@ -762,6 +822,42 @@ impl PieceJob<'_> {
                 } else {
                     None
                 };
+            // Each missing piece may be strategically switched once, at
+            // most eight times per acquisition. This avoids livelock if both
+            // sources are slow; the normal failure/timeout budgets remain.
+            // No switch without an already authenticated and table-verified
+            // idle alternate; no new peer discovery/relay/origin permission.
+            let serial_handoff = if serial_handoff_enabled
+                && inflight.len() == 1
+                && pending.len() == 1
+                && p.serial_source_handoffs < MAX_SERIAL_HANDOFFS
+            {
+                pending
+                    .iter()
+                    .next()
+                    .and_then(|(&piece, &(source, deadline, attempts))| {
+                        let when = deadline? + Duration::from_secs(27);
+                        if attempts != 1
+                            || handed_off.contains(&piece)
+                            || !slots[source].seed
+                            || slots[source].active != 1
+                        {
+                            return None;
+                        }
+                        slots
+                            .iter()
+                            .enumerate()
+                            .filter(|(i, slot)| {
+                                *i != source && slot.seed && !slot.bad && slot.active == 0
+                            })
+                            .min_by_key(|(_, slot)| {
+                                slot.fresh_cost(Instant::now()).unwrap_or(u64::MAX)
+                            })
+                            .map(|(other, _)| (when, piece, source, other))
+                    })
+            } else {
+                None
+            };
             let waiting_for_spare = !tasks.is_empty()
                 && inflight.len() < parallel
                 && discovering
@@ -786,7 +882,42 @@ impl PieceJob<'_> {
                     continue;
                 }
                 next = inflight.next(), if !inflight.is_empty() => next,
+                () = sleep_until(next_observation), if self.report_stall => {
+                    // This advances time, not bytes or source health. Even
+                    // when a pending peer body makes no progress, a browser
+                    // stream sees a fresh, truthful elapsed-gap observation.
+                    next_observation = Instant::now() + Duration::from_secs(4);
+                    self.tx.send(p.update("downloading verified pieces")).await?;
+                    continue;
+                }
                 () = sleep_until(spare_grace), if waiting_for_spare => continue,
+                () = async {
+                    if let Some((when, _, _, _)) = serial_handoff {
+                        sleep_until(when).await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {
+                    let (_, piece, source, other) = serial_handoff.context("lost serial alternate decision")?;
+                    // Dropping the single in-flight future terminates its
+                    // pending receive. Do not count unfinished raw bytes,
+                    // mutate the partial map, or represent a deliberate
+                    // switch as an observed remote transport failure.
+                    ensure!(inflight.len()==1 && slots[source].active==1, "invalid single-stream handoff");
+                    inflight = FuturesUnordered::new();
+                    slots[source].active = 0;
+                    slots[source].reset_capacity();
+                    slots[source].reset_score();
+                    pending.remove(&piece).context("lost serial handoff piece")?;
+                    handed_off.insert(piece);
+                    tasks.push_front(piece);
+                    serial_preferred = Some(other);
+                    cursor = other;
+                    p.retries += 1;
+                    p.record_serial_handoff();
+                    self.tx.send(p.update("switching stalled serial peer to verified alternate")).await?;
+                    continue;
+                }
                 () = async {
                     if let Some((when, _, _)) = hedge {
                         sleep_until(when).await;
@@ -857,6 +988,9 @@ impl PieceJob<'_> {
                         .await?;
                 }
                 Err(e) => {
+                    if serial_preferred == Some(src) {
+                        serial_preferred = None;
+                    }
                     let retryable = e.downcast_ref::<RecoverablePeerStream>().is_some();
                     let disposition = slots[src].failure(epoch, retryable);
                     if let Source::Seed { attempt, .. } = sources[src].as_ref() {
@@ -889,6 +1023,106 @@ impl PieceJob<'_> {
                 .context("no healthy source for remaining pieces");
         }
         Ok(())
+    }
+}
+
+/// The local resource transfer identity survives a process restart, a new
+/// authorization or a different piece table for the same independently
+/// pinned bytes. It is not an account, a device identity or a bearer grant,
+/// and never permits any transfer without a current valid source.
+async fn local_resource_task(store: &Store, c: &Content) -> Result<String> {
+    let path = store.path(&c.digest)?.with_extension("swarm.task");
+    let seed = match fs::symlink_metadata(&path).await {
+        Ok(meta) => {
+            ensure!(
+                meta.file_type().is_file() && meta.len() == 32,
+                "invalid local resource task record; retain cache and check local state"
+            );
+            // Reopen without following a substituted link or blocking on
+            // a FIFO. Read only the exact checked, bounded ordinary handle.
+            let path = path.clone();
+            tokio::task::spawn_blocking(move || -> Result<String> {
+                use std::io::Read;
+                #[cfg(unix)]
+                let file = {
+                    use std::os::unix::fs::MetadataExt;
+                    let f = std::fs::File::from(rustix::fs::open(
+                        &path,
+                        rustix::fs::OFlags::RDONLY
+                            | rustix::fs::OFlags::NOFOLLOW
+                            | rustix::fs::OFlags::NONBLOCK,
+                        rustix::fs::Mode::empty(),
+                    )?);
+                    let m = f.metadata()?;
+                    ensure!(
+                        m.nlink() == 1 && m.uid() == rustix::process::geteuid().as_raw(),
+                        "invalid local resource task record ownership"
+                    );
+                    f
+                };
+                #[cfg(windows)]
+                let file = {
+                    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+                    let f = std::fs::OpenOptions::new()
+                        .read(true)
+                        .custom_flags(0x00200000)
+                        .open(&path)?;
+                    ensure!(
+                        f.metadata()?.file_attributes() & 0x400 == 0,
+                        "invalid local resource task record reparse point"
+                    );
+                    f
+                };
+                let m = file.metadata()?;
+                ensure!(
+                    m.is_file() && m.len() == 32,
+                    "invalid local resource task record"
+                );
+                let mut data = Vec::new();
+                file.take(33).read_to_end(&mut data)?;
+                ensure!(
+                    data.len() == 32
+                        && data
+                            .iter()
+                            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()),
+                    "invalid local resource task record; retain cache and check local state"
+                );
+                Ok(String::from_utf8(data)?)
+            })
+            .await??
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let mut bytes = [0; 16];
+            getrandom::fill(&mut bytes)
+                .map_err(|_| anyhow::anyhow!("local task identity unavailable"))?;
+            let seed = hex::encode(bytes);
+            // Caller holds the digest lock; atomic write also keeps a crash
+            // from publishing a partially initialized identity.
+            super::atomic_write(&path, seed.as_bytes()).await?;
+            seed
+        }
+        Err(e) => return Err(e.into()),
+    };
+    // Export only a domain-separated local identifier, not the raw contents
+    // of any on-disk record or an identity usable for authorizing a source.
+    let mut h = Sha256::new();
+    h.update(b"burncloud-local-resource-task-v1\0");
+    h.update(c.digest.as_bytes());
+    h.update(c.size.to_be_bytes());
+    h.update(seed.as_bytes());
+    Ok(hex::encode(h.finalize()))
+}
+
+struct LockedTransfer<'a> {
+    _guard: &'a std::fs::File,
+    resource_task_id: Option<&'a str>,
+    stage: Option<&'a mut ModelReceiveStage>,
+}
+impl LockedTransfer<'_> {
+    fn enter(&mut self, stage: ModelReceiveStage) {
+        if let Some(value) = self.stage.as_deref_mut() {
+            *value = stage;
+        }
     }
 }
 
@@ -933,22 +1167,69 @@ impl Network {
             digest: c.digest.clone(),
             ..Model::default()
         };
+        // The digest lock must cover destination preflight, all peer I/O,
+        // verified manifest commit and the terminal response. Otherwise a
+        // duplicate can enter the gap between publication and registration,
+        // reopen a live source and compete for the same installation.
+        ensure!(
+            list.iter().all(|t| t.content == c),
+            "all tickets must pin the same model and piece table"
+        );
+        self.service.0.require()?;
+        let lock = store.transfer_lock(&c.digest)?;
         store.check_destination(&m.name, replace).await?;
-        self.run(store, &m, list, None, &tx).await?;
-        crate::starter_notice::fill_if_empty(&mut m.license, &m.digest, m.size);
-        tx.send(json!({"status":"writing manifest"})).await?;
-        let name = m.name.clone();
-        store.put_checked(m, replace).await?;
-        let auto_seed = if pin.is_some() {
-            self.auto_seed_verified(store, &name, &c.digest).await
+        let resource_task_id = if pin.is_some() {
+            Some(local_resource_task(store, &c).await?)
         } else {
-            "not-independently-pinned"
+            None
         };
-        tx.send(json!({"status":"success","digest":c.digest,"bytes":c.size,
-            "independent_pin_verified":pin.is_some(),"auto_seed":auto_seed}))
+        let mut stage = ModelReceiveStage::Preflight;
+        let result: Result<()> = async {
+            self.run_with_lock(
+                store,
+                &m,
+                list,
+                None,
+                &tx,
+                LockedTransfer {
+                    _guard: &lock,
+                    resource_task_id: resource_task_id.as_deref(),
+                    stage: Some(&mut stage),
+                },
+            )
             .await?;
-        Ok(())
+            stage = ModelReceiveStage::Registration;
+            crate::starter_notice::fill_if_empty(&mut m.license, &m.digest, m.size);
+            tx.send(json!({"status":"writing manifest"})).await?;
+            let name = m.name.clone();
+            store.put_checked(m, replace).await?;
+            let auto_seed = if pin.is_some() {
+                self.auto_seed_verified(store, &name, &c.digest).await
+            } else {
+                "not-independently-pinned"
+            };
+            stage = ModelReceiveStage::Receipt;
+            tx.send(json!({"status":"success","digest":c.digest,"bytes":c.size,
+                "independent_pin_verified":pin.is_some(),"auto_seed":auto_seed,
+                "local_resource_task_id":resource_task_id}))
+                .await?;
+            Ok(())
+        }
+        .await;
+        if let Some(id) = resource_task_id.as_deref() {
+            match &result {
+                Ok(()) => self.service.0.stats.clear_model_failure(id),
+                Err(error) => {
+                    self.service
+                        .0
+                        .stats
+                        .record_model_failure(id, stage, error, tx.is_closed())
+                }
+            }
+        }
+        result
     }
+
     /// Pinned executable archive transfer, without registering a model.
     /// Only the official catalog supplies digest and size; tickets never
     /// become the final authority on executable bytes.
@@ -1032,6 +1313,16 @@ impl Network {
         }
         match self.run(store, m, list, Some(origin), tx).await {
             Ok(()) => Ok(true),
+            Err(e)
+                if e.downcast_ref::<crate::store::WeightTransferInProgress>()
+                    .is_some()
+                    || crate::diagnostics::DeploymentCode::observed(
+                        &e,
+                        crate::diagnostics::DeploymentCode::NoSource,
+                    ) == crate::diagnostics::DeploymentCode::Storage =>
+            {
+                Err(e)
+            }
             Err(e) if !tx.is_closed() => {
                 tx.send(json!({"status":"falling back to registry","reason":e.to_string()}))
                     .await?;
@@ -1049,6 +1340,33 @@ impl Network {
         origin: Option<Origin>,
         tx: &Sender<Value>,
     ) -> Result<()> {
+        let lock = store.transfer_lock(&list.first().context("missing ticket")?.content.digest)?;
+        self.run_with_lock(
+            store,
+            m,
+            list,
+            origin,
+            tx,
+            LockedTransfer {
+                _guard: &lock,
+                resource_task_id: None,
+                stage: None,
+            },
+        )
+        .await
+    }
+
+    /// Every entry point obtains the digest-wide file lock. The caller can
+    /// extend its lifetime across the higher-level manifest transaction.
+    async fn run_with_lock(
+        &self,
+        store: &Store,
+        m: &Model,
+        list: Vec<Ticket>,
+        origin: Option<Origin>,
+        tx: &Sender<Value>,
+        mut transfer: LockedTransfer<'_>,
+    ) -> Result<()> {
         let s = &self.service.0;
         s.require()?;
         let c = list.first().context("missing ticket")?.content.clone();
@@ -1058,13 +1376,18 @@ impl Network {
         );
         let _permit = s.slots.try_acquire().context("too many active transfers")?;
         let path = store.path(&c.digest)?;
-        let _lock = store.transfer_lock(&c.digest)?;
-        let mut p = s.stats.begin(&m.name, &c.digest, c.size);
+        let mut p = s
+            .stats
+            .begin(&m.name, &c.digest, c.size, transfer.resource_task_id);
         let job = async {
             // The registry has already authenticated the model digest. A
             // verified cache hit does not need a UDP socket or a live peer.
             // Direct fetch still requires a live, non-revoked capability.
             if origin.is_some() && cached(&path, &c).await? {
+                if !s.isolated_engine {
+                    transfer.enter(ModelReceiveStage::Verification);
+                    verify_gguf_payload(&path).await?;
+                }
                 p.reused = c.size;
                 tx.send(p.update("using verified local weight")).await?;
                 return Ok(());
@@ -1083,6 +1406,7 @@ impl Network {
                 tx.send(json!({"status":"model cache space checked","cache_capacity":capacity}))
                     .await?;
             }
+            transfer.enter(ModelReceiveStage::Discovery);
             tx.send(p.update("finding peers")).await?;
             let node = self.node().await?;
             let mut unique = HashSet::new();
@@ -1213,12 +1537,17 @@ impl Network {
             if let Some(origin) = origin {
                 seeds.push(Source::Registry(origin));
             } else if cached(&path, &c).await? {
+                if !s.isolated_engine {
+                    transfer.enter(ModelReceiveStage::Verification);
+                    verify_gguf_payload(&path).await?;
+                }
                 p.reused = c.size;
                 tx.send(p.update("using verified local weight")).await?;
                 return Ok(());
             }
             // A verified table is available. Distinguish local persistence
             // failure from discovery failure without exposing bearer grants.
+            transfer.enter(ModelReceiveStage::Cache);
             tx.send(p.update("verified piece table")).await?;
             // Only model transfers can fall back to a registry using a saved
             // table. Engine archives always require a live authenticated
@@ -1247,12 +1576,20 @@ impl Network {
                 index: &index,
                 tx,
                 phases: &phases,
+                report_stall: transfer.resource_task_id.is_some(),
             };
+            transfer.enter(ModelReceiveStage::Transfer);
             job.run(&mut partial, &mut p, seeds, discovery, deadline)
                 .await?;
+            transfer.enter(ModelReceiveStage::Verification);
             tx.send(p.update("verifying sha256 digest")).await?;
             partial
-                .commit(store, &c, cfg!(windows) && s.isolated_engine)
+                .commit(
+                    store,
+                    &c,
+                    cfg!(windows) && s.isolated_engine,
+                    !s.isolated_engine,
+                )
                 .await?;
             let _ = fs::remove_file(saved).await;
             Ok::<(), anyhow::Error>(())
@@ -1279,6 +1616,57 @@ mod tests {
         assert!(!valid(&table, 1, b"bad"));
         assert!(!valid(&table, u32::MAX, b"one"));
     }
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn kernel_enospc_preserves_marked_piece_and_old_model() -> Result<()> {
+        // /dev/full is a kernel error-injection device. Never allocate/fill
+        // the host filesystem. Only the temporary fixture is mutated.
+        let root = tempfile::tempdir()?;
+        let old = root.path().join("previous-model");
+        fs::write(&old, b"previous model must survive").await?;
+        let data = [vec![42u8; PIECE as usize], vec![17u8; 128]].concat();
+        let table = data
+            .chunks(PIECE as usize)
+            .flat_map(|piece| Sha256::digest(piece).to_vec())
+            .collect::<Vec<_>>();
+        let c = Content {
+            digest: format!("sha256:{:x}", Sha256::digest(&data)),
+            size: data.len() as u64,
+            index: format!("sha256:{:x}", Sha256::digest(&table)),
+            layout: PieceLayout::Legacy4MiB,
+        };
+        let destination = root.path().join("new-weight");
+        let mut partial = Partial::open(destination.clone(), &c).await?;
+        partial.write(0, &data[..PIECE as usize]).await?;
+        assert_eq!(fs::read(&partial.map_path).await?, [1, 0]);
+        let full = File::from_std(
+            std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open("/dev/full")?,
+        );
+        let original = std::mem::replace(&mut partial.data, full);
+        let error = partial.write(1, &data[PIECE as usize..]).await.unwrap_err();
+        assert_eq!(
+            crate::diagnostics::DeploymentCode::observed(
+                &error,
+                crate::diagnostics::DeploymentCode::NoSource
+            ),
+            crate::diagnostics::DeploymentCode::Storage
+        );
+        let full = std::mem::replace(&mut partial.data, original);
+        drop(full.into_std().await);
+        assert_eq!(fs::read(&partial.map_path).await?, [1, 0]);
+        assert_eq!(fs::read(&old).await?, b"previous model must survive");
+        assert!(!destination.exists());
+        partial.write(1, &data[PIECE as usize..]).await?;
+        assert_eq!(fs::read(&partial.map_path).await?, [1, 1]);
+        partial.data.sync_all().await?;
+        assert_eq!(fs::read(&partial.part).await?, data);
+        assert_eq!(fs::read(&old).await?, b"previous model must survive");
+        Ok(())
+    }
+
     #[test]
     fn exact_tail_and_overflow() {
         assert_eq!(piece_len(PIECE + 3, 1).unwrap(), 3);

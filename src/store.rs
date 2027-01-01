@@ -37,6 +37,19 @@ impl std::fmt::Display for WorkerWeightInUse {
 }
 impl std::error::Error for WorkerWeightInUse {}
 
+/// A competing writer already owns the digest-wide transfer lock. This is
+/// different from a missing/corrupt cache or an inability to open the lock.
+#[derive(Debug)]
+pub(crate) struct WeightTransferInProgress;
+impl std::fmt::Display for WeightTransferInProgress {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(
+            "another transfer is active for this weight; observe its progress before retrying",
+        )
+    }
+}
+impl std::error::Error for WeightTransferInProgress {}
+
 const DEFAULT_REGISTRY: &str = "https://registry.ollama.ai";
 const MANIFEST: &str = "application/vnd.docker.distribution.manifest.v2+json";
 const CONFIG: &str = "application/vnd.docker.container.image.v1+json";
@@ -193,8 +206,13 @@ impl Store {
             .read(true)
             .write(true)
             .open(path)?;
-        fd.try_lock()
-            .context("another transfer is active for this weight")?;
+        match fd.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => {
+                return Err(WeightTransferInProgress.into());
+            }
+            Err(e) => return Err(e).context("cannot lock model transfer cache"),
+        }
         Ok(fd)
     }
 
@@ -498,8 +516,27 @@ impl<R: std::io::Read> Gguf<R> {
 }
 
 pub(crate) fn inspect(path: &Path) -> Result<(Value, Value)> {
+    inspect_file(std::fs::File::open(path)?, None, None)
+}
+
+/// An independently pinned index can permit inspecting a shard, but never
+/// turns it into a single-file model or an inference/seed authorization.
+pub(crate) struct ShardExpectation {
+    pub ordinal: u64,
+    pub count: u64,
+    pub tensors: u64,
+    pub total_tensors: u64,
+}
+
+#[cfg(feature = "inference")]
+pub(crate) mod bundle;
+
+fn inspect_file(
+    file: std::fs::File,
+    shard: Option<&ShardExpectation>,
+    mut tensor_names: Option<&mut std::collections::HashSet<[u8; 32]>>,
+) -> Result<(Value, Value)> {
     use std::io::{BufReader, Read};
-    let file = std::fs::File::open(path)?;
     let size = file.metadata()?.len();
     const LIMIT: u64 = 256 * 1024 * 1024;
     let mut input = Gguf(BufReader::new(file).take(LIMIT));
@@ -513,6 +550,12 @@ pub(crate) fn inspect(path: &Path) -> Result<(Value, Value)> {
         (1..=1_000_000).contains(&tensors) && keys <= 65536,
         "invalid GGUF header counts"
     );
+    if let Some(shard) = shard {
+        ensure!(
+            tensors == shard.tensors,
+            "GGUF shard tensor count differs from approved index"
+        );
+    }
     let mut info = json!({});
     let mut budget = MAX_METADATA;
     let mut seen = std::collections::HashSet::new();
@@ -528,17 +571,37 @@ pub(crate) fn inspect(path: &Path) -> Result<(Value, Value)> {
         let value = input.value(ty)?;
         // A checksum for a single file cannot authenticate adjacent shards
         // that the native loader would discover automatically.
-        ensure!(
-            (key != "split.count" || value.as_u64() == Some(1))
-                && (key != "split.no" || value.as_u64() == Some(0))
-                && (key != "split.tensors.count" || value.as_u64() == Some(tensors)),
-            "split GGUF models are unsupported or have inconsistent tensor counts"
-        );
+        if let Some(shard) = shard {
+            // Official b13799 gguf-split writes u16 no/count and i32
+            // total_tensors. Do not merely coerce an arbitrary JSON number.
+            ensure!(
+                (key != "split.count" || (ty == 2 && value.as_u64() == Some(shard.count)))
+                    && (key != "split.no" || (ty == 2 && value.as_u64() == Some(shard.ordinal)))
+                    && (key != "split.tensors.count"
+                        || (ty == 5 && value.as_u64() == Some(shard.total_tensors))),
+                "GGUF split metadata differs from approved index"
+            );
+        } else {
+            ensure!(
+                (key != "split.count" || value.as_u64() == Some(1))
+                    && (key != "split.no" || value.as_u64() == Some(0))
+                    && (key != "split.tensors.count" || value.as_u64() == Some(tensors)),
+                "split GGUF models are unsupported or have inconsistent tensor counts"
+            );
+        }
         let len = key.len() + value.as_str().map_or(16, str::len);
         budget = budget.checked_sub(len).context("excessive GGUF metadata")?;
         if !value.is_null() {
             info[key] = value;
         }
+    }
+    if shard.is_some() {
+        ensure!(
+            ["split.count", "split.no", "split.tensors.count"]
+                .iter()
+                .all(|k| !info[*k].is_null()),
+            "GGUF split metadata incomplete"
+        );
     }
     let alignment = info["general.alignment"].as_u64().unwrap_or(32);
     ensure!(
@@ -553,6 +616,12 @@ pub(crate) fn inspect(path: &Path) -> Result<(Value, Value)> {
             !name.is_empty() && !name.contains('\0'),
             "invalid GGUF tensor name"
         );
+        if let Some(names) = tensor_names.as_deref_mut() {
+            ensure!(
+                names.insert(Sha256::digest(name.as_bytes()).into()),
+                "GGUF bundle contains a repeated tensor name"
+            );
+        }
         let dims = input.u32()?;
         ensure!((1..=4).contains(&dims), "invalid GGUF dimensions");
         let mut count = 1_u64;

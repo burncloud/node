@@ -1712,11 +1712,18 @@ async function starterPeerFetch(p,signal) {
         complete=progress.status==='success';
         if(complete&&(progress.independent_pin_verified!==true||progress.digest!=='sha256:'+p.sha256||progress.bytes!==p.bytes))
           throw new Error('invalid independent completion');
-        smartText([transferLabel(progress.status),progressText(progress),peerRemaining(progress)?.text].filter(Boolean).join(' · '));
+        const warning=peerHealthWarning(progress);
+        const task=typeof progress.local_resource_task_id==='string'&&/^[0-9a-f]{64}$/.test(progress.local_resource_task_id)
+          ? t('本机资源任务 |Local resource task ')+progress.local_resource_task_id.slice(0,12) : '';
+        smartText([transferLabel(progress.status),progressText(progress),peerRemaining(progress)?.text,task,warning].filter(Boolean).join(' · '),warning?'warn':'muted');
       },signal);
     } catch(e) {
       if(signal.aborted)throw e;
       // Do not surface raw API/transport errors or private ticket text here.
+      if(e.message==='insufficient model cache storage; retain verified pieces and free space before retrying')
+        throw new Error(t('模型缓存磁盘空间不足。请保留已校验分片并释放空间后重试，不会覆盖现有可用模型。|Insufficient model cache storage. Retain verified pieces and free disk space before retrying; no existing model is replaced.'));
+      if(e.message==='another transfer is active for this weight; observe its progress before retrying')
+        throw new Error(t('相同权重已有下载任务。请在 P2P 传输中查看进度，完成后重新校验；未启动第二次下载。|This weight already has an active download. Check P2P transfer progress and verify after completion; no duplicate download started.'));
       if(e.message==='peer ticket does not match independent GGUF pin')
         throw new Error(t('凭证与入门模型固定摘要或字节数不符；未开始传输。|Ticket does not match pinned starter SHA-256 or size. No transfer started.'));
       throw new Error(t('授权 P2P 下载未确认；核对来源和模型凭证，保留缓存，不回退源站。|Authorized P2P download not confirmed; check source and model tickets. Cache retained; no origin fallback.'));
@@ -1816,9 +1823,35 @@ function supportKeys(v,keys) {
 const supportNumber=v=>Number.isSafeInteger(v)&&v>=0;
 const supportOptionalNumber=v=>v===null||supportNumber(v);
 const supportBool=v=>typeof v==='boolean';
+const modelFailureNext={
+ 'insufficient-storage':'check-caller-storage-and-retain-cache',
+ 'source-unreachable':'check-approved-source-online',
+ 'source-refused':'check-current-owner-authorization',
+ 'integrity-rejected':'verify-pinned-resource-and-retain-cache',
+ 'request-interrupted':'refresh-status-before-resuming',
+ 'publication-failed':'check-local-model-state-and-retain-cache',
+ 'acquisition-failed':'check-approved-source-and-retain-cache'
+};
+function validModelTransferFailure(v) {
+ return supportKeys(v,['local_resource_task_id','stage','code','next_step'])&&
+  typeof v.local_resource_task_id==='string'&&/^[0-9a-f]{64}$/.test(v.local_resource_task_id)&&
+  ['preflight','discovery','cache','acquisition','verification','registration','receipt'].includes(v.stage)&&
+  Object.hasOwn(modelFailureNext,v.code)&&v.next_step===modelFailureNext[v.code];
+}
+const engineStartKinds={
+ 'process-start':['engine-process-start-failed','check-verified-engine-and-local-execution-permission'],
+ 'readiness':['engine-readiness-failed','check-verified-engine-model-and-local-resources'],
+ 'gpu-offload':['engine-offload-unverified','check-compatible-device-driver-and-gpu-memory'],
+ 'verification':['engine-startup-unverified','check-verified-engine-model-and-local-configuration']
+};
+function validEngineStartFailure(v) {
+ return supportKeys(v,['local_attempt','stage','code','next_step'])&&supportNumber(v.local_attempt)&&v.local_attempt>0&&v.local_attempt<=4294967295&&Object.hasOwn(engineStartKinds,v.stage)&&
+  v.code===engineStartKinds[v.stage][0]&&v.next_step===engineStartKinds[v.stage][1];
+}
 function validSupportReport(r) {
- if(!supportKeys(r,['schema','product','client_version','scope','hardware','local_service','engine_install_failure'])
-  ||r.schema!==2||(r.engine_install_failure!==null&&!validDeploymentFailure(r.engine_install_failure))||r.product!=='BurnCloud Node'||typeof r.client_version!=='string'||!/^\d{1,6}\.\d{1,6}\.\d{1,6}$/.test(r.client_version)
+ if(!supportKeys(r,['schema','product','client_version','scope','hardware','local_service','engine_install_failure','model_transfer_failure','engine_start_failure'])
+  ||r.schema!==4||(r.engine_start_failure!==null&&!validEngineStartFailure(r.engine_start_failure))||(r.engine_install_failure!==null&&!validDeploymentFailure(r.engine_install_failure))||
+  (r.model_transfer_failure!==null&&!validModelTransferFailure(r.model_transfer_failure))||r.product!=='BurnCloud Node'||typeof r.client_version!=='string'||!/^\d{1,6}\.\d{1,6}\.\d{1,6}$/.test(r.client_version)
   ||r.scope!=='read-only local support data; no upload; observed hardware is not proof of GPU inference')return false;
  const h=r.hardware;
  if(!supportKeys(h,['os','architecture','logical_cpus','inference_build','cpu_preflight','declared_cuda_targets','memory_total_bytes','memory_available_bytes','cgroup_headroom_bytes','gpu_observation','gpu_visibility_filtered','gpus'])
@@ -1920,6 +1953,10 @@ const peerDialog = $('peerManager');
 let peerState, peerTimer, peerRevision=0, peerBusy=false, receiving=null, peerEpoch=0, preferredShare;
 let peerReachability=null;
 function peerFetchError(message,mode) {
+  if(message==='insufficient model cache storage; retain verified pieces and free space before retrying')
+    return t('模型缓存磁盘空间不足。请保留已校验分片并释放空间后重试。|Insufficient model cache storage. Retain verified pieces and free disk space before retrying.');
+  if(message==='another transfer is active for this weight; observe its progress before retrying')
+    return t('相同权重已有下载任务。请查看进度，完成后重新校验；未启动第二次下载。|This weight already has an active download. Observe its progress and verify after completion; no duplicate download started.');
   if (message==='peer ticket does not match independent GGUF pin') return t('凭证与独立校验的 SHA-256 或字节数不一致；未开始传输。请核对可信发布方的校验值和凭证。|Ticket does not match the independent SHA-256 or byte count. No transfer started. Check the trusted publisher pins and ticket.');
   if (message!=='no reachable peer provided the pinned piece table') return message;
   const retry=t('未找到可访问的已授权来源。请确认分享端在线，重新获取模型凭证后再试。|No authorized source was reachable. Check that the source is online, obtain fresh tickets, and try again.');
@@ -1963,8 +2000,8 @@ function peerHealthWarning(p) {
   // A peer-only window must not be confused with a hybrid registry transfer
   // or with time spent checking the final whole-file hash.
   if(!h||p.origin_bytes!==0||!Number.isSafeInteger(p.total)||!Number.isSafeInteger(p.completed)||p.completed>=p.total||
-     !['finding peers','downloading verified pieces','retrying interrupted peer stream serially','retrying piece on another source'].includes(p.status)) return '';
-  if(h.gap>60000) return t('已超过 60 秒没有新的已校验 P2P 分片。可暂停保留缓存，核对授权来源；不会自动切换。|No new verified P2P piece for over 60 s. You can pause and retain cache, then check authorized sources; no automatic switch.');
+     !['finding peers','downloading verified pieces','retrying interrupted peer stream serially','retrying piece on another source','switching stalled serial peer to verified alternate'].includes(p.status)) return '';
+  if(h.gap>=55000) return t('至少 55 秒没有新的已校验 P2P 分片，来源暂未证实有效。可取消并保留缓存，再核对可达的授权来源。|No new verified P2P piece for at least 55 s; useful source progress is unconfirmed. You can cancel, retain cache and check reachable authorized sources.');
   if(h.window===120000&&h.rate<524288) return t('近期已校验 P2P 速度低于 512 KiB/s；实际剩余时间可能更长。|Recent verified P2P rate is below 512 KiB/s; completion may take longer.');
   return '';
 }
@@ -1974,11 +2011,11 @@ function peerHealthWarning(p) {
 function peerRemaining(p) {
   const {total,completed,peer_bytes,origin_bytes,reused_bytes,speed_bps,elapsed_ms}=p;
   if(![total,completed,peer_bytes,origin_bytes,reused_bytes,speed_bps,elapsed_ms].every(n=>Number.isSafeInteger(n)&&n>=0) ||
-    !['downloading verified pieces','retrying interrupted peer stream serially','retrying piece on another source'].includes(p.status) ||
+    !['downloading verified pieces','retrying interrupted peer stream serially','retrying piece on another source','switching stalled serial peer to verified alternate'].includes(p.status) ||
     total<=completed || peer_bytes+origin_bytes===0 || peer_bytes+origin_bytes+reused_bytes!==completed ||
     speed_bps<=0 || elapsed_ms<=0) return null;
   const h=peerHealth(p), useRecent=origin_bytes===0&&h?.window===120000;
-  if(origin_bytes===0&&h&&h.gap>60000) return null;
+  if(origin_bytes===0&&h&&h.gap>=55000) return null;
   const rate=useRecent?h.rate:speed_bps;
   if(rate<=0) return null;
   const seconds=Math.ceil((total-completed)/rate);
@@ -2059,6 +2096,7 @@ const transferLabels=new Map([
   ['downloading verified pieces','正在下载并校验分块'],
   ['retrying piece on another source','正在从其他来源重试'],
   ['retrying interrupted peer stream serially','节点分片连接中断，单流重试'],
+  ['switching stalled serial peer to verified alternate','当前单流未校验新分片，正在切换至已校验分片表的备用来源'],
   ['using verified local weight','正在复用已校验的本地权重'],
   ['falling back to registry','正在切换到模型仓库'],
   ['verifying sha256 digest','正在校验 SHA-256'],
@@ -2215,6 +2253,10 @@ function renderPeerStatus(state) {
     const bar=el('progress');
     showMeter(bar,p);
     meter.append(top,bar,el('div','muted',peerStats(p)));
+    if(typeof p.local_resource_task_id==='string'&&/^[0-9a-f]{64}$/.test(p.local_resource_task_id)) {
+      const task=el('div','muted',t('本机资源任务 |Local resource task ')+p.local_resource_task_id.slice(0,12));
+      task.title=p.local_resource_task_id; meter.append(task);
+    }
     const phase=peerPhaseText(p);
     if(phase) meter.append(el('div','muted',phase));
     const raw=peerRawText(p);

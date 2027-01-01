@@ -396,6 +396,12 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'actual native receiver-only GGUF transfer failed' }
           cargo test --locked --release --test peer_transfer single_seed_ -- --test-threads=1
           if ($LASTEXITCODE -ne 0) { throw 'single seed interruption recovery or rejection failed' }
+          cargo test --locked --release --test peer_transfer concurrent_same_weight_install_is_single_transaction_and_warm_verify_is_offline -- --exact --nocapture --test-threads=1
+          if ($LASTEXITCODE -ne 0) { throw 'native duplicate acquisition and offline warm verification failed' }
+          cargo test --locked --release --test peer_transfer pinned_receive_stream_reports_stall_and_cancel_resume_retains_local_task -- --exact --nocapture --test-threads=1
+          if ($LASTEXITCODE -ne 0) { throw 'native stalled progress and local task continuity failed' }
+          cargo test --locked --release --test peer_transfer serial_pinned_fetch_switches_stalled_peer_without_expanding_streams -- --exact --nocapture --test-threads=1
+          if ($LASTEXITCODE -ne 0) { throw 'native serial authorized alternate handoff failed' }
           cargo test --locked --release transport::tests::piece_body_deadline_bounds_continuous_slow_payload -- --exact
           if ($LASTEXITCODE -ne 0) { throw 'native peer body deadline and raw payload control failed' }
           cargo test --locked --release transport::tests::unfinished_response_resets_instead_of_clean_fin -- --exact

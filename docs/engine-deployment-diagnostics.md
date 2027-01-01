@@ -1,7 +1,7 @@
 # Local official-engine deployment diagnostics (D22 engineering scope)
 
 The local, same-origin owner UI's official engine installation status and
-manually generated support report (schema 2) contain the most recent terminal
+manually generated support report (schema 4, retaining the engine failure fields from schema 2) contain the most recent terminal
 engine installation failure during the current Node process. A record is
 limited to process-local `job_id`, `stage`, `code`, and a fixed `next_step`
 label. The job's result remains failed or cancelled, not inferred ready.
@@ -31,3 +31,36 @@ schema rejection of extra private fields. These are controlled local tests,
 not actual WAN/driver/fault injection on physical GPU or signed D22 commercial
 acceptance. Further driver, process-launch, model deployment, and real cross-network
 fault evidence remain separate.
+
+
+## Actual model-loader start failure (local runtime)
+
+The separate optional engine_start_failure field records only the most
+recent unsuccessful attempt to start a verified official external engine
+for a model. It is a process-local positive attempt number and a fixed
+stage, code and next-step label:
+
+| Stage | Code | Next step |
+|---|---|---|
+| process-start | engine-process-start-failed | check-verified-engine-and-local-execution-permission |
+| readiness | engine-readiness-failed | check-verified-engine-model-and-local-resources |
+| gpu-offload | engine-offload-unverified | check-compatible-device-driver-and-gpu-memory |
+| verification | engine-startup-unverified | check-verified-engine-model-and-local-configuration |
+
+No model name, prompt, loaded path, port, PID, raw engine output, account or
+permission is collected. No driver, power or firewall settings are changed.
+A readiness failure is not proof of a bad driver or out-of-memory. Lack of
+offload evidence is not proof that the device is broken. The original
+request still fails closed; the failed model is not advertised as resident.
+A successful *new* official engine startup clears this record; an already
+resident unrelated model can serve locally without erasing it. The CLI
+probe does not import the browser's engine job state. If the Node control
+plane itself never starts, its unavailable status is distinct from the
+successful local service reporting a model-loader failure.
+
+The native browser acceptance harness deliberately sends an independently
+pinned structurally valid but non-runnable GGUF to the actual verified CPU
+loader, verifies the failed request, absence of failed residency, typed
+receipt, warm-model preservation and actual new-start recovery, and validates
+the strict support export schema. That is a component fault test, not a
+physical incompatible-driver, thermal or actual Node-daemon-start fault.

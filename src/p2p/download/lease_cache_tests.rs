@@ -282,7 +282,8 @@ async fn three_resources_reuse_verified_cache_after_natural_lease_expiry() -> Re
                     assert_eq!(table, source.tables[i]);
                     let mut partial = Partial::open(path.clone(), c).await?;
                     let stats = Stats::default();
-                    let mut progress = stats.begin("synthetic-lease-fixture", &c.digest, c.size);
+                    let mut progress =
+                        stats.begin("synthetic-lease-fixture", &c.digest, c.size, None);
                     let (tx, _rx) = tokio::sync::mpsc::channel(32);
                     let needed = partial.resume(c, &table, &mut progress, &tx).await?;
                     if generation == 1 {
@@ -314,7 +315,7 @@ async fn three_resources_reuse_verified_cache_after_natural_lease_expiry() -> Re
                             assert!(valid(&table, n, &data));
                             partial.write(n, &data).await?;
                         }
-                        partial.commit(&store, c, false).await?;
+                        partial.commit(&store, c, false, false).await?;
                         assert_eq!(fs::read(path).await?, source.payloads[i]);
                     }
                 }

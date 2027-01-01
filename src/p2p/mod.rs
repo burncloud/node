@@ -839,6 +839,11 @@ impl Network {
         }
         Ok(())
     }
+    pub(crate) fn model_transfer_failure(
+        &self,
+    ) -> Option<crate::diagnostics::ModelTransferFailure> {
+        self.service.0.stats.model_failure()
+    }
     pub fn status(&self) -> Value {
         let s = &self.service.0;
         let cfg = s.config();
