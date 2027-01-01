@@ -8,6 +8,13 @@ on:
       - 'scripts/test-windows-release-set.ps1'
       - 'scripts/verify-windows-clean-download.ps1'
       - 'scripts/test-windows-clean-download.ps1'
+      - 'scripts/prepare-windows-release-payload.py'
+      - 'scripts/prepare-windows-release-payload.ps1'
+      - 'scripts/test-windows-release-payload.py'
+      - 'scripts/test-windows-release-payload-preflight.ps1'
+      - 'scripts/test-signed-setup-template.py'
+      - 'packaging/windows/setup-release.nsi'
+      - 'deploy/windows/RELEASE-README.txt'
       - '.github/workflows/windows-release-signature-controls.yml'
   push:
     branches: [main]
@@ -18,6 +25,13 @@ on:
       - 'scripts/test-windows-release-set.ps1'
       - 'scripts/verify-windows-clean-download.ps1'
       - 'scripts/test-windows-clean-download.ps1'
+      - 'scripts/prepare-windows-release-payload.py'
+      - 'scripts/prepare-windows-release-payload.ps1'
+      - 'scripts/test-windows-release-payload.py'
+      - 'scripts/test-windows-release-payload-preflight.ps1'
+      - 'scripts/test-signed-setup-template.py'
+      - 'packaging/windows/setup-release.nsi'
+      - 'deploy/windows/RELEASE-README.txt'
       - '.github/workflows/windows-release-signature-controls.yml'
 permissions:
   contents: read
@@ -29,6 +43,10 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          architecture: x64
       - name: Native signature gate controls, no keys or signing
         shell: pwsh
         run: |
@@ -36,9 +54,39 @@ jobs:
           & ./scripts/test-windows-release-signature.ps1
           & ./scripts/test-windows-release-set.ps1
           & ./scripts/test-windows-clean-download.ps1
+          python scripts/test-windows-release-payload.py
+          if ($LASTEXITCODE -ne 0) { throw 'native structural payload controls failed' }
+          & ./scripts/test-windows-release-payload-preflight.ps1
       - name: Native Windows PowerShell 5.1 release-set controls
         shell: powershell
         run: |
           $ErrorActionPreference = 'Stop'
           & ./scripts/test-windows-release-set.ps1
           & ./scripts/test-windows-clean-download.ps1
+          & ./scripts/test-windows-release-payload-preflight.ps1
+  signed-setup-template-controls:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify pinned compile tool and synthetic signed-release staging controls
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/setup-template-tools"
+          mkdir "$root" "$root/debs" "$root/tool"
+          curl --fail --silent --show-error --location --max-time 45 https://deb.debian.org/debian/pool/main/n/nsis/nsis_3.11-1_amd64.deb -o "$root/debs/nsis.deb"
+          curl --fail --silent --show-error --location --max-time 45 https://deb.debian.org/debian/pool/main/n/nsis/nsis-common_3.11-1_all.deb -o "$root/debs/nsis-common.deb"
+          printf '%s  %s\n' e6eb6ffb70f0df09e95dedb2d2cf55ad3c2679f7c2ae357d0c00cc4c83178690 "$root/debs/nsis.deb" 103a3284c1a5356efa0aba90fdfc391c3cde8e7df8726377cef0f98471584047 "$root/debs/nsis-common.deb" | sha256sum -c -
+          [[ $(stat -c '%s' "$root/debs/nsis.deb") == 568816 && $(stat -c '%s' "$root/debs/nsis-common.deb") == 1168188 ]]
+          dpkg-deb -x "$root/debs/nsis.deb" "$root/tool"
+          dpkg-deb -x "$root/debs/nsis-common.deb" "$root/tool"
+          python3 scripts/test-windows-release-payload.py
+          python3 scripts/test-signed-setup-template.py --makensis "$root/tool/usr/bin/makensis" --nsisdir "$root/tool/usr/share/nsis" | tee "$root/compiler-failure-evidence.json"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: burncloud-signed-setup-template-failure-controls
+          path: ${{ runner.temp }}/setup-template-tools/compiler-failure-evidence.json
+          if-no-files-found: error
+          retention-days: 7

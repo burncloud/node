@@ -41,3 +41,31 @@ pilot is never a release substitute. See `docs/release.md`.
 Tooling is separate from the Rust runtime. Authoring uses the open-source NSIS
 script format and zlib compression. See the [NSIS license](https://nsis.sourceforge.io/License)
 and [ordinary-user execution level reference](https://nsis.sourceforge.io/Reference/RequestExecutionLevel).
+
+## First-edition signed release packaging preparation
+
+`setup-release.nsi` is the separately reviewed, per-version ordinary-user
+release template. The historical test-only templates and their exact pins are
+unchanged. The release template requires explicit signing-stage approval and
+an independently pinned signer/verifier wrapper; native NSIS 3.11-1 controls
+exercise real compiler failures at both uninstaller and outer Setup stages
+with an inert callback. No signature, successful customer Setup, or installer
+execution is asserted by those controls. Keep all failed output quarantined.
+
+Use `scripts/prepare-windows-release-payload.ps1` with an independently pinned
+signing record to verify the signed runtime natively and prepare the exact
+new payload. The structural helper refuses executable changes outside the
+certificate table, alignment padding and checksum, and binds the separately
+reviewed release README and compiler notices. This is not signature proof on
+its own. The native wrapper performs actual verification in the same
+invocation; signer/SDK/tool versions are operator-controlled.
+
+The release template uses a fixed per-user `BurnCloud-Node\versions\<version>`
+slot, version-specific HKCU and Start menu entries. It refuses existing
+slots, arbitrary `/D` paths and non-ordinary checked roots, does not launch
+Node or alter firewall/drivers, and deletes only its named package files
+on explicit uninstall. There is no automatic update/rollback service or
+claim against hostile same-user concurrent filesystem editing. Real signed
+first-install, exact version transition, approved rollback and uninstall
+acceptance remain required. See [release.md](../../docs/release.md) and
+[Console handoff](../../docs/console-release-handoff.md).

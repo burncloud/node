@@ -114,6 +114,56 @@ NSIS 参考：[!uninstfinalize / !finalize](https://nsis.sourceforge.io/Docs/Cha
 
 正式签名后与官网/Console 的四字段发行记录及原件交接见 [Node → Console D02 交接](console-release-handoff.md)。未签或未获批准时保持官网发行记录为 `null`。
 
+#### 正式签名载荷暂存与编译边界（不执行签名）
+
+使用 [Windows release packaging](../packaging/windows/README.md) 的正式模板
+`packaging/windows/setup-release.nsi`，不再以旧版固定 CPU pilot 替代最新版安装程序。
+该模板仅安装普通用户的独立版本目录，拒绝已有版本/任意路径；启动、真实推理、
+两版本回退、撤权、签名后运行和客户网络仍需验收。签名编译未授权、任何一个
+签名回调失败时，编译必须非零退出。实际公开安装包仍未生成。
+
+先由获准发布者签名已独立核验的原版 runtime，并提供独立签名记录。该记录必须
+覆盖 `schema: 1`、`scope: independently-approved-runtime-signing-record`、`version`、
+`source_sha`、`ci_run_id`、`unsigned_archive_sha256`、`unsigned_archive_bytes`、
+`unsigned_binary_sha256`、`signed_runtime_sha256`、`signed_runtime_bytes`、
+`signer_certificate_sha256`、`signtool_sha256`、`nsis_notice_sha256`、
+`release_readme_sha256` 和获准对外 `publisher`。记录自身 SHA-256 必须从独立可信
+渠道取得，不从待验证文件自报。新 guide `deploy/windows/RELEASE-README.txt` 另行
+审核并绑定摘要，不能将旧 unsigned portable 的 README 当正式安装操作说明。
+
+授权的原生 Windows 包装机（Python 3.12 是构建工具，不是客户端依赖）运行：
+
+```powershell
+& ./scripts/prepare-windows-release-payload.ps1 `
+  -SigningRecord $approvedRecord -SigningRecordSha256 $approvedRecordSha `
+  -OriginalPortable $exactOriginalZip -SignedRuntime $signedBurncloudExe `
+  -SdkSignTool $validatedSdkSignTool -NsisNotice $pinnedCompilerNotices `
+  -ReleaseReadme $reviewedReleaseReadme -Python $trustedPython312 `
+  -PythonSha256 $trustedPythonSha -OutputDirectory $newPrivateQuarantineDirectory
+```
+
+此入口同一次调用执行实际原生 Authenticode runtime 核验，而不是读取用户提供的
+自报通过回执；独立核对原始 ZIP/file pins，要求签后程序与签前程序除 PE 校验和、
+证书目录及末尾签名区外逐字节相同，拒绝任意代码或其他内容替换。仅生成七个
+隔离暂存文件及新的 manifest/checksums，不执行签名、不编译、不启动、不发布。
+`quarantine-payload-prepared-not-approved` 仅为暂存结果。对不符合保守追加签名布局的
+签名工具输出应另行复核，不关闭原字节一致性门槛。
+
+只有正式签名授权、编译器完整可信工具包与获准 signer/verifier wrapper 准备齐备后，
+发布者才可在隔离环境调用模板。wrapper 按两个参数（实际生成 PE 路径、`uninstaller`
+或 `setup` 角色）完成签名及 Authenticode/时间戳验证，失败必须非零，无凭据进入
+命令行或日志。编译参数示意，**不是执行授权**：
+
+```text
+makensis -WX -DRELEASE_VERSION=<frozen-version> -DPAYLOAD=<verified-private-staging> -DOUTPUT=<private-output> -DSIGNER_WRAPPER=<independently-pinned-wrapper> -DRELEASE_SIGNING_APPROVED=1 packaging/windows/setup-release.nsi
+```
+
+编译器工具包、wrapper、模板及签名角色须独立审核并固定摘要；不允许任意脚本路径
+或签名命令从未验证的输入注入。任何失败制品不得进入发行记录。编译成功和
+wrapper 返回 0 都不代替签名后实际 Setup、内置 runtime、已安装 uninstaller 的三件
+独立验签。新的签名后文件使用新记录，先实际原生验证再交接 Console。当前测试只
+使用合成 PE、惰性回调和实际未签拒绝；没有实际发布者、安全密钥或真实签后制品。
+
 #### 独立三件签名校验入口（只读、不执行安装）
 
 从获授权签名服务的独立记录取得三个角色各自的签后 SHA-256、精确字节数、
@@ -136,7 +186,7 @@ $pins = @{
 # 安装之前只验证 Setup；成功不能当成内层已验签。
 & ./scripts/verify-windows-release-set.ps1 -Mode SetupOnly @pins
 # 由获授权的普通用户在干净验收机执行已验证 Setup 后、运行内层 EXE 前：
-& ./scripts/verify-windows-release-set.ps1 -Mode AllThree @pins `
+& ./scripts/verify-windows-release-set.ps1 -Mode AllThree -RequireInstalledSlot @pins `
     -Runtime $installedBurncloudExe -Uninstaller $installedUninstallExe
 ```
 
