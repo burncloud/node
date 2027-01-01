@@ -61,7 +61,15 @@ its own. The native wrapper performs actual verification in the same
 invocation; signer/SDK/tool versions are operator-controlled.
 
 The release template uses a fixed per-user `BurnCloud-Node\versions\<version>`
-slot, version-specific HKCU and Start menu entries. The version-specific
+slot, version-specific HKCU and Start menu entries. Each package write and version-specific registration operation is
+checked before the launcher can become visible; all seven registration values
+are read back. The shortcut is built in the isolated slot, then moved to its
+version-specific Start menu path as the final activation step. A failed or
+interrupted pre-activation step does not replace a working older shortcut or
+launch it. An explicit uninstall withdraws that version's launcher before
+removing its package files and retains its uninstaller if registration removal
+fails. Failed staging is preserved for investigation, not automatically deleted.
+The version-specific
 shortcut explicitly invokes `serve --open-ui`; it launches the default browser
 only after a successful local server startup. The installer itself never starts
 a service or browser. It refuses existing
