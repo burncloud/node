@@ -242,7 +242,7 @@ pub(super) fn same_archive_capacity_group(first: &Path, second: &Path) -> Result
             // directory-listing, write or delete access. Canonical paths for
             // alternate drive aliases on the same volume must still group.
             let directory = fs::OpenOptions::new()
-                .access_mode(0)
+                .access_mode(0x80) // FILE_READ_ATTRIBUTES only
                 .share_mode(1 | 2 | 4)
                 .custom_flags(0x0200_0000 | 0x0020_0000) // BACKUP_SEMANTICS | OPEN_REPARSE_POINT
                 .open(&canonical)?;
