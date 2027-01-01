@@ -136,7 +136,10 @@ owner consent fields are refused before admission with a fixed JSON 400
 message, not a raw deserializer error that could reflect user text.
 
 A fresh bounded read-only `nvidia-smi` temperature observation is required
-before the shared warm-up and again before readiness. During an open shared
+before the shared warm-up and again before readiness. Unsigned decimal
+readings are accepted; any nonzero fractional part rounds up to the next
+whole degree before the same limit check and integer status observation.
+For example, 36.00°C reports 36°C and 79.01°C reports 80°C. During an open shared
 epoch a process-local monitor checks every five seconds, with a maximum
 three-second probe and a fifteen-second freshness bound checked before
 accepting any new shared request. A missing, malformed, stale or at/above
