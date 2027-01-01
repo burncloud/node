@@ -9,7 +9,7 @@ $ast=[Management.Automation.Language.Parser]::ParseFile($pilot,[ref]$tokens,[ref
 if ($errors.Count -ne 0) { throw ($errors | Out-String) }
 # Load only the known top-level functions from our own test script; never run
 # its Windows/physical entry point. Substitute read-only synthetic observations.
-$wanted=@('Require','Exact-File','Device','Format-NodeApiFailure','Json-Api','Canonical-ChildPath','Classify-Child','Children','GpuMemory','Model-Placement','Vulkan-Identity','Probe-CudaStartup','Check-EmbeddingResult','P95','Check-ContinuousWindow','Get-DurabilityRequestBudget','Initialize-DurabilityGuard','Parse-DurabilityThermal','Write-DurabilityCheckpoint','Check-Resident','Check-DurabilityDevice','Run-GpuEndurance','New-FixedProductRequest','Check-FixedProductAnswer','Shared-Integer','Shared-Counters','Shared-Usage','Shared-ObservedTerminal','Shared-Delta','Shared-Same','Shared-FixedAnswer','Shared-NoReasoning','Shared-JsonTerminal','Shared-SseTerminal','Shared-Request','Shared-Catalog','Shared-Guard','Shared-CheckBinding','Shared-Hash','Shared-CheckHead','Shared-PhysicalChat','Remove-SharedFixture')
+$wanted=@('Require','Requires-PinnedCudaMembers','Exact-File','Device','Format-NodeApiFailure','Json-Api','Canonical-ChildPath','Classify-Child','Children','GpuMemory','Model-Placement','Vulkan-Identity','Probe-CudaStartup','Check-EmbeddingResult','P95','Check-ContinuousWindow','Get-DurabilityRequestBudget','Initialize-DurabilityGuard','Parse-DurabilityThermal','Write-DurabilityCheckpoint','Check-Resident','Check-DurabilityDevice','Run-GpuEndurance','New-FixedProductRequest','Check-FixedProductAnswer','Shared-Integer','Shared-Counters','Shared-Usage','Shared-ObservedTerminal','Shared-Delta','Shared-Same','Shared-FixedAnswer','Shared-NoReasoning','Shared-JsonTerminal','Shared-SseTerminal','Shared-Request','Shared-Catalog','Shared-Guard','Shared-CheckBinding','Shared-Hash','Shared-CheckHead','Shared-PhysicalChat','Remove-SharedFixture')
 $defs=@($ast.EndBlock.Statements | Where-Object {$_ -is [Management.Automation.Language.FunctionDefinitionAst] -and $_.Name -in $wanted})
 if ($defs.Count -ne $wanted.Count) { throw 'Pilot control function missing' }
 . ([ScriptBlock]::Create(($defs | ForEach-Object {$_.Extent.Text}) -join "`n"))
@@ -34,6 +34,12 @@ try {
     $passes++
     Expect-Failure { Exact-File $f ('0'*64) } 'SHA-256 mismatch'
     Expect-Failure { Exact-File $root $hash } 'regular'
+    Require ((Requires-PinnedCudaMembers $false $false 900 'cuda13' 'qwen3-4b-q4km') -and
+        (Requires-PinnedCudaMembers $true $false 0 'cuda13' 'qwen3-4b-q4km') -and
+        (Requires-PinnedCudaMembers $false $true 86400 'cuda13' 'qwen3-4b-q4km')) 'Fixed CUDA endurance or prior specialist profile omitted member binding';$passes++
+    Require (-not (Requires-PinnedCudaMembers $false $false 900 'vulkan' 'qwen3-4b-q4km') -and
+        -not (Requires-PinnedCudaMembers $false $false 900 'cuda13' 'small-chat') -and
+        -not (Requires-PinnedCudaMembers $false $false 0 'cuda13' 'qwen3-4b-q4km')) 'Unexpected CUDA binding change for unrelated pilot';$passes++
     $script:base='https://not-local.invalid';$script:http=$null
     Expect-Failure { Json-Api '/api/runtime' } 'loopback'
     $script:base='http://127.0.0.1:12345'

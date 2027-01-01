@@ -303,6 +303,92 @@ def verify(report_path, root, expected):
             "power_peak_w":e["power_peak_w"],"checkpoint_chain_sha256":chain,"final_report_sha256":digest(raw_report)}
 
 
+def receipt_interval(report, requested):
+    e=report["endurance"]
+    start, work, end=(stamp(report["start_utc"]),stamp(e["start_utc"]),stamp(report["end_utc"]))
+    need(all(t.utcoffset()==dt.timedelta(0) for t in (start,work,end)) and start<=work<end,
+         "invalid UTC pilot or workload interval")
+    elapsed=e["elapsed_seconds"];wall=e["wall_seconds"]
+    need(type(e["requested_seconds"]) is int and e["requested_seconds"]==requested and
+         finite(elapsed) and elapsed>=requested and finite(wall) and abs(wall-elapsed)<=2.5 and
+         work+dt.timedelta(seconds=wall)<=end+dt.timedelta(seconds=2.5),
+         "requested duration or recorded workload interval differs")
+    return start,end
+
+
+def paired_binding(baseline_path, report_path, expected, baseline_sha, baseline_approval, duration_approval):
+    pins=(baseline_sha,expected["report_sha256"],baseline_approval,duration_approval)
+    need(all(isinstance(p,str) and re.fullmatch("[0-9a-f]{64}",p) for p in pins) and len(set(pins))==4 and not set(pins).intersection({expected["binary_sha256"],expected["engine_sha256"]}),
+         "two different original report hashes and two different independent owner approval record hashes required")
+    baseline_raw=regular(baseline_path);duration_raw=regular(report_path)
+    need(digest(baseline_raw)==baseline_sha and digest(duration_raw)==expected["report_sha256"],
+         "independent original report hash mismatch")
+    b=obj(baseline_raw);d=obj(duration_raw);e=b["endurance"]
+    need(b["result"]==e["result"]=="pass" and
+         b["scope"]=="native Windows physical GPU pilot only, no WAN, production, durability or release claim" and
+         e["scope"]=="continuous isolated physical GPU test; sequential text/embedding, not concurrent production SLA" and
+         e.get("durability_evidence_requested",False) is False and b.get("product_answer_only",False) is False and b.get("shared_worker_only",False) is False,
+         "expected a separate completed native 900-second pilot")
+    for receipt in (b,d):
+        need(receipt["source_sha"]==expected["source_sha"] and receipt["binary_sha256"]==expected["binary_sha256"] and
+             receipt["weights"]=={"chat":CHAT,"embed":EMBED} and receipt["chat_profile"]=="qwen3-4b-q4km" and
+             receipt["engine"]["kind"]=="official-llama.cpp" and receipt["engine"]["tag"]=="b13799" and
+             receipt["engine"]["backend"]=="cuda13" and receipt["engine"]["executable_sha256"]==expected["engine_sha256"],
+             "runs differ from independent frozen candidate, model or external engine pins")
+    need(isinstance(b["version"],str) and re.fullmatch("[0-9]+\\.[0-9]+\\.[0-9]+",b["version"]) and b["version"]==d["version"],
+         "candidate version differs")
+    _,baseline_end=receipt_interval(b,900)
+    duration_start,_=receipt_interval(d,DAY)
+    need(e["elapsed_seconds"]<=1080 and baseline_end<=duration_start,
+         "900-second and full-day runs are not independent ordered intervals")
+    need(b["engine"].get("bundle_verified") is True and b["engine"].get("verified_cuda_members")==CUDA_MEMBERS,
+         "baseline independent backend-specific CUDA member pins differ")
+    fields={"index","name","driver","compute_capability","total_mib","used_mib"}
+    device=b["device_before"];device_after=b["device_after"]
+    for observation in (device,device_after,b["chat"]["device"],b["embedding"]["device"]):
+        need(isinstance(observation,dict) and set(observation)==fields and
+             all(type(observation[k]) is type(d["device_before"][k]) and observation[k]==d["device_before"][k] for k in fields-{"used_mib"}) and
+             type(observation["used_mib"]) is int and 0<=observation["used_mib"]<=12288,
+             "baseline and full-day device observations differ")
+    need(device_after["used_mib"]<=device["used_mib"]+128 and b["unload_proven"] is True and
+         e["unload_proven"] is True and e["unload_pending"] is False,
+         "baseline GPU unload or memory restoration unproven")
+    for name,pin,layers in (("chat",CHAT,37),("embedding",EMBED,7)):
+        placement=b[name]
+        memory=placement["gpu_memory"]
+        need(placement["weight_sha256"]==pin and type(placement["gpu_layers"]) is int and
+             type(placement["total_layers"]) is int and placement["gpu_layers"]==placement["total_layers"]==layers and
+             positive_int(placement["process_id"]) and set(memory)=={"source","dedicated_bytes"} and
+             memory["source"] in ("nvidia-smi-process","windows-wddm-process-dedicated") and
+             positive_int(memory["dedicated_bytes"]) and memory["dedicated_bytes"]<=12288*1024*1024,
+             "baseline actual dedicated GPU placement differs")
+    need(b["chat"]["process_id"]!=b["embedding"]["process_id"] and b["embedding"]["dimensions"]==384 and
+         b["embedding"]["vectors"]==2 and positive_int(b["chat"]["output_tokens"]) and
+         finite(b["chat"]["tokens_per_second"]) and b["chat"]["tokens_per_second"]>0,
+         "baseline physical generation or embedding proof missing")
+    cycles=e["completed_cycles"]
+    need(positive_int(cycles) and e["chat_requests"]==e["embedding_requests"]==cycles and e["embedding_vectors"]==cycles*2 and
+         positive_int(e["output_tokens"]) and e["output_tokens"]<=cycles*64 and positive_int(e["embedding_tokens"]) and
+         positive_int(e["gpu_samples"]) and e["gpu_samples"]<=cycles and
+         all(finite(e[k]) and e[k]>0 for k in ("chat_latency_p95_ms","embedding_latency_p95_ms","chat_decode_tokens_per_second")) and
+         positive_int(e["device_peak_mib"]) and e["device_peak_mib"]<=12288 and
+         all(positive_int(e[k]) and e[k]<=12288*1024*1024 for k in ("chat_min_dedicated_bytes","embed_min_dedicated_bytes")),
+         "baseline completed request or GPU evidence differs")
+    return {"baseline_report_sha256":baseline_sha,"baseline_approval_record_sha256":baseline_approval,
+            "full_day_approval_record_sha256":duration_approval,"baseline_seconds":e["elapsed_seconds"],
+            "baseline_completed_request_pairs":cycles,"baseline_reported_gpu_samples":e["gpu_samples"],
+            "candidate_version":b["version"]}
+
+
+def verify_pair(baseline_path, report_path, root, expected, baseline_sha, baseline_approval, duration_approval):
+    binding=paired_binding(baseline_path,report_path,expected,baseline_sha,baseline_approval,duration_approval)
+    full=verify(report_path,root,expected)
+    return {"result":"pass",
+            "scope":"same-candidate receipt consistency only; approval record digests are supplied references, not authentication; no physical attestation, signed installation, WAN or release approval",
+            **binding,"baseline_scope":"reported native 900-second results; aggregate evidence, not independent per-request audit",
+            "duration_evidence":full}
+
+
 def self_test():
     with tempfile.TemporaryDirectory(prefix="synthetic-durability-verifier-") as tmp:
         p=P.Path(tmp);root=p/"durability-checkpoints";root.mkdir()
@@ -418,6 +504,63 @@ def self_test():
         watch["last_sample_age_ms"]=0;watch["limit_c"]=79;report.write_text(json.dumps(r));reject()
         watch["limit_c"]=80;watch["reason"]="sensor-unavailable";report.write_text(json.dumps(r));reject()
         print("32 synthetic offline durability audit controls passed; no GPU")
+        watch["reason"]="none"
+        r.update(version="0.3.2", start_utc=(start-dt.timedelta(seconds=10)).isoformat(),
+                 end_utc=(start+dt.timedelta(seconds=DAY+30)).isoformat())
+        report.write_text(json.dumps(r))
+        paired_expected={**expected,"report_sha256":digest(regular(report))}
+        bstart=start-dt.timedelta(hours=1)
+        b={k:r[k] for k in ("source_sha","binary_sha256","weights","chat_profile","version","device_before","device_after")}
+        b.update(result="pass",scope="native Windows physical GPU pilot only, no WAN, production, durability or release claim",
+                 start_utc=bstart.isoformat(),end_utc=(bstart+dt.timedelta(seconds=930)).isoformat(),unload_proven=True,
+                 engine={k:r["engine"][k] for k in ("kind","tag","backend","executable_sha256","bundle_verified","verified_cuda_members")},
+                 chat={"weight_sha256":CHAT,"gpu_layers":37,"total_layers":37,"process_id":1,"output_tokens":16,
+                       "tokens_per_second":100,"gpu_memory":{"source":"nvidia-smi-process","dedicated_bytes":3000000000},
+                       "device":r["device_before"]},
+                 embedding={"weight_sha256":EMBED,"gpu_layers":7,"total_layers":7,"process_id":2,"dimensions":384,"vectors":2,
+                            "gpu_memory":{"source":"windows-wddm-process-dedicated","dedicated_bytes":200000000},
+                            "device":r["device_before"]},
+                 endurance={"result":"pass","scope":"continuous isolated physical GPU test; sequential text/embedding, not concurrent production SLA",
+                            "requested_seconds":900,"elapsed_seconds":901,"wall_seconds":901,
+                            "start_utc":(bstart+dt.timedelta(seconds=10)).isoformat(),"completed_cycles":894,
+                            "chat_requests":894,"embedding_requests":894,"embedding_vectors":1788,"output_tokens":57216,
+                            "embedding_tokens":2682,"chat_latency_p95_ms":708,"embedding_latency_p95_ms":12.6,
+                            "chat_decode_tokens_per_second":97.54,"gpu_samples":60,"device_peak_mib":4000,
+                            "chat_min_dedicated_bytes":3000000000,"embed_min_dedicated_bytes":200000000,
+                            "unload_proven":True,"unload_pending":False})
+        baseline=p/"baseline.json";original_baseline=json.dumps(b).encode();baseline.write_bytes(original_baseline)
+        baseline_sha=digest(original_baseline)
+        approval_one,approval_two="d"*64,"e"*64
+        need(verify_pair(baseline,report,root,paired_expected,baseline_sha,approval_one,approval_two)["result"]=="pass",
+             "valid independent-duration fixture refused")
+        def reject_pair(path=baseline,sha=baseline_sha,one=approval_one,two=approval_two):
+            try:paired_binding(path,report,paired_expected,sha,one,two)
+            except (ValueError,KeyError,TypeError):return
+            raise AssertionError("invalid paired receipt binding passed")
+        reject_pair(sha="f"*64)
+        reject_pair(path=report,sha=paired_expected["report_sha256"])
+        reject_pair(two=approval_one)
+        reject_pair(one=baseline_sha)
+        def invalid_baseline(edit):
+            wrong=obj(original_baseline);edit(wrong);raw=json.dumps(wrong).encode();baseline.write_bytes(raw)
+            reject_pair(sha=digest(raw));baseline.write_bytes(original_baseline)
+        invalid_baseline(lambda q:q.update(binary_sha256="f"*64))
+        invalid_baseline(lambda q:q.update(source_sha="f"*40))
+        invalid_baseline(lambda q:q.update(version="0.3.1"))
+        invalid_baseline(lambda q:q["engine"].update(executable_sha256="f"*64))
+        invalid_baseline(lambda q:q["engine"].pop("verified_cuda_members"))
+        invalid_baseline(lambda q:q["weights"].update(chat="f"*64))
+        invalid_baseline(lambda q:q["endurance"].update(requested_seconds=DAY))
+        invalid_baseline(lambda q:q["endurance"].update(elapsed_seconds=899,wall_seconds=899))
+        invalid_baseline(lambda q:q["endurance"].update(completed_cycles=895))
+        invalid_baseline(lambda q:q["chat"].update(gpu_layers=36))
+        invalid_baseline(lambda q:q["embedding"].update(process_id=1))
+        invalid_baseline(lambda q:q["device_before"].update(driver="other"))
+        invalid_baseline(lambda q:q["device_after"].update(used_mib=4000))
+        invalid_baseline(lambda q:q["endurance"].update(unload_proven=False))
+        invalid_baseline(lambda q:q.update(end_utc=(start+dt.timedelta(seconds=1)).isoformat()))
+        print("20 synthetic paired receipt controls passed (including existing full-day audit); no GPU or owner approval")
+
 
 
 if __name__=="__main__":
@@ -429,6 +572,10 @@ if __name__=="__main__":
     p.add_argument("--binary-sha256")
     p.add_argument("--engine-sha256")
     p.add_argument("--report-sha256")
+    p.add_argument("--baseline-report",type=P.Path)
+    p.add_argument("--baseline-report-sha256")
+    p.add_argument("--baseline-approval-sha256")
+    p.add_argument("--durability-approval-sha256")
     a=p.parse_args()
     if a.self_test:
         self_test()
@@ -439,4 +586,11 @@ if __name__=="__main__":
             need(isinstance(v,str) and re.fullmatch("[0-9a-fA-F]{"+("40" if k=="source_sha" else "64")+"}",v),
                  "independent source/binary/engine/report pins required")
             expected[k]=v.lower()
-        print(json.dumps(verify(a.report,a.checkpoints,expected),indent=2))
+        pair=(a.baseline_report,a.baseline_report_sha256,a.baseline_approval_sha256,a.durability_approval_sha256)
+        need(all(v is None for v in pair) or all(v is not None for v in pair),
+             "paired mode requires baseline report, independent original SHA and both separate approval record SHA values")
+        if a.baseline_report is None:
+            result=verify(a.report,a.checkpoints,expected)
+        else:
+            result=verify_pair(a.baseline_report,a.report,a.checkpoints,expected,*(v.lower() for v in pair[1:]))
+        print(json.dumps(result,indent=2))
