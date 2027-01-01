@@ -281,7 +281,11 @@ three files are independently rehashed from deny-write/delete handles with
 pinned private parents, and the official engine members are held/verified
 through the decision. Holds survive publication; for the fresh bundle rename,
 the protected engine parent remains pinned, then installed members are held,
-identified and verified before its startup marker. This protects against
+identified and verified before its startup marker. The model manifest and
+engine rename destination directories use write-compatible handles that
+still deny delete/rename sharing. Their exact private ACL and held identity
+are checked before and after child rename operations, with the restrictive
+ancestor and resource file handles still held. This protects against
 ordinary unrelated local accounts, not the current owner or administrators.
 A filesystem failure after installing a verified bundle still does not imply
 a successful model or startup activation.

@@ -101,6 +101,11 @@ impl PreparedNewManifest {
         }
     }
 
+    #[cfg(all(windows, feature = "inference"))]
+    pub(crate) fn publication_parent(&self) -> Result<&Path> {
+        self.destination.parent().context("missing manifest parent")
+    }
+
     pub(crate) fn publish(self) -> Result<()> {
         self.file.persist_noclobber(&self.destination)?;
         Ok(())

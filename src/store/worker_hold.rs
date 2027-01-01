@@ -12,6 +12,10 @@ use std::{
 };
 
 const FILE_SHARE_READ: u32 = 1;
+const FILE_SHARE_WRITE: u32 = 2;
+const FILE_LIST_DIRECTORY: u32 = 1;
+const FILE_READ_ATTRIBUTES: u32 = 0x80;
+const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
 const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
 type Registered = HashMap<String, Vec<Weak<File>>>;
@@ -117,6 +121,65 @@ pub(super) fn open(path: &Path) -> Result<(PathBuf, Arc<File>)> {
     verify_ancestors(&canonical)?;
     verify_leaf(&canonical)?;
     Ok((canonical, Arc::new(file)))
+}
+
+pub(crate) struct PublicationDirectory {
+    path: PathBuf,
+    pin: File,
+    identity: (u64, u64),
+}
+
+impl PublicationDirectory {
+    pub(crate) fn open(path: &Path, create: bool) -> Result<Self> {
+        let private = cigar_windows_ipc::PrivateStorageDirectory::open(path, create)?;
+        let path = private.path().to_path_buf();
+        let pin = Self::pin(&path)?;
+        let identity = Self::identity(&pin)?;
+        private.verify()?;
+        Ok(Self {
+            path,
+            pin,
+            identity,
+        })
+    }
+
+    fn pin(path: &Path) -> Result<File> {
+        local_absolute(path)?;
+        let pin = OpenOptions::new()
+            .access_mode(FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)?;
+        Self::identity(&pin)?;
+        Ok(pin)
+    }
+
+    fn identity(pin: &File) -> Result<(u64, u64)> {
+        let info = winapi_util::file::information(pin)?;
+        ensure!(
+            pin.metadata()?.is_dir()
+                && info.file_attributes() & u64::from(FILE_ATTRIBUTE_REPARSE_POINT) == 0,
+            "publication directory is not an ordinary directory"
+        );
+        Ok((info.volume_serial_number(), info.file_index()))
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub(crate) fn verify(&self) -> Result<()> {
+        let private = cigar_windows_ipc::PrivateStorageDirectory::open(&self.path, false)?;
+        let current = Self::pin(private.path())?;
+        ensure!(
+            Self::identity(&self.pin)? == self.identity
+                && Self::identity(&current)? == self.identity
+                && private.path() == self.path.as_path(),
+            "publication directory identity changed"
+        );
+        private.verify()?;
+        Ok(())
+    }
 }
 
 pub(crate) struct PrivateReadHold {

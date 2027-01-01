@@ -205,6 +205,8 @@ struct OwnedStore {
     #[cfg(windows)]
     _dirs: Vec<cigar_windows_ipc::PrivateStorageDirectory>,
     #[cfg(windows)]
+    manifests: crate::store::worker_hold::PublicationDirectory,
+    #[cfg(windows)]
     _lock: File,
 }
 
@@ -213,17 +215,20 @@ fn own_store(root: &Path) -> Result<OwnedStore> {
     use cigar_windows_ipc::PrivateStorageDirectory;
     let root = PrivateStorageDirectory::open(root, !root.try_exists()?)?;
     let path = root.path().to_path_buf();
-    let mut dirs = vec![root];
-    for name in ["blobs", "manifests"] {
-        let dir = path.join(name);
-        dirs.push(PrivateStorageDirectory::open(&dir, !dir.try_exists()?)?);
-    }
+    let blobs = path.join("blobs");
+    let blobs = PrivateStorageDirectory::open(&blobs, !blobs.try_exists()?)?;
+    let manifests = path.join("manifests");
+    let manifests = crate::store::worker_hold::PublicationDirectory::open(
+        &manifests,
+        !manifests.try_exists()?,
+    )?;
     let lock = crate::store::cache_file::open_write(&path.join(".daemon.lock"))?;
     lock.try_lock()
         .context("model store in use; stop the local Node first")?;
     Ok(OwnedStore {
         path,
-        _dirs: dirs,
+        _dirs: vec![root, blobs],
+        manifests,
         _lock: lock,
     })
 }
@@ -231,6 +236,28 @@ fn own_store(root: &Path) -> Result<OwnedStore> {
 #[cfg(not(windows))]
 fn own_store(_: &Path) -> Result<OwnedStore> {
     anyhow::bail!("protected native Windows receiver storage required")
+}
+
+impl OwnedStore {
+    fn publish_manifest(&self, manifest: PreparedNewManifest, deadline: Instant) -> Result<()> {
+        ensure!(self.path.is_absolute(), "invalid owner store path");
+        #[cfg(windows)]
+        {
+            self.manifests.verify()?;
+            ensure!(
+                manifest.publication_parent()?.canonicalize()? == self.manifests.path(),
+                "manifest destination differs from protected storage"
+            );
+        }
+        ensure!(
+            Instant::now() < deadline,
+            "activation expired before manifest commit"
+        );
+        manifest.publish()?;
+        #[cfg(windows)]
+        self.manifests.verify()?;
+        Ok(())
+    }
 }
 
 #[derive(Serialize)]
@@ -388,11 +415,17 @@ impl Staged {
         self.manifest.preflight()?;
         self.engine.preflight()
     }
-    fn publish(self, hold: PublicationHold, deadline: Instant) -> Result<[Receipt; 3]> {
+    fn publish(
+        self,
+        hold: PublicationHold,
+        deadline: Instant,
+        owner: &OwnedStore,
+        engine_storage: &install::AuthorizedEngineStorage,
+    ) -> Result<[Receipt; 3]> {
         self.preflight()?;
         hold.verify()?;
         ensure!(Instant::now() < deadline, "activation expired");
-        let installed = self.engine.publish(hold.engine, deadline)?;
+        let installed = self.engine.publish(hold.engine, deadline, engine_storage)?;
         ensure!(
             Instant::now() < deadline,
             "activation expired before manifest publication"
@@ -406,7 +439,7 @@ impl Staged {
             Instant::now() < deadline,
             "activation expired before manifest publication"
         );
-        self.manifest.publish()?;
+        owner.publish_manifest(self.manifest, deadline)?;
         Ok(self.receipts)
     }
 }
@@ -511,7 +544,7 @@ pub(in crate::p2p) async fn run() -> Result<()> {
     })?;
     let root = crate::config::models()?;
     let owner = own_store(&root)?;
-    let _engine_storage = install::authorized_cuda_preflight(&owner.path).await?;
+    let engine_storage = install::authorized_cuda_preflight(&owner.path).await?;
     let store = Store::new_authorized_receiver(owner.path.clone())?;
     store.check_destination(ALIAS, false).await?;
     let (_, fixed) = fixed_resources()?;
@@ -543,7 +576,8 @@ pub(in crate::p2p) async fn run() -> Result<()> {
             }
             other => other?,
         };
-        let receipts = prepared.publish(|staged| staged.publish(hold, decision.end))?;
+        let receipts = prepared
+            .publish(|staged| staged.publish(hold, decision.end, &owner, &engine_storage))?;
         Ok::<_, anyhow::Error>((decision, receipts))
     }
     .await;
@@ -646,13 +680,15 @@ mod tests {
             index: crate::p2p::hash(&Sha256::digest(&bytes)),
             layout: PieceLayout::Legacy4MiB,
         };
-        let staged = store
-            .prepare_new_manifest(crate::store::Model {
-                name: ALIAS.into(),
-                digest: digest.clone(),
-                ..crate::store::Model::default()
-            })
-            .await?;
+        let model = crate::store::Model {
+            name: ALIAS.into(),
+            digest: digest.clone(),
+            ..crate::store::Model::default()
+        };
+        let expired = store.prepare_new_manifest(model.clone()).await?;
+        assert!(owner.publish_manifest(expired, Instant::now()).is_err());
+        assert!(store.get(ALIAS).await.is_err());
+        let staged = store.prepare_new_manifest(model).await?;
         let existing_writer = std::fs::OpenOptions::new().write(true).open(&path)?;
         assert!(
             hold_verified_resource(&path, &resource, &content)
@@ -691,7 +727,9 @@ mod tests {
         other.await??;
         assert!(store.get(ALIAS).await.is_err());
         held.verify()?;
-        staged.publish()?;
+        let manifests = owner.path.join("manifests");
+        assert!(std::fs::rename(&manifests, manifests.with_extension("renamed")).is_err());
+        owner.publish_manifest(staged, Instant::now() + Duration::from_secs(10))?;
         assert_eq!(store.get(ALIAS).await?.digest, digest);
         assert_eq!(std::fs::read(&path)?, bytes);
         drop(held);
