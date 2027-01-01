@@ -801,8 +801,10 @@ impl PieceJob<'_> {
             if (pending.is_empty() && tasks.is_empty()) || (inflight.is_empty() && !discovering) {
                 break;
             }
-            // When an otherwise idle, proven sender is available at the tail,
-            // race a slow piece. Do not bypass an intentional receiver cap.
+            // Race a slow tail using an otherwise idle sender. Independently
+            // pinned receives can use a peer that already proved the exact
+            // piece table, even if no piece from it has completed yet.
+            // Do not bypass an intentional receiver cap.
             let hedge =
                 if tasks.is_empty() && self.shared.down.rate == 0 && inflight.len() < parallel {
                     pending
@@ -816,7 +818,8 @@ impl PieceJob<'_> {
                                     *id != source
                                         && !state.bad
                                         && state.active == 0
-                                        && proven.contains(id)
+                                        && (proven.contains(id)
+                                            || (self.report_stall && state.seed))
                                 })
                                 .map(|(id, _)| id)?;
                             Some((when, i, slot))
