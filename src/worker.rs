@@ -263,7 +263,7 @@ impl Config {
             }
             _ => bail!("unsupported Worker mode"),
         };
-        let attempt_limit = attempt_limit_policy(attempt_limit.as_deref(), &mode)?;
+        let attempt_limit = attempt_limit_policy(attempt_limit.as_deref())?;
         let require_model_pin = model_pin_policy(&mode, require_model_pin.as_deref())?;
         let require_full_gpu = gpu_policy(require_full_gpu.as_deref(), require_model_pin)?;
         let thermal_limit = thermal
@@ -416,16 +416,12 @@ impl Drop for PendingActivation {
 const CLIENT_TRACE_HEADER: &str = "x-client-request-id";
 const MAX_PROCESS_TRACES: usize = 131_072;
 
-fn attempt_limit_policy(value: Option<&str>, mode: &Mode) -> Result<usize> {
+fn attempt_limit_policy(value: Option<&str>) -> Result<usize> {
     let Some(raw) = value else {
         return Ok(MAX_PROCESS_TRACES);
     };
     // The owner can only lower the bound for an intentionally shorter
     // process lifetime or a controlled test, never expand memory exposure.
-    ensure!(
-        matches!(mode, Mode::Chat),
-        "attempt limit requires chat Worker"
-    );
     let limit: usize = raw.parse().context("invalid Worker attempt limit")?;
     ensure!(
         (1..=MAX_PROCESS_TRACES).contains(&limit) && raw == limit.to_string(),
@@ -452,6 +448,53 @@ impl TraceCapacity {
 struct ClientTrace {
     bytes: [u8; 16],
     header: header::HeaderValue,
+}
+
+struct ResponseBinding {
+    trace: header::HeaderValue,
+    model: header::HeaderValue,
+    profile: header::HeaderValue,
+    instance: header::HeaderValue,
+    epoch: header::HeaderValue,
+}
+impl ResponseBinding {
+    fn new(
+        trace: &ClientTrace,
+        model: &str,
+        profile: &str,
+        instance: &str,
+        epoch: u64,
+    ) -> Option<Self> {
+        Some(Self {
+            trace: trace.header.clone(),
+            model: header::HeaderValue::from_str(model).ok()?,
+            profile: header::HeaderValue::from_str(profile).ok()?,
+            instance: header::HeaderValue::from_str(instance).ok()?,
+            epoch: header::HeaderValue::from_str(&epoch.to_string()).ok()?,
+        })
+    }
+}
+
+// A correlated response head is not a completion or billing receipt.
+fn bind_successful_response(mut response: Response, binding: Option<ResponseBinding>) -> Response {
+    if response.status().is_success()
+        && let Some(binding) = binding
+    {
+        response
+            .headers_mut()
+            .insert(CLIENT_TRACE_HEADER, binding.trace);
+        response
+            .headers_mut()
+            .insert(MODEL_PIN_HEADER, binding.model);
+        response
+            .headers_mut()
+            .insert(PROFILE_PIN_HEADER, binding.profile);
+        response
+            .headers_mut()
+            .insert(INSTANCE_HEADER, binding.instance);
+        response.headers_mut().insert(EPOCH_HEADER, binding.epoch);
+    }
+    response
 }
 
 fn client_trace(headers: &HeaderMap) -> Result<Option<ClientTrace>> {
@@ -494,6 +537,18 @@ struct ProcessTraces {
 enum TraceRefusal {
     Duplicate,
     Capacity,
+}
+impl TraceRefusal {
+    fn response(self) -> Response {
+        match self {
+            Self::Duplicate => trace_refused(
+                StatusCode::CONFLICT,
+                "worker_attempt_replayed",
+                "client attempt already observed in this Worker process; do not repeat",
+            ),
+            Self::Capacity => attempt_capacity_refused(),
+        }
+    }
 }
 
 impl ProcessTraces {
@@ -556,7 +611,7 @@ struct Inner {
     active: RwLock<Option<Active>>,
     activation: Mutex<()>,
     recovery: Mutex<Cache>,
-    chat_traces: Mutex<ProcessTraces>,
+    client_traces: Mutex<ProcessTraces>,
     thermal: Option<crate::worker_thermal::Guard>,
 }
 #[derive(Clone)]
@@ -618,7 +673,7 @@ impl Worker {
             active: RwLock::new(None),
             activation: Mutex::new(()),
             recovery: Mutex::new(Cache::default()),
-            chat_traces: Mutex::new(ProcessTraces::default()),
+            client_traces: Mutex::new(ProcessTraces::default()),
             thermal,
         }));
         if worker.0.thermal.is_some() {
@@ -794,17 +849,26 @@ impl Worker {
         ensure!(gate.shared_open(a.epoch), "Worker no longer ready");
         Ok(a)
     }
-    async fn trace_capacity(&self) -> Option<TraceCapacity> {
-        if !matches!(&self.0.config.mode, Mode::Chat) {
-            return None;
+    async fn trace_capacity(&self) -> TraceCapacity {
+        self.0
+            .client_traces
+            .lock()
+            .await
+            .capacity(self.0.config.attempt_limit)
+    }
+
+    async fn reserve_client_trace(
+        &self,
+        trace: Option<&ClientTrace>,
+    ) -> std::result::Result<(), TraceRefusal> {
+        let mut traces = self.0.client_traces.lock().await;
+        if let Some(trace) = trace {
+            traces.reserve(trace.bytes, self.0.config.attempt_limit)
+        } else if traces.capacity(self.0.config.attempt_limit).available() {
+            Ok(())
+        } else {
+            Err(TraceRefusal::Capacity)
         }
-        Some(
-            self.0
-                .chat_traces
-                .lock()
-                .await
-                .capacity(self.0.config.attempt_limit),
-        )
     }
 
     async fn activate(
@@ -822,9 +886,7 @@ impl Worker {
             .await
             .context(ActivationStage("credential"))?;
         ensure!(
-            self.trace_capacity()
-                .await
-                .is_none_or(TraceCapacity::available),
+            self.trace_capacity().await.available(),
             ActivationStage("attempt_capacity")
         );
         let gate = self.0.engine.admission();
@@ -1105,7 +1167,7 @@ impl Worker {
             .and_then(|a| self.0.engine.verified_serving_profile(&a.model, a.epoch));
         let capacity = self.trace_capacity().await;
         let ready = active.is_some_and(|a| a.epoch == admission.shared_revision())
-            && capacity.is_none_or(TraceCapacity::available)
+            && capacity.available()
             && admission.accepting_new_work
             && admission.accepting_shared_work
             && admission.queued < admission.queue_capacity;
@@ -1128,7 +1190,7 @@ impl Worker {
                "verified_serving_profile":serving_profile,
                "expected_serving_profile_sha256":self.0.config.serving_profile_sha256,
                "shared_usage_observation":self.0.engine.shared_usage_observation(),
-               "chat_attempt_capacity":capacity,
+               "chat_attempt_capacity":matches!(&self.0.config.mode, Mode::Chat).then_some(capacity),
                "cuda_thermal_admission":self.0.thermal.as_ref().map(|g|g.observation(Instant::now())),
                "scope":"authenticated loopback Worker only; closed on restart or local owner pause"});
         match &self.0.config.mode {
@@ -1142,6 +1204,7 @@ impl Worker {
                 status["embedding_input_token_cap"] = json!(self.0.config.max_tokens);
                 status["serving_profile_sha256"] = json!(profile);
                 status["embedding_recovery_enabled"] = json!(self.0.config.recovery);
+                status["embedding_attempt_capacity"] = json!(capacity);
             }
         }
         status
@@ -1280,13 +1343,13 @@ fn check_model_pin(headers: &HeaderMap, expected: &str) -> Result<(), StatusCode
 }
 
 #[derive(Debug, PartialEq, Eq)]
-enum ChatBindingRefusal {
+enum BindingRefusal {
     ProfileInvalid,
     ProfileMismatch,
     EpochInvalid,
     EpochMismatch,
 }
-impl ChatBindingRefusal {
+impl BindingRefusal {
     fn response(self) -> Response {
         let (status, code, message) = match self {
             Self::ProfileInvalid => (
@@ -1325,15 +1388,23 @@ fn check_chat_binding(
     profile_pin: &str,
     instance: &str,
     epoch: u64,
-) -> std::result::Result<(), ChatBindingRefusal> {
+) -> std::result::Result<(), BindingRefusal> {
     if headers.contains_key(PROFILE_PIN_HEADER) {
         let pin = one_header(headers, PROFILE_PIN_HEADER)
             .filter(|pin| canonical_pin(pin))
-            .ok_or(ChatBindingRefusal::ProfileInvalid)?;
+            .ok_or(BindingRefusal::ProfileInvalid)?;
         if pin != profile_pin {
-            return Err(ChatBindingRefusal::ProfileMismatch);
+            return Err(BindingRefusal::ProfileMismatch);
         }
     }
+    check_epoch_binding(headers, instance, epoch)
+}
+
+fn check_epoch_binding(
+    headers: &HeaderMap,
+    instance: &str,
+    epoch: u64,
+) -> std::result::Result<(), BindingRefusal> {
     if headers.contains_key(INSTANCE_HEADER) || headers.contains_key(EPOCH_HEADER) {
         let requested_instance = one_header(headers, INSTANCE_HEADER)
             .filter(|value| {
@@ -1342,16 +1413,16 @@ fn check_chat_binding(
                         .bytes()
                         .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
             })
-            .ok_or(ChatBindingRefusal::EpochInvalid)?;
+            .ok_or(BindingRefusal::EpochInvalid)?;
         let requested_epoch = one_header(headers, EPOCH_HEADER)
             .and_then(|raw| {
                 raw.parse::<u64>()
                     .ok()
                     .filter(|value| *value > 0 && raw == value.to_string())
             })
-            .ok_or(ChatBindingRefusal::EpochInvalid)?;
+            .ok_or(BindingRefusal::EpochInvalid)?;
         if requested_instance != instance || requested_epoch != epoch {
-            return Err(ChatBindingRefusal::EpochMismatch);
+            return Err(BindingRefusal::EpochMismatch);
         }
     }
     Ok(())
@@ -1420,7 +1491,7 @@ async fn models(State(worker): State<Worker>) -> Json<Value> {
     let active = worker.current().await.ok();
     let capacity = worker.trace_capacity().await;
     let live_active = active.and_then(|a| {
-        if !capacity.is_none_or(TraceCapacity::available) {
+        if !capacity.available() {
             return None;
         }
         let profile = worker
@@ -1483,23 +1554,24 @@ async fn models(State(worker): State<Worker>) -> Json<Value> {
         "burncloud_model_pin_required":worker.0.config.require_model_pin,"burncloud_gpu_required":worker.0.config.require_full_gpu,
         "burncloud_verified_serving_profile_sha256":binding.as_ref().and_then(|v|v["serving_profile_sha256"].as_str()),
         "burncloud_readiness_observation":binding,"burncloud_liveness_observation":liveness,"data":data});
-    if let Some(capacity) = capacity {
-        result["burncloud_chat_attempt_capacity"] = json!(capacity);
-    }
+    let capacity_key = match &worker.0.config.mode {
+        Mode::Chat => "burncloud_chat_attempt_capacity",
+        Mode::Embedding { .. } => "burncloud_embedding_attempt_capacity",
+    };
+    result[capacity_key] = json!(capacity);
     Json(result)
 }
 // serde_json::Value alone overwrites duplicate object members. Reject
-// ambiguous wire input (including nested template assertions) before
-// validating the closed shared request or consuming an attempt/admission.
-struct UniqueChatValue(Value);
-impl<'de> Deserialize<'de> for UniqueChatValue {
+// ambiguous chat or embedding wire input before consuming an attempt/admission.
+struct UniqueRequestValue(Value);
+impl<'de> Deserialize<'de> for UniqueRequestValue {
     fn deserialize<D: serde::Deserializer<'de>>(
         deserializer: D,
     ) -> std::result::Result<Self, D::Error> {
         use serde::de::{Error as _, MapAccess, SeqAccess, Visitor};
         struct UniqueVisitor;
         impl<'de> Visitor<'de> for UniqueVisitor {
-            type Value = UniqueChatValue;
+            type Value = UniqueRequestValue;
             fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
                 f.write_str("unambiguous JSON value")
             }
@@ -1507,43 +1579,43 @@ impl<'de> Deserialize<'de> for UniqueChatValue {
                 self,
                 v: bool,
             ) -> std::result::Result<Self::Value, E> {
-                Ok(UniqueChatValue(Value::Bool(v)))
+                Ok(UniqueRequestValue(Value::Bool(v)))
             }
             fn visit_i64<E: serde::de::Error>(self, v: i64) -> std::result::Result<Self::Value, E> {
-                Ok(UniqueChatValue(Value::Number(v.into())))
+                Ok(UniqueRequestValue(Value::Number(v.into())))
             }
             fn visit_u64<E: serde::de::Error>(self, v: u64) -> std::result::Result<Self::Value, E> {
-                Ok(UniqueChatValue(Value::Number(v.into())))
+                Ok(UniqueRequestValue(Value::Number(v.into())))
             }
             fn visit_f64<E: serde::de::Error>(self, v: f64) -> std::result::Result<Self::Value, E> {
                 let number = serde_json::Number::from_f64(v)
                     .ok_or_else(|| E::custom("nonfinite JSON number"))?;
-                Ok(UniqueChatValue(Value::Number(number)))
+                Ok(UniqueRequestValue(Value::Number(number)))
             }
             fn visit_str<E: serde::de::Error>(
                 self,
                 v: &str,
             ) -> std::result::Result<Self::Value, E> {
-                Ok(UniqueChatValue(Value::String(v.to_owned())))
+                Ok(UniqueRequestValue(Value::String(v.to_owned())))
             }
             fn visit_string<E: serde::de::Error>(
                 self,
                 v: String,
             ) -> std::result::Result<Self::Value, E> {
-                Ok(UniqueChatValue(Value::String(v)))
+                Ok(UniqueRequestValue(Value::String(v)))
             }
             fn visit_unit<E: serde::de::Error>(self) -> std::result::Result<Self::Value, E> {
-                Ok(UniqueChatValue(Value::Null))
+                Ok(UniqueRequestValue(Value::Null))
             }
             fn visit_seq<A: SeqAccess<'de>>(
                 self,
                 mut seq: A,
             ) -> std::result::Result<Self::Value, A::Error> {
                 let mut out = Vec::new();
-                while let Some(v) = seq.next_element::<UniqueChatValue>()? {
+                while let Some(v) = seq.next_element::<UniqueRequestValue>()? {
                     out.push(v.0);
                 }
-                Ok(UniqueChatValue(Value::Array(out)))
+                Ok(UniqueRequestValue(Value::Array(out)))
             }
             fn visit_map<A: MapAccess<'de>>(
                 self,
@@ -1554,17 +1626,17 @@ impl<'de> Deserialize<'de> for UniqueChatValue {
                     if out.contains_key(&k) {
                         return Err(A::Error::custom("duplicate JSON member"));
                     }
-                    out.insert(k, map.next_value::<UniqueChatValue>()?.0);
+                    out.insert(k, map.next_value::<UniqueRequestValue>()?.0);
                 }
-                Ok(UniqueChatValue(Value::Object(out)))
+                Ok(UniqueRequestValue(Value::Object(out)))
             }
         }
         deserializer.deserialize_any(UniqueVisitor)
     }
 }
 
-fn parse_shared_chat(raw: &[u8]) -> Option<Value> {
-    serde_json::from_slice::<UniqueChatValue>(raw)
+fn parse_shared_request(raw: &[u8]) -> Option<Value> {
+    serde_json::from_slice::<UniqueRequestValue>(raw)
         .ok()
         .map(|value| value.0)
 }
@@ -1718,7 +1790,7 @@ async fn chat(State(worker): State<Worker>, headers: HeaderMap, raw: Bytes) -> R
         )
             .into_response();
     }
-    let b = match parse_shared_chat(&raw)
+    let b = match parse_shared_request(&raw)
         .and_then(|b| checked_request(b, &worker.0.config.model, worker.0.config.max_tokens).ok())
         .filter(|b| {
             !crate::qwen_profile::fixed(&worker.0.config.digest)
@@ -1764,70 +1836,35 @@ async fn chat(State(worker): State<Worker>, headers: HeaderMap, raw: Bytes) -> R
     } else {
         None
     };
-    let correlation = if let Some(trace) = trace {
+    let correlation = if let Some(trace) = trace.as_ref() {
         let Some(profile_pin) = profile.as_deref() else {
             return unavailable();
         };
-        let (Ok(model_header), Ok(profile_header), Ok(instance), Ok(epoch)) = (
-            header::HeaderValue::from_str(&a.model.digest),
-            header::HeaderValue::from_str(profile_pin),
-            header::HeaderValue::from_str(&worker.0.owner_instance_id),
-            header::HeaderValue::from_str(&a.epoch.to_string()),
+        let Some(binding) = ResponseBinding::new(
+            trace,
+            &a.model.digest,
+            profile_pin,
+            &worker.0.owner_instance_id,
+            a.epoch,
         ) else {
             return unavailable();
         };
-        match worker
-            .0
-            .chat_traces
-            .lock()
-            .await
-            .reserve(trace.bytes, worker.0.config.attempt_limit)
-        {
-            Ok(()) => Some((trace.header, model_header, profile_header, instance, epoch)),
-            Err(TraceRefusal::Duplicate) => {
-                return trace_refused(
-                    StatusCode::CONFLICT,
-                    "worker_attempt_replayed",
-                    "client attempt already observed in this Worker process; do not repeat",
-                );
-            }
-            Err(TraceRefusal::Capacity) => return attempt_capacity_refused(),
-        }
+        Some(binding)
     } else {
-        // Legacy authenticated, uncorrelated requests are still compatible
-        // before exhaustion. Once this process reaches its bound, do not
-        // offer an uncorrelated way to continue taking new shared work.
-        if worker
-            .trace_capacity()
-            .await
-            .is_some_and(|c| !c.available())
-        {
-            return attempt_capacity_refused();
-        }
         None
     };
+    if let Err(refusal) = worker.reserve_client_trace(trace.as_ref()).await {
+        return refusal.response();
+    }
     let app = App {
         store: worker.0.store.clone(),
         engine: worker.0.engine.clone(),
         worker: None,
     };
-    let mut response =
-        crate::protocol::infer_shared(app, a.model, b, &worker.0.config.model, a.epoch)
-            .await
-            .unwrap_or_else(|e| api::failure(CHAT, e));
-    if response.status().is_success()
-        && let Some((trace, model, profile, instance, epoch)) = correlation
-    {
-        // Bind the response head to the admitted resident context; a 200
-        // SSE head is not a completed/chargeable inference. The actual
-        // protocol terminal and owner counters remain independent evidence.
-        response.headers_mut().insert(CLIENT_TRACE_HEADER, trace);
-        response.headers_mut().insert(MODEL_PIN_HEADER, model);
-        response.headers_mut().insert(PROFILE_PIN_HEADER, profile);
-        response.headers_mut().insert(INSTANCE_HEADER, instance);
-        response.headers_mut().insert(EPOCH_HEADER, epoch);
-    }
-    response
+    let response = crate::protocol::infer_shared(app, a.model, b, &worker.0.config.model, a.epoch)
+        .await
+        .unwrap_or_else(|e| api::failure(CHAT, e));
+    bind_successful_response(response, correlation)
 }
 fn checked_embedding_request(mut b: Value, model: &str, dimensions: u64) -> Result<Value> {
     let obj = b.as_object().context("expected JSON object")?;
@@ -2010,8 +2047,7 @@ async fn embedding(State(worker): State<Worker>, headers: HeaderMap, raw: Bytes)
             "Worker embedding profile pin mismatch",
         );
     }
-    let b = match serde_json::from_slice(&raw)
-        .ok()
+    let b = match parse_shared_request(&raw)
         .and_then(|b| checked_embedding_request(b, &worker.0.config.model, *dimensions).ok())
     {
         Some(b) => b,
@@ -2032,16 +2068,46 @@ async fn embedding(State(worker): State<Worker>, headers: HeaderMap, raw: Bytes)
             );
         }
     };
+    let trace = match client_trace(&headers) {
+        Ok(trace) => trace,
+        Err(_) => {
+            return trace_refused(
+                StatusCode::BAD_REQUEST,
+                "worker_attempt_invalid",
+                "invalid or duplicate client attempt header",
+            );
+        }
+    };
     let Ok(a) = worker.current().await else {
         return unavailable();
     };
+    if let Err(refusal) = check_epoch_binding(&headers, &worker.0.owner_instance_id, a.epoch) {
+        return refusal.response();
+    }
+    let correlation = if let Some(trace) = trace.as_ref() {
+        let Some(binding) = ResponseBinding::new(
+            trace,
+            &a.model.digest,
+            profile,
+            &worker.0.owner_instance_id,
+            a.epoch,
+        ) else {
+            return unavailable();
+        };
+        Some(binding)
+    } else {
+        None
+    };
+    if let Err(refusal) = worker.reserve_client_trace(trace.as_ref()).await {
+        return refusal.response();
+    }
     let app = App {
         store: worker.0.store.clone(),
         engine: worker.0.engine.clone(),
         worker: None,
     };
     let Some(attempt) = attempt else {
-        return crate::protocol::infer_shared_embedding(
+        let response = crate::protocol::infer_shared_embedding(
             app,
             a.model,
             b,
@@ -2051,6 +2117,7 @@ async fn embedding(State(worker): State<Worker>, headers: HeaderMap, raw: Bytes)
         )
         .await
         .unwrap_or_else(|e| api::failure(EMBEDDINGS, e));
+        return bind_successful_response(response, correlation);
     };
     let lease = match worker
         .0
@@ -2075,7 +2142,7 @@ async fn embedding(State(worker): State<Worker>, headers: HeaderMap, raw: Bytes)
     };
     // An admitted task must cache its bounded result even if the HTTP caller disconnected.
     let task = worker.clone();
-    match tokio::spawn(async move {
+    let response = match tokio::spawn(async move {
         let response = crate::protocol::infer_shared_embedding(
             app,
             a.model,
@@ -2127,7 +2194,8 @@ async fn embedding(State(worker): State<Worker>, headers: HeaderMap, raw: Bytes)
             StatusCode::BAD_GATEWAY,
             "Worker response unknown; do not retry inference",
         ),
-    }
+    };
+    bind_successful_response(response, correlation)
 }
 
 fn owner_guard_conflict() -> Response {
@@ -2280,57 +2348,57 @@ mod trace_tests {
         headers.append(PROFILE_PIN_HEADER, profile.parse().unwrap());
         assert_eq!(
             check_chat_binding(&headers, &profile, &instance, 2),
-            Err(ChatBindingRefusal::ProfileInvalid)
+            Err(BindingRefusal::ProfileInvalid)
         );
         headers.insert(PROFILE_PIN_HEADER, profile.to_uppercase().parse().unwrap());
         assert_eq!(
             check_chat_binding(&headers, &profile, &instance, 2),
-            Err(ChatBindingRefusal::ProfileInvalid)
+            Err(BindingRefusal::ProfileInvalid)
         );
         let wrong_pin = format!("sha256:{}", "c".repeat(64));
         headers.insert(PROFILE_PIN_HEADER, wrong_pin.parse().unwrap());
         assert_eq!(
             check_chat_binding(&headers, &profile, &instance, 2),
-            Err(ChatBindingRefusal::ProfileMismatch)
+            Err(BindingRefusal::ProfileMismatch)
         );
         headers.insert(PROFILE_PIN_HEADER, profile.parse().unwrap());
         headers.insert(INSTANCE_HEADER, instance.parse().unwrap());
         assert_eq!(
             check_chat_binding(&headers, &profile, &instance, 2),
-            Err(ChatBindingRefusal::EpochInvalid)
+            Err(BindingRefusal::EpochInvalid)
         );
         for raw in ["0", "02", "+2", "bad", "18446744073709551616"] {
             headers.insert(EPOCH_HEADER, raw.parse().unwrap());
             assert_eq!(
                 check_chat_binding(&headers, &profile, &instance, 2),
-                Err(ChatBindingRefusal::EpochInvalid)
+                Err(BindingRefusal::EpochInvalid)
             );
         }
         headers.insert(EPOCH_HEADER, "2".parse().unwrap());
         assert_eq!(check_chat_binding(&headers, &profile, &instance, 2), Ok(()));
         assert_eq!(
             check_chat_binding(&headers, &profile, &instance, 3),
-            Err(ChatBindingRefusal::EpochMismatch)
+            Err(BindingRefusal::EpochMismatch)
         );
         assert_eq!(
             check_chat_binding(&headers, &profile, &"d".repeat(32), 2),
-            Err(ChatBindingRefusal::EpochMismatch)
+            Err(BindingRefusal::EpochMismatch)
         );
         headers.append(EPOCH_HEADER, "2".parse().unwrap());
         assert_eq!(
             check_chat_binding(&headers, &profile, &instance, 2),
-            Err(ChatBindingRefusal::EpochInvalid)
+            Err(BindingRefusal::EpochInvalid)
         );
         headers.insert(EPOCH_HEADER, "2".parse().unwrap());
         headers.append(INSTANCE_HEADER, instance.parse().unwrap());
         assert_eq!(
             check_chat_binding(&headers, &profile, &instance, 2),
-            Err(ChatBindingRefusal::EpochInvalid)
+            Err(BindingRefusal::EpochInvalid)
         );
         headers.remove(INSTANCE_HEADER);
         assert_eq!(
             check_chat_binding(&headers, &profile, &instance, 2),
-            Err(ChatBindingRefusal::EpochInvalid)
+            Err(BindingRefusal::EpochInvalid)
         );
     }
 
@@ -2374,24 +2442,11 @@ mod trace_tests {
         assert_eq!(book.reserve([3; 16], 2), Err(TraceRefusal::Capacity));
         assert_eq!(book.capacity(2).consumed, 2);
         assert_eq!(book.reserve([1; 16], 2), Err(TraceRefusal::Duplicate));
-        assert_eq!(
-            attempt_limit_policy(None, &Mode::Chat).unwrap(),
-            MAX_PROCESS_TRACES
-        );
-        assert_eq!(attempt_limit_policy(Some("2"), &Mode::Chat).unwrap(), 2);
+        assert_eq!(attempt_limit_policy(None).unwrap(), MAX_PROCESS_TRACES);
+        assert_eq!(attempt_limit_policy(Some("2")).unwrap(), 2);
         for raw in ["0", "02", "+2", "131073", "bad"] {
-            assert!(attempt_limit_policy(Some(raw), &Mode::Chat).is_err());
+            assert!(attempt_limit_policy(Some(raw)).is_err());
         }
-        assert!(
-            attempt_limit_policy(
-                Some("2"),
-                &Mode::Embedding {
-                    dimensions: 384,
-                    profile: String::new()
-                }
-            )
-            .is_err()
-        );
     }
 
     #[test]
@@ -2747,7 +2802,7 @@ mod tests {
     fn shared_chat_wire_rejects_duplicate_nested_members_and_nonfinite_values() {
         let good = br#"{"model":"m","temperature":0.25,"chat_template_kwargs":{"enable_thinking":false},"messages":[{"role":"user","content":"abc"}],"modalities":["text"]}"#;
         assert_eq!(
-            parse_shared_chat(good),
+            parse_shared_request(good),
             serde_json::from_slice::<Value>(good).ok()
         );
         for invalid in [
@@ -2759,7 +2814,7 @@ mod tests {
             &br#"{"temperature":1e309}"#[..],
             &br#"{"a":1} {"b":2}"#[..],
         ] {
-            assert!(parse_shared_chat(invalid).is_none());
+            assert!(parse_shared_request(invalid).is_none());
         }
     }
 

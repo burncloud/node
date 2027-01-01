@@ -41,7 +41,7 @@ def wire(worker, path, key, body=None, headers=(), hold=False):
     conn = http.client.HTTPConnection(host, int(port), timeout=120)
     keep = False
     try:
-        raw = json.dumps(body).encode() if body is not None else None
+        raw = body if isinstance(body, bytes) else (json.dumps(body).encode() if body is not None else None)
         conn.putrequest('POST' if raw is not None else 'GET', path)
         if key is not None:
             conn.putheader('Authorization', 'Bearer ' + key)
@@ -121,6 +121,22 @@ def ready(worker,key,expected):
                 and r.get('burncloud_verified_serving_profile_sha256') is None
                 and 'burncloud_liveness_observation' in r and r['burncloud_liveness_observation'] is None,
                 'closed Worker advertised model, profile or heartbeat observation')
+    return r
+
+
+def epoch_headers(observation):
+    return {'X-BurnCloud-Worker-Instance':observation['instance_id'],
+            'X-BurnCloud-Worker-Consent-Epoch':observation['consent_epoch']}
+
+
+def capacity(server,worker,key,limit,consumed,expected_ready):
+    listing=ready(worker,key,expected_ready)
+    value=listing.get('burncloud_embedding_attempt_capacity')
+    require(type(value) is dict and value['schema']==1 and value['limit']==limit
+            and value['consumed']==consumed and value['remaining']==limit-consumed
+            and server.checked('/api/worker/consent').get('embedding_attempt_capacity')==value,
+            'embedding attempt capacity does not match authenticated/owner observations')
+    return listing
 
 
 def expect(worker,path,key,status,body_value=None,headers=()):
@@ -212,12 +228,17 @@ def main():
             s.env.update(BURNCLOUD_WORKER_PORT='0',BURNCLOUD_WORKER_MODEL=ALIAS,
                          BURNCLOUD_WORKER_SHA256='sha256:'+PIN,BURNCLOUD_WORKER_KEY_FILE=str(key_file),
                          BURNCLOUD_WORKER_MODE='embedding',BURNCLOUD_WORKER_EMBED_DIMENSIONS='384',
-                         BURNCLOUD_WORKER_EMBED_PROFILE_SHA256=PROFILE,BURNCLOUD_WORKER_MAX_TOKENS=str(CAP_TOKENS))
+                         BURNCLOUD_WORKER_EMBED_PROFILE_SHA256=PROFILE,BURNCLOUD_WORKER_MAX_TOKENS=str(CAP_TOKENS),
+                         BURNCLOUD_WORKER_ATTEMPT_LIMIT='2')
             s.start();w=WORKER['locate_worker'](s);ready(w,key,False)
             expect(w,PATH,key,503,body(),pins())
             expect(w,CAP,key,404,headers=pins())
             expect(w,RECOVER,key,404,headers=pins(attempt_headers(secrets.token_hex(32))))
-            s.checked('/api/worker/consent',{'accepting_shared_work':True});ready(w,key,True)
+            s.checked('/api/worker/consent',{'accepting_shared_work':True})
+            initial=capacity(s,w,key,2,0,True)
+            bound=epoch_headers(initial['burncloud_readiness_observation'])
+            trace='12345678-1234-4abc-8abc-123456789aca'
+            next_trace='12345678-1234-4abc-8abc-123456789acb'
             if native:
                 # No writes: test opening the exact synthetic GGUF for write
                 # while the native embedding Worker holds verified residency.
@@ -245,7 +266,23 @@ def main():
             expect(w,PATH,key,400,body(['x']*97),pins())
             expect(w,PATH,key,400,body(),pins(attempt_headers(secrets.token_hex(32))))
             expect(w,'/v1/chat/completions',key,404,body(),pins())
+            for bad,want,error_code in (
+                ({**bound,'X-BurnCloud-Worker-Consent-Epoch':str(int(bound['X-BurnCloud-Worker-Consent-Epoch'])+1)},409,'worker_readiness_binding_mismatch'),
+                ({**bound,'X-BurnCloud-Worker-Instance':'0'*32},409,'worker_readiness_binding_mismatch'),
+                ({**bound,'X-BurnCloud-Worker-Consent-Epoch':'01'},400,'worker_readiness_binding_invalid'),
+                ({'X-BurnCloud-Worker-Consent-Epoch':bound['X-BurnCloud-Worker-Consent-Epoch']},400,'worker_readiness_binding_invalid'),
+            ):
+                pin_error(w,key,want,error_code,pins({**bad,'x-client-request-id':trace}))
+            pin_error(w,key,400,'worker_readiness_binding_invalid',
+                pins(bound)+[('X-BurnCloud-Worker-Instance',bound['X-BurnCloud-Worker-Instance'])])
+            pin_error(w,key,400,'worker_attempt_invalid',pins({**bound,'x-client-request-id':'bad'}))
+            pin_error(w,key,400,'worker_attempt_invalid',
+                pins(bound)+[('x-client-request-id',trace),('x-client-request-id',trace)])
+            duplicate_input=('{"model":'+json.dumps(ALIAS)+',"input":[""],"input":["hello"],"dimensions":384}').encode()
+            expect(w,PATH,key,400,duplicate_input,pins({**bound,'x-client-request-id':trace}))
             require(accepted(s)==before,'pre-admission negative or disabled recovery submitted work')
+            capacity(s,w,key,2,0,True)
+            WORKER['require_zero_shared_usage'](s)
             # Aggregate token limit is checked after queue admission but
             # before any decode/output; no partial vectors or success usage.
             status,_,raw=wire(w,PATH,key,body(['hello '*64]*96),pins())
@@ -258,7 +295,12 @@ def main():
             ready(w,key,True)
             WORKER['require_zero_shared_usage'](s)
             before=after_limit
-            _,raw=expect(w,PATH,key,200,body(),pins())
+            h,raw=expect(w,PATH,key,200,body(),pins({**bound,'x-client-request-id':trace}))
+            require(h.get('x-client-request-id')==trace and
+                    h.get('x-burncloud-model-sha256')=='sha256:'+PIN and
+                    h.get('x-burncloud-serving-profile-sha256')==PROFILE and
+                    all(h.get(k.lower())==v for k,v in bound.items()),
+                    'embedding response did not bind the actual configured profile and owner epoch')
             report['normal_input_tokens']=actual_vectors(raw,2)
             count=WORKER['shared_usage'](s)
             require(count['embedding']=={'completed_jobs':1,'input_tokens':report['normal_input_tokens']}
@@ -266,7 +308,52 @@ def main():
             report['shared_usage_observation']={'warmup_and_rejected_excluded':True,'normal_terminal':count['embedding']}
             require(accepted(s)==before+1,'normal actual embedding did not admit exactly once')
             checks.append('closed by default; disabled recovery endpoints; exact schema2; auth and pin failures pre-admission; correct batch input-only usage')
+            capacity(s,w,key,2,1,True)
+            before=accepted(s)
+            pin_error(w,key,409,'worker_attempt_replayed',pins({**bound,'x-client-request-id':trace}))
+            require(accepted(s)==before and WORKER['shared_usage'](s)==count,
+                    'repeated embedding trace re-executed or changed usage')
+            s.checked('/api/worker/consent',{'accepting_shared_work':False})
+            ready(w,key,False)
+            s.checked('/api/worker/consent',{'accepting_shared_work':True})
+            fresh=capacity(s,w,key,2,1,True)
+            new_bound=epoch_headers(fresh['burncloud_readiness_observation'])
+            require(new_bound['X-BurnCloud-Worker-Consent-Epoch']!=bound['X-BurnCloud-Worker-Consent-Epoch'],
+                    'explicit owner reactivation did not change epoch')
+            before=accepted(s)
+            pin_error(w,key,409,'worker_readiness_binding_mismatch',pins({**bound,'x-client-request-id':next_trace}))
+            pin_error(w,key,409,'worker_attempt_replayed',pins({**new_bound,'x-client-request-id':trace}))
+            require(accepted(s)==before and WORKER['shared_usage'](s)==count,
+                    'stale epoch or trace after fresh owner submitted work')
+            capacity(s,w,key,2,1,True)
+            _,raw=expect(w,PATH,key,200,body(),pins({**new_bound,'x-client-request-id':next_trace}))
+            last_tokens=actual_vectors(raw,2)
+            count=WORKER['shared_usage'](s)
+            require(count['embedding']=={'completed_jobs':2,'input_tokens':report['normal_input_tokens']+last_tokens},
+                    'last traced inference not counted exactly once')
+            exhausted=capacity(s,w,key,2,2,False)
+            require(exhausted['burncloud_embedding_attempt_capacity']['state']=='exhausted',
+                    'capacity exhaustion did not withdraw readiness')
+            before=accepted(s)
+            pin_error(w,key,409,'worker_attempt_replayed',pins({**new_bound,'x-client-request-id':trace}))
+            pin_error(w,key,503,'worker_attempt_capacity',pins({'x-client-request-id':'12345678-1234-4abc-8abc-123456789acc'}))
+            pin_error(w,key,503,'worker_attempt_capacity',pins())
+            require(accepted(s)==before and WORKER['shared_usage'](s)==count,
+                    'exhausted embedding worker continued taking work')
+            s.checked('/api/worker/consent',{'accepting_shared_work':False})
+            status,err=s.request('/api/worker/consent',{'accepting_shared_work':True})
+            require(status==503 and err.get('error',{}).get('code')=='worker_attempt_capacity',
+                    'same process could reopen exhausted embedding capacity')
+            capacity(s,w,key,2,2,False)
+            require(accepted(s)==before and WORKER['shared_usage'](s)==count,
+                    'exhausted owner reactivation changed admission or usage')
+            report['embedding_trace_controls']={'duplicate_json_and_invalid_binding_refused':True,
+                'exact_binding_echo':True,'repeated_trace_refused_without_new_admission_or_usage':True,
+                'stale_binding_after_owner_reactivation_refused':True,'bounded_capacity_withdraws_readiness':True,
+                'uncorrelated_path_cannot_bypass_exhaustion':True}
+            checks.append('shared embedding trace and owner epoch checks before admission; bounded process-local replay refusal; last actual request completes then readiness withdrawn')
             s.stop()
+            s.env.pop('BURNCLOUD_WORKER_ATTEMPT_LIMIT')
             s.env['BURNCLOUD_WORKER_EMBED_RECOVERY']='true'
             s.start();w=WORKER['locate_worker'](s);ready(w,key,False)
             s.checked('/api/worker/consent',{'accepting_shared_work':True});ready(w,key,True)
@@ -276,13 +363,27 @@ def main():
             require(c['fetch_only'] is True and c['ttl_seconds']==60 and c['artifact_sha256']=='sha256:'+PIN
                     and c['serving_profile_sha256']==PROFILE,'invalid explicit recovery capability')
             attempt=secrets.token_hex(32)
+            current=ready(w,key,True)
+            bound=epoch_headers(current['burncloud_readiness_observation'])
+            recovery_trace='12345678-1234-4abc-8abc-123456789acd'
             before=accepted(s)
-            h,raw=expect(w,PATH,key,200,body(),pins(attempt_headers(attempt)))
+            h,raw=expect(w,PATH,key,200,body(),pins({**attempt_headers(attempt),**bound,
+                'x-client-request-id':recovery_trace}))
+            require(h.get('x-client-request-id')==recovery_trace and h.get('x-burncloud-serving-profile-sha256')==PROFILE,
+                    'original recoverable response did not echo its configured binding')
             require(h.get('x-burncloud-worker-recovery-available')=='true','result was not retained')
             report['recoverable_input_tokens']=actual_vectors(raw,2)
             replay=fetch_recovered(w,key,attempt)
             require(replay==raw,'retrieval did not preserve exact original body')
+            fetched_headers,fetched=expect(w,RECOVER,key,200,headers=pins(attempt_headers(attempt)))
+            require(fetched==raw and 'x-client-request-id' not in fetched_headers and
+                    'x-burncloud-worker-consent-epoch' not in fetched_headers,
+                    'fetch-only response misrepresented current admission binding')
             expect(w,PATH,key,409,body(),pins(attempt_headers(attempt)))
+            second_attempt=secrets.token_hex(32)
+            pin_error(w,key,409,'worker_attempt_replayed',
+                pins({**attempt_headers(second_attempt),'x-client-request-id':recovery_trace}))
+            expect(w,RECOVER,key,404,headers=pins(attempt_headers(second_attempt)))
             expect(w,RECOVER,None,401,headers=pins(attempt_headers(attempt)))
             expect(w,RECOVER,key,400,headers=[('X-BurnCloud-Model-SHA256','sha256:'+PIN)]+list(attempt_headers(attempt).items()))
             require(accepted(s)==before+1,'fetch or duplicate submitted new actual work')
@@ -290,6 +391,7 @@ def main():
             require(count['embedding']=={'completed_jobs':1,'input_tokens':report['recoverable_input_tokens']}
                     and all(n==0 for n in count['chat'].values()),'replay or refusal counted extra owner embedding usage')
             report['shared_usage_observation']['recoverable_terminal_once']=count['embedding']
+            report['embedding_trace_controls']['recovery_fetch_only_and_duplicate_trace_refused']=True
             checks.append('explicit recovery capability; exact byte replay; duplicate and unauthenticated/wrong-profile fetch rejected; one admission')
             # A remote caller closes its socket without reading the output,
             # after the owner admission counter confirms real acceptance.
