@@ -113,3 +113,16 @@ cache entry. It is an internal proof for the future authenticated adapter,
 not a deployed interface; production must supply the actual agreed source
 version and artifact/part binding. No local test value is a real provider
 identity and no cache data is exported or sent.
+
+## Renewal status continuity boundary
+
+The old authenticated status channel must remain observable during an automatic
+refresh, even after local expiry cancelled the owned transfer. A natural-expiry
+notice cannot erase a subsequent revocation or unknown status; loss of the old
+watch is a terminal refusal. If the provider publishes a terminal notice while
+its fresh response is becoming ready, the Node checks the old watch again before
+using any new capabilities. A refused initial status is checked before invoking
+the acquisition entry point. The provider must retain and authenticate the
+previous status through this handoff, and the real authority must perform an
+atomic revocation/expiry check at issuance. The local race controls do not prove
+a real service transaction or authorization channel.

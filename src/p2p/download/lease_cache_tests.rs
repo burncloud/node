@@ -195,7 +195,7 @@ impl TestSource {
 
 struct TestProvider {
     source: Arc<TestSource>,
-    status: Option<StatusPublisher>,
+    status: Vec<StatusPublisher>,
     refreshes: usize,
 }
 
@@ -207,7 +207,7 @@ impl Provider for TestProvider {
             generation: 1,
             status: ProviderStatus::Active,
         });
-        self.status = Some(tx);
+        self.status.push(tx);
         Ok(Issued { grant, notices })
     }
     async fn refresh(
@@ -232,7 +232,7 @@ impl Provider for TestProvider {
             generation: 2,
             status: ProviderStatus::Active,
         });
-        self.status = Some(tx);
+        self.status.push(tx);
         Ok((expired, Issued { grant, notices }))
     }
 }
@@ -246,7 +246,7 @@ async fn three_resources_reuse_verified_cache_after_natural_lease_expiry() -> Re
     let store = Arc::new(Store::new_engine_cache(receiver_root.clone(), false, true)?);
     let mut provider = TestProvider {
         source: source.clone(),
-        status: None,
+        status: vec![],
         refreshes: 0,
     };
     let count = Arc::new(AtomicUsize::new(0));

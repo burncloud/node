@@ -83,9 +83,9 @@ pub(super) struct VerifiedStatus {
     pub(super) status: ProviderStatus,
 }
 
-/// Monotonic status publication: once a generation is terminal, even a
-/// later apparently active response cannot replace it before the receiver
-/// observes the revocation. A mismatched authenticated notice is terminal.
+/// Monotonic status publication: expiry cannot become active again. A
+/// revocation or unknown status is stronger than natural expiry and cannot
+/// be overwritten before the receiver observes it, including during renewal.
 pub(super) struct StatusPublisher(tokio::sync::watch::Sender<VerifiedStatus>);
 pub(super) struct LeaseNotices(tokio::sync::watch::Receiver<VerifiedStatus>);
 
@@ -96,14 +96,27 @@ pub(super) fn status_channel(initial: VerifiedStatus) -> (StatusPublisher, Lease
 impl StatusPublisher {
     pub(super) fn publish(&self, notice: VerifiedStatus) -> bool {
         self.0.send_if_modified(|current| {
-            if !matches!(current.status, ProviderStatus::Active) {
+            if matches!(
+                current.status,
+                ProviderStatus::Revoked | ProviderStatus::Unknown
+            ) {
                 return false;
             }
-            if notice.binding != current.binding || notice.generation != current.generation {
-                current.status = ProviderStatus::Unknown;
-            } else {
-                current.status = notice.status;
+            let next =
+                if notice.binding != current.binding || notice.generation != current.generation {
+                    ProviderStatus::Unknown
+                } else {
+                    notice.status
+                };
+            if matches!(current.status, ProviderStatus::NaturallyExpired)
+                && matches!(
+                    next,
+                    ProviderStatus::Active | ProviderStatus::NaturallyExpired
+                )
+            {
+                return false;
             }
+            current.status = next;
             true
         })
     }
@@ -116,6 +129,9 @@ pub(super) struct Issued {
 
 /// Internal transport-independent provider interface. No unverified JSON,
 /// URL, local file or user ticket qualifies as this authenticated adapter.
+/// The old status publisher must stay alive through an authenticated refresh;
+/// the real authority must atomically refuse issuance if the intent is revoked.
+/// A new status channel alone does not override an old revocation or status loss.
 pub(super) trait Provider {
     async fn initial(&mut self, binding: &Binding, resources: &[Resource]) -> Result<Issued>;
     async fn refresh(
@@ -332,19 +348,74 @@ impl Session {
         let mut notices = issued.notices;
         loop {
             let (generation, _, groups) = self.current(Instant::now())?;
-            let future = transfer(groups.to_vec());
-            match self.transfer_window(notices, future).await? {
+            let groups = groups.to_vec();
+            // Even constructing the caller's future must be lazy: do not
+            // invoke its acquisition entry point if the new status is closed,
+            // already revoked or mismatched.
+            let future = async { transfer(groups).await };
+            match self.transfer_window(&mut notices, future).await? {
                 Window::Completed(value) => return Ok(value),
                 Window::Expired => {
-                    let (prior, next) = tokio::time::timeout(
-                        PROVIDER_WAIT,
-                        provider.refresh(&self.binding, &self.resources, generation),
-                    )
-                    .await
-                    .map_err(|_| anyhow::anyhow!("authorization provider timeout"))?
-                    .map_err(|_| anyhow::anyhow!("authorization provider failed"))?;
+                    let (prior, next) = self
+                        .refresh_window(provider, generation, &mut notices, PROVIDER_WAIT)
+                        .await?;
                     self.renew(Instant::now(), prior, next.grant)?;
                     notices = next.notices;
+                }
+            }
+        }
+    }
+
+    // Retain the previous channel when the data future is dropped at expiry.
+    // It is still authoritative for revocation/status loss while the provider
+    // obtains the replacement. Natural expiry alone is insufficient: the
+    // refresh reply must separately authenticate a matching expired status.
+    fn check_refresh_notice(&self, notices: &mut LeaseNotices, generation: u64) -> Result<()> {
+        ensure!(
+            notices.0.has_changed().is_ok(),
+            "authorization status unavailable"
+        );
+        let notice = notices.0.borrow_and_update();
+        ensure!(
+            notice.binding == self.binding
+                && notice.generation == generation
+                && matches!(
+                    notice.status,
+                    ProviderStatus::Active | ProviderStatus::NaturallyExpired
+                ),
+            "authorization ended during renewal"
+        );
+        Ok(())
+    }
+
+    async fn refresh_window(
+        &self,
+        provider: &mut impl Provider,
+        generation: u64,
+        notices: &mut LeaseNotices,
+        wait: Duration,
+    ) -> Result<(VerifiedStatus, Issued)> {
+        self.check_refresh_notice(notices, generation)?;
+        let refresh = tokio::time::timeout(
+            wait,
+            provider.refresh(&self.binding, &self.resources, generation),
+        );
+        tokio::pin!(refresh);
+        loop {
+            tokio::select! {
+                biased;
+                changed = notices.0.changed() => {
+                    ensure!(changed.is_ok(), "authorization status unavailable");
+                    self.check_refresh_notice(notices, generation)?;
+                }
+                result = &mut refresh => {
+                    // A provider may publish revocation while its refresh
+                    // future is polled to ready. Recheck before using any new
+                    // capability, not only when the watch branch wakes first.
+                    self.check_refresh_notice(notices, generation)?;
+                    return result
+                        .map_err(|_| anyhow::anyhow!("authorization provider timeout"))?
+                        .map_err(|_| anyhow::anyhow!("authorization provider failed"));
                 }
             }
         }
@@ -356,10 +427,10 @@ impl Session {
     /// in the existing digest cache; never detach the transfer task.
     pub(super) async fn transfer_window<T>(
         &mut self,
-        notices: LeaseNotices,
+        notices: &mut LeaseNotices,
         transfer: impl std::future::Future<Output = Result<T>>,
     ) -> Result<Window<T>> {
-        let mut notices = notices.0;
+        let notices = &mut notices.0;
         let (generation, expires, _) = self.current(Instant::now())?;
         let binding = self.binding.clone();
         let classify = |notice: &VerifiedStatus| {
@@ -668,7 +739,7 @@ mod tests {
         let expiry = now + Duration::from_millis(200);
         g.expires = expiry;
         s.start(now, g)?;
-        let (_sender, receiver) = status_channel(status(&s, 1, ProviderStatus::Active));
+        let (_sender, mut receiver) = status_channel(status(&s, 1, ProviderStatus::Active));
         let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let guard = Dropped(done.clone());
         let transfer = async move {
@@ -676,7 +747,7 @@ mod tests {
             std::future::pending::<Result<()>>().await
         };
         assert!(matches!(
-            s.transfer_window(receiver, transfer).await?,
+            s.transfer_window(&mut receiver, transfer).await?,
             Window::Expired
         ));
         assert!(done.load(std::sync::atomic::Ordering::SeqCst));
@@ -685,9 +756,9 @@ mod tests {
         let renewed = grant(&s, when, 2, Some(1))?;
         let verified_status = status(&s, 1, ProviderStatus::NaturallyExpired);
         s.renew(when, verified_status, renewed)?;
-        let (_sender, receiver) = status_channel(status(&s, 2, ProviderStatus::Active));
+        let (_sender, mut receiver) = status_channel(status(&s, 2, ProviderStatus::Active));
         assert!(matches!(
-            s.transfer_window(receiver, async { Ok(42) }).await?,
+            s.transfer_window(&mut receiver, async { Ok(42) }).await?,
             Window::Completed(42)
         ));
         Ok(())
@@ -700,10 +771,10 @@ mod tests {
             let mut s = session()?;
             let g = grant(&s, now, 1, None)?;
             s.start(now, g)?;
-            let (sender, receiver) = status_channel(status(&s, 1, ProviderStatus::Active));
+            let (sender, mut receiver) = status_channel(status(&s, 1, ProviderStatus::Active));
             let revocation = status(&s, 1, ProviderStatus::Revoked);
             let (result, _) = tokio::join!(
-                s.transfer_window(receiver, std::future::pending::<Result<()>>()),
+                s.transfer_window(&mut receiver, std::future::pending::<Result<()>>()),
                 async move {
                     tokio::task::yield_now().await;
                     if revoke {
@@ -718,10 +789,16 @@ mod tests {
         Ok(())
     }
 
+    #[derive(Default)]
     struct SyntheticProvider {
         refresh_calls: usize,
         revoke_at_refresh: bool,
-        sender: Option<StatusPublisher>,
+        revoke_during_refresh: bool,
+        close_during_refresh: bool,
+        revoked_initial: bool,
+        pending_refresh: bool,
+        revoked_replacement: bool,
+        senders: Vec<StatusPublisher>,
     }
     impl Provider for SyntheticProvider {
         async fn initial(&mut self, binding: &Binding, resources: &[Resource]) -> Result<Issued> {
@@ -730,9 +807,13 @@ mod tests {
             let (sender, notices) = status_channel(VerifiedStatus {
                 binding: binding.clone(),
                 generation: 1,
-                status: ProviderStatus::Active,
+                status: if self.revoked_initial {
+                    ProviderStatus::Revoked
+                } else {
+                    ProviderStatus::Active
+                },
             });
-            self.sender = Some(sender);
+            self.senders.push(sender);
             Ok(Issued { grant, notices })
         }
         async fn refresh(
@@ -742,6 +823,29 @@ mod tests {
             previous: u64,
         ) -> Result<(VerifiedStatus, Issued)> {
             self.refresh_calls += 1;
+            if self.close_during_refresh {
+                self.senders.clear();
+            } else if self.revoke_during_refresh {
+                let previous_sender = self.senders.last().unwrap();
+                assert!(previous_sender.publish(VerifiedStatus {
+                    binding: binding.clone(),
+                    generation: previous,
+                    status: ProviderStatus::NaturallyExpired,
+                }));
+                assert!(previous_sender.publish(VerifiedStatus {
+                    binding: binding.clone(),
+                    generation: previous,
+                    status: ProviderStatus::Revoked,
+                }));
+                assert!(!previous_sender.publish(VerifiedStatus {
+                    binding: binding.clone(),
+                    generation: previous,
+                    status: ProviderStatus::Active,
+                }));
+            }
+            if self.pending_refresh {
+                std::future::pending::<()>().await;
+            }
             let grant = synthetic_grant(
                 binding,
                 resources,
@@ -752,9 +856,13 @@ mod tests {
             let (sender, notices) = status_channel(VerifiedStatus {
                 binding: binding.clone(),
                 generation: grant.generation,
-                status: ProviderStatus::Active,
+                status: if self.revoked_replacement {
+                    ProviderStatus::Revoked
+                } else {
+                    ProviderStatus::Active
+                },
             });
-            self.sender = Some(sender);
+            self.senders.push(sender);
             let prior = VerifiedStatus {
                 binding: binding.clone(),
                 generation: previous,
@@ -773,9 +881,8 @@ mod tests {
     -> Result<()> {
         for (revoke_at_refresh, fail_transfer) in [(false, false), (true, false), (false, true)] {
             let mut provider = SyntheticProvider {
-                refresh_calls: 0,
                 revoke_at_refresh,
-                sender: None,
+                ..Default::default()
             };
             let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let count = attempts.clone();
@@ -809,15 +916,61 @@ mod tests {
         Ok(())
     }
     #[tokio::test]
+    async fn expired_generation_revocation_or_status_loss_refuses_ready_replacement() -> Result<()>
+    {
+        for (revoke, close, initial_revoked, pending, replacement_revoked) in [
+            (true, false, false, false, false), // simultaneous ready reply
+            (false, true, false, false, false), // closed old status
+            (false, false, true, false, false), // refused first status
+            (true, false, false, true, false),  // revoked pending refresh
+            (false, true, false, true, false),  // disconnected pending refresh
+            (false, false, false, false, true), // refused new status
+        ] {
+            let mut provider = SyntheticProvider {
+                revoke_during_refresh: revoke,
+                close_during_refresh: close,
+                revoked_initial: initial_revoked,
+                pending_refresh: pending,
+                revoked_replacement: replacement_revoked,
+                ..Default::default()
+            };
+            let mut entries = 0usize;
+            let result = tokio::time::timeout(
+                Duration::from_secs(2),
+                session()?.acquire(&mut provider, |_| {
+                    entries += 1;
+                    let n = entries;
+                    async move {
+                        if n == 1 {
+                            std::future::pending::<Result<()>>().await
+                        } else {
+                            Ok(())
+                        }
+                    }
+                }),
+            )
+            .await?;
+            assert!(result.is_err());
+            assert_eq!(provider.refresh_calls, usize::from(!initial_revoked));
+            assert_eq!(entries, usize::from(!initial_revoked));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn terminal_notice_cannot_be_overwritten_before_receiver_observation() -> Result<()> {
         let now = Instant::now();
         let mut s = session()?;
         let g = grant(&s, now, 1, None)?;
         s.start(now, g)?;
-        let (sender, receiver) = status_channel(status(&s, 1, ProviderStatus::Active));
+        let (sender, mut receiver) = status_channel(status(&s, 1, ProviderStatus::Active));
         assert!(sender.publish(status(&s, 1, ProviderStatus::Revoked)));
         assert!(!sender.publish(status(&s, 1, ProviderStatus::Active)));
-        assert!(s.transfer_window(receiver, async { Ok(()) }).await.is_err());
+        assert!(
+            s.transfer_window(&mut receiver, async { Ok(()) })
+                .await
+                .is_err()
+        );
         assert!(s.current(now).is_err());
         Ok(())
     }
