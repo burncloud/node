@@ -8,7 +8,7 @@ $ast=[Management.Automation.Language.Parser]::ParseFile($pilot,[ref]$tokens,[ref
 if ($errors.Count -ne 0) { throw ($errors | Out-String) }
 # Load only the known top-level functions from our own test script; never run
 # its Windows/physical entry point. Substitute read-only synthetic observations.
-$wanted=@('Require','Exact-File','Device','Format-NodeApiFailure','Json-Api','Canonical-ChildPath','Classify-Child','Children','GpuMemory','Model-Placement','Vulkan-Identity','Probe-CudaStartup','Check-EmbeddingResult','P95','Check-ContinuousWindow','Parse-DurabilityThermal','Write-DurabilityCheckpoint','Check-Resident','New-FixedProductRequest','Check-FixedProductAnswer','Shared-Integer','Shared-Counters','Shared-Usage','Shared-Delta','Shared-Same','Shared-JsonTerminal','Shared-SseTerminal','Shared-Request','Shared-Catalog','Shared-PhysicalChat','Remove-SharedFixture')
+$wanted=@('Require','Exact-File','Device','Format-NodeApiFailure','Json-Api','Canonical-ChildPath','Classify-Child','Children','GpuMemory','Model-Placement','Vulkan-Identity','Probe-CudaStartup','Check-EmbeddingResult','P95','Check-ContinuousWindow','Parse-DurabilityThermal','Write-DurabilityCheckpoint','Check-Resident','New-FixedProductRequest','Check-FixedProductAnswer','Shared-Integer','Shared-Counters','Shared-Usage','Shared-ObservedTerminal','Shared-Delta','Shared-Same','Shared-JsonTerminal','Shared-SseTerminal','Shared-Request','Shared-Catalog','Shared-PhysicalChat','Remove-SharedFixture')
 $defs=@($ast.EndBlock.Statements | Where-Object {$_ -is [Management.Automation.Language.FunctionDefinitionAst] -and $_.Name -in $wanted})
 if ($defs.Count -ne $wanted.Count) { throw 'Pilot control function missing' }
 . ([ScriptBlock]::Create(($defs | ForEach-Object {$_.Extent.Text}) -join "`n"))
@@ -41,10 +41,18 @@ try {
     # Exact synthetic Worker terminal/owner evidence; no GPU or network.
     $alias='cuda-pilot-chat:latest'
     $usage='{"prompt_tokens":11,"completion_tokens":3,"total_tokens":14,"prompt_tokens_details":{"cached_tokens":0,"audio_tokens":0},"completion_tokens_details":{"reasoning_tokens":0,"audio_tokens":0,"accepted_prediction_tokens":0,"rejected_prediction_tokens":0}}'
+    $observation='{"schema":1,"contract":"fixed-qwen-visible-text-v1","sampled_output_tokens":4,"visible_output_tokens":3,"engine_stop_type":"eos"}'
     $consent='{"shared_usage_observation":{"schema":1,"available":true,"reset_on_restart":true,"scope":"process-local completed owner-shared engine jobs; not proof of delivery, billing, or payment","chat":{"completed_jobs":0,"input_tokens":0,"output_tokens":0},"embedding":{"completed_jobs":0,"input_tokens":0}}}'
-    $full=('{"model":"'+$alias+'","choices":[{"finish_reason":"stop","message":{"content":"synthetic text"}}],"usage":'+$usage+'}')|ConvertFrom-Json
+    $full=('{"model":"'+$alias+'","choices":[{"finish_reason":"stop","message":{"content":"synthetic text"}}],"usage":'+$usage+',"burncloud_token_observation":'+$observation+'}')|ConvertFrom-Json
     $u=Shared-JsonTerminal $full $alias
-    Require ($u.input -eq 11 -and $u.output -eq 3 -and $u.total -eq 14) 'Shared JSON terminal values not exact';$passes++
+    Require ($u.input -eq 11 -and $u.output -eq 3 -and $u.total -eq 14 -and $u.sampled_output -eq 4 -and $u.engine_stop_type -ceq 'eos') 'Shared JSON terminal values not exact';$passes++
+    $full.burncloud_token_observation.visible_output_tokens=4
+    Expect-Failure {Shared-JsonTerminal $full $alias} 'Fixed Qwen sampled/visible or stop'
+    $full.burncloud_token_observation.visible_output_tokens=3;$full.burncloud_token_observation.engine_stop_type='limit'
+    Expect-Failure {Shared-JsonTerminal $full $alias} 'Fixed Qwen sampled/visible or stop'
+    $full.burncloud_token_observation.engine_stop_type='eos';$full.burncloud_token_observation.sampled_output_tokens=0
+    Expect-Failure {Shared-JsonTerminal $full $alias} 'Fixed Qwen sampled/visible or stop'
+    $full.burncloud_token_observation.sampled_output_tokens=4
     $full.usage.total_tokens=15
     Expect-Failure {Shared-JsonTerminal $full $alias} 'Invalid real Worker terminal token totals'
     $full.usage.total_tokens=14;$full.usage.prompt_tokens='11'
@@ -56,10 +64,12 @@ try {
     $frame1='data: {"model":"'+$alias+'","choices":[{"finish_reason":null,"delta":{"role":"assistant","content":""}}]}'
     $frame2='data: {"model":"'+$alias+'","choices":[{"finish_reason":null,"delta":{"content":"synthetic text"}}],"usage":null}'
     $finish='data: {"model":"'+$alias+'","choices":[{"finish_reason":"stop","delta":{}}],"usage":null}'
-    $meter='data: {"model":"'+$alias+'","choices":[],"usage":'+$usage+'}'
+    $meter='data: {"model":"'+$alias+'","choices":[],"usage":'+$usage+',"burncloud_token_observation":'+$observation+'}'
     $complete=($frame1,$frame2,$finish,$meter,'data: [DONE]' -join "`n`n")+"`n`n"
     $u=Shared-SseTerminal $complete $alias
-    Require ($u.input -eq 11 -and $u.output -eq 3 -and $u.total -eq 14) 'Shared SSE terminal values not exact';$passes++
+    Require ($u.input -eq 11 -and $u.output -eq 3 -and $u.total -eq 14 -and $u.sampled_output -eq 4 -and $u.engine_stop_type -ceq 'eos') 'Shared SSE terminal values not exact';$passes++
+    Expect-Failure {Shared-SseTerminal ($complete.Replace(',"burncloud_token_observation":'+$observation,'')) $alias} 'Missing or invalid fixed Qwen token observation'
+    Expect-Failure {Shared-SseTerminal ($complete.Replace('"sampled_output_tokens":4','"sampled_output_tokens":65')) $alias} 'Fixed Qwen sampled/visible or stop observation mismatch'
     Expect-Failure {Shared-SseTerminal ($complete.Replace('data: [DONE]','')) $alias} 'Incomplete real Worker SSE completion'
     Expect-Failure {Shared-SseTerminal ($complete.Replace($meter,($meter+"`n`n"+$meter))) $alias} 'Duplicate or premature Worker SSE usage'
     Expect-Failure {Shared-SseTerminal ($complete.Replace($finish,'')) $alias} 'Duplicate or premature Worker SSE usage'
@@ -70,7 +80,7 @@ try {
     Shared-Same $before $before;$passes++
     $o.shared_usage_observation.chat.completed_jobs=1
     $o.shared_usage_observation.chat.input_tokens=11
-    $o.shared_usage_observation.chat.output_tokens=3
+    $o.shared_usage_observation.chat.output_tokens=4
     $after=Shared-Counters $o
     Shared-Delta $before $after $u;$passes++
     Expect-Failure {Shared-Same $before $after} 'Non-shared or refused work changed owner counters'
@@ -108,10 +118,10 @@ try {
             Require ($Path -eq '/v1/chat/completions' -and $Body.model -eq $wireExpected -and $Body.max_tokens -eq 64) 'Unexpected synthetic request'
             if (-not $state.ready) { return @{status=503;raw='{}'} }
             if ($Pin -cne $pinValue) { return @{status=409;raw='{"error":{"code":"worker_artifact_pin_mismatch"}}'} }
-            $state.jobs++;$state.input+=11;$state.output+=3
+            $state.jobs++;$state.input+=11;$state.output+=4
             if ($state.wrong_count) { $state.output++ }
             if ($Body.stream) { return @{status=200;raw=$complete} }
-            return @{status=200;raw=('{"model":"'+$wireExpected+'","choices":[{"finish_reason":"stop","message":{"content":"synthetic text"}}],"usage":'+$usage+'}')}
+            return @{status=200;raw=('{"model":"'+$wireExpected+'","choices":[{"finish_reason":"stop","message":{"content":"synthetic text"}}] ,"usage":'+$usage+',"burncloud_token_observation":'+$observation+'}')}
         }
         function Model-Placement($wireExpected,$Pin,$Before) {
             Require ($wireExpected -eq 'cuda-pilot-chat' -and $Pin -ceq $pinValue -and @($Before).Count -eq 0) 'Unexpected synthetic placement'
@@ -122,7 +132,7 @@ try {
         function GpuMemory($ProcessId) { Require ($ProcessId -eq 477) 'Unexpected synthetic GPU pid';@{dedicated_bytes=64000000} }
         $pinValue=$pin
         $e=Shared-PhysicalChat 'cuda-pilot-chat' $pin
-        Require ($e.result -eq 'pass' -and $e.owner_terminal_counters.jobs -eq 2 -and $e.owner_terminal_counters.input -eq 22 -and $e.owner_terminal_counters.output -eq 6 -and $state.gpu_checks -eq 2 -and -not $state.ready -and $state.calls -ge 9 -and $script:report.shared_worker_phase -eq 'complete') 'Synthetic orchestration missed required gates'
+        Require ($e.result -eq 'pass' -and $e.owner_terminal_counters.jobs -eq 2 -and $e.owner_terminal_counters.input -eq 22 -and $e.owner_terminal_counters.output -eq 8 -and $state.gpu_checks -eq 2 -and -not $state.ready -and $state.calls -ge 9 -and $script:report.shared_worker_phase -eq 'complete') 'Synthetic orchestration missed required gates'
         $script:passes++
         $state=@{ready=$false;jobs=0;input=0;output=0;wrong_count=$true;calls=0;gpu_checks=0}
         Expect-Failure {Shared-PhysicalChat 'cuda-pilot-chat' $pin} 'Owner counters do not reconcile'

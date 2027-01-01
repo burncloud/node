@@ -79,13 +79,13 @@ their prior controls. Actual engine token counters are
 never rewritten to force agreement with the Router's separately defined
 visible-text billing convention.
 
-The existing real CPU Qwen fixture also records the actual engine count for
-one independent locked synthetic input from Router #184, compared to the
-reference count of 26. The actual raw output is compared to the reference
-visible count of 6 only if the bytes are exactly `{"answer":56}`; different
-formatting cannot be treated as the same token sequence. This observation
-does not validate billing, actual shared GPU, or independent Router
-settlement. A difference remains an explicit cross-service acceptance gap.
+The pinned Qwen shared path reports canonical visible-text usage separately
+from the actual sampled engine counter. Its technical profile now explicitly
+binds this accounting contract. The real CPU fixture checks the exact raw
+synthetic text against independently pinned tokenizer vectors; the owner
+counter remains sampled engine work. See [fixed Qwen visible-output
+metering](fixed-qwen-visible-metering.md). This does not validate real
+billing, shared physical GPU or independent Router settlement.
 
 Engineering cross-check: the pinned public revision returned an exact
 16 MiB HTTP 206 metadata range with advertised full length 2,497,280,256;

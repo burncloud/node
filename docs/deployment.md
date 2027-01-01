@@ -243,8 +243,10 @@ catalog access is refused, then activates only the synthetic chat workload.
 It checks the exact model digest, all 37 offloaded layers and positive
 PID-specific dedicated GPU memory, rejects a wrong artifact pin without a
 counter change, executes one authenticated JSON and one SSE chat completion
-with exact terminal token totals, reconciles each independently with the
-owner's process-local counters, and proves the same official GPU child is
+with exact visible-text terminal token totals plus the explicit fixed-Qwen
+sampled/visible observation, reconciles each sampled count independently with
+the owner's process-local engine work counters (not billable visible usage),
+and proves the same official GPU child is
 resident for both. It pauses owner sharing, verifies refusal and unchanged
 counters, unloads the owned child and checks GPU memory returns near baseline.
 The generated fixture credential is removed, not shared or included in the
