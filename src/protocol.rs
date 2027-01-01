@@ -226,6 +226,7 @@ async fn infer_with_consent(
             "use the chat endpoint for messages"
         );
     }
+    let shared_visible_required = shared.is_some() && crate::qwen_profile::fixed(&m.digest);
     let mut rx = if let Some(epoch) = shared {
         app.engine.submit_shared(m, weights, b, epoch)?
     } else {
@@ -233,6 +234,7 @@ async fn infer_with_consent(
     };
     let mut wire = Wire::new(kind, name, include_usage);
     wire.shared_billing = shared.is_some();
+    wire.shared_visible_required = shared_visible_required;
     if let Some(tools) = tool_mode {
         let (reply, metrics) = tools.collect(rx).await?;
         return Ok(wire.tool_response(reply, metrics, stream));
@@ -245,7 +247,13 @@ async fn infer_with_consent(
     loop {
         match next(&mut rx).await? {
             Event::Text(s) => text.push_str(&s),
-            Event::Done(metrics) => return Ok(json(wire.full(&text, metrics))),
+            Event::Done(metrics) => {
+                ensure!(
+                    wire.valid_terminal(&metrics),
+                    "missing verified shared visible token observation"
+                );
+                return Ok(json(wire.full(&text, metrics)));
+            }
             Event::Error(e) => bail!("{e}"),
         }
     }
@@ -295,9 +303,28 @@ fn embeddings(path: &str, name: &str, mut v: Value, as_bytes: bool) -> Value {
         }
     }
 }
+fn shared_token_observation(v: &Value) -> Option<&Value> {
+    let obs = v.get("shared_token_observation")?;
+    let sampled = obs["sampled_output_tokens"].as_u64()?;
+    let visible = obs["visible_output_tokens"].as_u64()?;
+    (obs["schema"] == 1
+        && obs["contract"] == "fixed-qwen-visible-text-v1"
+        && v["eval_count"].as_u64() == Some(sampled)
+        && sampled > 0
+        && visible > 0
+        && matches!(
+            (v["done_reason"].as_str(), obs["engine_stop_type"].as_str()),
+            (Some("stop"), Some("eos" | "word")) | (Some("length"), Some("limit"))
+        ))
+    .then_some(obs)
+}
 fn usage(v: &Value, shared_billing: bool) -> Value {
     let a = v["prompt_eval_count"].as_u64().unwrap_or(0);
-    let b = v["eval_count"].as_u64().unwrap_or(0);
+    let b = shared_billing
+        .then(|| shared_token_observation(v))
+        .flatten()
+        .and_then(|obs| obs["visible_output_tokens"].as_u64())
+        .unwrap_or_else(|| v["eval_count"].as_u64().unwrap_or(0));
     let mut usage = json!({"prompt_tokens":a,"completion_tokens":b,"total_tokens":a+b});
     if shared_billing {
         // Every Engine generation creates a new inference context and decodes all
@@ -317,6 +344,7 @@ struct Wire {
     created: i64,
     include_usage: bool,
     shared_billing: bool,
+    shared_visible_required: bool,
     extra: Option<StreamState>,
 }
 impl Wire {
@@ -340,6 +368,7 @@ impl Wire {
             created: now.unix_timestamp(),
             include_usage,
             shared_billing: false,
+            shared_visible_required: false,
             extra,
         }
     }
@@ -365,6 +394,20 @@ impl Wire {
         let choices: Vec<_> = choice.into_iter().collect();
         json!({"object":object,"id":self.id,"model":self.name,"created":self.created,"choices":choices})
     }
+    fn valid_terminal(&self, metrics: &Value) -> bool {
+        !self.shared_visible_required || shared_token_observation(metrics).is_some()
+    }
+    fn usage_frame(&self, v: &mut Value, metrics: &Value) {
+        v["usage"] = usage(metrics, self.shared_billing);
+        // Keep the strict OpenAI usage schema unchanged. Fixed shared callers
+        // get explicit dual-count evidence outside usage; local inference and
+        // owner sampled engine observation remain unchanged.
+        if self.shared_billing
+            && let Some(obs) = shared_token_observation(metrics)
+        {
+            v["burncloud_token_observation"] = obs.clone();
+        }
+    }
     fn full(&mut self, text: &str, metrics: Value) -> Value {
         if self.kind.native() {
             return self.native(text, Some(metrics));
@@ -379,7 +422,7 @@ impl Wire {
             choice["text"] = json!(text);
         }
         let mut v = self.open(Some(choice), false);
-        v["usage"] = usage(&metrics, self.shared_billing);
+        self.usage_frame(&mut v, &metrics);
         v
     }
     // Buffer constrained tool JSON until its syntax and function name are known.
@@ -443,6 +486,13 @@ impl Wire {
         }
     }
     fn part(&mut self, event: Event) -> String {
+        if let Event::Done(ref metrics) = event
+            && !self.valid_terminal(metrics)
+        {
+            return self.part(Event::Error(
+                "missing verified shared visible token observation".into(),
+            ));
+        }
         if let Event::Error(error) = event {
             if let Some(e) = &mut self.extra {
                 return e.error(&error);
@@ -487,7 +537,7 @@ impl Wire {
         if let Some(m) = metrics {
             if self.include_usage {
                 let mut u = self.open(None, true);
-                u["usage"] = usage(&m, self.shared_billing);
+                self.usage_frame(&mut u, &m);
                 line.push_str(&format!("data: {u}\n\n"));
             }
             line.push_str("data: [DONE]\n\n");
@@ -558,6 +608,49 @@ mod tests {
             .collect();
         assert_eq!(usage, vec![expected]);
         assert!(records.ends_with("data: [DONE]\n\n"));
+    }
+
+    #[test]
+    fn fixed_shared_visible_usage_separate_from_sampled_in_json_and_sse() {
+        let metrics = json!({"done_reason":"stop","prompt_eval_count":26,"eval_count":8,
+             "shared_token_observation":{"schema":1,"contract":"fixed-qwen-visible-text-v1",
+             "sampled_output_tokens":8,"visible_output_tokens":7,"engine_stop_type":"eos"}});
+        let mut wire = Wire::new(Kind::OpenChat, "demo", true);
+        assert_eq!(
+            wire.full("answer", metrics.clone())["usage"]["completion_tokens"],
+            8
+        );
+        wire.shared_billing = true;
+        wire.shared_visible_required = true;
+        assert!(wire.valid_terminal(&metrics));
+        let full = wire.full("answer", metrics.clone());
+        assert_eq!(full["usage"]["completion_tokens"], 7);
+        assert_eq!(full["usage"]["total_tokens"], 33);
+        assert_eq!(
+            full["burncloud_token_observation"]["sampled_output_tokens"],
+            8
+        );
+        assert!(
+            full["usage"]["completion_tokens_details"]
+                .get("sampled_output_tokens")
+                .is_none()
+        );
+        let sse = wire.part(Event::Done(metrics.clone()));
+        let frames: Vec<Value> = sse
+            .split("\n\n")
+            .filter_map(|l| l.strip_prefix("data: "))
+            .filter_map(|l| serde_json::from_str(l).ok())
+            .collect();
+        assert_eq!(frames[1]["usage"], full["usage"]);
+        assert_eq!(
+            frames[1]["burncloud_token_observation"],
+            full["burncloud_token_observation"]
+        );
+        let missing = json!({"done_reason":"stop","prompt_eval_count":26,"eval_count":8});
+        assert!(!wire.valid_terminal(&missing));
+        let failed = wire.part(Event::Done(missing));
+        assert!(failed.contains("missing verified shared visible token observation"));
+        assert!(!failed.contains("completion_tokens"));
     }
 
     #[test]

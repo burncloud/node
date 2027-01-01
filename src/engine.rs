@@ -632,6 +632,7 @@ impl Engine {
                 json!(crate::qwen_profile::template_digest(&model.model_info)?);
             profile["tokenizer_reference_sha256"] =
                 json!(crate::qwen_profile::TOKENIZER_REFERENCE_DIGEST);
+            profile["shared_output_token_accounting"] = json!("fixed-qwen-visible-text-v1");
             profile["tokenizer_reference_scope"] =
                 json!("independent reference identity, not a Node-loaded file");
         }
@@ -1098,8 +1099,9 @@ async fn generate(engine: &mut ExternalProcess, j: &Job) -> Result<Value> {
     request["cache_prompt"] = json!(false);
     request["return_tokens"] = json!(true);
     let mut generated = Vec::new();
-    let mut visible_guard = (j.shared.is_some() && crate::qwen_profile::fixed(&j.model.digest))
-        .then(crate::qwen_profile::VisibleGuard::default);
+    let fixed_shared = j.shared.is_some() && crate::qwen_profile::fixed(&j.model.digest);
+    let mut visible_guard = fixed_shared.then(crate::qwen_profile::VisibleGuard::default);
+    let mut visible_text = String::new();
     let terminal = engine
         .completion_stream(request, |v| {
             ensure!(!j.tx.is_closed(), "client disconnected");
@@ -1122,6 +1124,9 @@ async fn generate(engine: &mut ExternalProcess, j: &Job) -> Result<Value> {
                     None => delta.to_owned(),
                 };
                 if !text.is_empty() {
+                    if fixed_shared {
+                        crate::qwen_profile::append_visible_text(&mut visible_text, &text)?;
+                    }
                     post(&j.tx, Event::Text(text))?;
                 }
             }
@@ -1137,20 +1142,34 @@ async fn generate(engine: &mut ExternalProcess, j: &Job) -> Result<Value> {
             && terminal["tokens_predicted"].as_u64() == Some(generated.len() as u64),
         "official completion token accounting mismatch"
     );
-    let reason = match terminal["stop_type"].as_str() {
-        Some("eos" | "word") => "stop",
-        Some("limit") => "length",
+    let stop = terminal["stop_type"]
+        .as_str()
+        .context("invalid official completion stop reason")?;
+    let reason = match stop {
+        "eos" | "word" => "stop",
+        "limit" => "length",
         _ => bail!("invalid official completion stop reason"),
     };
     if let Some(guard) = visible_guard {
         let tail = guard.finish();
         if !tail.is_empty() {
+            crate::qwen_profile::append_visible_text(&mut visible_text, &tail)?;
             post(&j.tx, Event::Text(tail))?;
         }
     }
     let mut metrics = json!({"done_reason":reason,"prompt_eval_count":n_prompt,
         "prompt_eval_duration":duration_from_ms(&terminal["timings"]["prompt_ms"])?,
         "eval_count":generated.len(),"eval_duration":duration_from_ms(&terminal["timings"]["predicted_ms"])?});
+    if fixed_shared {
+        // The engine has already returned and its sampled-ID counter was
+        // verified above. Re-encode only the exact complete visible text with
+        // its own pinned tokenizer, no BOS or special-marker interpretation.
+        // Never guess from finish_reason or subtract a terminal token.
+        ensure!(!j.tx.is_closed(), "client disconnected");
+        let ids = engine.tokenize(&visible_text, false, false).await?;
+        metrics["shared_token_observation"] =
+            crate::qwen_profile::token_observation(generated.len(), &ids, limit, stop)?;
+    }
     if b["raw"] != true && b["messages"].is_null() {
         tokens.extend(generated);
         metrics["context"] = json!(tokens);

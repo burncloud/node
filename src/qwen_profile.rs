@@ -1,6 +1,7 @@
 //! Fixed Qwen3-4B first-edition shared serving boundary. The Router
-//! independently verifies canonical billing; the Node reports actual
-//! engine counters and does not rewrite them to force a match.
+//! independently verifies canonical billing. For this fixed shared profile,
+//! distinguish actual sampled engine counters from the visible-text count
+//! obtained using the same verified external engine tokenizer.
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
@@ -120,6 +121,44 @@ impl VisibleGuard {
     }
 }
 
+/// Collect only the complete visible text emitted on the fixed shared path.
+/// Retokenize once after the terminal, never individual transport fragments.
+pub(crate) fn append_visible_text(buffer: &mut String, delta: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        buffer
+            .len()
+            .checked_add(delta.len())
+            .is_some_and(|n| n <= BODY_LIMIT),
+        "fixed shared visible output exceeds verified text budget"
+    );
+    buffer.push_str(delta);
+    Ok(())
+}
+
+pub(crate) fn token_observation(
+    sampled: usize,
+    visible_ids: &[u64],
+    limit: usize,
+    stop: &str,
+) -> anyhow::Result<Value> {
+    anyhow::ensure!(
+        sampled > 0
+            && sampled <= limit
+            && !visible_ids.is_empty()
+            && visible_ids.len() <= limit
+            && visible_ids.iter().all(|id| *id < 151_643)
+            && matches!(stop, "eos" | "word" | "limit"),
+        "invalid verified fixed shared visible token count"
+    );
+    Ok(serde_json::json!({
+        "schema":1,
+        "contract":"fixed-qwen-visible-text-v1",
+        "sampled_output_tokens":sampled,
+        "visible_output_tokens":visible_ids.len(),
+        "engine_stop_type":stop
+    }))
+}
+
 pub(crate) fn context_allows(prompt: usize, requested: i32, actual_context: usize) -> bool {
     usize::try_from(requested)
         .ok()
@@ -178,6 +217,35 @@ mod tests {
         assert_eq!(partial.finish(), "<");
         Ok(())
     }
+    #[test]
+    fn visible_count_keeps_sampled_work_and_checks_limits_without_subtraction() -> anyhow::Result<()>
+    {
+        let ids = [4913, 9217, 788, 220, 20, 21, 92];
+        let observation = token_observation(8, &ids, 16, "eos")?;
+        assert_eq!(observation["sampled_output_tokens"], 8);
+        assert_eq!(observation["visible_output_tokens"], 7);
+        assert_eq!(
+            token_observation(1, &[4913], 1, "limit")?["visible_output_tokens"],
+            1
+        );
+        // Different valid segmentation is not automatically subtracted.
+        assert_eq!(
+            token_observation(2, &[1, 2, 3], 4, "word")?["visible_output_tokens"],
+            3
+        );
+        assert!(token_observation(1, &[], 2, "eos").is_err());
+        assert!(token_observation(1, &[151645], 2, "eos").is_err());
+        assert!(token_observation(1, &[1, 2, 3], 2, "word").is_err());
+        assert!(token_observation(1, &[1], 2, "invalid").is_err());
+        let mut visible = String::new();
+        append_visible_text(&mut visible, "中文 ")?;
+        append_visible_text(&mut visible, "{\"answer\": 56}")?;
+        assert_eq!(visible, "中文 {\"answer\": 56}");
+        assert!(append_visible_text(&mut visible, &"x".repeat(16_384)).is_err());
+        assert_eq!(visible, "中文 {\"answer\": 56}");
+        Ok(())
+    }
+
     #[test]
     fn template_digest_is_exact_byte_identity() {
         assert_eq!(

@@ -608,18 +608,32 @@ function Shared-Usage([object]$Usage) {
     foreach ($name in @('reasoning_tokens','audio_tokens','accepted_prediction_tokens','rejected_prediction_tokens')) { Require ((Shared-Integer $cd.$name) -eq 0) 'Nonzero unsupported Worker completion detail' }
     [ordered]@{input=$inputTokens;output=$outputTokens;total=$total}
 }
+function Shared-ObservedTerminal([object]$Usage,[object]$Observation,[string]$Finish) {
+    $u=Shared-Usage $Usage
+    Require ($null -ne $Observation -and @($Observation.PSObject.Properties).Count -eq 5 -and
+        (Shared-Integer $Observation.schema) -eq 1 -and $Observation.contract -ceq 'fixed-qwen-visible-text-v1') 'Missing or invalid fixed Qwen token observation'
+    $sampled=Shared-Integer $Observation.sampled_output_tokens
+    $visible=Shared-Integer $Observation.visible_output_tokens
+    Require ($sampled -gt 0 -and $sampled -le 64 -and $visible -eq $u.output -and
+        (($Finish -ceq 'stop' -and $Observation.engine_stop_type -cin @('eos','word')) -or
+        ($Finish -ceq 'length' -and $Observation.engine_stop_type -ceq 'limit'))) 'Fixed Qwen sampled/visible or stop observation mismatch'
+    $u['sampled_output']=$sampled
+    $u['engine_stop_type']=[string]$Observation.engine_stop_type
+    $u
+}
 function Shared-Delta([object]$Before,[object]$After,[object]$Usage) {
-    Require ($Before.embedding_jobs -eq 0 -and $After.embedding_jobs -eq 0 -and $Before.embedding_input -eq 0 -and $After.embedding_input -eq 0 -and $After.jobs -eq $Before.jobs+1 -and $After.input -eq $Before.input+$Usage.input -and $After.output -eq $Before.output+$Usage.output) 'Owner counters do not reconcile with one actual shared terminal'
+    Require ($Before.embedding_jobs -eq 0 -and $After.embedding_jobs -eq 0 -and $Before.embedding_input -eq 0 -and $After.embedding_input -eq 0 -and $After.jobs -eq $Before.jobs+1 -and $After.input -eq $Before.input+$Usage.input -and $After.output -eq $Before.output+$Usage.sampled_output) 'Owner counters do not reconcile with one actual shared terminal'
 }
 function Shared-Same([object]$A,[object]$B) {
     foreach ($name in @('jobs','input','output','embedding_jobs','embedding_input')) { Require ($A.$name -eq $B.$name) 'Non-shared or refused work changed owner counters' }
 }
 function Shared-JsonTerminal([object]$Data,[string]$Alias) {
     Require ($Data.model -ceq $Alias -and @($Data.choices).Count -eq 1 -and $Data.choices[0].finish_reason -in @('stop','length') -and $Data.choices[0].message.content -is [string] -and -not [string]::IsNullOrWhiteSpace($Data.choices[0].message.content)) 'Missing real Worker JSON completion'
-    Shared-Usage $Data.usage
+    Require ($null -ne $Data.PSObject.Properties['burncloud_token_observation']) 'Missing or invalid fixed Qwen token observation'
+    Shared-ObservedTerminal $Data.usage $Data.burncloud_token_observation $Data.choices[0].finish_reason
 }
 function Shared-SseTerminal([string]$Raw,[string]$Alias) {
-    $done=$false;$usage=$null;$finish=$false;$textSeen=$false
+    $done=$false;$usage=$null;$finish=$false;$finishReason=$null;$textSeen=$false
     Require ($Raw.Length -le 2000000) 'Unexpected Worker SSE size'
     foreach ($line in ($Raw -split '\r?\n')) {
         if ($line -eq '') { continue }
@@ -630,12 +644,14 @@ function Shared-SseTerminal([string]$Raw,[string]$Alias) {
         Require ($f.model -ceq $Alias) 'Worker SSE model mismatch'
         if ($f.PSObject.Properties['usage'] -and $null -ne $f.usage) {
             Require ($null -eq $usage -and $finish -and @($f.choices).Count -eq 0) 'Duplicate or premature Worker SSE usage'
-            $usage=Shared-Usage $f.usage
+            Require ($null -ne $f.PSObject.Properties['burncloud_token_observation']) 'Missing or invalid fixed Qwen token observation'
+            $usage=Shared-ObservedTerminal $f.usage $f.burncloud_token_observation $finishReason
         } else {
             Require ($null -eq $usage -and -not $finish -and @($f.choices).Count -eq 1) 'Unexpected Worker SSE choice'
+            Require (-not $f.PSObject.Properties['burncloud_token_observation']) 'Premature Worker token observation'
             $ch=$f.choices[0]
             if ($ch.delta.PSObject.Properties['content'] -and $ch.delta.content -is [string] -and -not [string]::IsNullOrWhiteSpace($ch.delta.content)) { $textSeen=$true }
-            if ($null -ne $ch.finish_reason) { Require ($ch.finish_reason -in @('stop','length')) 'Unexpected Worker SSE terminal';$finish=$true }
+            if ($null -ne $ch.finish_reason) { Require ($ch.finish_reason -in @('stop','length')) 'Unexpected Worker SSE terminal';$finish=$true;$finishReason=$ch.finish_reason }
         }
     }
     Require ($done -and $finish -and $textSeen -and $null -ne $usage) 'Incomplete real Worker SSE completion'
