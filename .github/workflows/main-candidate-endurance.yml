@@ -1,13 +1,11 @@
 name: Main candidate endurance (CPU)
 on:
-  workflow_run:
-    workflows: ["Rust"]
-    types: [completed]
-    branches: [main]
+  schedule:
+    - cron: '17 18 * * *'
   workflow_dispatch:
     inputs:
       rust_run_id:
-        description: Successful Rust run ID for this exact main SHA; always run fresh
+        description: Successful Rust main push run ID for this exact main SHA; always run fresh
         required: true
         type: string
 permissions:
@@ -17,26 +15,79 @@ jobs:
   select-key:
     # Only a successful same-repository main push, never a PR/fork artifact.
     if: >-
-      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
-      (github.event_name == 'workflow_run' &&
-      github.event.workflow_run.conclusion == 'success' &&
-      github.event.workflow_run.event == 'push' &&
-      github.event.workflow_run.head_branch == 'main' &&
-      github.event.workflow_run.head_repository.full_name == github.repository &&
-      github.event.workflow_run.run_attempt == 1)
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'workflow_dispatch' || github.event_name == 'schedule')
     runs-on: ubuntu-24.04
     timeout-minutes: 8
     outputs:
+      source_run_id: ${{ steps.source.outputs.source_run_id }}
+      source_sha: ${{ steps.source.outputs.source_sha }}
       artifact_id: ${{ steps.original.outputs.artifact_id }}
       artifact_digest: ${{ steps.original.outputs.artifact_digest }}
       binary_sha256: ${{ steps.identity.outputs.binary_sha256 }}
-    env:
-      SOURCE_RUN_ID: ${{ github.event.workflow_run.id || inputs.rust_run_id }}
-      SOURCE_SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ env.SOURCE_SHA }}
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Resolve the exact latest successful main Rust candidate
+        id: source
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REQUESTED_RUN: ${{ inputs.rust_run_id }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
+            [[ "$REQUESTED_RUN" =~ ^[1-9][0-9]*$ ]]
+            gh api "repos/$GITHUB_REPOSITORY/actions/runs/$REQUESTED_RUN" > "$RUNNER_TEMP/source-runs.json"
+          elif [ "$GITHUB_EVENT_NAME" = schedule ]; then
+            gh api "repos/$GITHUB_REPOSITORY/actions/workflows/check.yml/runs?branch=main&event=push&status=success&per_page=100" > "$RUNNER_TEMP/source-runs.json"
+          else
+            exit 1
+          fi
+          python3 - <<'PY'
+          import json, os, re, runpy, subprocess
+          from pathlib import Path
+
+          verify_run = runpy.run_path("scripts/select-endurance-artifact.py")["verify_run"]
+          data = json.loads((Path(os.environ["RUNNER_TEMP"]) / "source-runs.json").read_text())
+          commits = subprocess.check_output(
+              ["git", "rev-list", "--first-parent", "HEAD"], text=True, timeout=20).splitlines()
+          rank = {sha: i for i, sha in enumerate(commits)}
+          manual = os.environ["GITHUB_EVENT_NAME"] == "workflow_dispatch"
+          runs = [data] if manual else data["workflow_runs"]
+          eligible = []
+          for run in runs:
+              run_id = run.get("id")
+              sha = run.get("head_sha")
+              if type(run_id) is not int or run_id <= 0 or not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{40}", sha):
+                  raise SystemExit("invalid source run identity")
+              if manual and (str(run_id) != os.environ["REQUESTED_RUN"] or sha != os.environ["GITHUB_SHA"]):
+                  raise SystemExit("manual source run must match exact main SHA")
+              verify_run(run, str(run_id), os.environ["GITHUB_SHA"] if manual else sha, os.environ["GITHUB_REPOSITORY"])
+              attempt = run.get("run_attempt")
+              if type(attempt) is not int or attempt <= 0:
+                  raise SystemExit("invalid source run attempt")
+              if attempt != 1:
+                  if manual:
+                      raise SystemExit("manual source run must be first attempt")
+                  continue
+              if sha in rank:
+                  eligible.append((rank[sha], -run_id, sha))
+          if not eligible:
+              raise SystemExit("no successful Rust push on the trigger main history")
+          _, negative_id, source_sha = min(eligible)
+          source_run_id = str(-negative_id)
+          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+              f.write(f"source_run_id={source_run_id}\nsource_sha={source_sha}\n")
+          with open(os.environ["GITHUB_ENV"], "a") as f:
+              f.write(f"SOURCE_RUN_ID={source_run_id}\nSOURCE_SHA={source_sha}\n")
+          PY
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.source.outputs.source_sha }}
           fetch-depth: 0
           persist-credentials: false
       - name: Test exact artifact selection without network or credentials
@@ -54,6 +105,7 @@ jobs:
           test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
           [[ "$SOURCE_RUN_ID" =~ ^[1-9][0-9]*$ ]]
           gh api "repos/$GITHUB_REPOSITORY/actions/runs/$SOURCE_RUN_ID" > "$RUNNER_TEMP/source-run.json"
+          python3 -c 'import json,sys; a=json.load(open(sys.argv[1])).get("run_attempt"); sys.exit(0 if type(a) is int and a == 1 else 1)' "$RUNNER_TEMP/source-run.json"
           gh api "repos/$GITHUB_REPOSITORY/actions/runs/$SOURCE_RUN_ID/artifacts?name=burncloud-node-linux-x86_64&per_page=100" > "$RUNNER_TEMP/candidate-artifacts.json"
           python3 scripts/select-endurance-artifact.py --metadata "$RUNNER_TEMP/candidate-artifacts.json" --source-run "$SOURCE_RUN_ID" --source-sha "$SOURCE_SHA" --run-metadata "$RUNNER_TEMP/source-run.json" --repository "$GITHUB_REPOSITORY" >> "$GITHUB_OUTPUT"
       - uses: actions/download-artifact@v4
@@ -91,18 +143,15 @@ jobs:
           PY
   exact-main-candidate:
     needs: select-key
-    # Automatic candidates with identical verified binary bytes wait for the
-    # preceding run. Its completed artifact must still pass the existing strict
-    # test-contract reuse verifier. Manual dispatch intentionally runs fresh.
     concurrency:
-      group: cpu-main-endurance-${{ github.event_name == 'workflow_dispatch' && format('manual-{0}', github.run_id) || format('auto-{0}', needs.select-key.outputs.binary_sha256) }}
+      group: cpu-main-endurance-${{ github.event_name == 'workflow_dispatch' && format('manual-{0}', github.run_id) || format('daily-{0}', needs.select-key.outputs.binary_sha256) }}
       cancel-in-progress: false
       queue: max
     runs-on: ubuntu-24.04
     timeout-minutes: 65
     env:
-      SOURCE_RUN_ID: ${{ github.event.workflow_run.id || inputs.rust_run_id }}
-      SOURCE_SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
+      SOURCE_RUN_ID: ${{ needs.select-key.outputs.source_run_id }}
+      SOURCE_SHA: ${{ needs.select-key.outputs.source_sha }}
       EXPECTED_BINARY_SHA: ${{ needs.select-key.outputs.binary_sha256 }}
     steps:
       - uses: actions/checkout@v4
@@ -139,33 +188,7 @@ jobs:
               raise SystemExit("queue identity changed after independent readback")
           PY
           cat "$RUNNER_TEMP/endurance-readback.json"
-      - name: Reuse recent actual CPU evidence only for identical executable and test contract
-        id: reuse
-        continue-on-error: true
-        timeout-minutes: 4
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ] || [ ! -f scripts/reuse-endurance-evidence.py ]; then
-            echo "enabled=false" >> "$GITHUB_OUTPUT"
-          else
-            # The previous job may have just released the queue while its
-            # workflow completion metadata is still finalizing. Retry boundedly;
-            # never treat pending/failed evidence as completed acceptance.
-            for attempt in 1 2 3; do
-              result=$(python3 scripts/reuse-endurance-evidence.py --readback "$RUNNER_TEMP/endurance-readback.json" --original "$RUNNER_TEMP/original-candidate" --receipt "$RUNNER_TEMP/endurance-reuse.json")
-              if [ "$result" = "enabled=true" ]; then
-                echo "$result" >> "$GITHUB_OUTPUT"
-                exit 0
-              fi
-              test "$result" = "enabled=false"
-              if [ "$attempt" != 3 ]; then sleep 5; fi
-            done
-            echo "enabled=false" >> "$GITHUB_OUTPUT"
-          fi
       - name: Provision pinned official external CPU engine for new-route candidates
-        if: steps.reuse.outputs.enabled != 'true'
         run: |
           if [ -f scripts/provision-official-engine.py ]; then
             python3 scripts/provision-official-engine.py --destination "$RUNNER_TEMP/llama-official"
@@ -175,7 +198,6 @@ jobs:
           fi
       - name: Actual uninterrupted 45-minute inference and recovery
         id: actual
-        if: steps.reuse.outputs.enabled != 'true'
         timeout-minutes: 58
         run: |
           set -euo pipefail
@@ -201,7 +223,6 @@ jobs:
             echo "engine_continuity=true" >> "$GITHUB_OUTPUT"
           fi
       - uses: actions/upload-artifact@v4
-        if: steps.reuse.outputs.enabled != 'true'
         with:
           name: main-candidate-endurance-evidence
           path: |
@@ -209,16 +230,6 @@ jobs:
             ${{ runner.temp }}/endurance-report.json
           if-no-files-found: error
           retention-days: 7
-      - uses: actions/upload-artifact@v4
-        if: steps.reuse.outputs.enabled == 'true'
-        with:
-          name: main-candidate-endurance-reuse
-          path: |
-            ${{ runner.temp }}/endurance-readback.json
-            ${{ runner.temp }}/endurance-reuse.json
-          if-no-files-found: error
-          retention-days: 7
-
       - uses: actions/upload-artifact@v4
         if: success() && steps.actual.outputs.engine_continuity == 'true'
         with:

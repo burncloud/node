@@ -335,14 +335,131 @@ class Reuse(unittest.TestCase):
             self.assertNotEqual(execute(recheck,current,{"EXPECTED_BINARY_SHA":"0"*64}).returncode,0)
             self.assertNotEqual(execute(recheck,current,{"SOURCE_RUN_ID":"999"}).returncode,0)
 
-    def test_automatic_queue_does_not_cancel_or_reuse_manual(self):
-        workflow=(Path(__file__).resolve().parent.parent/m["WORKFLOW"]).read_text()
-        self.assertIn("needs: select-key",workflow)
-        self.assertIn("format('auto-{0}', needs.select-key.outputs.binary_sha256)",workflow)
-        self.assertIn("format('manual-{0}', github.run_id)",workflow)
-        self.assertIn("cancel-in-progress: false\n      queue: max",workflow)
-        self.assertIn('[ "$GITHUB_EVENT_NAME" = workflow_dispatch ]',workflow)
-        self.assertIn("if: steps.reuse.outputs.enabled != 'true'",workflow)
+    def test_daily_queue_and_manual_both_run_fresh(self):
+        root = Path(__file__).resolve().parent.parent
+        workflow = (root / m["WORKFLOW"]).read_text()
+        extended = (root / ".github/workflows/extended-candidate-endurance.yml").read_text()
+        for text in (workflow, extended):
+            self.assertIn("needs: select-key", text)
+            self.assertIn("cron: '17 18 * * *'", text)
+            self.assertIn("  workflow_dispatch:", text)
+            self.assertNotIn("  workflow_run:", text)
+            self.assertNotIn("github.event.workflow_run", text)
+            self.assertIn("cancel-in-progress: false", text)
+            self.assertIn('[ "$GITHUB_EVENT_NAME" = workflow_dispatch ]', text)
+            self.assertIn('[ "$GITHUB_EVENT_NAME" = schedule ]', text)
+            self.assertIn("SOURCE_SHA: ${{ needs.select-key.outputs.source_sha }}", text)
+            self.assertIn("SOURCE_RUN_ID: ${{ needs.select-key.outputs.source_run_id }}", text)
+            self.assertNotIn("steps.reuse.outputs.enabled", text)
+        self.assertIn("format('daily-{0}', needs.select-key.outputs.binary_sha256)", workflow)
+        self.assertIn("format('manual-{0}', github.run_id)", workflow)
+        self.assertIn("cancel-in-progress: false\n      queue: max", workflow)
+        self.assertIn("--seconds 2700 --concurrency 4", workflow)
+        self.assertIn("--seconds 14400 --concurrency 4", extended)
+
+    def test_daily_resolver_exact_main_history(self):
+        root = Path(__file__).resolve().parent.parent
+        def shell(path):
+            text = path.read_text()
+            start = text.index("      - name: Resolve the exact latest successful main Rust candidate\n")
+            run = text[start:].split("        run: |\n", 1)[1]
+            lines = []
+            for line in run.splitlines():
+                if line and not line.startswith("          "):
+                    break
+                lines.append(line[10:] if line else "")
+            return "\n".join(lines) + "\n"
+        resolver = shell(root / m["WORKFLOW"])
+        self.assertEqual(resolver, shell(root / ".github/workflows/extended-candidate-endurance.yml"))
+        subprocess.run(["bash", "-n"], input=resolver, text=True, check=True)
+        with tempfile.TemporaryDirectory() as dr:
+            p = Path(dr)
+            repo = p / "repo"
+            repo.mkdir()
+            (repo / "scripts").mkdir()
+            (repo / "scripts/select-endurance-artifact.py").write_bytes(
+                (root / "scripts/select-endurance-artifact.py").read_bytes())
+            def git(*cmd):
+                return subprocess.check_output(["git", *cmd], cwd=repo, text=True,
+                                               stderr=subprocess.DEVNULL).strip()
+            git("init", "-q", "-b", "main")
+            git("config", "user.name", "Test")
+            git("config", "user.email", "test@example.invalid")
+            git("add", ".")
+            git("commit", "-qm", "base")
+            old = git("rev-parse", "HEAD")
+            git("commit", "-qm", "green", "--allow-empty")
+            green = git("rev-parse", "HEAD")
+            git("commit", "-qm", "unverified head", "--allow-empty")
+            head = git("rev-parse", "HEAD")
+            git("commit", "-qm", "later queued", "--allow-empty")
+            future = git("rev-parse", "HEAD")
+            git("checkout", "-q", head)
+            scratch, bin_dir = p / "temp", p / "bin"
+            scratch.mkdir()
+            bin_dir.mkdir()
+            gh = bin_dir / "gh"
+            gh.write_text('#!/bin/sh\n[ "$1" = api ] || exit 20\ncase "$2" in *actions/workflows/check.yml/runs*|*actions/runs/*) cat "$MOCK_RESPONSE";; *) exit 21;; esac\n')
+            gh.chmod(0o755)
+            ident = {"full_name": "burncloud/node", "id": 12}
+            def run(i, sha, **kw):
+                return dict({"id": i, "name": "Rust", "path": ".github/workflows/check.yml",
+                             "event": "push", "status": "completed", "conclusion": "success",
+                             "head_branch": "main", "head_sha": sha, "run_attempt": 1,
+                             "repository": ident, "head_repository": ident}, **kw)
+            def execute(event, response, wanted=None, request="", sha=head):
+                f, output, env_file = p / "response", p / "out", p / "env"
+                f.write_text(json.dumps(response))
+                output.write_text("")
+                env_file.write_text("")
+                env = dict(os.environ, PATH=str(bin_dir)+":"+os.environ["PATH"],
+                           MOCK_RESPONSE=str(f), GITHUB_EVENT_NAME=event, GITHUB_REPOSITORY="burncloud/node",
+                           GITHUB_SHA=sha, REQUESTED_RUN=request, GITHUB_OUTPUT=str(output),
+                           GITHUB_ENV=str(env_file), RUNNER_TEMP=str(scratch))
+                result = subprocess.run(["bash", "-e", "-c", resolver], cwd=repo, env=env,
+                                        text=True, capture_output=True, timeout=10)
+                if wanted is None:
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertEqual(output.read_text(), "")
+                else:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    rid, selected = wanted
+                    self.assertEqual(output.read_text(), f"source_run_id={rid}\nsource_sha={selected}\n")
+                    self.assertEqual(env_file.read_text(), f"SOURCE_RUN_ID={rid}\nSOURCE_SHA={selected}\n")
+            cases = [
+                ("schedule", {"workflow_runs": [run(200, future), run(100, old), run(99, green)]}, (99, green), ""),
+                ("schedule", {"workflow_runs": [run(99, green), run(120, green), run(200, old)]}, (120, green), ""),
+                ("schedule", {"workflow_runs": [run(100, head), run(99, green)]}, (100, head), ""),
+                ("schedule", {"workflow_runs": [run(200, future)]}, None, ""),
+                ("schedule", {"workflow_runs": []}, None, ""),
+                ("schedule", {"workflow_runs": [run(100, green, event="pull_request")]}, None, ""),
+                ("schedule", {"workflow_runs": [run(100, green, conclusion="failure")]}, None, ""),
+                ("schedule", {"workflow_runs": [run(100, green, head_repository={"full_name": "other/node", "id": 13})]}, None, ""),
+                ("schedule", {"workflow_runs": [run(100, green, path=".github/workflows/other.yml")]}, None, ""),
+                ("schedule", {"workflow_runs": [run(100, "x"*40)]}, None, ""),
+                ("workflow_dispatch", run(100, old), None, "100"),
+                ("workflow_dispatch", run(100, green), None, "100"),
+                ("workflow_dispatch", run(100, head), (100, head), "100"),
+                ("workflow_dispatch", run(100, head, run_attempt=2), None, "100"),
+                ("workflow_dispatch", run(100, head, run_attempt=True), None, "100"),
+                ("workflow_dispatch", run(100, head, run_attempt=None), None, "100"),
+                ("workflow_dispatch", {k: v for k, v in run(100, head).items() if k != "run_attempt"}, None, "100"),
+                ("workflow_dispatch", run(100, head, run_attempt="1"), None, "100"),
+                ("schedule", {"workflow_runs": [run(100, head, run_attempt=2), run(99, green)]}, (99, green), ""),
+                ("schedule", {"workflow_runs": [run(100, head, run_attempt=2)]}, None, ""),
+                ("schedule", {"workflow_runs": [run(100, head, run_attempt=False)]}, None, ""),
+                ("schedule", {"workflow_runs": [run(100, head, run_attempt=None)]}, None, ""),
+                ("schedule", {"workflow_runs": [{k: v for k, v in run(100, head).items() if k != "run_attempt"}]}, None, ""),
+                ("workflow_dispatch", run(100, future), None, "100"),
+                ("workflow_dispatch", run(100, head), None, "101"),
+                ("workflow_dispatch", run(100, old), None, "1/../../"),
+                ("workflow_dispatch", run(100, head, head_branch="release/test"), None, "100"),
+                ("workflow_run", run(100, old), None, "100"),
+            ]
+            for i, case in enumerate(cases):
+                with self.subTest(case=i):
+                    execute(*case)
+            execute("schedule", {"workflow_runs": [run(100, green)]}, None, sha="a"*40)
 
     def test_actual_execution_contract_not_reuse_policy(self):
         workflow=(Path(__file__).resolve().parent.parent/m["WORKFLOW"]).read_bytes()
