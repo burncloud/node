@@ -8,7 +8,9 @@ stamp. Do not bypass Windows security warnings or install an unsigned copy.
 1. Install as an ordinary user; no WSL, Docker, Python, developer tools or
    administrator rights are required by the client. Installation does not
    start Node, install a service, change drivers, or modify the firewall.
-2. Launch the version-specific BurnCloud Node Start menu shortcut. Open the
+2. Before first launch, check the installed burncloud.exe and Uninstall.exe
+   against the same official release record, including trusted signatures and
+   timestamps. Then launch the version-specific BurnCloud Node Start menu shortcut. Open the
    local address reported by Node (normally http://127.0.0.1:11434/ui).
 3. Review the device, driver, memory and space estimate and the exact fixed
    model/source before starting. Official llama.cpp and CUDA archives and the
@@ -32,7 +34,8 @@ stamp. Do not bypass Windows security warnings or install an unsigned copy.
 
 - 普通用户安装，无需 WSL、Docker、Python 或开发工具。安装不自动启动 Node，
   不安装系统服务、不更改驱动或防火墙。
-- 从开始菜单打开对应版本，访问程序报告的本机回环地址。先核对设备、空间和
+- 首次运行前核对已安装的 burncloud.exe 和 Uninstall.exe 的正式发行记录、
+  受信签名及时间戳。然后从开始菜单打开对应版本，访问程序报告的本机回环地址。先核对设备、空间和
   固定模型；官方 llama.cpp、CUDA 和模型独立校验，通过获准 P2P 来源交付。
 - 来源不可用时保留已校验缓存，按本机诊断恢复；GPU 要求不得静默切换 CPU。
 - 仅接收不等于对外分享，本机运行也不等于接受共享推理任务；机主另行授权。

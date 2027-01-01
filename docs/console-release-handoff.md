@@ -34,7 +34,7 @@ role SHA-256, byte length and signer certificate DER SHA-256 for each of:
 
 Also retain the signing result, timestamp verification and trusted SDK
 SignTool pin. Run `verify-windows-release-set.ps1 -Mode SetupOnly` before
-installation and `-Mode AllThree` after installation and before executing
+installation and `-Mode AllThree -RequireInstalledSlot` after installation and before executing
 runtime/uninstaller. Independently compare the original receipts, expected
 role pins, actual file lengths/SHA-256, source and run. The `AllThree` result
 must be `three-exact-signatures-pass`; a parsed receipt or its self-reported
@@ -46,10 +46,15 @@ a prepared handoff is not authorization to activate the download.
 
 The native verifier now offers an optional, local **handoff envelope**. Supply
 `-ConsolePublisher $approvedPublicPublisher` together with the existing
-`-Mode AllThree` arguments only. It performs all three native signature checks
-in that same invocation and emits `console-release-handoff-prepared-not-approved`
+`-Mode AllThree -RequireInstalledSlot` arguments only. It performs all three native signature checks
+in that same invocation, checks the exact current-user version directory and its
+64-bit HKCU uninstall registration before and after signature verification,
+and emits `console-release-handoff-prepared-not-approved`
 with an exact four-field `record`, derived relative path, and complete native
-verification receipt. The expected Setup filename must match the frozen
+verification receipt. Loose copies from separate version directories or an unregistered staging
+directory cannot produce a handoff. The local slot check does not prove the
+installer ran, prevent concurrent hostile same-account edits, or authorize rollback.
+The expected Setup filename must match the frozen
 version. It cannot import a previously serialized receipt as signature
 attestation, create a site record, or publish. `SetupOnly` with this option
 is refused. Without the option the original receipt schema is unchanged.

@@ -186,7 +186,7 @@ $pins = @{
 # 安装之前只验证 Setup；成功不能当成内层已验签。
 & ./scripts/verify-windows-release-set.ps1 -Mode SetupOnly @pins
 # 由获授权的普通用户在干净验收机执行已验证 Setup 后、运行内层 EXE 前：
-& ./scripts/verify-windows-release-set.ps1 -Mode AllThree @pins `
+& ./scripts/verify-windows-release-set.ps1 -Mode AllThree -RequireInstalledSlot @pins `
     -Runtime $installedBurncloudExe -Uninstaller $installedUninstallExe
 ```
 
