@@ -43,6 +43,52 @@ def shared_request(base, key, name, body):
             return error.code,json.load(error)
 
 
+def shared_stream(base,key,name,body):
+    # Preserve the exact visible string emitted by actual SSE frames. One
+    # terminal usage frame and its separate sampled/visible receipt only.
+    request=urllib.request.Request(base+"/v1/chat/completions",data=json.dumps(body).encode(),
+        headers={"Content-Type":"application/json","Authorization":"Bearer "+key,
+                 "X-BurnCloud-Model-SHA256":"sha256:"+MODEL_SHA})
+    opener=urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with opener.open(request,timeout=180) as response:
+        require(response.status==200,"fixed shared SSE request failed")
+        raw=response.read(1_048_577)
+        require(len(raw)<=1_048_576,"unexpected fixed shared SSE size")
+    content=[];usage=[];obs=[];finish=[];done=0;ended=False
+    for line in raw.decode("utf-8").splitlines():
+        if not line.startswith("data: "):
+            continue
+        value=line[6:]
+        require(not ended,"frame after SSE DONE")
+        if value=="[DONE]":
+            done+=1;ended=True;continue
+        frame=json.loads(value)
+        require(frame.get("model")==name and not frame.get("error"),"fixed shared SSE frame rejected")
+        for choice in frame["choices"]:
+            delta=choice.get("delta",{})
+            require(not delta.get("reasoning_content") and not delta.get("thinking"),"fixed SSE reasoning present")
+            if delta.get("content") is not None:content.append(delta["content"])
+            if choice.get("finish_reason") is not None:finish.append(choice["finish_reason"])
+        if frame.get("usage") is not None:
+            usage.append(frame["usage"])
+            obs.append(frame.get("burncloud_token_observation"))
+    require(done==1 and finish==["stop"] and len(usage)==len(obs)==1,"fixed shared SSE terminal shape differs")
+    return "".join(content),usage[0],obs[0]
+
+
+def fixed_token_observation(reply, cap, finish):
+    value=reply.get("burncloud_token_observation")
+    require(type(value) is dict and set(value)=={"schema","contract","sampled_output_tokens",
+            "visible_output_tokens","engine_stop_type"} and value["schema"]==1
+            and value["contract"]=="fixed-qwen-visible-text-v1","fixed visible count observation missing")
+    require(type(value["sampled_output_tokens"]) is int and 0<value["sampled_output_tokens"]<=cap
+            and type(value["visible_output_tokens"]) is int and 0<value["visible_output_tokens"]<=cap
+            and value["visible_output_tokens"]==reply["usage"]["completion_tokens"]
+            and value["engine_stop_type"] in (("eos","word") if finish=="stop" else ("limit",)),
+            "fixed shared sampled and visible token observations differ")
+    return value
+
+
 def write_fixture_key(path, key):
     # Synthetic per-test key only. The real server removes one literal LF,
     # not the two printable characters backslash and n.
@@ -180,8 +226,21 @@ def shared_corpus(server, key, name):
             "sha256:57f1fd00f0013a2be96aa79b857391f27e23df5b5f847072b524c897e24d0361"
             and profile["tokenizer_binding_sha256"]=="sha256:"+MODEL_SHA
             and profile["tokenizer_reference_sha256"]==
-            "sha256:aeb13307a71acd8fe81861d94ad54ab689df773318809eed3cbe794b4492dae4",
+            "sha256:aeb13307a71acd8fe81861d94ad54ab689df773318809eed3cbe794b4492dae4"
+            and profile["shared_output_token_accounting"]=="fixed-qwen-visible-text-v1",
             "actual fixed GGUF template/profile identity differs")
+    fixture=Path(__file__).resolve().parent.parent/"tests/fixtures/qwen3-node-243-visible-reference.json"
+    receipt=Path(__file__).resolve().parent.parent/"tests/fixtures/qwen3-node-243-reference-receipt.json"
+    frozen=json.loads(receipt.read_bytes())
+    require(sha(receipt)=="d54828093d68190d54b6ab850d965049459ca149ff084fcdd8bc1696433ae21f"
+            and sha(fixture)=="f4afd715481032c5930f7afffe2c5ec37e0d226b7b604b767e78c269aca18664"
+            and sha(fixture)==frozen["vectors_sha256"] and frozen["artifact_id"]==18369799087
+            and frozen["model_sha256"]==MODEL_SHA and frozen["reference_locked_vectors_exact_id_matches"]==8,
+            "independent reference fixture identity differs")
+    vectors=json.loads(fixture.read_bytes())
+    prior_rows=frozen["rows"]
+    require(len(vectors)==len(prior_rows)==7,"expected seven synthetic reference rows")
+    references={row["case"]:v for row,v in zip(prior_rows,vectors)}
     def body(messages,tokens=64,**extra):
         return {"model":name,"messages":messages,"temperature":0,"seed":0,"top_p":1,
                 "stream":False,"max_tokens":tokens,"response_format":{"type":"json_object"},
@@ -190,8 +249,19 @@ def shared_corpus(server, key, name):
         request=body(messages,**extra)
         status,reply=shared_request(worker,key,name,request)
         raw,used=locked_reply(status,reply,name,expected,request["max_tokens"])
+        observation=fixed_token_observation(reply,request["max_tokens"],"stop")
+        vector=references[label]
+        # Do not normalize an actual answer to fit a known vector. A changed
+        # raw string requires a freshly independent reference before claiming
+        # fixed corpus agreement.
+        require(messages==vector["messages"] and raw==vector["answer"],
+                "fixed raw reference text differs; independent recount required")
+        require(reply["usage"]["prompt_tokens"]==len(vector["input_ids"])
+                and used==len(vector["output_ids"]),
+                "fixed shared usage differs from independent exact visible reference")
         return {"case":label,"input":messages,"output":raw,"output_tokens":used,
                 "reported_input_tokens":reply["usage"]["prompt_tokens"],
+                "token_observation":observation,
                 "max_tokens":request["max_tokens"],"finish_reason":"stop","pass":True}
     a=[{"role":"user","content":"只输出一个 JSON 对象，键 code 的值是字符串 AMBER731。不要解释。"}]
     b=[{"role":"user","content":"Return only a JSON object with key code and string value BLUE582. No explanation."}]
@@ -205,20 +275,31 @@ def shared_corpus(server, key, name):
     require(all("BLUE582" not in c["output"] for c in (cases[1],cases[3]))
             and all("AMBER731" not in c["output"] for c in (cases[2],cases[4])),
             "synthetic alternating conversation isolation failed")
-    # Cross-repository locked synthetic vector from Router #184.
-    # Report the actual engine count rather than rewriting it to meet an
-    # independent canonical billing reference. A disagreement is not billable
-    # proof and must remain an explicit cross-service acceptance gap.
+    # Exact raw synthetic vector from historical #243 plus independent
+    # pinned HF tokenizer. Sampled work remains separately observable; no
+    # normalization, implicit stop subtraction or actual Router claim.
     reference=ask("router-reference-math56",[{"role":"user","content":"只输出 JSON，answer 为 7×8 的数值。"}],{"answer":56})
-    reference_count={"scope":"one synthetic input count comparison only, not billing validation",
-        "router_reference_input_tokens":26,"actual_engine_input_tokens":reference["reported_input_tokens"],
-        "input_count_matches":reference["reported_input_tokens"]==26,
-        "actual_engine_output_tokens":reference["output_tokens"],
-        "reference_output_comparable":reference["output"]=='{"answer":56}'}
-    if reference_count["reference_output_comparable"]:
-        reference_count["router_reference_visible_output_tokens"]=6
-        reference_count["output_count_matches"]=reference["output_tokens"]==6
+    vector=references["router-reference-math56"]
+    reference_count={"scope":"exact raw synthetic HF reference, not actual Router or billing validation",
+        "router_reference_input_tokens":len(vector["input_ids"]),
+        "actual_engine_input_tokens":reference["reported_input_tokens"],"input_count_matches":True,
+        "actual_engine_sampled_output_tokens":reference["token_observation"]["sampled_output_tokens"],
+        "actual_reported_visible_output_tokens":reference["output_tokens"],
+        "router_reference_visible_output_tokens":len(vector["output_ids"]),
+        "reference_output_comparable":True,"output_count_matches":True}
     cases.append(reference)
+    raw,sse_usage,sse_obs=shared_stream(worker,key,name,body(reference["input"],stream=True,
+        stream_options={"include_usage":True}))
+    require(raw==reference["output"] and sse_usage["prompt_tokens"]==reference["reported_input_tokens"]
+            and sse_usage["completion_tokens"]==reference["output_tokens"]
+            and sse_usage["total_tokens"]==reference["reported_input_tokens"]+reference["output_tokens"]
+            and sse_obs==reference["token_observation"],
+            "fixed real JSON and SSE visible text or dual count differs")
+    stream_proof={"scope":"actual same-host fixed CPU SSE; no Router, billing or GPU",
+        "raw_string_equal":True,"usage_and_sampled_observation_equal":True,
+        "reported_input_tokens":sse_usage["prompt_tokens"],
+        "reported_visible_output_tokens":sse_usage["completion_tokens"],
+        "token_observation":sse_obs}
     before=server.checked("/api/worker/consent")["shared_usage_observation"]
     invalid=[
         ("empty",body([{"role":"user","content":""}])),
@@ -253,11 +334,20 @@ def shared_corpus(server, key, name):
             and reply["choices"][0]["finish_reason"]=="length","output truncation was not reported as length")
     truncated=reply["choices"][0]["message"]["content"]
     require(type(truncated) is str and not re.search(r"</?think>",truncated,re.I),"unexpected thinking in truncated output")
+    limited=fixed_token_observation(reply,1,"length")
+    vector=references["truncation-length"]
+    require(limit["messages"]==vector["messages"] and truncated==vector["answer"]
+            and reply["usage"]["prompt_tokens"]==len(vector["input_ids"])
+            and reply["usage"]["completion_tokens"]==len(vector["output_ids"]),
+            "fixed length raw reference or visible recount differs")
     return {"scope":"actual same-host pinned CPU shared Worker; synthetic A/B request histories only, not independent tenants, GPU or Router",
             "cases":cases,"refusals":refused,"invalid_requests_not_counted":True,"ready_preserved":True,
             "template_sha256":profile["embedded_template_sha256"],"router_reference_observation":reference_count,
             "hard_thinking_disabled":True,"alternate_contexts_independent":True,
-            "truncation":{"input":limit["messages"],"output":truncated,"output_tokens":1,"finish_reason":"length"}}
+            "stream_proof":stream_proof,
+            "truncation":{"input":limit["messages"],"output":truncated,
+            "reported_input_tokens":reply["usage"]["prompt_tokens"],"output_tokens":1,
+            "token_observation":limited,"finish_reason":"length"}}
 
 
 def main():

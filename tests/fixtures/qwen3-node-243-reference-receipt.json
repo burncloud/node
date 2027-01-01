@@ -1,0 +1,102 @@
+{
+  "schema": 1,
+  "scope": "same-host actual fixed Qwen3-4B CPU Node synthetic original plus independent offline reference; no actual Router execution, GPU, production, billing or SSE inference",
+  "node_merge": "9a2f95858e4a81e2319daf2162245a7196ba92bb",
+  "ci_run": 53060620427,
+  "artifact_id": 18369799087,
+  "artifact_zip_sha256": "2db9ded7f1239722ee130465553b1343646aad34afede630cbcbcf03de9dd86d",
+  "original_report_sha256": "618990a9b9cfee18696453eb16141db4892710e49614fb0a0e0a9df8e227a0c0",
+  "source_sha": "7b2231c182f578a01f52e87f4219479111d85051",
+  "binary_sha256": "59d4b593e542dedaaa949ae8f5261736e271be4d096d79ef993c0de2c425f934",
+  "router_reference_pr": 184,
+  "router_reference_head": "7286154eb590a56b849ed378fbc9677678e44015",
+  "router_locked_vectors_git_blob": "bc808f191b291092871cc6863f6e543ff8090104",
+  "model_sha256": "7485fe6f11af29433bc51cab58009521f205840f5b4ae3a32fa7f92e8534fdf5",
+  "template_sha256": "57f1fd00f0013a2be96aa79b857391f27e23df5b5f847072b524c897e24d0361",
+  "tokenizer_sha256": "aeb13307a71acd8fe81861d94ad54ab689df773318809eed3cbe794b4492dae4",
+  "tokenizer_revision": "1cfa9a7208912126459214e8b04321603b3df60c",
+  "reference_library": "Hugging Face tokenizers 0.22.1",
+  "reference_wheel_sha256": "e2ef6063d7a84994129732b47e7915e8710f27f99f3a3260b8a38fc7ccd083f4",
+  "reference_locked_vectors_exact_id_matches": 8,
+  "rows": [
+    {
+      "case": "math56",
+      "finish_reason": "stop",
+      "node_reported_input_tokens": 36,
+      "reference_input_tokens": 36,
+      "node_reported_output_tokens": 8,
+      "reference_visible_output_tokens": 7,
+      "output_delta_node_minus_visible": 1,
+      "raw_output_utf8_sha256": "f2527a4c141597dd824474687e5cab6ccd6f5fe413d7ebf13f5d7f5c1210de57",
+      "synthetic_byte_split_reassembly_cases": 15
+    },
+    {
+      "case": "A-zh-first",
+      "finish_reason": "stop",
+      "node_reported_input_tokens": 34,
+      "reference_input_tokens": 34,
+      "node_reported_output_tokens": 11,
+      "reference_visible_output_tokens": 10,
+      "output_delta_node_minus_visible": 1,
+      "raw_output_utf8_sha256": "3e1d8b47545fde8602560125dcda59f890dc4a536434dc3ca8a7674478ccc137",
+      "synthetic_byte_split_reassembly_cases": 21
+    },
+    {
+      "case": "B-en-first",
+      "finish_reason": "stop",
+      "node_reported_input_tokens": 31,
+      "reference_input_tokens": 31,
+      "node_reported_output_tokens": 10,
+      "reference_visible_output_tokens": 9,
+      "output_delta_node_minus_visible": 1,
+      "raw_output_utf8_sha256": "35ab318e7ae93868d1a3eedb425259322adbf9f2d5cb37d6485490d0e1eddaf3",
+      "synthetic_byte_split_reassembly_cases": 20
+    },
+    {
+      "case": "A-zh-followup",
+      "finish_reason": "stop",
+      "node_reported_input_tokens": 70,
+      "reference_input_tokens": 70,
+      "node_reported_output_tokens": 11,
+      "reference_visible_output_tokens": 10,
+      "output_delta_node_minus_visible": 1,
+      "raw_output_utf8_sha256": "3e1d8b47545fde8602560125dcda59f890dc4a536434dc3ca8a7674478ccc137",
+      "synthetic_byte_split_reassembly_cases": 21
+    },
+    {
+      "case": "B-en-followup",
+      "finish_reason": "stop",
+      "node_reported_input_tokens": 69,
+      "reference_input_tokens": 69,
+      "node_reported_output_tokens": 10,
+      "reference_visible_output_tokens": 9,
+      "output_delta_node_minus_visible": 1,
+      "raw_output_utf8_sha256": "35ab318e7ae93868d1a3eedb425259322adbf9f2d5cb37d6485490d0e1eddaf3",
+      "synthetic_byte_split_reassembly_cases": 20
+    },
+    {
+      "case": "router-reference-math56",
+      "finish_reason": "stop",
+      "node_reported_input_tokens": 26,
+      "reference_input_tokens": 26,
+      "node_reported_output_tokens": 8,
+      "reference_visible_output_tokens": 7,
+      "output_delta_node_minus_visible": 1,
+      "raw_output_utf8_sha256": "f2527a4c141597dd824474687e5cab6ccd6f5fe413d7ebf13f5d7f5c1210de57",
+      "synthetic_byte_split_reassembly_cases": 15
+    },
+    {
+      "case": "truncation-length",
+      "finish_reason": "length",
+      "node_reported_input_tokens": null,
+      "reference_input_tokens": 36,
+      "node_reported_output_tokens": 1,
+      "reference_visible_output_tokens": 1,
+      "output_delta_node_minus_visible": 0,
+      "raw_output_utf8_sha256": "6017dbca8e3eeb2f73be4123b0032c736d8c8f9bf8c86e6631887342c06fec90",
+      "synthetic_byte_split_reassembly_cases": 3
+    }
+  ],
+  "vectors_sha256": "f4afd715481032c5930f7afffe2c5ec37e0d226b7b604b767e78c269aca18664",
+  "conclusion": "six stop cases match input but Node-reported output is one greater than exact reference-visible output; one length case output matches and original input usage was not reported. The stop-token or segmentation hypothesis is not proven. Do not adjust usage without measuring generation semantics. Synthetic raw byte split reassembly is not actual SSE."
+}
