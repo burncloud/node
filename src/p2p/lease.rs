@@ -509,6 +509,9 @@ impl Session {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "inference")]
+    mod loopback;
+
     use super::*;
     use crate::p2p::piece_layout::PieceLayout;
 

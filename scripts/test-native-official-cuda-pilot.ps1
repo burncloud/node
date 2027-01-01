@@ -46,6 +46,9 @@ if (-not $ProductAnswerOnly -and -not $SharedWorkerOnly -and [string]::IsNullOrW
 function Require([bool]$Condition, [string]$Message) {
     if (-not $Condition) { throw $Message }
 }
+function Requires-PinnedCudaMembers([bool]$Shared,[bool]$Durability,[int]$Seconds,[string]$BackendName,[string]$Profile) {
+    return ($Shared -or $Durability -or ($Seconds -eq 900 -and $BackendName -ceq 'cuda13' -and $Profile -ceq 'qwen3-4b-q4km'))
+}
 function Exact-File([string]$Path, [string]$Pin) {
     $item = Get-Item -LiteralPath $Path
     Require (-not $item.PSIsContainer -and -not ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) 'Expected a regular, non-reparse file'
@@ -1331,7 +1334,7 @@ try {
     Require ($LASTEXITCODE -eq 0 -and $proof.verified -eq $true -and $proof.tag -eq 'b13799' -and $proof.backend -eq $Backend) 'Official GPU bundle verification failed'
     $serverExe=(Get-Item -LiteralPath (Join-Path $engine 'llama-server.exe')).FullName
     $report.engine.executable_sha256=(Get-FileHash -LiteralPath $serverExe -Algorithm SHA256).Hash.ToLowerInvariant()
-    if ($SharedWorkerOnly -or $DurabilityEvidence) {
+    if (Requires-PinnedCudaMembers ([bool]$SharedWorkerOnly) ([bool]$DurabilityEvidence) $EnduranceSeconds $Backend $ChatProfile) {
         # Full official bundle has already been verified by the CLI. Rehash
         # two pinned backend-specific members independently of that result;
         # the tiny server EXE alone is shared by CPU and CUDA distributions.
