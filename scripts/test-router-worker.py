@@ -145,10 +145,22 @@ def ready(worker, key, expected=True):
                 and data["data"][0]["id"] == ALIAS, "Router exact alias predicate failed")
         require(data["data"][0].get("burncloud_model_sha256") == "sha256:"+CHAT_SHA,
                 "verified ready artifact digest missing or wrong")
-        # The existing Router predicate reads only the alias. The digest is
-        # for a future pin-aware caller; not live Router execution.
+        observed=data.get("burncloud_readiness_observation")
+        require(type(observed) is dict and set(observed)=={"schema","instance_id","consent_epoch",
+                    "model_sha256","serving_profile_sha256","gpu_required","full_gpu_offload_observed"}
+                and observed["schema"]==1 and re.fullmatch(r"[0-9a-f]{32}",observed["instance_id"])
+                and re.fullmatch(r"[1-9][0-9]{0,19}",observed["consent_epoch"])
+                and observed["model_sha256"]=="sha256:"+CHAT_SHA
+                and re.fullmatch(r"sha256:[0-9a-f]{64}",observed["serving_profile_sha256"])
+                and observed["serving_profile_sha256"]==data["burncloud_verified_serving_profile_sha256"]
+                and observed["gpu_required"] is False and observed["full_gpu_offload_observed"] is False,
+                "CPU heartbeat observation does not bind the current verified resident epoch")
+        # A local heartbeat observation is not independent GPU or Router proof.
     else:
-        require(data.get("data") == [], "unready Worker advertised a model or digest")
+        require(data.get("data") == [] and "burncloud_readiness_observation" in data
+                and data["burncloud_readiness_observation"] is None
+                and data.get("burncloud_verified_serving_profile_sha256") is None,
+                "unready Worker advertised a model, profile or heartbeat binding")
     return data
 
 
@@ -308,8 +320,13 @@ def activate_with_fresh_guard(server, worker, key, *, exercise_invalid=False):
     require(newer["instance_id"] == guard["instance_id"]
             and int(newer["revision"]) == int(guard["revision"]) + 1,
             "owner activation did not consume the displayed revision")
+    fresh=ready(worker,key)["burncloud_readiness_observation"]
+    require(fresh["instance_id"]==newer["instance_id"] and fresh["consent_epoch"]==newer["revision"],
+            "fresh authenticated readiness not bound to the new owner epoch")
     guarded_denied(server, worker, key, guard, 409, ready_after=True)
     guarded_denied(server, worker, key, newer, 409, ready_after=True)
+    require(ready(worker,key)["burncloud_readiness_observation"]==fresh,
+            "replayed owner consent changed readiness binding")
     after = server.checked("/api/worker/consent")["owner_shared_lease"]
     require(after["state"] == "bounded" and after["duration_seconds"] == 3600
             and 0 < after["remaining_ms"] <= lease["remaining_ms"],
@@ -934,7 +951,7 @@ def main():
                         "duplicate artifact pin accepted or incorrectly classified")
                 require(server.checked("/api/admission")["state"]["accepted"] == before,
                         "rejected artifact pin changed admitted count")
-                ready(worker,key)
+                observed_before_json=ready(worker,key)["burncloud_readiness_observation"]
                 usage_before=require_zero_shared_usage(server)
                 trace_json="12345678-1234-4abc-8abc-123456789abc"
                 trace_sse="12345678-1234-4abc-8abc-123456789abd"
@@ -954,6 +971,11 @@ def main():
                     (trace_binding["x-burncloud-worker-consent-epoch"] or "").isdigit() and
                     int(trace_binding["x-burncloud-worker-consent-epoch"])>0,
                     "actual JSON request attempt not correlated to the verified resident epoch")
+                require(trace_binding["x-burncloud-worker-instance"]==observed_before_json["instance_id"]
+                        and trace_binding["x-burncloud-worker-consent-epoch"]==observed_before_json["consent_epoch"]
+                        and trace_binding["x-burncloud-model-sha256"]==observed_before_json["model_sha256"]
+                        and trace_binding["x-burncloud-serving-profile-sha256"]==observed_before_json["serving_profile_sha256"],
+                        "actual JSON head differs from authenticated readiness observation")
                 tokens=assert_real(first)
                 usage_after=shared_usage(server)
                 assert_shared_chat_delta(usage_before,usage_after,first[1]['usage'])
@@ -1063,6 +1085,7 @@ def main():
                 sse["service_tier"]="default"
                 sse["stream_options"]={"include_usage":True}
                 usage_before=shared_usage(server)
+                observed_before_sse=ready(worker,key)["burncloud_readiness_observation"]
                 status,raw,sse_binding=send(worker,PATH,sse,key=key,stream=True,headers={**pin,"x-client-request-id":trace_sse},correlation=True)
                 require(status==200 and "data: [DONE]" in raw,"invalid real SSE")
                 current_profile=server.checked("/api/worker/consent")["verified_serving_profile"]["profile_sha256"]
@@ -1072,6 +1095,12 @@ def main():
                     sse_binding["x-burncloud-worker-instance"]==trace_binding["x-burncloud-worker-instance"] and
                     (sse_binding["x-burncloud-worker-consent-epoch"] or "").isdigit(),
                     "actual SSE attempt not correlated to resident context")
+                require(sse_binding["x-burncloud-worker-instance"]==observed_before_sse["instance_id"]
+                        and sse_binding["x-burncloud-worker-consent-epoch"]==observed_before_sse["consent_epoch"]
+                        and sse_binding["x-burncloud-model-sha256"]==observed_before_sse["model_sha256"]
+                        and sse_binding["x-burncloud-serving-profile-sha256"]==observed_before_sse["serving_profile_sha256"],
+                        "actual SSE head differs from authenticated readiness observation")
+                report["router_trace_observation"]["readiness_observation_matches_actual_json_sse_heads"]=True
                 report["router_trace_observation"]["valid_sse_head_and_actual_terminal"]=True
                 frames=[json.loads(line[6:]) for line in raw.splitlines()
                         if line.startswith("data: ") and line!="data: [DONE]"]
@@ -1155,6 +1184,12 @@ def main():
                 activate_with_fresh_guard(server, worker, key)
                 report["owner_activation_guard"]["old_process_snapshot_refused"] = True
                 listing = ready(worker,key)
+                new_observation=listing["burncloud_readiness_observation"]
+                require(new_observation["instance_id"]!=observed_before_sse["instance_id"]
+                        and new_observation["instance_id"]==owner_guard(server)["instance_id"]
+                        and new_observation["consent_epoch"]==owner_guard(server)["revision"],
+                        "fresh authenticated readiness did not identify the new process and consent")
+                report["router_trace_observation"]["restart_closed_and_new_instance_observed"]=True
                 require(listing.get("burncloud_model_pin_required") is True
                         and server.checked("/api/worker/consent").get("model_pin_required") is True,
                         "strict model pin policy not indicated")

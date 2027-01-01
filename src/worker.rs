@@ -1287,22 +1287,82 @@ fn verified_vector(v: &Value, dimensions: u64) -> bool {
     norm.is_some_and(|n| n.is_finite() && (n - 1.).abs() < 1e-4)
 }
 
+// The authenticated listing is an observation, not a lease or real GPU
+// attestation. Its binding must be the same local instance and owner epoch
+// echoed by correlated responses; never advertise an incomplete profile.
+fn readiness_binding(
+    instance: &str,
+    epoch: u64,
+    model_digest: &str,
+    profile: &Value,
+    gpu_required: bool,
+) -> Option<Value> {
+    let profile_pin = profile["profile_sha256"]
+        .as_str()
+        .filter(|p| canonical_pin(p))?;
+    let record = &profile["profile"];
+    let full_gpu = record["full_gpu_offload_observed"].as_bool()?;
+    if epoch == 0
+        || instance.len() != 32
+        || !instance
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        || !canonical_pin(model_digest)
+        || record["weight_sha256"].as_str() != Some(model_digest)
+        || (gpu_required && !full_gpu)
+    {
+        return None;
+    }
+    Some(
+        json!({"schema":1,"instance_id":instance,"consent_epoch":epoch.to_string(),
+        "model_sha256":model_digest,"serving_profile_sha256":profile_pin,
+        "gpu_required":gpu_required,"full_gpu_offload_observed":full_gpu}),
+    )
+}
+
 async fn models(State(worker): State<Worker>) -> Json<Value> {
-    let active = worker.current().await.ok();
+    // Do potentially asynchronous capacity observation first. Then obtain
+    // the active binding; recheck the same epoch after projecting the live
+    // profile so a concurrent revoke/rewarm cannot publish an unbound model.
     let capacity = worker.trace_capacity().await;
-    let active = active.filter(|a| {
-        worker.0.engine.admission().shared_available(a.epoch)
-            && capacity.is_none_or(TraceCapacity::available)
+    let active = worker.current().await.ok();
+    let ready_active = active.and_then(|a| {
+        if !capacity.is_none_or(TraceCapacity::available) {
+            return None;
+        }
+        let profile = worker
+            .0
+            .engine
+            .verified_serving_profile(&a.model, a.epoch)?;
+        let binding = readiness_binding(
+            &worker.0.owner_instance_id,
+            a.epoch,
+            &a.model.digest,
+            &profile,
+            worker.0.config.require_full_gpu,
+        )?;
+        if worker
+            .0
+            .config
+            .serving_profile_sha256
+            .as_ref()
+            .is_some_and(|expected| {
+                binding["serving_profile_sha256"].as_str() != Some(expected.as_str())
+            })
+            || worker.check_thermal(a.epoch).is_err()
+            || !worker.0.engine.admission().shared_available(a.epoch)
+        {
+            return None;
+        }
+        Some((a, binding))
     });
-    let ready = active.is_some();
-    let profile = active
-        .as_ref()
-        .and_then(|a| worker.0.engine.verified_serving_profile(&a.model, a.epoch));
+    let ready = ready_active.is_some();
+    let binding = ready_active.as_ref().map(|(_, binding)| binding.clone());
     let (schema, data) = match &worker.0.config.mode {
-        Mode::Chat => (1, active.map_or_else(|| json!([]), |a| json!([{
+        Mode::Chat => (1, ready_active.map_or_else(|| json!([]), |(a, _)| json!([{
             "id":a.model.name,"object":"model","burncloud_model_sha256":a.model.digest
         }]))),
-        Mode::Embedding { dimensions, profile } => (2, active.map_or_else(|| json!([]), |a| json!([{
+        Mode::Embedding { dimensions, profile } => (2, ready_active.map_or_else(|| json!([]), |(a, _)| json!([{
             "id":a.model.name,"object":"model","burncloud_model_sha256":a.model.digest,
             "burncloud_modality":"embedding","burncloud_embedding_dimensions":dimensions,
             "burncloud_serving_profile_sha256":profile
@@ -1310,7 +1370,8 @@ async fn models(State(worker): State<Worker>) -> Json<Value> {
     };
     let mut result = json!({"object":"list","ready":ready,"burncloud_readiness_schema":schema,
         "burncloud_model_pin_required":worker.0.config.require_model_pin,"burncloud_gpu_required":worker.0.config.require_full_gpu,
-        "burncloud_verified_serving_profile_sha256":profile.as_ref().and_then(|v|v["profile_sha256"].as_str()),"data":data});
+        "burncloud_verified_serving_profile_sha256":binding.as_ref().and_then(|v|v["serving_profile_sha256"].as_str()),
+        "burncloud_readiness_observation":binding,"data":data});
     if let Some(capacity) = capacity {
         result["burncloud_chat_attempt_capacity"] = json!(capacity);
     }
@@ -1955,6 +2016,40 @@ pub struct Consent {
 #[cfg(test)]
 mod trace_tests {
     use super::*;
+
+    #[test]
+    fn readiness_binding_refuses_incomplete_mismatched_and_cpu_gpu_required() {
+        let instance = "a".repeat(32);
+        let weight = format!("sha256:{}", "b".repeat(64));
+        let profile_pin = format!("sha256:{}", "c".repeat(64));
+        let profile = json!({"profile_sha256":profile_pin,"profile":{
+            "weight_sha256":weight,"full_gpu_offload_observed":false,
+            "private_fixture":"never exposed"}});
+        let ready = readiness_binding(&instance, 2, &weight, &profile, false).unwrap();
+        assert_eq!(
+            ready,
+            json!({"schema":1,"instance_id":instance,"consent_epoch":"2",
+            "model_sha256":weight,"serving_profile_sha256":profile_pin,
+            "gpu_required":false,"full_gpu_offload_observed":false})
+        );
+        assert!(readiness_binding(&instance, 2, &weight, &profile, true).is_none());
+        assert!(readiness_binding(&instance, 0, &weight, &profile, false).is_none());
+        assert!(readiness_binding("invalid", 2, &weight, &profile, false).is_none());
+        assert!(readiness_binding(&instance, 2, &profile_pin, &profile, false).is_none());
+        assert!(readiness_binding(&instance, 2, &weight, &Value::Null, false).is_none());
+        let mut malformed = profile.clone();
+        malformed["profile_sha256"] = json!("invalid");
+        assert!(readiness_binding(&instance, 2, &weight, &malformed, false).is_none());
+        let mut malformed = profile.clone();
+        malformed["profile"]["full_gpu_offload_observed"] = Value::Null;
+        assert!(readiness_binding(&instance, 2, &weight, &malformed, false).is_none());
+        let mut gpu = profile;
+        gpu["profile"]["full_gpu_offload_observed"] = json!(true);
+        assert_eq!(
+            readiness_binding(&instance, 3, &weight, &gpu, true).unwrap()["consent_epoch"],
+            "3"
+        );
+    }
 
     #[test]
     fn accepts_only_canonical_router_uuid_and_refuses_ambiguous_headers() {
