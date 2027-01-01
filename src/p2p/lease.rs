@@ -1,4 +1,4 @@
-//! Node-local receive authorization lifecycle. No wire format: only an
+//! Node-local receive authorization lifecycle. No production adapter: only an
 //! authenticated resource-service adapter may supply a VerifiedGrant. A
 //! ticket is a transport capability, not evidence of account authorization.
 //! Keep this confidential state process-local; never serialize or format it.
@@ -559,6 +559,8 @@ impl Session {
 mod tests {
     #[cfg(feature = "inference")]
     mod loopback;
+    #[path = "../wire.rs"]
+    mod wire;
 
     use super::*;
     use crate::p2p::piece_layout::PieceLayout;
