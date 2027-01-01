@@ -159,6 +159,35 @@ pub(super) struct Session {
     terminal: bool,
 }
 
+pub(super) struct AuthorizedStage<T> {
+    value: T,
+    binding: Binding,
+    generation: u64,
+    expires: Instant,
+    notices: LeaseNotices,
+}
+
+impl<T> AuthorizedStage<T> {
+    /// The final local commit must be synchronous and short. Hold the
+    /// status read guard through publication so a locally observed terminal
+    /// event cannot be overwritten or race a completed check. The real
+    /// authority still owns the remote atomic revocation/issuance boundary.
+    pub(super) fn publish<R>(self, commit: impl FnOnce(T) -> Result<R>) -> Result<R> {
+        let notice = self.notices.0.borrow();
+        ensure!(
+            self.notices.0.has_changed().is_ok()
+                && notice.binding == self.binding
+                && notice.generation == self.generation
+                && matches!(notice.status, ProviderStatus::Active)
+                && Instant::now() < self.expires,
+            "authorization ended before publication"
+        );
+        let result = commit(self.value);
+        drop(notice);
+        result
+    }
+}
+
 impl Session {
     pub(super) fn new(scope: AssignmentScope, resources: Vec<Resource>) -> Result<Self> {
         let mut challenge = [0u8; 32];
@@ -331,10 +360,21 @@ impl Session {
     /// status and a newer grant. The caller owns this whole future so local
     /// cancellation drops both provider and transfer work.
     pub(super) async fn acquire<T, F>(
+        self,
+        provider: &mut impl Provider,
+        transfer: impl FnMut(Vec<Vec<String>>) -> F,
+    ) -> Result<T>
+    where
+        F: std::future::Future<Output = Result<T>>,
+    {
+        self.acquire_prepared(provider, transfer).await?.publish(Ok)
+    }
+
+    pub(super) async fn acquire_prepared<T, F>(
         mut self,
         provider: &mut impl Provider,
         mut transfer: impl FnMut(Vec<Vec<String>>) -> F,
-    ) -> Result<T>
+    ) -> Result<AuthorizedStage<T>>
     where
         F: std::future::Future<Output = Result<T>>,
     {
@@ -349,14 +389,22 @@ impl Session {
         self.start(Instant::now(), issued.grant)?;
         let mut notices = issued.notices;
         loop {
-            let (generation, _, groups) = self.current(Instant::now())?;
+            let (generation, expires, groups) = self.current(Instant::now())?;
             let groups = groups.to_vec();
             // Even constructing the caller's future must be lazy: do not
             // invoke its acquisition entry point if the new status is closed,
             // already revoked or mismatched.
             let future = async { transfer(groups).await };
             match self.transfer_window(&mut notices, future).await? {
-                Window::Completed(value) => return Ok(value),
+                Window::Completed(value) => {
+                    return Ok(AuthorizedStage {
+                        value,
+                        binding: self.binding,
+                        generation,
+                        expires,
+                        notices,
+                    });
+                }
                 Window::Expired => {
                     let (prior, next) = self
                         .refresh_window(provider, generation, &mut notices, PROVIDER_WAIT)
@@ -984,6 +1032,324 @@ mod tests {
                 .is_err()
         );
         assert!(s.current(now).is_err());
+        Ok(())
+    }
+    #[cfg(feature = "inference")]
+    #[tokio::test]
+    async fn final_authorization_guards_real_cached_model_and_engine_selection() -> Result<()> {
+        use crate::{
+            external_engine::install::{
+                fixture_startup_selection, prepare_fixture_engine_bundle,
+                prepare_fixture_startup_selection,
+            },
+            p2p::{Network, hash, stats::Limits},
+            store::{Model, Store},
+            transport::SeedTransport,
+        };
+        use std::{net::Ipv4Addr, sync::Arc};
+        use tokio::fs;
+
+        fn fixture(value: u8) -> Vec<u8> {
+            fn text(v: &mut Vec<u8>, text: &str) {
+                v.extend((text.len() as u64).to_le_bytes());
+                v.extend(text.as_bytes());
+            }
+            let mut v = Vec::new();
+            v.extend(b"GGUF");
+            v.extend(3u32.to_le_bytes());
+            v.extend(1u64.to_le_bytes());
+            v.extend(1u64.to_le_bytes());
+            text(&mut v, "general.architecture");
+            v.extend(8u32.to_le_bytes());
+            text(&mut v, "llama");
+            text(&mut v, "test.weight");
+            v.extend(1u32.to_le_bytes());
+            v.extend(32u64.to_le_bytes());
+            v.extend(0u32.to_le_bytes());
+            v.extend(0u64.to_le_bytes());
+            v.resize(v.len().next_multiple_of(32), 0);
+            v.resize(v.len() + 128, value);
+            v
+        }
+
+        struct TestProvider {
+            ticket: String,
+            ttl: Duration,
+            sender: Option<StatusPublisher>,
+            binding: Option<Binding>,
+            expires: Option<Instant>,
+        }
+        impl Provider for TestProvider {
+            async fn initial(
+                &mut self,
+                binding: &Binding,
+                resources: &[Resource],
+            ) -> Result<Issued> {
+                let expires = Instant::now() + self.ttl;
+                let grant = VerifiedGrant {
+                    binding: binding.clone(),
+                    generation: 1,
+                    previous: None,
+                    expires,
+                    receive_only: true,
+                    resources: resources.to_vec(),
+                    links: vec![self.ticket.clone()],
+                };
+                let (sender, notices) = status_channel(VerifiedStatus {
+                    binding: binding.clone(),
+                    generation: 1,
+                    status: ProviderStatus::Active,
+                });
+                self.sender = Some(sender);
+                self.binding = Some(binding.clone());
+                self.expires = Some(expires);
+                Ok(Issued { grant, notices })
+            }
+            async fn refresh(
+                &mut self,
+                _: &Binding,
+                _: &[Resource],
+                _: u64,
+            ) -> Result<(VerifiedStatus, Issued)> {
+                anyhow::bail!("fixture must not renew before publication")
+            }
+        }
+
+        let root = tempfile::tempdir()?;
+        let seed_root = root.path().join("seed");
+        fs::create_dir_all(seed_root.join("blobs")).await?;
+        let mut seed = Network::new_engine(seed_root.clone(), false, true)?;
+        let shared = Arc::get_mut(&mut seed.service.0).unwrap();
+        shared.receive_only = false;
+        shared.ephemeral_seed = Some(SeedTransport::PrivateIpv4(Ipv4Addr::LOCALHOST));
+        shared.up = Limits::new(16 * 1024 * 1024);
+
+        let bytes = fixture(7);
+        let r = Resource {
+            digest: hash(&bytes),
+            bytes: bytes.len() as u64,
+            legacy_only: false,
+            source_version: "fixture-verified-cache-v1".into(),
+        };
+        fs::write(
+            seed_root
+                .join("blobs")
+                .join(format!("sha256-{}", raw(&r.digest)?)),
+            &bytes,
+        )
+        .await?;
+        let receiver_root = root.path().join("receiver");
+        fs::create_dir_all(receiver_root.join("blobs")).await?;
+        fs::create_dir_all(receiver_root.join("manifests")).await?;
+        let mut store = Store::new_engine_cache(receiver_root, false, true)?;
+        Arc::get_mut(&mut store.network.service.0)
+            .unwrap()
+            .isolated_engine = false;
+        let old_bytes = fixture(8);
+        let old_digest = hash(&old_bytes);
+        fs::write(store.path(&old_digest)?, &old_bytes).await?;
+        store
+            .put_checked(
+                Model {
+                    name: "prior:latest".into(),
+                    digest: old_digest.clone(),
+                    ..Model::default()
+                },
+                false,
+            )
+            .await?;
+
+        for mode in [
+            "revoke",
+            "lost-status",
+            "wrong-generation",
+            "expiry",
+            "cancel",
+            "conflict",
+            "success",
+        ] {
+            let engine_root = root.path().join(format!("selection-{mode}"));
+            let bundle_root = root.path().join(format!("bundle-{mode}"));
+            let ticket = seed.share_ephemeral_blob(&r.digest, r.bytes).await?;
+            assert_eq!(
+                prepare_fixture_startup_selection(&engine_root, "cpu")?()?,
+                1
+            );
+            let mut provider = TestProvider {
+                ticket: ticket.clone(),
+                ttl: Duration::from_secs(if mode == "expiry" { 4 } else { 60 }),
+                sender: None,
+                binding: None,
+                expires: None,
+            };
+            let session = Session::new(
+                AssignmentScope {
+                    account: [1; 32],
+                    workload: [2; 32],
+                    device: [3; 32],
+                    assignment_epoch: 4,
+                    deployment_generation: 5,
+                    intent: [6; 32],
+                    artifact_manifest: [7; 32],
+                },
+                vec![r.clone()],
+            )?;
+            let alias = format!("stage-{mode}:latest");
+            let stage = session
+                .acquire_prepared(&mut provider, |groups| {
+                    let store = &store;
+                    let pin = &r;
+                    let alias = &alias;
+                    let engine_root = &engine_root;
+                    let bundle_root = &bundle_root;
+                    async move {
+                        let (tx, _rx) = tokio::sync::mpsc::channel(32);
+                        let received = store
+                            .network
+                            .receive_model(
+                                store,
+                                alias,
+                                &serde_json::json!(groups[0]),
+                                false,
+                                Some((&pin.digest, pin.bytes)),
+                                &tx,
+                            )
+                            .await?;
+                        let observed = store.network.status()["last"].clone();
+                        assert_eq!(observed["completed"], pin.bytes);
+                        assert_eq!(observed["origin_bytes"], 0);
+                        assert_eq!(
+                            observed["peer_bytes"],
+                            if mode == "revoke" { pin.bytes } else { 0 }
+                        );
+                        assert_eq!(
+                            observed["reused_bytes"],
+                            if mode == "revoke" { 0 } else { pin.bytes }
+                        );
+                        let manifest = store.prepare_new_manifest(received.model).await?;
+                        let bundle = prepare_fixture_engine_bundle(bundle_root)?;
+                        let selection = prepare_fixture_startup_selection(engine_root, "cuda13")?;
+                        Ok((manifest, received.lock, bundle, selection))
+                    }
+                })
+                .await?;
+            assert!(store.get(&alias).await.is_err());
+            assert!(!bundle_root.join("engine").exists());
+            assert!(store.transfer_lock(&r.digest).is_err());
+            assert_eq!(
+                fixture_startup_selection(&engine_root)?,
+                Some((1, "cpu".to_owned()))
+            );
+            assert_eq!(hash(&fs::read(store.path(&r.digest)?).await?), r.digest);
+            match mode {
+                "revoke" | "wrong-generation" => {
+                    let notice = VerifiedStatus {
+                        binding: provider.binding.clone().unwrap(),
+                        generation: if mode == "revoke" { 1 } else { 2 },
+                        status: ProviderStatus::Revoked,
+                    };
+                    assert!(provider.sender.as_ref().unwrap().publish(notice));
+                }
+                "lost-status" => {
+                    provider.sender.take();
+                }
+                "conflict" => {
+                    // A separate cooperating-process lock is intentionally
+                    // bypassed only in this fixture to exercise the final
+                    // filesystem no-clobber defense against a late entry.
+                    let competitor =
+                        Store::new_engine_cache(root.path().join("receiver"), false, true)?;
+                    competitor
+                        .put_checked(
+                            Model {
+                                name: alias.clone(),
+                                digest: old_digest.clone(),
+                                ..Model::default()
+                            },
+                            false,
+                        )
+                        .await?;
+                }
+                "expiry" => {
+                    tokio::time::sleep_until(tokio::time::Instant::from_std(
+                        provider.expires.unwrap(),
+                    ))
+                    .await
+                }
+                _ => {}
+            }
+            if mode == "cancel" {
+                drop(stage);
+            } else {
+                let mut entered = false;
+                let result = stage.publish(|(manifest, _lock, bundle, selection)| {
+                    entered = true;
+                    manifest.publish()?;
+                    bundle()?;
+                    selection()?;
+                    Ok(())
+                });
+                assert_eq!(entered, matches!(mode, "success" | "conflict"));
+                assert_eq!(result.is_ok(), mode == "success");
+            }
+            if mode == "success" {
+                assert_eq!(store.get(&alias).await?.digest, r.digest);
+                assert_eq!(
+                    fs::read(bundle_root.join("engine/fixture-server")).await?,
+                    b"synthetic engine fixture; never run"
+                );
+                assert_eq!(
+                    fixture_startup_selection(&engine_root)?,
+                    Some((2, "cuda13".to_owned()))
+                );
+            } else {
+                if mode == "conflict" {
+                    assert_eq!(store.get(&alias).await?.digest, old_digest);
+                } else {
+                    assert!(store.get(&alias).await.is_err());
+                }
+                assert!(!bundle_root.join("engine").exists());
+                assert_eq!(
+                    fixture_startup_selection(&engine_root)?,
+                    Some((1, "cpu".to_owned()))
+                );
+            }
+            assert!(store.transfer_lock(&r.digest).is_ok());
+            assert_eq!(store.get("prior:latest").await?.digest, old_digest);
+            assert_eq!(hash(&fs::read(store.path(&old_digest)?).await?), old_digest);
+            assert_eq!(hash(&fs::read(store.path(&r.digest)?).await?), r.digest);
+        }
+        let names = store
+            .list()
+            .await?
+            .into_iter()
+            .map(|m| m.name)
+            .collect::<BTreeSet<_>>();
+        assert_eq!(
+            names,
+            BTreeSet::from([
+                "prior:latest".to_owned(),
+                "stage-conflict:latest".to_owned(),
+                "stage-success:latest".to_owned()
+            ])
+        );
+        assert_eq!(
+            std::fs::read_dir(root.path().join("receiver/manifests"))?.count(),
+            3
+        );
+        assert!(
+            store.network.status()["shares"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+        println!(
+            "{}",
+            serde_json::json!({"scope":"same-host synthetic receive and staged publication only",
+            "model_sha256":r.digest,"model_bytes":r.bytes,"cold_peer_bytes":r.bytes,"origin_bytes":0,
+            "refused_before_publication":["revoke","lost-status","wrong-generation","expiry","cancel"],
+            "known_prior_state_preserved":true,"late_manifest_conflict_refused":true,"successful_activation":true})
+        );
         Ok(())
     }
 }

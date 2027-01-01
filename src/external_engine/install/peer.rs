@@ -868,7 +868,47 @@ pub(super) fn startup_selection(root: &Path) -> Result<Option<(u64, String)>> {
     selection_from_guard(&guard)
 }
 
-pub(super) fn save_startup_selection(root: &Path, label: &str) -> Result<u64> {
+pub(super) struct PreparedStartupSelection {
+    guard: PrivateDir,
+    generation: u64,
+    label: String,
+    marker: Option<Vec<u8>>,
+}
+
+impl PreparedStartupSelection {
+    pub(super) fn publish(self) -> Result<u64> {
+        if let Some(marker) = self.marker {
+            let record = selection_path(&self.guard.path, self.generation, "record");
+            let mut staged = open_private_file(&record)?;
+            let mut bytes = Vec::new();
+            (&mut staged).take(257).read_to_end(&mut bytes)?;
+            ensure!(
+                bytes == selection_bytes(&self.label),
+                "staged startup selection changed"
+            );
+            let (highest, _) = committed_generations(&self.guard.path, "choice-", "record")?;
+            ensure!(
+                highest == self.generation,
+                "concurrent startup selection changed before publication"
+            );
+            write_private_new(
+                &selection_path(&self.guard.path, self.generation, "commit"),
+                &marker,
+            )?;
+            drop(staged);
+        }
+        ensure!(
+            selection_from_guard(&self.guard)? == Some((self.generation, self.label)),
+            "concurrent startup selection changed; inspect status"
+        );
+        Ok(self.generation)
+    }
+}
+
+pub(super) fn prepare_startup_selection(
+    root: &Path,
+    label: &str,
+) -> Result<PreparedStartupSelection> {
     ensure!(
         matches!(label, "default" | "cpu" | "cuda13" | "vulkan"),
         "unknown startup backend"
@@ -876,7 +916,14 @@ pub(super) fn save_startup_selection(root: &Path, label: &str) -> Result<u64> {
     let guard = private_dir(root)?;
     let (highest, _) = committed_generations(&guard.path, "choice-", "record")?;
     match selection_from_guard(&guard) {
-        Ok(Some((generation, current))) if current == label => return Ok(generation),
+        Ok(Some((generation, current))) if current == label => {
+            return Ok(PreparedStartupSelection {
+                guard,
+                generation,
+                label: label.to_owned(),
+                marker: None,
+            });
+        }
         Ok(_) => {}
         // Explicit reset can recover a damaged committed record without
         // deleting it. Unknown entries/reparse points/ACL errors are still
@@ -897,15 +944,18 @@ pub(super) fn save_startup_selection(root: &Path, label: &str) -> Result<u64> {
         .take(257)
         .read_to_end(&mut reloaded)?;
     ensure!(reloaded == bytes, "startup selection readback mismatch");
-    write_private_new(
-        &selection_path(&guard.path, generation, "commit"),
-        format!("{:x}\n", Sha256::digest(&bytes)).as_bytes(),
-    )?;
-    ensure!(
-        selection_from_guard(&guard)? == Some((generation, label.to_owned())),
-        "concurrent startup selection changed; inspect status"
-    );
-    Ok(generation)
+    let marker = format!("{:x}\n", Sha256::digest(&bytes)).into_bytes();
+    Ok(PreparedStartupSelection {
+        guard,
+        generation,
+        label: label.to_owned(),
+        marker: Some(marker),
+    })
+}
+
+#[cfg(test)]
+pub(super) fn save_startup_selection(root: &Path, label: &str) -> Result<u64> {
+    prepare_startup_selection(root, label)?.publish()
 }
 
 // Model receive-only startup preference: separate immutable owner-local
@@ -1722,6 +1772,41 @@ mod tests {
             write_private_new(&path, &serde_json::to_vec(&invalid)?)?;
             assert!(mirror_map(&selection, &path).is_err());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn prepared_startup_selection_never_overrides_newer_committed_choice() -> Result<()> {
+        let holder = tempfile::tempdir()?;
+        let root = holder.path().join("preferences");
+        assert_eq!(save_startup_selection(&root, "cpu")?, 1);
+        let delayed = prepare_startup_selection(&root, "cuda13")?;
+        assert_eq!(startup_selection(&root)?, Some((1, "cpu".into())));
+        assert_eq!(save_startup_selection(&root, "vulkan")?, 3);
+        assert!(delayed.publish().is_err());
+        assert_eq!(startup_selection(&root)?, Some((3, "vulkan".into())));
+        assert!(!selection_path(&root, 2, "commit").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn changed_prepared_choice_cannot_commit_over_prior_choice() -> Result<()> {
+        let holder = tempfile::tempdir()?;
+        let root = holder.path().join("preferences");
+        assert_eq!(save_startup_selection(&root, "cpu")?, 1);
+        let pending = prepare_startup_selection(&root, "cuda13")?;
+        let record = selection_path(&root, 2, "record");
+        // Retain the protected file identity; corrupt only the test-owned record.
+        let mut file = OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(&record)?;
+        file.write_all(&selection_bytes("vulkan"))?;
+        file.sync_all()?;
+        drop(file);
+        assert!(pending.publish().is_err());
+        assert_eq!(startup_selection(&root)?, Some((1, "cpu".into())));
+        assert!(!selection_path(&root, 2, "commit").exists());
         Ok(())
     }
 

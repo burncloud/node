@@ -85,6 +85,19 @@ pub struct Store {
     worker_holds: worker_hold::Holds,
 }
 
+pub(crate) struct PreparedNewManifest {
+    file: NamedTempFile,
+    destination: PathBuf,
+    _writes: tokio::sync::OwnedMutexGuard<()>,
+}
+
+impl PreparedNewManifest {
+    pub(crate) fn publish(self) -> Result<()> {
+        self.file.persist_noclobber(&self.destination)?;
+        Ok(())
+    }
+}
+
 pub fn normalize(name: &str) -> Result<String> {
     let name = name.to_ascii_lowercase();
     let name = name.strip_prefix("registry.ollama.ai/").unwrap_or(&name);
@@ -263,7 +276,7 @@ impl Store {
         Ok(())
     }
 
-    pub(crate) async fn put_checked(&self, mut model: Model, replace: bool) -> Result<()> {
+    async fn checked_model(&self, mut model: Model) -> Result<Model> {
         model.name = normalize(&model.name)?;
         let path = self.path(&model.digest)?;
         let (details, info) = tokio::task::spawn_blocking(move || inspect(&path))
@@ -282,6 +295,37 @@ impl Store {
             model.parameters = json!({});
         }
         ensure!(model.parameters.is_object(), "parameters must be an object");
+        Ok(model)
+    }
+
+    pub(crate) async fn prepare_new_manifest(&self, model: Model) -> Result<PreparedNewManifest> {
+        let mut model = self.checked_model(model).await?;
+        let writes = self.writes.clone().lock_owned().await;
+        self.check_destination(&model.name, false).await?;
+        model.size = fs::metadata(self.path(&model.digest)?).await?.len();
+        model.modified_at = crate::time_compat::rfc3339_nanos(OffsetDateTime::now_utc());
+        let destination = self.manifest(&model.name);
+        let parent = self.root.join("manifests");
+        let file = tokio::task::spawn_blocking(move || -> Result<NamedTempFile> {
+            use std::io::Write;
+            let mut file = NamedTempFile::new_in(parent)?;
+            file.write_all(&serde_json::to_vec(&model)?)?;
+            file.as_file().sync_all()?;
+            Ok(file)
+        })
+        .await??;
+        Ok(PreparedNewManifest {
+            file,
+            destination,
+            _writes: writes,
+        })
+    }
+
+    pub(crate) async fn put_checked(&self, model: Model, replace: bool) -> Result<()> {
+        if !replace {
+            return self.prepare_new_manifest(model).await?.publish();
+        }
+        let model = self.checked_model(model).await?;
         let _guard = self.writes.lock().await;
         self.check_destination(&model.name, replace).await?;
         self.commit(model).await
