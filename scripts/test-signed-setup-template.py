@@ -20,6 +20,61 @@ FILES = ('burncloud.exe', 'README.txt', 'THIRD-PARTY-NOTICES.txt',
          'SHA256SUMS', 'NSIS-NOTICES.txt')
 
 
+def check_publication_order(source):
+    def section(name):
+        return [line.strip() for line in source.split(f'Section "{name}"\n', 1)[1].split('SectionEnd', 1)[0].splitlines()
+                if line.strip() and not line.lstrip().startswith(';')]
+
+    install = section('Install BurnCloud Node')
+    register = (
+        ('Str', 'DisplayVersion', '"${RELEASE_VERSION}"'),
+        ('Str', 'Publisher', '"BurnCloud"'),
+        ('Str', 'InstallLocation', '"$INSTDIR"'),
+        ('Str', 'UninstallString', r"""'$\"$INSTDIR\Uninstall.exe$\"'"""),
+        ('DWORD', 'NoModify', '1'),
+        ('DWORD', 'NoRepair', '1'),
+        ('Str', 'DisplayName', '"${DISPLAY}"'),
+    )
+    expected = ['ClearErrors', 'SetOverwrite off', r'SetOutPath "$INSTDIR"', 'IfErrors failed']
+    for name in FILES:
+        expected.extend([f'File "${{PAYLOAD}}/{name}"', 'IfErrors failed'])
+    expected.extend([r'WriteUninstaller "$INSTDIR\Uninstall.exe"', 'IfErrors failed'])
+    for kind, key, value in register:
+        expected.extend([f'WriteReg{kind} HKCU "${{REGKEY}}" "{key}" {value}', 'IfErrors failed'])
+    for kind, key, value in register:
+        observed = f'"{value}"' if kind == 'DWORD' else value
+        expected.extend([f'ReadReg{kind} $0 HKCU "${{REGKEY}}" "{key}"',
+                         'IfErrors failed', f'StrCmpS $0 {observed} 0 failed'])
+    expected.extend([r'CreateShortCut "$INSTDIR\StartMenu.pending.lnk" "$INSTDIR\burncloud.exe" "serve --open-ui"',
+                     'IfErrors failed', r'IfFileExists "$INSTDIR\StartMenu.pending.lnk" +2',
+                     'Goto failed', r'IfFileExists "$SMPROGRAMS\${SHORTCUT}" failed',
+                     r'Rename "$INSTDIR\StartMenu.pending.lnk" "$SMPROGRAMS\${SHORTCUT}"',
+                     'IfErrors failed', r'IfFileExists "$SMPROGRAMS\${SHORTCUT}" +2',
+                     'Goto failed', 'SetErrorLevel 0', 'Goto done',
+                     'failed:', 'SetErrorLevel 12', 'Quit', 'done:'])
+    assert install == expected, 'release activation must be last, after guarded payload and verified registration'
+    for line in (r'!define REGKEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\BurnCloud-Node-${RELEASE_VERSION}"',
+                 r'!define SHORTCUT "${DISPLAY}.lnk"',
+                 r'!define DISPLAY "BurnCloud Node ${RELEASE_VERSION}"',
+                 r'InstallDir "$LOCALAPPDATA\${ROOTNAME}\versions\${RELEASE_VERSION}"',
+                 r'StrCmp $INSTDIR "$versionsRoot\${RELEASE_VERSION}" path_ok',
+                 r"""System::Call 'kernel32::CreateDirectoryW(w "$INSTDIR",p0)i.r0'""",
+                 'StrCmp $0 0 collision'):
+        assert line in source, 'fixed version slot or collision check changed'
+
+
+    uninstall = section('Uninstall')
+    assert uninstall[:5] == ['ClearErrors', r'Delete "$SMPROGRAMS\${SHORTCUT}"',
+                             r'IfFileExists "$SMPROGRAMS\${SHORTCUT}" un_failed',
+                             r'Delete "$INSTDIR\StartMenu.pending.lnk"',
+                             r'IfFileExists "$INSTDIR\StartMenu.pending.lnk" un_failed'], \
+        'withdraw the version-specific launcher before any package-file removal'
+    i = uninstall.index('DeleteRegKey HKCU "${REGKEY}"')
+    assert uninstall[i:i+3] == ['DeleteRegKey HKCU "${REGKEY}"', 'IfErrors un_failed',
+                               r'Delete "$INSTDIR\Uninstall.exe"'], \
+        'retain the uninstaller if per-version registration removal fails'
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument('--makensis', type=pathlib.Path, required=True)
@@ -33,6 +88,7 @@ def main():
     assert subprocess.check_output([compiler, '-VERSION'], env=env, text=True,
                                    timeout=10).strip() == 'v3.11-1'
     source = SOURCE.read_text(encoding='utf-8')
+    check_publication_order(source)
     for token in ('RequestExecutionLevel user', 'Target amd64-unicode',
                   'SetOverwrite off', 'SetShellVarContext current',
                   'CreateDirectoryW', 'WriteUninstaller',
@@ -87,7 +143,7 @@ exit 0
             if not expected:
                 assert not output.exists(), f'{name}: an unauthorized output was created'
             results.append({'case': name, 'compiler_nonzero': True, 'callback_roles': seen})
-    print(json.dumps({'result': 'pass', 'scope': 'actual compiler failure controls with inert synthetic callback only; no signature, installer execution or release', 'compiler': '3.11-1', 'cases': results}, indent=2))
+    print(json.dumps({'result': 'pass', 'scope': 'actual compiler failure controls with inert synthetic callback only; no signature, installer execution or release', 'compiler': '3.11-1', 'publication_order_source_check': 'pass', 'cases': results}, indent=2))
 
 
 if __name__ == '__main__':

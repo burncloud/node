@@ -130,26 +130,65 @@ Section "Install BurnCloud Node"
   SetOutPath "$INSTDIR"
   IfErrors failed
   File "${PAYLOAD}/burncloud.exe"
+  IfErrors failed
   File "${PAYLOAD}/README.txt"
+  IfErrors failed
   File "${PAYLOAD}/THIRD-PARTY-NOTICES.txt"
+  IfErrors failed
   File "${PAYLOAD}/WINDOWS-THIRD-PARTY-NOTICES.txt"
+  IfErrors failed
   File "${PAYLOAD}/runtime-manifest.json"
+  IfErrors failed
   File "${PAYLOAD}/SHA256SUMS"
+  IfErrors failed
   File "${PAYLOAD}/NSIS-NOTICES.txt"
   IfErrors failed
   WriteUninstaller "$INSTDIR\Uninstall.exe"
   IfErrors failed
-  ; Only the current user's version-specific Start menu shortcut and uninstall entry.
-  CreateShortCut "$SMPROGRAMS\${SHORTCUT}" "$INSTDIR\burncloud.exe" "serve --open-ui"
-  IfErrors failed
-  WriteRegStr HKCU "${REGKEY}" "DisplayName" "${DISPLAY}"
   WriteRegStr HKCU "${REGKEY}" "DisplayVersion" "${RELEASE_VERSION}"
+  IfErrors failed
   WriteRegStr HKCU "${REGKEY}" "Publisher" "BurnCloud"
+  IfErrors failed
   WriteRegStr HKCU "${REGKEY}" "InstallLocation" "$INSTDIR"
+  IfErrors failed
   WriteRegStr HKCU "${REGKEY}" "UninstallString" '$\"$INSTDIR\Uninstall.exe$\"'
+  IfErrors failed
   WriteRegDWORD HKCU "${REGKEY}" "NoModify" 1
+  IfErrors failed
   WriteRegDWORD HKCU "${REGKEY}" "NoRepair" 1
   IfErrors failed
+  WriteRegStr HKCU "${REGKEY}" "DisplayName" "${DISPLAY}"
+  IfErrors failed
+  ReadRegStr $0 HKCU "${REGKEY}" "DisplayVersion"
+  IfErrors failed
+  StrCmpS $0 "${RELEASE_VERSION}" 0 failed
+  ReadRegStr $0 HKCU "${REGKEY}" "Publisher"
+  IfErrors failed
+  StrCmpS $0 "BurnCloud" 0 failed
+  ReadRegStr $0 HKCU "${REGKEY}" "InstallLocation"
+  IfErrors failed
+  StrCmpS $0 "$INSTDIR" 0 failed
+  ReadRegStr $0 HKCU "${REGKEY}" "UninstallString"
+  IfErrors failed
+  StrCmpS $0 '$\"$INSTDIR\Uninstall.exe$\"' 0 failed
+  ReadRegDWORD $0 HKCU "${REGKEY}" "NoModify"
+  IfErrors failed
+  StrCmpS $0 "1" 0 failed
+  ReadRegDWORD $0 HKCU "${REGKEY}" "NoRepair"
+  IfErrors failed
+  StrCmpS $0 "1" 0 failed
+  ReadRegStr $0 HKCU "${REGKEY}" "DisplayName"
+  IfErrors failed
+  StrCmpS $0 "${DISPLAY}" 0 failed
+  CreateShortCut "$INSTDIR\StartMenu.pending.lnk" "$INSTDIR\burncloud.exe" "serve --open-ui"
+  IfErrors failed
+  IfFileExists "$INSTDIR\StartMenu.pending.lnk" +2
+    Goto failed
+  IfFileExists "$SMPROGRAMS\${SHORTCUT}" failed
+  Rename "$INSTDIR\StartMenu.pending.lnk" "$SMPROGRAMS\${SHORTCUT}"
+  IfErrors failed
+  IfFileExists "$SMPROGRAMS\${SHORTCUT}" +2
+    Goto failed
   SetErrorLevel 0
   Goto done
   failed:
@@ -213,6 +252,10 @@ Section "Uninstall"
   ClearErrors
   ; All deletions are explicit package-owned paths. Other versions, user data,
   ; models, unknown files and the parent directory are never recursively removed.
+  Delete "$SMPROGRAMS\${SHORTCUT}"
+  IfFileExists "$SMPROGRAMS\${SHORTCUT}" un_failed
+  Delete "$INSTDIR\StartMenu.pending.lnk"
+  IfFileExists "$INSTDIR\StartMenu.pending.lnk" un_failed
   Delete "$INSTDIR\burncloud.exe"
   IfFileExists "$INSTDIR\burncloud.exe" un_failed
   Delete "$INSTDIR\README.txt"
@@ -228,9 +271,9 @@ Section "Uninstall"
   IfFileExists "$INSTDIR\runtime-manifest.json" un_failed
   IfFileExists "$INSTDIR\SHA256SUMS" un_failed
   IfFileExists "$INSTDIR\NSIS-NOTICES.txt" un_failed
-  Delete "$SMPROGRAMS\${SHORTCUT}"
-  IfFileExists "$SMPROGRAMS\${SHORTCUT}" un_failed
+  ClearErrors
   DeleteRegKey HKCU "${REGKEY}"
+  IfErrors un_failed
   Delete "$INSTDIR\Uninstall.exe"
   IfFileExists "$INSTDIR\Uninstall.exe" un_failed
   RMDir "$INSTDIR"
