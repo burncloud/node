@@ -188,6 +188,25 @@ def test(args, base, runtime, capture_dir=None):
                 return n;
             }''')
             assert count==3 and api(base, '/api/engine/install')['phase']=='idle'
+            # A terminal receipt carries its own transfer accounting; the
+            # network-wide 'last' is allowed to represent another request.
+            binding_controls=page.evaluate('''() => {
+                const p={model:'fixture:latest',sha256:'a'.repeat(64),bytes:100},task='b'.repeat(64);
+                const receipt={status:'success',independent_pin_verified:true,digest:'sha256:'+p.sha256,bytes:100,
+                    local_resource_task_id:task,transfer_accounting:{schema:1,model:p.model,digest:'sha256:'+p.sha256,total:100,
+                    completed:100,local_resource_task_id:task,peer_bytes:70,reused_bytes:30,origin_bytes:0,elapsed_ms:1000,speed_bps:70}};
+                if(!starterTransferProof(receipt,p,task))throw Error('exact owned receipt refused');
+                let n=1;
+                const check=(mutate)=>{const copy=structuredClone(receipt);mutate(copy);if(starterTransferProof(copy,p,task))throw Error('bad owned receipt accepted');n++;};
+                check(v=>delete v.transfer_accounting);check(v=>v.transfer_accounting.local_resource_task_id='c'.repeat(64));
+                check(v=>v.local_resource_task_id='c'.repeat(64));check(v=>v.transfer_accounting.origin_bytes=1);
+                check(v=>v.transfer_accounting.peer_bytes=71);check(v=>v.transfer_accounting.model='foreign:latest');
+                check(v=>v.transfer_accounting.sources=[]);check(v=>v.transfer_accounting.elapsed_ms=null);
+                if(starterTransferProof({last:receipt.transfer_accounting},p,task)||starterTransferProof(receipt,p,null))throw Error('global or missing binding accepted');n+=2;
+                return n;
+            }''')
+            assert binding_controls==11
+            passed('per-request terminal P2P accounting binds pin, source bytes and task without global last')
             passed('combined fixed three-resource cold budget shared-volume shortage and invalid plan; no transfer')
             # Exercise explicit browser registration without real private
             # tickets, source mutation or network: this isolated test service

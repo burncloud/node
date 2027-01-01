@@ -64,3 +64,17 @@ automatic authenticated combined deployment must re-evaluate this plan
 and stop before cold acquisition if insufficient. The advisory view and
 synthetic three-location controls are not evidence of commercial D06 or a
 one-click signed Windows first launch.
+
+## Terminal P2P receipt binding (D17/D22)
+
+Each independently pinned model fetch now returns its own exact redacted
+terminal accounting after manifest commit, checked against model identity,
+resource-task ID, verified bytes and zero origin. A distinct weight may finish
+concurrently and overwrite the network-wide `last` diagnostic slot. That
+slot is not authoritative for a particular deployment. The starter browser
+accepts only the typed terminal receipt from its own request with the same
+observed task ID; missing, changed, mismatched or non-zero-origin evidence
+stops deployment. The projection does not contain source identities, raw
+errors or credentials. No new authorization is issued. Controlled concurrent
+local receiver tests use two synthetic verified weights; no WAN, GPU, service
+issuer or commercial acceptance follows from that component test.

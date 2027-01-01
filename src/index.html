@@ -1797,12 +1797,16 @@ function starterPeerMode(state) {
       (state.relay===true&&state.relay_policy==='custom'&&state.relay_auth_configured===true)))
     throw new Error(t('入门模型仅允许直连或所有者指定的可信认证中继；不会使用公共开发中继。|Starter model requires direct or owner-configured authenticated relay; public development relays are not used.'));
 }
-function starterTransferProof(state,p) {
-  const v=state?.last;
-  return v?.status==='success'&&v.model===p.model&&v.digest==='sha256:'+p.sha256&&
+function starterTransferProof(receipt,p,task) {
+  const v=receipt?.transfer_accounting;
+  return receipt?.status==='success'&&receipt.independent_pin_verified===true&&
+    receipt.digest==='sha256:'+p.sha256&&receipt.bytes===p.bytes&&
+    typeof task==='string'&&/^[0-9a-f]{64}$/.test(task)&&receipt.local_resource_task_id===task&&
+    supportKeys(v,['schema','model','digest','total','completed','local_resource_task_id','peer_bytes','origin_bytes','reused_bytes','elapsed_ms','speed_bps'])&&
+    v.schema===1&&v.local_resource_task_id===task&&v.model===p.model&&v.digest===receipt.digest&&
     v.total===p.bytes&&v.completed===p.bytes&&v.origin_bytes===0&&
-    [v.peer_bytes,v.reused_bytes].every(n=>Number.isSafeInteger(n)&&n>=0)&&
-    v.peer_bytes+v.reused_bytes===p.bytes;
+    [v.peer_bytes,v.reused_bytes,v.elapsed_ms,v.speed_bps].every(n=>Number.isSafeInteger(n)&&n>=0)&&
+    Number.isSafeInteger(v.peer_bytes+v.reused_bytes)&&v.peer_bytes+v.reused_bytes===p.bytes;
 }
 function starterAcquisitionObservation(v) {
   return {peer:v.peer_bytes,reused:v.reused_bytes,rate:Number.isSafeInteger(v.speed_bps)&&v.speed_bps>0&&v.peer_bytes>0?v.speed_bps:null};
@@ -1820,17 +1824,24 @@ async function starterPeerFetch(p,signal) {
   try {
     const before=await (await api('p2p',undefined,undefined,signal)).json();
     starterPeerMode(before);
-    let complete=false;
+    let complete=null,taskId=null;
     try {
       await stream('p2p/fetch',{starter_profile:p.id,model:p.model,tickets:list,replace:false,expected_digest:'sha256:'+p.sha256,expected_bytes:p.bytes},progress=>{
+        if(complete)throw new Error('frame after independent completion');
         if(progress.origin_bytes>0||progress.status==='falling back to registry')
           throw new Error('unexpected origin');
-        complete=progress.status==='success';
-        if(complete&&(progress.independent_pin_verified!==true||progress.digest!=='sha256:'+p.sha256||progress.bytes!==p.bytes))
-          throw new Error('invalid independent completion');
+        if(progress.local_resource_task_id!==undefined&&progress.local_resource_task_id!==null){
+          const next=progress.local_resource_task_id;
+          if(typeof next!=='string'||!/^[0-9a-f]{64}$/.test(next)||(taskId!==null&&taskId!==next))
+            throw new Error('inconsistent local resource task');
+          if(progress.status!=='success')taskId=next;
+        }
+        if(progress.status==='success'){
+          if(!starterTransferProof(progress,p,taskId))throw new Error('invalid independent completion');
+          complete=progress.transfer_accounting;
+        }
         const warning=peerHealthWarning(progress);
-        const task=typeof progress.local_resource_task_id==='string'&&/^[0-9a-f]{64}$/.test(progress.local_resource_task_id)
-          ? t('本机资源任务 |Local resource task ')+progress.local_resource_task_id.slice(0,12) : '';
+        const task=taskId?t('本机资源任务 |Local resource task ')+taskId.slice(0,12):'';
         smartText([transferLabel(progress.status),progressText(progress),peerRemaining(progress)?.text,task,warning].filter(Boolean).join(' · '),warning?'warn':'muted');
       },signal);
     } catch(e) {
@@ -1844,10 +1855,11 @@ async function starterPeerFetch(p,signal) {
         throw new Error(t('凭证与入门模型固定摘要或字节数不符；未开始传输。|Ticket does not match pinned starter SHA-256 or size. No transfer started.'));
       throw new Error(t('授权 P2P 下载未确认；核对来源和模型凭证，保留缓存，不回退源站。|Authorized P2P download not confirmed; check source and model tickets. Cache retained; no origin fallback.'));
     }
-    const after=await (await api('p2p',undefined,undefined,signal)).json();
-    if(!complete||!starterTransferProof(after,p))
+    // The request's final receipt is authoritative. The network-wide last
+    // slot may already refer to an unrelated concurrent weight transfer.
+    if(!complete)
       throw new Error(t('未取得独立 P2P 完成与零源站字节证明，停止部署。|Missing independent P2P completion and zero-origin accounting; deployment stopped.'));
-    return starterAcquisitionObservation(after.last);
+    return starterAcquisitionObservation(complete);
   } finally {list.fill('');list=[];}
 }
 async function deployStarter(pin) {
