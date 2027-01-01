@@ -169,7 +169,7 @@ fn startup_selection_root(home: &Path) -> PathBuf {
 
 /// Persisted preferences only govern ordinary local startup. Explicit owner
 /// engine settings and Worker configurations always retain precedence.
-pub(super) fn startup_preference_allowed() -> bool {
+pub(crate) fn startup_preference_allowed() -> bool {
     crate::config::var_os("BURNCLOUD_LLAMA_ENGINE_DIR").is_none()
         && crate::config::var_os("BURNCLOUD_LLAMA_BACKEND").is_none()
         && [
@@ -205,6 +205,93 @@ pub(super) fn preferred_backend(home: &Path) -> Result<Option<Backend>> {
         Some((_, label)) => startup_choice(&label),
         None => Ok(None),
     }
+}
+
+pub(crate) struct AuthorizedCudaStage {
+    pub(crate) archive_dir: PathBuf,
+    pub(crate) receipts: Vec<serde_json::Value>,
+    bundle: Option<PreparedEngineBundle>,
+    selection: peer::PreparedStartupSelection,
+}
+impl AuthorizedCudaStage {
+    pub(crate) fn reverify(&self) -> Result<()> {
+        let backend = Backend::Cuda13;
+        let record = Selection::current(backend)?.record;
+        match &self.bundle {
+            Some(bundle) => {
+                VerifiedBundle::verify(&bundle.stage, record, backend)?;
+            }
+            None => {
+                let home = std::env::home_dir().context("owner home unavailable")?;
+                VerifiedBundle::verify(&default_directory(&home, backend), record, backend)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn preflight(&self) -> Result<()> {
+        ensure!(
+            startup_preference_allowed(),
+            "explicit engine configuration changed"
+        );
+        if let Some(bundle) = &self.bundle {
+            must_not_exist(&bundle.destination)?;
+        }
+        self.selection.preflight()
+    }
+
+    pub(crate) fn publish(self) -> Result<()> {
+        self.preflight()?;
+        if let Some(bundle) = self.bundle {
+            bundle.publish()?;
+        }
+        self.selection.publish()?;
+        Ok(())
+    }
+}
+pub(crate) async fn authorized_cuda_preflight(model_parent: &Path) -> Result<()> {
+    ensure!(
+        cfg!(all(windows, target_arch = "x86_64")) && startup_preference_allowed(),
+        "authorized fixed CUDA deployment unavailable"
+    );
+    ensure!(
+        fixed_cuda_cold_space(model_parent)?["status"] == "cold-combined-capacity-observed",
+        "insufficient conservative cold deployment capacity"
+    );
+    require_fresh_cuda_device(Backend::Cuda13).await
+}
+
+pub(crate) async fn stage_authorized_cuda(links: Vec<String>) -> Result<AuthorizedCudaStage> {
+    ensure!(
+        startup_preference_allowed(),
+        "explicit engine configuration prevents authorized deployment"
+    );
+    let backend = Backend::Cuda13;
+    let selection = Selection::current(backend)?;
+    let home = std::env::home_dir().context("owner home unavailable")?;
+    let dest = default_directory(&home, backend);
+    let cache = engine_peer_cache_path(backend, None)?;
+    let receipt = peer::receive_links(&selection, links, &cache, false).await?;
+    let bundle = match fs::symlink_metadata(&dest) {
+        Ok(_) => {
+            VerifiedBundle::verify(&dest, selection.record, backend)?;
+            None
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(prepare_install(
+            selection,
+            backend,
+            &dest,
+            &receipt.archives,
+        )?),
+        Err(e) => return Err(e.into()),
+    };
+    let selection = peer::prepare_startup_selection(&startup_selection_root(&home), "cuda13")?;
+    Ok(AuthorizedCudaStage {
+        archive_dir: receipt.archives,
+        receipts: receipt.transfers,
+        bundle,
+        selection,
+    })
 }
 
 pub(crate) struct PreparedPreferredBackend {

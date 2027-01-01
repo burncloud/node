@@ -876,6 +876,31 @@ pub(super) struct PreparedStartupSelection {
 }
 
 impl PreparedStartupSelection {
+    pub(super) fn preflight(&self) -> Result<()> {
+        if self.marker.is_some() {
+            let record = selection_path(&self.guard.path, self.generation, "record");
+            let mut bytes = Vec::new();
+            open_private_file(&record)?
+                .take(257)
+                .read_to_end(&mut bytes)?;
+            ensure!(
+                bytes == selection_bytes(&self.label),
+                "staged startup selection changed"
+            );
+            let (highest, _) = committed_generations(&self.guard.path, "choice-", "record")?;
+            ensure!(
+                highest == self.generation,
+                "concurrent startup selection changed before publication"
+            );
+        } else {
+            ensure!(
+                selection_from_guard(&self.guard)? == Some((self.generation, self.label.clone())),
+                "concurrent startup selection changed"
+            );
+        }
+        Ok(())
+    }
+
     pub(super) fn publish(self) -> Result<u64> {
         if let Some(marker) = self.marker {
             let record = selection_path(&self.guard.path, self.generation, "record");

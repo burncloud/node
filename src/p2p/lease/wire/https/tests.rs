@@ -7,6 +7,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 #[path = "fixture.rs"]
 mod fixture_server;
 use fixture_server::Fixture;
+#[cfg(feature = "inference")]
+pub(super) fn fixture_ca_der() -> Result<Vec<u8>> {
+    Ok(base64::engine::general_purpose::STANDARD.decode(fixture_server::CA)?)
+}
 
 #[tokio::test]
 async fn tls_session_renews_and_retries_one_live_activation_decision() -> Result<()> {
