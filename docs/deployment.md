@@ -267,6 +267,36 @@ closed readiness has no model/profile/binding, refusal and unchanged
 counters, unloads the owned child and checks GPU memory returns near baseline.
 This is preparation for the independently verified Router #180 receipt,
 not a receipt issued by the Node or permission to update a real Router.
+The new report retains only the two strictly accepted synthetic JSON answers,
+numeric terminal counters, redacted domain-separated hashes of the ready
+and response bindings and distinct attempt hashes. No raw instance or
+attempt identifier, credential, or arbitrary response is retained. The
+offline package verification covers all bundle members; the pilot also
+independently measures exact `ggml-cuda.dll` and `cudart64_13.dll` to
+distinguish the CUDA bundle from the identical tiny CPU server executable.
+
+For this *new* separately approved frozen candidate, verify the original
+report independently with the exact artifact source/binary hashes, recorded
+owner-selected temperature and expected device/driver, not values copied
+from the untrusted report:
+
+```sh
+python scripts/verify-native-shared-gpu.py --report gpu-pilot-report.json \
+  --source-sha <expected-source> --binary-sha256 <expected-binary> \
+  --report-sha256 <received-original-sha> --gpu-name "<expected-device>" \
+  --driver "<expected-driver>" --thermal-limit-c <approved-limit>
+```
+
+The verifier checks the original file hash, strict mode, CUDA members,
+actual recorded GPU memory and 37-layer placement, temperature samples,
+both raw JSON answers, distinct hashed attempts with matching binding,
+sampled/visible counters, timing and cleanup/VRAM baseline. Its success
+is only `receipt-consistent`, explicitly **not** independent physical
+attestation or a Router probe grant. A trusted external operator must
+independently witness the physical GPU execution, verify identity and
+authorize the real Router receipt; older one-shot reports lacking these
+new fields are not promoted to this schema. Synthetic CI fixtures and
+the PowerShell-to-Python cross-check are not physical evidence.
 The generated fixture credential is removed, not shared or included in the
 evidence. Return only the redacted `gpu-pilot-report.json` and its SHA-256.
 This is not an assertion of shared embedding GPU, real remote dispatch,

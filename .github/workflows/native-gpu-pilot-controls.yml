@@ -5,6 +5,8 @@ on:
       - 'scripts/test-native-official-cuda-pilot.ps1'
       - 'scripts/test-native-official-cuda-pilot-controls.ps1'
       - 'scripts/verify-native-gpu-durability.py'
+      - 'scripts/verify-native-shared-gpu.py'
+      - 'scripts/test-verify-native-shared-gpu.py'
       - 'scripts/verify-native-long-probe.py'
       - 'scripts/test-verify-native-long-probe.py'
       - 'scripts/test-native-long-probe-cross-check.ps1'
@@ -35,17 +37,20 @@ jobs:
       - name: Native Windows PowerShell 5.1 parser and synthetic fail-closed controls
         shell: powershell
         run: |
-          & scripts/test-native-official-cuda-pilot-controls.ps1
+          & scripts/test-native-official-cuda-pilot-controls.ps1 -CrossCheckWithPython
           & scripts/test-native-pinned-model-p2p-controls.ps1
           & scripts/test-native-pinned-model-seed-controls.ps1
           & scripts/test-native-qwen4b-p2p-gpu-controls.ps1
       - name: Native PowerShell 7 parser and synthetic fail-closed controls
         shell: pwsh
         run: |
-          & scripts/test-native-official-cuda-pilot-controls.ps1
+          & scripts/test-native-official-cuda-pilot-controls.ps1 -CrossCheckWithPython
           & scripts/test-native-pinned-model-p2p-controls.ps1
           & scripts/test-native-pinned-model-seed-controls.ps1
           & scripts/test-native-qwen4b-p2p-gpu-controls.ps1
+      - name: Independent shared GPU receipt consistency controls (synthetic only)
+        shell: pwsh
+        run: python scripts/test-verify-native-shared-gpu.py
       - name: Offline 24-hour durability receipt chain controls (no GPU)
         shell: pwsh
         run: python scripts/verify-native-gpu-durability.py --self-test
