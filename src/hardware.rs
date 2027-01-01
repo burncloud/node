@@ -391,10 +391,23 @@ fn parse_cuda_temperature(text: &str) -> Option<u8> {
         return None;
     }
     let degrees = degrees.trim();
-    if degrees.is_empty() || !degrees.bytes().all(|b| b.is_ascii_digit()) {
+    let (whole, fractional) = match degrees.split_once('.') {
+        Some((whole, fractional))
+            if !fractional.is_empty() && fractional.bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            (whole, fractional.bytes().any(|b| b != b'0'))
+        }
+        Some(_) => return None,
+        None => (degrees, false),
+    };
+    if whole.is_empty() || !whole.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    degrees.parse::<u8>().ok().filter(|n| *n <= 120)
+    whole
+        .parse::<u8>()
+        .ok()?
+        .checked_add(u8::from(fractional))
+        .filter(|n| *n <= 120)
 }
 
 #[cfg(test)]
@@ -402,6 +415,15 @@ fn parse_cuda_temperature(text: &str) -> Option<u8> {
 fn thermal_probe_requires_exactly_one_native_gpu_zero() {
     assert_eq!(parse_cuda_temperature("0, 79\r\n"), Some(79));
     assert_eq!(parse_cuda_temperature("0, 0\n"), Some(0));
+    assert_eq!(parse_cuda_temperature("0, 36.00\r\n"), Some(36));
+    assert_eq!(parse_cuda_temperature("0, 0.00"), Some(0));
+    assert_eq!(parse_cuda_temperature("0, 0.01"), Some(1));
+    assert_eq!(parse_cuda_temperature("0, 74.99"), Some(75));
+    assert_eq!(parse_cuda_temperature("0, 79.00"), Some(79));
+    assert_eq!(parse_cuda_temperature("0, 79.01"), Some(80));
+    assert_eq!(parse_cuda_temperature("0, 80.000000000000000001"), Some(81));
+    assert_eq!(parse_cuda_temperature("0, 119.99"), Some(120));
+    assert_eq!(parse_cuda_temperature("0, 120.00"), Some(120));
     for raw in [
         "",
         "0, N/A",
@@ -412,11 +434,47 @@ fn thermal_probe_requires_exactly_one_native_gpu_zero() {
         "0, +2",
         "0, 121",
         "0, 37, 42",
-        "0, 30.5",
+        "0, 120.01",
+        "0, 255.01",
+        "0, 36.",
+        "0, .36",
+        "0, 36.00.0",
+        "0, -0.01",
+        "0, +36.00",
+        "0, 3.6e1",
+        "0, NaN",
+        "0, inf",
+        "0, 36. 00",
+        "0, 36.00, 19.73",
         "0, 30\n\n",
     ] {
         assert_eq!(parse_cuda_temperature(raw), None, "{raw}");
     }
+}
+
+#[cfg(all(test, feature = "inference"))]
+#[test]
+fn fractional_thermal_probe_never_weakens_owner_intake_limit() {
+    use crate::worker_thermal::Guard;
+    use std::time::Instant;
+
+    let guard = Guard::new(80);
+    let now = Instant::now();
+    guard.begin(1, 50).unwrap();
+    assert!(guard.record(1, parse_cuda_temperature("0, 36.00"), now));
+    assert!(guard.permits(1, now));
+    assert!(guard.record(1, parse_cuda_temperature("0, 49.00"), now));
+    assert!(!guard.record(1, parse_cuda_temperature("0, 49.01"), now));
+    assert!(!guard.permits(1, now));
+    assert_eq!(guard.observation(now)["temperature_c"], 50);
+    assert_eq!(guard.observation(now)["state"], "hot");
+    assert!(!guard.record(1, parse_cuda_temperature("0, 36.00"), now));
+    guard.begin(2, 80).unwrap();
+    assert!(!guard.record(2, parse_cuda_temperature("0, 80.00"), now));
+    assert!(!guard.permits(2, now));
+    guard.begin(3, 80).unwrap();
+    assert!(!guard.record(3, parse_cuda_temperature("0, 120.01"), now));
+    assert_eq!(guard.observation(now)["state"], "unavailable");
 }
 
 fn supported_device(gpu: &Gpu) -> bool {
