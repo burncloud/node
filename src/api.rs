@@ -597,7 +597,20 @@ async fn worker_status(State(app): State<App>) -> Response {
     }
 }
 #[cfg(feature = "inference")]
-async fn worker_set(State(app): State<App>, Json(body): Json<crate::worker::Consent>) -> Response {
+async fn worker_set(
+    State(app): State<App>,
+    body: Result<Json<crate::worker::Consent>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    // Reject malformed/unknown/ambiguous owner input before it can change
+    // an epoch. Do not reflect a raw serde error (potential arbitrary
+    // user text or other sensitive data) in the owner response.
+    let Ok(Json(body)) = body else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error":"invalid owner consent request"})),
+        )
+            .into_response();
+    };
     match app.worker {
         Some(w) => w.owner_set(body).await,
         None => StatusCode::NOT_FOUND.into_response(),

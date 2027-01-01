@@ -101,10 +101,25 @@ a customer-side origin transfer, or full rescan of that remote weight.
 
 A full-GPU-required Worker using the verified CUDA13 backend must observe
 exactly one native NVIDIA device at index 0. The built-in new-shared-intake
-limit is 80°C; an owner may explicitly lower it with a canonical integer
-`BURNCLOUD_WORKER_CUDA_THERMAL_LIMIT_C` (50–80). This does not adjust a driver
-setting, voltage, fan, clock or power limit. CPU and other backend policies
-are unchanged; they do not claim this CUDA telemetry protection.
+ceiling is 80°C; the operator may set a lower canonical integer
+`BURNCLOUD_WORKER_CUDA_THERMAL_LIMIT_C` (50–80). This is a configured maximum,
+not the owner's actual approval of the hardware temperature boundary. A
+CUDA full-GPU-required Worker now requires a fresh owner activation guard
+and explicit integral `cuda_thermal_limit_c` (50 through configured ceiling)
+in the same consent request. The owner dialog shows the ceiling and lets
+the owner choose the new authorization's effective limit. Confirmation
+includes that exact value; the response must echo that limit and ceiling
+before the UI labels the intake ready. A value is not editable while
+shared or activation is pending; closing consent takes no limit. There is
+no implicit default authorization, no higher-than-ceiling request, and
+no silent renewal or reset on cooling. Local read-only status schema 2
+contains the configured ceiling, selected limit, fixed state and latest
+temperature. A separate stale sample/revision cannot change a new choice.
+This does not adjust a driver setting, voltage, fan, clock or power limit.
+CPU and other backend policies must omit the field and are unchanged;
+they do not claim this CUDA telemetry protection. Malformed or unknown
+owner consent fields are refused before admission with a fixed JSON 400
+message, not a raw deserializer error that could reflect user text.
 
 A fresh bounded read-only `nvidia-smi` temperature observation is required
 before the shared warm-up and again before readiness. During an open shared
@@ -127,3 +142,25 @@ requires the separately authorized exact-candidate test and safe owner
 threshold; never deliberately overheat the GPU. Synthetic tests use the
 actual admission gate with injected temperature observations, not modified
 driver settings or a physical GPU.
+
+
+### Future exact-version physical abnormal-temperature evidence
+
+An owner-approved, separately frozen physical candidate must verify the
+supported single-device CUDA observation and profile pin, explicitly
+choose its effective limit through the owner control, observe pre/post
+warmup and an actual accepted GPU request, and preserve the owner consent
+epoch and sampled/visible usage distinction. For a physical temperature
+refusal test, the equipment owner can select a safe lower threshold
+within the allowed range only if ordinary operation naturally reaches
+it. Record the actual read-only telemetry and alarm, refusal of new
+shared admission (503 or no ready model), any previously admitted drain,
+no automatic reopening after cooling, and a newly authorized safe
+warmup before accepting again. Do not deliberately overheat the device,
+obstruct cooling, change voltage/fans/drivers/power limits, force a stress
+load to cross a threshold, or override the owner's approved machine
+limit. If safe ordinary temperature cannot reach the supported minimum
+50°C, record the abnormal physical case as blocked, retaining only
+synthetic abnormal-control and real normal-operation evidence. This
+is not authorization to perform such a test or replace an already
+authorized earlier pilot; it does not establish 24-hour durability.
