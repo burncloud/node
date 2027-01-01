@@ -683,6 +683,16 @@ pub(crate) fn failure(path: &str, e: anyhow::Error) -> Response {
         ).into_response();
     }
     #[cfg(feature = "inference")]
+    if e.downcast_ref::<crate::admission::LocalStarterBusy>()
+        .is_some()
+    {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({"error":"pause shared inference and wait for owner activation before local starter deployment",
+                "code":"shared_activation_or_intake_active"})),
+        ).into_response();
+    }
+    #[cfg(feature = "inference")]
     if e.downcast_ref::<crate::admission::SharedQueueFull>()
         .is_some()
     {
@@ -902,9 +912,32 @@ async fn dispatch(app: App, path: &str, b: Value) -> Result<Response> {
             "/api/p2p/remove" => s.network.remove(field(&b, "id")?).await?,
             "/api/p2p/fetch" => {
                 if !b["starter_profile"].is_null() {
-                    deployment_preview::authorize_fetch(&app, &b).await?;
+                    #[cfg(feature = "inference")]
+                    {
+                        deployment_preview::authorize_fetch(&app, &b).await?;
+                        let guard = app.engine.admission().begin_local_starter()?;
+                        return transfer(
+                            s.clone(),
+                            normalize(field(&b, "model")?)?,
+                            path,
+                            b,
+                            Some(guard),
+                        )
+                        .await;
+                    }
+                    #[cfg(not(feature = "inference"))]
+                    {
+                        deployment_preview::authorize_fetch(&app, &b).await?;
+                    }
                 }
-                return transfer(s.clone(), normalize(field(&b, "model")?)?, path, b).await;
+                return transfer(
+                    s.clone(),
+                    normalize(field(&b, "model")?)?,
+                    path,
+                    b,
+                    Default::default(),
+                )
+                .await;
             }
             _ => bail!("unknown peer operation"),
         }
@@ -965,7 +998,7 @@ async fn dispatch(app: App, path: &str, b: Value) -> Result<Response> {
                 field(&b, "url")?;
                 field(&b, "digest")?;
             }
-            transfer(s.clone(), name, path, b).await
+            transfer(s.clone(), name, path, b, Default::default()).await
         }
         _ => {
             #[cfg(feature = "inference")]
@@ -1097,12 +1130,24 @@ async fn create(s: &Store, name: &str, b: &Value) -> Result<Response> {
     }
 }
 
-async fn transfer(store: Store, name: String, path: &str, b: Value) -> Result<Response> {
+#[cfg(feature = "inference")]
+type TransferGuard = Option<crate::admission::LocalStarterTransfer>;
+#[cfg(not(feature = "inference"))]
+type TransferGuard = Option<()>;
+
+async fn transfer(
+    store: Store,
+    name: String,
+    path: &str,
+    b: Value,
+    guard: TransferGuard,
+) -> Result<Response> {
     let push = path == "/api/push";
     let fetch = path == "/api/p2p/fetch";
     let stream = b["stream"] != false;
     let (tx, mut rx) = mpsc::channel::<Value>(32);
     let task = tokio::spawn(async move {
+        let _guard = guard;
         if push {
             store.push(&name, tx).await
         } else if !fetch && !b["url"].is_null() {
@@ -1181,6 +1226,38 @@ async fn transfer(store: Store, name: String, path: &str, b: Value) -> Result<Re
 #[cfg(all(test, feature = "inference"))]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn local_starter_guard_releases_on_actual_transfer_refusal() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        // Isolated cache, no registry credentials or saved source configuration.
+        let store = Store::new_engine_cache(tmp.path().to_owned(), false, true)?;
+        let gate = crate::admission::Admission::new(1);
+        let guard = gate.begin_local_starter()?;
+        assert_eq!(gate.snapshot().local_starter_transfers(), 1);
+        let refused = transfer(
+            store,
+            "test:latest".to_owned(),
+            "/api/p2p/fetch",
+            json!({"tickets":[],"stream":false}),
+            Some(guard),
+        )
+        .await;
+        assert!(refused.is_err());
+        assert_eq!(gate.snapshot().local_starter_transfers(), 0);
+        assert!(!gate.snapshot().accepting_shared_work);
+        let epoch = gate.begin_shared_activation()?;
+        let err = gate
+            .begin_local_starter()
+            .err()
+            .context("starter must refuse")?;
+        assert_eq!(
+            failure("/api/p2p/fetch", err).status(),
+            StatusCode::CONFLICT
+        );
+        gate.revoke_shared_epoch(epoch);
+        Ok(())
+    }
 
     #[tokio::test]
     async fn only_explicit_shared_queue_full_is_pre_admission_429() -> Result<()> {
