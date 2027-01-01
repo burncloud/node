@@ -245,8 +245,19 @@ def shared_corpus(server, key, name):
         return {"model":name,"messages":messages,"temperature":0,"seed":0,"top_p":1,
                 "stream":False,"max_tokens":tokens,"response_format":{"type":"json_object"},
                 **extra}
-    def ask(label,messages,expected,**extra):
-        request=body(messages,**extra)
+    def router_wire(messages, *, stream=False):
+        # Router main #181 requests internal usage for SSE; its T06 #184
+        # adapter inserts exactly this non-thinking template assertion.
+        # Test that actual Node normalizes only these closed assertions,
+        # not a user-controlled template or different tokenizer input.
+        request=body(messages,stream=stream,service_tier="default",
+                     chat_template_kwargs={"enable_thinking":False},modalities=["text"])
+        request.pop("response_format")
+        if stream: request["stream_options"]={"include_usage":True}
+        return request
+
+    def ask(label,messages,expected,router_compatible=False,**extra):
+        request=router_wire(messages) if router_compatible else body(messages,**extra)
         status,reply=shared_request(worker,key,name,request)
         raw,used=locked_reply(status,reply,name,expected,request["max_tokens"])
         observation=fixed_token_observation(reply,request["max_tokens"],"stop")
@@ -278,7 +289,7 @@ def shared_corpus(server, key, name):
     # Exact raw synthetic vector from historical #243 plus independent
     # pinned HF tokenizer. Sampled work remains separately observable; no
     # normalization, implicit stop subtraction or actual Router claim.
-    reference=ask("router-reference-math56",[{"role":"user","content":"只输出 JSON，answer 为 7×8 的数值。"}],{"answer":56})
+    reference=ask("router-reference-math56",[{"role":"user","content":"只输出 JSON，answer 为 7×8 的数值。"}],{"answer":56},router_compatible=True)
     vector=references["router-reference-math56"]
     reference_count={"scope":"exact raw synthetic HF reference, not actual Router or billing validation",
         "router_reference_input_tokens":len(vector["input_ids"]),
@@ -288,8 +299,7 @@ def shared_corpus(server, key, name):
         "router_reference_visible_output_tokens":len(vector["output_ids"]),
         "reference_output_comparable":True,"output_count_matches":True}
     cases.append(reference)
-    raw,sse_usage,sse_obs=shared_stream(worker,key,name,body(reference["input"],stream=True,
-        stream_options={"include_usage":True}))
+    raw,sse_usage,sse_obs=shared_stream(worker,key,name,router_wire(reference["input"],stream=True))
     require(raw==reference["output"] and sse_usage["prompt_tokens"]==reference["reported_input_tokens"]
             and sse_usage["completion_tokens"]==reference["output_tokens"]
             and sse_usage["total_tokens"]==reference["reported_input_tokens"]+reference["output_tokens"]
@@ -297,6 +307,8 @@ def shared_corpus(server, key, name):
             "fixed real JSON and SSE visible text or dual count differs")
     stream_proof={"scope":"actual same-host fixed CPU SSE; no Router, billing or GPU",
         "raw_string_equal":True,"usage_and_sampled_observation_equal":True,
+        "router_181_184_exact_text_and_non_thinking_assertions":True,
+        "response_format_and_explicit_think_absent":True,
         "reported_input_tokens":sse_usage["prompt_tokens"],
         "reported_visible_output_tokens":sse_usage["completion_tokens"],
         "token_observation":sse_obs}
@@ -306,6 +318,12 @@ def shared_corpus(server, key, name):
         ("wrong-model",body(a,model="not-the-pinned-model:latest")),
         ("wrong-format",body(a,response_format={"type":"bogus"})),
         ("thinking",body(a,think=True)),
+        ("template-thinking",body(a,chat_template_kwargs={"enable_thinking":True})),
+        ("template-unknown",body(a,chat_template_kwargs={"enable_thinking":False,"extra":1})),
+        ("template-null",body(a,chat_template_kwargs=None)),
+        ("modalities-audio",body(a,modalities=["text","audio"])),
+        ("modalities-empty",body(a,modalities=[])),
+        ("modalities-duplicate",body(a,modalities=["text","text"])),
         ("excess-output",body(a,tokens=129)),
         ("oversized-text",body([{"role":"user","content":"unrelated word "*40000}],tokens=1)),
         ("excess-context",body([{"role":"user","content":"x "*4200}],tokens=1)),
@@ -325,6 +343,21 @@ def shared_corpus(server, key, name):
             require("input and requested output exceed fixed Qwen context budget" in reply["error"]["message"],
                     "combined fixed context budget was not explicitly refused")
         refused.append({"case":label,"http_status":status,"error":True})
+    # Send raw duplicate nested members; ordinary json.dumps cannot
+    # preserve ambiguity. Reject before credit or admission, not by letting
+    # the last member silently overwrite the first.
+    raw=json.dumps(router_wire(a),ensure_ascii=False,separators=(",",":")).replace(
+        '"enable_thinking":false','"enable_thinking":true,"enable_thinking":false')
+    require(raw.count('"enable_thinking"')==2,"duplicate fixture not constructed")
+    duplicate=urllib.request.Request(worker+"/v1/chat/completions",data=raw.encode(),
+        headers={"Content-Type":"application/json","Authorization":"Bearer "+key,
+                 "X-BurnCloud-Model-SHA256":"sha256:"+MODEL_SHA})
+    try:
+        with opener.open(duplicate,timeout=10):
+            require(False,"duplicate nested template assertion accepted")
+    except urllib.error.HTTPError as error:
+        require(error.code==400,"duplicate nested assertion did not return HTTP400")
+    refused.append({"case":"duplicate-nested-template-assertion","http_status":400,"error":True})
     after=server.checked("/api/worker/consent")
     require(after.get("ready") is True and after["shared_usage_observation"]==before,
             "invalid requests changed shared usage or lost resident readiness")

@@ -56,3 +56,47 @@ any disagreement. No customer payment or actual ledger is exercised by
 these tests. A real authorized GPU+Router run with pinned identity,
 metering and settlement must still satisfy the applicable T06/D24
 acceptance gates.
+
+## Exact Router text-adapter assertions (first-edition contract)
+
+The read-only public Router main after [#181](https://github.com/burncloud/router/pull/181),
+commit [1ff648db18bea1bc2d36734067de57698bf1fecb](https://github.com/burncloud/router/tree/1ff648db18bea1bc2d36734067de57698bf1fecb),
+sets the upstream default service tier and forces internal streaming usage
+even when the customer's stream omits usage, then hides the usage frame on
+the outgoing local stream as requested. Its public chat validator currently
+does not accept explicit `think` or `response_format` fields. That is a
+separate Router-side product decision; it does not authorize relaxing
+Node's hard non-thinking default. A targeted actual local fixed-Qwen CPU
+test using the currently accepted wire shape (no explicit think or format)
+returned exact `{"answer": 56}` for both JSON and internal SSE, 26 input,
+7 visible output and 8 sampled, matching the frozen independent reference.
+This was not an actual Router invocation or bill.
+
+The separate Router [#184](https://github.com/burncloud/router/pull/184)
+draft at commit 7286154eb590a56b849ed378fbc9677678e44015 independently
+counts the fixed Qwen template and explicitly inserts
+`chat_template_kwargs: {"enable_thinking": false}` into the upstream body.
+The existing authenticated Worker allowlist would otherwise refuse that
+request before admission. Accept exactly this closed assertion and exactly
+`modalities: ["text"]` when present; consume both before engine request
+construction, leaving the same input/messages, existing internal hard
+`think:false`, no truncation and ordinary actual token rules. Neither
+setting permits template changes, custom kwargs, hidden thinking, audio,
+multiple modalities or privileged tiers. Null, extra fields, malformed or
+contradictory requests fail before admission or usage. Shared chat now
+deserializes recursively unique JSON object members before validation;
+duplicated nested template/role/content values and nonfinite numbers are
+refused rather than relying on last-value-wins parsing. This does not
+expand any template or modality capability. The fixed Qwen
+draft's independent counter accepts string turns, not arbitrary content
+parts or developer roles; Node does not invent a normalization for them.
+
+The existing fixed reference JSON and SSE cases now exercise precisely
+these upstream assertions with default service tier, no response format
+or explicit think field, while retaining the same locked raw independent
+tokenizer reference. The remaining fixed synthetic cases and token
+controls are unchanged. A real Router must still retain authenticated
+attempt/profile/instance/epoch headers, independently validate actual
+visible counts and receipt, and handle its public response contract;
+these Node component tests do not establish formal Router or billing
+acceptance, physical GPU, production deployment, or commercial permission.
