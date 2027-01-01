@@ -661,9 +661,14 @@ async function api(path, body, method, signal) {
   });
   if (!response.ok) {
     const message = await response.text();
-    let detail;
-    try { detail = JSON.parse(message).error; } catch {}
-    throw new Error(detail || message || 'HTTP ' + response.status);
+    let detail, code;
+    try { const parsed=JSON.parse(message); detail=parsed.error; code=parsed.code; } catch {}
+    const error=new Error(detail || message || 'HTTP ' + response.status);
+    // Keep the transport status and bounded machine code for typed recovery,
+    // without presenting arbitrary server detail to the starter UI.
+    error.httpStatus=response.status;
+    if(typeof code==='string'&&/^[a-z0-9_-]{1,80}$/.test(code))error.errorCode=code;
+    throw error;
   }
   return response;
 }
@@ -1868,6 +1873,18 @@ function starterAcquisitionText(observation) {
   if(observation.rate!==null)value+=' · '+t('观测平均速度 |Observed average ')+size(observation.rate)+'/s';
   return value;
 }
+function starterAcquisitionError(e) {
+  // Do not surface raw API/transport errors or private ticket text here.
+  if(e.httpStatus===409&&e.errorCode==='shared_activation_or_intake_active')
+    return t('共享接单或机主预热已开始。请先暂停共享并等待关闭，再刷新方案并重新确认部署。不会自动重试或上传。|Shared intake or owner warm-up has started. Pause sharing and wait for closure, then refresh and explicitly reconfirm deployment. No automatic retry or upload.');
+  if(e.message==='insufficient model cache storage; retain verified pieces and free space before retrying')
+    return t('模型缓存磁盘空间不足。请保留已校验分片并释放空间后重试，不会覆盖现有可用模型。|Insufficient model cache storage. Retain verified pieces and free disk space before retrying; no existing model is replaced.');
+  if(e.message==='another transfer is active for this weight; observe its progress before retrying')
+    return t('相同权重已有下载任务。请在 P2P 传输中查看进度，完成后重新校验；未启动第二次下载。|This weight already has an active download. Check P2P transfer progress and verify after completion; no duplicate download started.');
+  if(e.message==='peer ticket does not match independent GGUF pin')
+    return t('凭证与入门模型固定摘要或字节数不符；未开始传输。|Ticket does not match pinned starter SHA-256 or size. No transfer started.');
+  return t('授权 P2P 下载未确认；核对来源和模型凭证，保留缓存，不回退源站。|Authorized P2P download not confirmed; check source and model tickets. Cache retained; no origin fallback.');
+}
 async function starterPeerFetch(p,signal) {
   $('smartPeerSource').open=true;
   let list;
@@ -1897,14 +1914,7 @@ async function starterPeerFetch(p,signal) {
       },signal);
     } catch(e) {
       if(signal.aborted)throw e;
-      // Do not surface raw API/transport errors or private ticket text here.
-      if(e.message==='insufficient model cache storage; retain verified pieces and free space before retrying')
-        throw new Error(t('模型缓存磁盘空间不足。请保留已校验分片并释放空间后重试，不会覆盖现有可用模型。|Insufficient model cache storage. Retain verified pieces and free disk space before retrying; no existing model is replaced.'));
-      if(e.message==='another transfer is active for this weight; observe its progress before retrying')
-        throw new Error(t('相同权重已有下载任务。请在 P2P 传输中查看进度，完成后重新校验；未启动第二次下载。|This weight already has an active download. Check P2P transfer progress and verify after completion; no duplicate download started.'));
-      if(e.message==='peer ticket does not match independent GGUF pin')
-        throw new Error(t('凭证与入门模型固定摘要或字节数不符；未开始传输。|Ticket does not match pinned starter SHA-256 or size. No transfer started.'));
-      throw new Error(t('授权 P2P 下载未确认；核对来源和模型凭证，保留缓存，不回退源站。|Authorized P2P download not confirmed; check source and model tickets. Cache retained; no origin fallback.'));
+      throw new Error(starterAcquisitionError(e));
     }
     // The request's final receipt is authoritative. The network-wide last
     // slot may already refer to an unrelated concurrent weight transfer.
