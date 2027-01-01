@@ -48,6 +48,8 @@ impl std::error::Error for ActivationStage {}
 const CHAT: &str = "/v1/chat/completions";
 const EMBEDDINGS: &str = "/v1/embeddings";
 const PROFILE_PIN_HEADER: &str = "x-burncloud-serving-profile-sha256";
+const INSTANCE_HEADER: &str = "x-burncloud-worker-instance";
+const EPOCH_HEADER: &str = "x-burncloud-worker-consent-epoch";
 
 enum Mode {
     Chat,
@@ -1276,6 +1278,84 @@ fn check_model_pin(headers: &HeaderMap, expected: &str) -> Result<(), StatusCode
     Ok(())
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum ChatBindingRefusal {
+    ProfileInvalid,
+    ProfileMismatch,
+    EpochInvalid,
+    EpochMismatch,
+}
+impl ChatBindingRefusal {
+    fn response(self) -> Response {
+        let (status, code, message) = match self {
+            Self::ProfileInvalid => (
+                StatusCode::BAD_REQUEST,
+                "worker_serving_profile_pin_invalid",
+                "invalid or duplicate Worker serving profile pin",
+            ),
+            Self::ProfileMismatch => (
+                StatusCode::CONFLICT,
+                "worker_serving_profile_pin_mismatch",
+                "Worker serving profile differs from requested pin",
+            ),
+            Self::EpochInvalid => (
+                StatusCode::BAD_REQUEST,
+                "worker_readiness_binding_invalid",
+                "canonical Worker instance and consent epoch must be supplied together",
+            ),
+            Self::EpochMismatch => (
+                StatusCode::CONFLICT,
+                "worker_readiness_binding_mismatch",
+                "Worker instance or consent epoch differs from requested binding",
+            ),
+        };
+        trace_refused(status, code, message)
+    }
+}
+
+fn has_chat_binding(headers: &HeaderMap) -> bool {
+    [PROFILE_PIN_HEADER, INSTANCE_HEADER, EPOCH_HEADER]
+        .iter()
+        .any(|name| headers.contains_key(*name))
+}
+
+fn check_chat_binding(
+    headers: &HeaderMap,
+    profile_pin: &str,
+    instance: &str,
+    epoch: u64,
+) -> std::result::Result<(), ChatBindingRefusal> {
+    if headers.contains_key(PROFILE_PIN_HEADER) {
+        let pin = one_header(headers, PROFILE_PIN_HEADER)
+            .filter(|pin| canonical_pin(pin))
+            .ok_or(ChatBindingRefusal::ProfileInvalid)?;
+        if pin != profile_pin {
+            return Err(ChatBindingRefusal::ProfileMismatch);
+        }
+    }
+    if headers.contains_key(INSTANCE_HEADER) || headers.contains_key(EPOCH_HEADER) {
+        let requested_instance = one_header(headers, INSTANCE_HEADER)
+            .filter(|value| {
+                value.len() == 32
+                    && value
+                        .bytes()
+                        .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+            })
+            .ok_or(ChatBindingRefusal::EpochInvalid)?;
+        let requested_epoch = one_header(headers, EPOCH_HEADER)
+            .and_then(|raw| {
+                raw.parse::<u64>()
+                    .ok()
+                    .filter(|value| *value > 0 && raw == value.to_string())
+            })
+            .ok_or(ChatBindingRefusal::EpochInvalid)?;
+        if requested_instance != instance || requested_epoch != epoch {
+            return Err(ChatBindingRefusal::EpochMismatch);
+        }
+    }
+    Ok(())
+}
+
 fn canonical_pin(value: &str) -> bool {
     value.strip_prefix("sha256:").is_some_and(|hex| {
         hex.len() == 64
@@ -1664,16 +1744,27 @@ async fn chat(State(worker): State<Worker>, headers: HeaderMap, raw: Bytes) -> R
     let Ok(a) = worker.current().await else {
         return unavailable();
     };
-    let correlation = if let Some(trace) = trace {
-        // This snapshot is available only for the verified resident epoch;
-        // do not synthesize a profile or a physical identity from the trace.
+    let profile = if trace.is_some() || has_chat_binding(&headers) {
         let Some(profile) = worker.0.engine.verified_serving_profile(&a.model, a.epoch) else {
             return unavailable();
         };
-        let Some(profile_pin) = profile["profile_sha256"]
+        let Some(pin) = profile["profile_sha256"]
             .as_str()
             .filter(|p| canonical_pin(p))
         else {
+            return unavailable();
+        };
+        if let Err(refusal) =
+            check_chat_binding(&headers, pin, &worker.0.owner_instance_id, a.epoch)
+        {
+            return refusal.response();
+        }
+        Some(pin.to_owned())
+    } else {
+        None
+    };
+    let correlation = if let Some(trace) = trace {
+        let Some(profile_pin) = profile.as_deref() else {
             return unavailable();
         };
         let (Ok(model_header), Ok(profile_header), Ok(instance), Ok(epoch)) = (
@@ -1732,12 +1823,8 @@ async fn chat(State(worker): State<Worker>, headers: HeaderMap, raw: Bytes) -> R
         response.headers_mut().insert(CLIENT_TRACE_HEADER, trace);
         response.headers_mut().insert(MODEL_PIN_HEADER, model);
         response.headers_mut().insert(PROFILE_PIN_HEADER, profile);
-        response
-            .headers_mut()
-            .insert("x-burncloud-worker-instance", instance);
-        response
-            .headers_mut()
-            .insert("x-burncloud-worker-consent-epoch", epoch);
+        response.headers_mut().insert(INSTANCE_HEADER, instance);
+        response.headers_mut().insert(EPOCH_HEADER, epoch);
     }
     response
 }
@@ -2176,6 +2263,73 @@ mod trace_tests {
         assert_eq!(
             readiness_binding(&instance, 3, &weight, &gpu, true).unwrap()["consent_epoch"],
             "3"
+        );
+    }
+
+    #[test]
+    fn optional_chat_binding_requires_exact_profile_instance_and_epoch() {
+        let profile = format!("sha256:{}", "a".repeat(64));
+        let instance = "b".repeat(32);
+        let mut headers = HeaderMap::new();
+        assert!(!has_chat_binding(&headers));
+        assert_eq!(check_chat_binding(&headers, &profile, &instance, 2), Ok(()));
+        headers.insert(PROFILE_PIN_HEADER, profile.parse().unwrap());
+        assert!(has_chat_binding(&headers));
+        assert_eq!(check_chat_binding(&headers, &profile, &instance, 2), Ok(()));
+        headers.append(PROFILE_PIN_HEADER, profile.parse().unwrap());
+        assert_eq!(
+            check_chat_binding(&headers, &profile, &instance, 2),
+            Err(ChatBindingRefusal::ProfileInvalid)
+        );
+        headers.insert(PROFILE_PIN_HEADER, profile.to_uppercase().parse().unwrap());
+        assert_eq!(
+            check_chat_binding(&headers, &profile, &instance, 2),
+            Err(ChatBindingRefusal::ProfileInvalid)
+        );
+        let wrong_pin = format!("sha256:{}", "c".repeat(64));
+        headers.insert(PROFILE_PIN_HEADER, wrong_pin.parse().unwrap());
+        assert_eq!(
+            check_chat_binding(&headers, &profile, &instance, 2),
+            Err(ChatBindingRefusal::ProfileMismatch)
+        );
+        headers.insert(PROFILE_PIN_HEADER, profile.parse().unwrap());
+        headers.insert(INSTANCE_HEADER, instance.parse().unwrap());
+        assert_eq!(
+            check_chat_binding(&headers, &profile, &instance, 2),
+            Err(ChatBindingRefusal::EpochInvalid)
+        );
+        for raw in ["0", "02", "+2", "bad", "18446744073709551616"] {
+            headers.insert(EPOCH_HEADER, raw.parse().unwrap());
+            assert_eq!(
+                check_chat_binding(&headers, &profile, &instance, 2),
+                Err(ChatBindingRefusal::EpochInvalid)
+            );
+        }
+        headers.insert(EPOCH_HEADER, "2".parse().unwrap());
+        assert_eq!(check_chat_binding(&headers, &profile, &instance, 2), Ok(()));
+        assert_eq!(
+            check_chat_binding(&headers, &profile, &instance, 3),
+            Err(ChatBindingRefusal::EpochMismatch)
+        );
+        assert_eq!(
+            check_chat_binding(&headers, &profile, &"d".repeat(32), 2),
+            Err(ChatBindingRefusal::EpochMismatch)
+        );
+        headers.append(EPOCH_HEADER, "2".parse().unwrap());
+        assert_eq!(
+            check_chat_binding(&headers, &profile, &instance, 2),
+            Err(ChatBindingRefusal::EpochInvalid)
+        );
+        headers.insert(EPOCH_HEADER, "2".parse().unwrap());
+        headers.append(INSTANCE_HEADER, instance.parse().unwrap());
+        assert_eq!(
+            check_chat_binding(&headers, &profile, &instance, 2),
+            Err(ChatBindingRefusal::EpochInvalid)
+        );
+        headers.remove(INSTANCE_HEADER);
+        assert_eq!(
+            check_chat_binding(&headers, &profile, &instance, 2),
+            Err(ChatBindingRefusal::EpochInvalid)
         );
     }
 

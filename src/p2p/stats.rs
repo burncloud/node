@@ -94,6 +94,22 @@ impl Stats {
                 // frame, rather than a live observation between two frames.
                 live["peer_recovery_observation"] =
                     v["phases"]["peer_recovery_observation"].clone();
+                // Table retries are transport observations, not piece
+                // scheduler budget decisions. Count the live delta with
+                // the same phase snapshot instead of freezing a stale total.
+                let published_tables = v["phases"]["transport_observation"]["table_retries"]
+                    .as_u64()
+                    .unwrap_or_default();
+                let live_tables = live["transport_observation"]["table_retries"]
+                    .as_u64()
+                    .unwrap_or_default();
+                snapshot["retries"] = json!(
+                    v["retries"]
+                        .as_u64()
+                        .unwrap_or_default()
+                        .saturating_sub(published_tables)
+                        .saturating_add(live_tables)
+                );
                 snapshot["phases"] = live;
                 // Only the already-published verified frame may contribute.
                 // The elapsed tail advances while a transfer has no progress.
@@ -362,6 +378,7 @@ struct PhaseTimes {
     dial_attempts: u64,
     dial_failures: u64,
     table_failures: u64,
+    table_retries: u64,
     first_handshake_ms: Option<u64>,
     first_verified_table_ms: Option<u64>,
     verified_table_sources: u64,
@@ -432,6 +449,9 @@ impl TransferPhases {
     }
     pub fn table_failed(&self) {
         self.times.lock().unwrap().table_failures += 1;
+    }
+    pub fn table_retry(&self) {
+        self.times.lock().unwrap().table_retries += 1;
     }
     pub fn register_transport(&self, ordinal: usize, peer: &Peer) {
         let observer = peer.observation();
@@ -573,6 +593,7 @@ impl TransferPhases {
                 "dial_attempts": t.dial_attempts,
                 "dial_failures": t.dial_failures,
                 "table_failures": t.table_failures,
+                "table_retries": t.table_retries,
                 "peers": samples,
             },
             "first_handshake_ms": t.first_handshake_ms,
@@ -780,12 +801,19 @@ impl Progress {
         let transfer = peer_bytes + self.origin;
         let elapsed = self.start.elapsed().as_secs_f64().max(0.001);
         let elapsed_ms = self.start.elapsed().as_millis() as u64;
+        let phases = self.phases.snapshot();
+        // A table retry is counted when launched, even if the outer
+        // discovery deadline cancels it. Raw table failure counts remain separate.
+        let table_retries = phases["transport_observation"]["table_retries"]
+            .as_u64()
+            .unwrap_or_default();
+        let retries = u64::from(self.retries).saturating_add(table_retries);
         let v = json!({"model":self.model,"digest":self.digest,"total":self.size,"completed":transfer+self.reused,
             "local_resource_task_id":self.resource_task_id,
             "peer_bytes":peer_bytes,"origin_bytes":self.origin,"reused_bytes":self.reused,
-            "retries":self.retries,"hedges":self.hedges,"preferred_source_choices":self.preferred_source_choices,
+            "retries":retries,"hedges":self.hedges,"preferred_source_choices":self.preferred_source_choices,
             "serial_source_handoffs":self.serial_source_handoffs,"last_serial_handoff_ms":self.last_serial_handoff_ms,"sources":sources,"peers":sources.len(),"speed_bps":(transfer as f64/elapsed) as u64,
-            "elapsed_ms":elapsed_ms,"status":status,"phases":self.phases.snapshot(),
+            "elapsed_ms":elapsed_ms,"status":status,"phases":phases,
             "verified_route_health":self.verified.snapshot(elapsed_ms)});
         self.history.lock().unwrap().active.insert(
             self.id,
@@ -841,6 +869,28 @@ mod tests {
             active[0]["phases"]["peer_recovery_observation"]["sources"][0]["lifetime_interruptions"],
             1
         );
+    }
+
+    #[test]
+    fn table_retry_is_charged_to_the_live_and_final_frame_even_if_discovery_ends() {
+        let stats = Stats::default();
+        let progress = stats.begin("synthetic", "sha256:fixture", 128, None);
+        progress.phases.table_failed();
+        progress.phases.table_retry();
+        let (active, _) = stats.snapshots();
+        assert_eq!(active[0]["retries"], 1);
+        assert_eq!(
+            active[0]["phases"]["transport_observation"]["table_retries"],
+            1
+        );
+        assert_eq!(active[0]["completed"], 0);
+        drop(progress);
+        let (_, last) = stats.snapshots();
+        let last = last.unwrap();
+        assert_eq!(last["retries"], 1);
+        assert_eq!(last["phases"]["transport_observation"]["table_retries"], 1);
+        assert_eq!(last["phases"]["transport_observation"]["table_failures"], 1);
+        assert_eq!(last["completed"], 0);
     }
 
     #[test]

@@ -210,7 +210,10 @@ function Network-Observation([object]$State) {
 function Transport-Observation([object]$Raw,[long]$Elapsed) {
     Require ($null -ne $Raw) 'Missing transport observation'
     $dial=Count-Exact $Raw.dial_attempts;$failed=Count-Exact $Raw.dial_failures;$table=Count-Exact $Raw.table_failures
-    Require ($dial -le 32 -and $failed+$table -le $dial) 'Invalid discovery accounting'
+    $hasTableRetries=$null -ne $Raw.PSObject.Properties['table_retries']
+    $tableRetries=if ($hasTableRetries) {Count-Exact $Raw.table_retries} else {0L}
+    Require ($dial -le 32 -and $failed -le $dial -and $tableRetries -le $dial-$failed -and
+        $tableRetries -le $table -and $failed+$table -le $dial+$tableRetries) 'Invalid discovery accounting'
     $seen=@{};$peers=@()
     foreach ($p in @($Raw.peers)) {
         $attempt=Count-Exact $p.attempt
@@ -259,7 +262,9 @@ function Transport-Observation([object]$Raw,[long]$Elapsed) {
         $peers+=,$row
     }
     Require ($peers.Count+$failed -le $dial) 'Invalid peer sample accounting'
-    return [ordered]@{dial_attempts=$dial;dial_failures=$failed;table_failures=$table;peers=$peers}
+    $safeTransport=[ordered]@{dial_attempts=$dial;dial_failures=$failed;table_failures=$table;peers=$peers}
+    if ($hasTableRetries) {$safeTransport.table_retries=$tableRetries}
+    return $safeTransport
 }
 function Check-ModelProof([object]$Proof,[string]$Name,[string]$Hash,[long]$Length) {
     Require ($Proof.verified -is [bool] -and $Proof.verified -and $Proof.model -ceq $Name) 'Exact local model proof absent'
@@ -357,12 +362,19 @@ function Phase-Observation([object]$Last,[long]$PeerBytes,[long]$Contributors) {
         if ($deadlines -gt 0) { Require ($peak -gt 0) 'Invalid peer payload observation accounting' }
         $safe['peer_payload_observation']=[ordered]@{raw_body_bytes=$bytes;last_payload_ms=$lastPayload;active_piece_requests=$active;peak_piece_requests=$peak;peak_piece_requests_per_source=$sourcePeak;body_deadlines=$deadlines}
     }
+    $tableRetries=0L
     if ($null -ne $phase.PSObject.Properties['transport_observation']) {
         $safe['transport_observation']=Transport-Observation $phase.transport_observation $elapsed
+        if ($safe.transport_observation.Contains('table_retries')) {
+            $tableRetries=$safe.transport_observation.table_retries
+            $available=$safe.transport_observation.dial_attempts-$safe.transport_observation.dial_failures
+            Require ($tables -le $available -and $tables+$safe.transport_observation.table_failures -le $available+$tableRetries) 'Invalid verified table accounting'
+            Require ($tableRetries -le (Count-Exact $Last.retries)) 'Table retries exceed transfer retry count'
+        }
     }
     if ($null -ne $phase.PSObject.Properties['peer_recovery_observation']) {
         Require ($safe.Contains('transport_observation')) 'Peer recovery requires anonymous transport observations'
-        $safe['peer_recovery_observation']=Recovery-Observation $phase.peer_recovery_observation $safe.transport_observation (Count-Exact $Last.retries)
+        $safe['peer_recovery_observation']=Recovery-Observation $phase.peer_recovery_observation $safe.transport_observation ((Count-Exact $Last.retries)-$tableRetries)
     }
     return $safe
 }

@@ -114,3 +114,44 @@ python3 scripts/verify-native-gpu-durability.py \
 
 Even a passing 24-hour isolated hardware test is not the cross-border
 transfer, reverse transfer, signed installation or production SLA gate.
+
+## D20 same-candidate independent-duration evidence gate
+
+The 900-second and 24-hour runs must be separate owner-authorized pilots of
+the actual candidate bytes, in that order. Signatures change the executable
+SHA-256. In particular, do not pair a historical unsigned 900-second result
+with a different signed runtime, or use the 24-hour report twice. A 900-second
+pass is aggregate evidence emitted by the native pilot, not a substitute for
+the full-day checkpoint chain. On the fixed CUDA13/Qwen3-4B 900-second profile,
+the pilot now records the same independent backend-specific CUDA member pins as
+the full-day mode. The pair verifier requires these in both original reports;
+older reports without the additional pins cannot satisfy paired mode. Authorization and physical provenance still
+must be verified independently.
+
+After both authorized runs, the reviewer may invoke the existing offline
+verification entry point in paired mode. Supply each original report hash and
+the SHA-256 references of the two distinct, non-secret owner approval records
+obtained separately by the reviewer. Do not derive the intended pins or
+approval record hashes from the reports. The approval reference hashes link
+the review record; the verifier does not read, authenticate or issue these
+approvals. Do not pass credentials, raw tickets or private approval contents.
+
+```sh
+python3 scripts/verify-native-gpu-durability.py \
+    --report full-day/gpu-pilot-report.json --checkpoints full-day/durability-checkpoints \
+    --source-sha "$EXACT_CANDIDATE_COMMIT" --binary-sha256 "$EXACT_CANDIDATE_EXE_SHA" \
+    --engine-sha256 "$VERIFIED_OFFICIAL_ENGINE_EXE_SHA" --report-sha256 "$ORIGINAL_FULL_DAY_REPORT_SHA" \
+    --baseline-report baseline-900/gpu-pilot-report.json --baseline-report-sha256 "$ORIGINAL_BASELINE_REPORT_SHA" \
+    --baseline-approval-sha256 "$BASELINE_OWNER_APPROVAL_RECORD_SHA" \
+    --durability-approval-sha256 "$FULL_DAY_OWNER_APPROVAL_RECORD_SHA"
+```
+
+Paired mode independently checks both original report hashes, exact common
+source, executable, engine and model pins, version, matching reported device
+attributes, separate nonoverlapping UTC run intervals, 900-second success,
+GPU placement, completed work and unload, then invokes the unchanged existing
+full-day per-request and watchdog verifier. Matching GPU attributes are not
+unique hardware attestation. A passing paired consistency receipt remains
+distinct from the actual two physical runs, abnormal-case recovery,
+signature verification and release authorization. The original one-report
+verification arguments and 24-hour audit remain unchanged.
