@@ -488,15 +488,19 @@ $phases | Add-Member -NotePropertyName peer_recovery_observation -NotePropertyVa
         last_disposition='serial_recovery_started';retired_reason=$null;ticket='private-recovery-fixture'})})
 $transport.table_failures=1L
 $transport | Add-Member -NotePropertyName table_retries -NotePropertyValue 1L
+$transport.dial_failures=0L
 $partial.retries=0L
 Expect-Failure {Phase-Observation $partial 600 2} 'Table retries exceed transfer retry count'
 $partial.retries=1L
 Expect-Failure {Phase-Observation $partial 600 2} 'Peer recovery failures exceed scheduler retry count'
 $partial.retries=2L
+$transport.table_failures=2L
+Expect-Failure {Phase-Observation $partial 600 2} 'Invalid verified table accounting'
+$transport.table_failures=1L
 $phaseWithTableRetry=Phase-Observation $partial 600 2
 Require ($phaseWithTableRetry.transport_observation.table_retries -eq 1L -and
     $phaseWithTableRetry.peer_recovery_observation.sources[0].failures -eq 1L) 'Separate table and piece recovery accounting failed';$passed++
-$transport.table_failures=0L;$transport.PSObject.Properties.Remove('table_retries');$partial.retries=1L
+$transport.table_failures=0L;$transport.PSObject.Properties.Remove('table_retries');$transport.dial_failures=1L;$partial.retries=1L
 $phaseWithRecovery=Phase-Observation $partial 600 2
 Require ($phaseWithRecovery.peer_recovery_observation.sources[0].lifetime_interruptions -eq 1L -and
     $phaseWithRecovery.peer_payload_observation.raw_body_bytes -eq 700L -and

@@ -367,6 +367,8 @@ function Phase-Observation([object]$Last,[long]$PeerBytes,[long]$Contributors) {
         $safe['transport_observation']=Transport-Observation $phase.transport_observation $elapsed
         if ($safe.transport_observation.Contains('table_retries')) {
             $tableRetries=$safe.transport_observation.table_retries
+            $available=$safe.transport_observation.dial_attempts-$safe.transport_observation.dial_failures
+            Require ($tables -le $available -and $tables+$safe.transport_observation.table_failures -le $available+$tableRetries) 'Invalid verified table accounting'
             Require ($tableRetries -le (Count-Exact $Last.retries)) 'Table retries exceed transfer retry count'
         }
     }

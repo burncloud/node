@@ -44,6 +44,20 @@ local preload cannot reopen shared work. Explicit fresh owner activation and
 verified prewarm are required. Actual GPU and remote first-edition T01/T04/T09
 acceptance remains pending until independently witnessed on the frozen release.
 
+A chat caller may reuse the exact authenticated readiness observation as
+request preconditions: `x-burncloud-serving-profile-sha256` and the pair
+`x-burncloud-worker-instance` / `x-burncloud-worker-consent-epoch`.
+The instance and epoch must be supplied together if either is supplied.
+A malformed or duplicate value is rejected (400); a well-formed binding
+to a different profile, process or epoch is rejected (409), before trace
+reservation, queue admission or inference. These checks supplement the
+existing artifact pin and owner admission lock; they are never credentials.
+Callers omitting these optional preconditions retain the previous contract.
+With an existing `x-client-request-id`, successful JSON/SSE response heads
+continue to carry the actual verified binding. A Router must independently
+use and reconcile this contract; a same-host test does not prove the
+external Router has done so.
+
 ## Fixed Qwen3-4B first-edition shared boundary
 
 For the independently verified Qwen3-4B Q4_K_M weight
