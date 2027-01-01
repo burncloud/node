@@ -14,6 +14,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import struct
 import tempfile
 import time
 import urllib.request
@@ -62,10 +63,19 @@ def test(args, base, runtime, capture_dir=None):
         try:
             ctx = browser.new_context(viewport={'width': 1280, 'height': 800},
                                       locale='en-US', color_scheme='light')
-            errors, external = [], []
+            errors, external, mutations, inference_posts = [], [], [], []
+            guard_inference = [False]
 
             def local_only(route):
                 if route.request.url.startswith(base + '/'):
+                    path = route.request.url[len(base):]
+                    if route.request.method != 'GET':
+                        mutations.append(path)
+                    if route.request.method == 'POST' and path in ('/api/chat', '/api/generate', '/api/embed'):
+                        inference_posts.append(path)
+                        if guard_inference[0]:
+                            route.abort()
+                            return
                     route.continue_()
                 else:
                     external.append(route.request.url)
@@ -81,6 +91,23 @@ def test(args, base, runtime, capture_dir=None):
                 page.locator('#lang').click()
             expect(page.locator('html')).to_have_attribute('lang', 'en')
             passed('clean offline UI opens')
+            expect(page.locator('#openDeployment')).to_be_visible()
+            expect(page.locator('#openDeployment')).to_have_text('Check hardware & deployment')
+            expect(page.locator('#setupStatus')).to_contain_text('No automatic download, launch or sharing')
+            page.set_viewport_size({'width': 390, 'height': 844})
+            expect(page.locator('#openDeployment')).to_be_visible()
+            assert page.locator('#setupEntry').evaluate('(el) => el.getBoundingClientRect().right <= innerWidth && el.scrollWidth <= el.clientWidth + 1')
+            before = len(mutations)
+            page.locator('#openDeployment').click()
+            expect(page.locator('#manager')).to_be_visible()
+            expect(page.locator('#smartHardware')).to_contain_text('Observed RAM free', timeout=15000)
+            expect(page.locator('#enginePlanState')).to_contain_text('no download or launch')
+            assert len(mutations) == before, 'first-launch deployment entry performed a mutating request'
+            page.locator('#manager > header .close').click()
+            waitflag(page, '#manager', False)
+            page.set_viewport_size({'width': 1280, 'height': 800})
+            expect(page.locator('#openImport')).to_be_visible()
+            passed('direct cold first-launch entry reaches read-only actual hardware preflight at mobile width')
 
             def choose_model(path, name, pin):
                 page.locator('#openImport').click()
@@ -108,6 +135,45 @@ def test(args, base, runtime, capture_dir=None):
                 raise AssertionError('warm import not confirmed; ' + page.locator('#deployStatus').text_content())
             assert api(base, '/api/tags')['models'][0]['digest'] == CHAT_SHA
             passed('browser upload, pin, actual model residency')
+            actual_tags = api(base, '/api/tags')
+            assert actual_tags['inference'] is True
+            tags_url = base + '/api/tags'
+            before_inference = len(inference_posts)
+            guard_inference[0] = True
+            for no_inference in ({**actual_tags, 'inference': False, 'engine': None},
+                                 {k: v for k, v in actual_tags.items() if k != 'inference'}):
+                page.route(tags_url, lambda route: route.fulfill(json=no_inference))
+                page.evaluate("() => refresh()")
+                expect(page.locator('#setupEntry')).to_be_visible()
+                expect(page.locator('#setupStatus')).to_contain_text('No automatic download')
+                expect(page.locator('#intro')).to_contain_text('No inference engine is ready')
+                expect(page.locator('#composer')).to_be_hidden()
+                expect(page.locator('#send')).to_be_disabled()
+                expect(page.locator('#openImport')).to_be_visible()
+                expect(page.locator('#model')).to_have_value('ui-chat:latest')
+                page.evaluate("() => { document.getElementById('prompt').value='must not send'; return send(false); }")
+                assert len(inference_posts) == before_inference, 'cached model caused a request without an explicit ready backend'
+                page.unroute(tags_url)
+            page.evaluate("() => refresh()")
+            expect(page.locator('#composer')).to_be_visible()
+            page.route(tags_url, lambda route: route.abort())
+            page.evaluate("() => refresh()")
+            expect(page.locator('#statusText')).to_contain_text('Local server offline')
+            expect(page.locator('#composer')).to_be_hidden()
+            expect(page.locator('#send')).to_be_disabled()
+            expect(page.locator('#openDeployment')).to_have_text('Retry local connection')
+            expect(page.locator('#openImport')).to_be_hidden()
+            page.evaluate("() => send(false)")
+            assert len(inference_posts) == before_inference, 'stale selected model generated while offline'
+            page.unroute(tags_url)
+            page.locator('#openDeployment').click()
+            expect(page.locator('#statusText')).to_contain_text('Local server connected')
+            expect(page.locator('#composer')).to_be_visible()
+            expect(page.locator('#model')).to_have_value('ui-chat:latest')
+            expect(page.locator('#openDeployment')).to_be_hidden()
+            page.locator('#prompt').fill('')
+            passed('cached model cannot infer while backend unavailable, unknown or offline; actual CPU readiness recovers')
+            guard_inference[0] = False
 
             page.locator('#tune').click()
             page.locator('#temperature').fill('0')
@@ -397,6 +463,106 @@ def test(args, base, runtime, capture_dir=None):
             browser.close()
 
 
+def test_clean_storage_only(args):
+    with tempfile.TemporaryDirectory(prefix='burncloud-ui-clean-storage-') as tmp:
+        root = Path(tmp)
+        home = root / 'home'
+        home.mkdir()
+        env = {'PATH': os.environ.get('PATH', '/usr/bin:/bin'), 'HOME': str(home),
+               'XDG_CONFIG_HOME': str(root / 'config'), 'XDG_DATA_HOME': str(root / 'data'),
+               'XDG_CACHE_HOME': str(root / 'cache'), 'BURNCLOUD_HOST': '127.0.0.1:0',
+               'BURNCLOUD_MODELS': str(root / 'models'), 'BURNCLOUD_REGISTRY': 'off',
+               'BURNCLOUD_P2P': 'off', 'TOKIO_WORKER_THREADS': '2'}
+        if os.name == 'nt':
+            env.update({key: os.environ[key] for key in ('SystemRoot', 'WINDIR', 'SystemDrive', 'COMSPEC', 'PATHEXT') if key in os.environ})
+            env.update(USERPROFILE=str(home), LOCALAPPDATA=str(home / 'AppData' / 'Local'), APPDATA=str(home / 'AppData' / 'Roaming'))
+        log_path = root / 'server.log'
+        with log_path.open('wb') as log:
+            server = subprocess.Popen([str(args.binary), 'serve'], env=env, cwd=root,
+                                      stdin=subprocess.DEVNULL, stdout=log, stderr=log)
+            try:
+                deadline = time.monotonic() + 30
+                while time.monotonic() < deadline:
+                    assert server.poll() is None, 'cold Node stopped before listening'
+                    match = re.search(r'http://127\.0\.0\.1:[0-9]+', log_path.read_text(errors='replace'))
+                    if match:
+                        break
+                    time.sleep(.1)
+                else:
+                    raise AssertionError('cold Node did not listen')
+                base = match.group()
+                tags = api(base, '/api/tags')
+                assert tags['inference'] is False and tags['models'] == [] and tags['registry'] is False
+                with sync_playwright() as playwright:
+                    browser = playwright.chromium.launch(executable_path=str(args.browser), headless=True,
+                                                          args=['--disable-dev-shm-usage'])
+                    try:
+                        ctx = browser.new_context(viewport={'width': 390, 'height': 844}, locale='en-US')
+                        external, inference_posts, mutations, errors = [], [], [], []
+                        def local_guard(route):
+                            if not route.request.url.startswith(base + '/'):
+                                external.append(True)
+                                route.abort()
+                                return
+                            path = route.request.url[len(base):]
+                            if route.request.method != 'GET':
+                                mutations.append(path)
+                            if route.request.method == 'POST' and path in ('/api/chat', '/api/generate', '/api/embed'):
+                                inference_posts.append(path)
+                                route.abort()
+                                return
+                            route.continue_()
+                        ctx.route('**/*', local_guard)
+                        page = ctx.new_page()
+                        page.on('pageerror', lambda e: errors.append(str(e)))
+                        page.goto(base + '/ui', wait_until='networkidle')
+                        if page.locator('html').get_attribute('lang') != 'en':
+                            page.locator('#lang').click()
+                        expect(page.locator('#openDeployment')).to_have_text('Check hardware & deployment')
+                        expect(page.locator('#composer')).to_be_hidden()
+                        expect(page.locator('#intro')).to_contain_text('No inference engine is ready')
+                        page.locator('#openDeployment').click()
+                        expect(page.locator('#smartHardware')).to_contain_text('Observed RAM free', timeout=15000)
+                        expect(page.locator('#enginePlanState')).to_contain_text('no download or launch')
+                        assert not mutations and api(base, '/api/p2p')['node_id'] == ''
+                        page.locator('#manager > header .close').click()
+                        fixture = root / 'synthetic.gguf'
+                        raw = b'GGUF' + struct.pack('<IQQQ', 3, 1, 0, 1) + b'x' + struct.pack('<IQIQ', 1, 1, 0, 0)
+                        fixture.write_bytes(raw.ljust(68, b'\0'))
+                        modelfile = root / 'Modelfile'
+                        modelfile.write_text('FROM ' + json.dumps(str(fixture)) + '\n', encoding='utf-8')
+                        subprocess.run([str(args.binary), 'create', 'cold-fixture', '-f', str(modelfile)],
+                                       env={**env, 'BURNCLOUD_HOST':base}, cwd=root, check=True,
+                                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
+                        assert api(base, '/api/tags')['inference'] is False
+                        page.reload(wait_until='networkidle')
+                        expect(page.locator('#model')).to_have_value('cold-fixture:latest')
+                        expect(page.locator('#openDeployment')).to_be_visible()
+                        expect(page.locator('#openImport')).to_be_visible()
+                        expect(page.locator('#composer')).to_be_hidden()
+                        page.evaluate("() => { document.getElementById('prompt').value='must not send'; return send(false); }")
+                        assert not inference_posts and api(base, '/api/ps')['models'] == []
+                        server.terminate()
+                        server.wait(timeout=10)
+                        page.evaluate("() => refresh()")
+                        expect(page.locator('#statusText')).to_contain_text('Local server offline')
+                        expect(page.locator('#openDeployment')).to_have_text('Retry local connection')
+                        expect(page.locator('#composer')).to_be_hidden()
+                        expect(page.locator('#send')).to_be_disabled()
+                        assert not inference_posts and not errors and not external
+                    finally:
+                        browser.close()
+            finally:
+                if server.poll() is None:
+                    server.terminate()
+                    try:
+                        server.wait(timeout=10)
+                    except subprocess.TimeoutExpired:
+                        server.kill()
+                        server.wait()
+    return 'actual isolated clean no-engine Node: read-only deployment entry, cached-model inference refused and offline recovery entry'
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ('binary', 'browser', 'chat', 'embed'):
@@ -429,6 +595,8 @@ def main():
         args.evidence_dir.parent.mkdir(parents=True, exist_ok=True)
     if file_sha(args.chat) != CHAT_SHA or file_sha(args.embed) != EMBED_SHA:
         raise ValueError('unexpected GGUF fixture bytes')
+    cold_check = test_clean_storage_only(args)
+    print(cold_check + ': PASS', flush=True)
     with tempfile.TemporaryDirectory(prefix='burncloud-ui-') as tmp:
         root = Path(tmp)
         log_path = root / 'server.log'
@@ -458,7 +626,9 @@ def main():
                 version = subprocess.check_output([str(args.binary), '--version'], text=True).strip()
                 assert version == 'burncloud ' + runtime['version']
                 if manifest is None:
-                    print(json.dumps(test(args, base, runtime), indent=2), flush=True)
+                    report = test(args, base, runtime)
+                    report['checks'].insert(0, cold_check)
+                    print(json.dumps(report, indent=2), flush=True)
                 else:
                     assert manifest['version'] == runtime['version']
                     # Stage captures privately on the same filesystem. Publish the
@@ -468,6 +638,7 @@ def main():
                         capture_dir = Path(evidence_temp) / 'screenshots'
                         capture_dir.mkdir()
                         report = test(args, base, runtime, capture_dir)
+                        report['checks'].insert(0, cold_check)
                         assert {item['file'] for item in report['screenshots']} == {
                             'chat.png', 'embedding.png', 'mobile-emulated.png', 'engine-plan.png'}
                         assert report['binary_sha256'] == manifest['binary_sha256']
