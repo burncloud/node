@@ -9,7 +9,7 @@ issuer verification must be agreed before automatic acquisition is enabled.
 
 ## Inputs and lifecycle
 
-- Local owner intent binds the authenticated account, device, one acquisition
+- Local receive intent binds the authenticated receiving subject, device, one acquisition
   intent, and a fresh process-local cryptographic challenge. Never serialize
   the active capability material or persist it as a reusable login.
 - Select the engine archive pins solely from the approved official catalog and
@@ -126,3 +126,49 @@ the acquisition entry point. The provider must retain and authenticate the
 previous status through this handoff, and the real authority must perform an
 atomic revocation/expiry check at issuance. The local race controls do not prove
 a real service transaction or authorization channel.
+
+
+## First local receive subject is not commercial owner binding (D05/D06/D12)
+
+The v1.5 product acceptance standard permits downloading the public Setup
+without signing in. It requires authorized delivery of the public resources
+without any GitHub, Hugging Face or cloud API key, and states that owner
+binding, payment and accepting shared work are separately confirmed login
+operations. This does not by itself specify anonymous resource grants.
+
+The external resource authority and Console must agree the exact first
+receive identity: either an ordinary authenticated BurnCloud account or a
+restricted authenticated receiving session supported by that authority.
+The latter is not assumed to exist; the current test-only account field is
+an opaque trusted subject, not an implemented visitor protocol. Do not
+synthesize an account from a machine ID, use a public bearer, reuse an
+operator ticket or require commercial owner registration merely to prepare
+an ordinary local download. Do not grant upload, marketplace admission or
+billing authority as a consequence of a receive-only lease. The initial
+subject/assignment, device-local confirmation, issuer trust and real wire
+mapping are external contract decisions that remain open.
+
+Keep these acceptance cases separate:
+- A logged-out user can retrieve the approved signed installer independently
+  of a resource grant. A fresh Node starts closed to shared work and acquires
+  the three independently pinned resources only after explicit local receive
+  consent and the agreed, authenticated resource-service subject.
+- An authorized request for the wrong account, receiving device, local
+  intent, process challenge or resource version is refused before starting
+  the transfer. A page reload or replay may show an existing task, never
+  create a second authorization or upgrade its scope.
+- Mid-transfer natural expiry can renew the same authenticated receive
+  assignment in the next generation and rehash verified cache pieces.
+  Changing the account or device on the old status or renewed grant, changing
+  scope to non-receive, or replaying a different process challenge refuses
+  every resource and leaves the intent terminal. A new permitted local
+  request, not a replay of the terminal intent, is needed to reuse cache.
+- The fixed three files total 3,154,468,385 bytes. At the strict 0.5 MiB/s
+  minimum, even pure payload transfer takes about 100.3 minutes; at
+  0.4 MiB/s it takes about 125.3 minutes. A bounded two-hour lease is not a
+  promise of completion. Automatic renewal is part of the real D12 gate,
+  not an optional manual extension; do not weaken the speed or SHA gates.
+
+The local unit controls inject these identity and renewal mismatches using
+synthetic data. No external account, first-receive service, anonymous grant,
+commercial device binding or remote authorization is created or claimed.

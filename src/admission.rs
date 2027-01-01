@@ -1,5 +1,6 @@
 //! Local owner-controlled intake. Closing intake never cancels admitted work.
 //! Counts describe this worker, not physical GPU residency or utilization.
+use anyhow::Context;
 use serde::Serialize;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime};
@@ -45,6 +46,10 @@ pub struct State {
     shared_lease: Option<SharedLease>,
     #[serde(skip)]
     shared_lease_expired: bool,
+    #[serde(skip)]
+    shared_activation_pending: bool,
+    #[serde(skip)]
+    local_deployment_jobs: usize,
     pub queued: usize,
     pub active: usize,
     pub queue_capacity: usize,
@@ -75,6 +80,15 @@ impl std::fmt::Display for SharedClosed {
 }
 impl std::error::Error for SharedClosed {}
 
+#[derive(Debug)]
+pub(crate) struct LocalDeploymentBusy;
+impl std::fmt::Display for LocalDeploymentBusy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("pause shared inference and wait for owner activation before local deployment")
+    }
+}
+impl std::error::Error for LocalDeploymentBusy {}
+
 /// A healthy, consented shared Worker has no queue slot at admission.
 #[derive(Debug)]
 pub(crate) struct SharedQueueFull;
@@ -92,12 +106,28 @@ enum Stage {
     Finished,
 }
 
+/// Held by the actual deployment operation, not a browser response.
+/// A disconnected caller cannot prematurely unlock shared activation.
+pub(crate) struct LocalDeploymentJob(Admission);
+
+impl Drop for LocalDeploymentJob {
+    fn drop(&mut self) {
+        let mut state = self.0.lock();
+        state.local_deployment_jobs -= 1;
+    }
+}
+
 pub struct Ticket {
     owner: Admission,
     stage: Stage,
 }
 
 impl State {
+    /// Owner-local count of guarded model acquisition and engine install jobs.
+    pub(crate) fn local_deployment_jobs(&self) -> usize {
+        self.local_deployment_jobs
+    }
+
     /// Process-local owner consent revision; never part of the ordinary
     /// admission JSON or a remote Worker credential.
     pub(crate) fn shared_revision(&self) -> u64 {
@@ -146,6 +176,8 @@ impl Admission {
             shared_epoch: 0,
             shared_lease: None,
             shared_lease_expired: false,
+            shared_activation_pending: false,
+            local_deployment_jobs: 0,
             queued: 0,
             active: 0,
             queue_capacity,
@@ -182,6 +214,7 @@ impl Admission {
         state.accepting_shared_work = false;
         state.shared_lease = None;
         state.shared_lease_expired = false;
+        state.shared_activation_pending = false;
         state.shared_epoch = state.shared_epoch.wrapping_add(1);
     }
 
@@ -214,6 +247,27 @@ impl Admission {
         true
     }
 
+    /// Atomically reserve the local deployment boundary. Do not revoke
+    /// already open shared consent or interrupt a pending owner warm-up.
+    /// The first real reservation invalidates any previously displayed shared
+    /// activation guard, so it cannot be replayed after the transfer ends.
+    pub(crate) fn begin_local_deployment(&self) -> anyhow::Result<LocalDeploymentJob> {
+        let mut state = self.lock();
+        anyhow::ensure!(
+            !state.accepting_shared_work && !state.shared_activation_pending,
+            LocalDeploymentBusy
+        );
+        let next = state
+            .local_deployment_jobs
+            .checked_add(1)
+            .context("too many local deployment jobs")?;
+        if state.local_deployment_jobs == 0 {
+            Self::revoke_locked(&mut state);
+        }
+        state.local_deployment_jobs = next;
+        Ok(LocalDeploymentJob(self.clone()))
+    }
+
     /// Explicit owner activation begins closed. A pause/revocation occurring
     /// while verification or warm-up is running invalidates this epoch.
     pub fn begin_shared_activation(&self) -> Result<u64, Draining> {
@@ -240,7 +294,7 @@ impl Admission {
         state: &mut State,
         lease_seconds: Option<u64>,
     ) -> Result<u64, Draining> {
-        if !state.accepting_new_work {
+        if !state.accepting_new_work || state.local_deployment_jobs != 0 {
             return Err(Draining);
         }
         let lease = match lease_seconds {
@@ -259,14 +313,20 @@ impl Admission {
         };
         Self::revoke_locked(state);
         state.shared_lease = lease;
+        state.shared_activation_pending = true;
         Ok(state.shared_epoch)
     }
 
     pub fn finish_shared_activation(&self, epoch: u64) -> bool {
         let mut state = self.lock();
-        if !state.accepting_new_work || state.shared_epoch != epoch {
+        if !state.accepting_new_work
+            || !state.shared_activation_pending
+            || state.local_deployment_jobs != 0
+            || state.shared_epoch != epoch
+        {
             return false;
         }
+        state.shared_activation_pending = false;
         state.accepting_shared_work = true;
         true
     }
@@ -275,7 +335,12 @@ impl Admission {
     /// Stale readiness or a concurrent revoke cannot admit new shared work.
     pub fn require_activation(&self, state: &mut State, epoch: u64) -> Result<(), SharedClosed> {
         Self::expire_shared_locked(state, Instant::now(), SystemTime::now());
-        if !state.accepting_new_work || state.accepting_shared_work || state.shared_epoch != epoch {
+        if !state.accepting_new_work
+            || !state.shared_activation_pending
+            || state.local_deployment_jobs != 0
+            || state.accepting_shared_work
+            || state.shared_epoch != epoch
+        {
             state.rejected_draining = state.rejected_draining.saturating_add(1);
             return Err(SharedClosed);
         }
@@ -449,6 +514,64 @@ mod tests {
         assert_eq!(state.canceled_before_start, 1);
         assert_eq!(state.rejected_queue, 1);
     }
+    #[test]
+    fn starter_transfer_and_shared_warmup_are_exclusive_until_actual_completion() {
+        let gate = Admission::new(2);
+        let old = gate.snapshot().shared_revision();
+        let first = gate.begin_local_deployment().unwrap();
+        let second = gate.begin_local_deployment().unwrap();
+        assert_eq!(gate.snapshot().local_deployment_jobs(), 2);
+        assert_ne!(gate.snapshot().shared_revision(), old);
+        assert!(gate.begin_shared_activation().is_err());
+        let current = gate.snapshot().shared_revision();
+        assert!(
+            gate.begin_guarded_shared_activation(current, Some(60))
+                .is_err()
+        );
+        gate.revoke_shared();
+        drop(first);
+        assert!(gate.begin_shared_activation().is_err());
+        assert_eq!(gate.snapshot().local_deployment_jobs(), 1);
+        drop(second);
+        assert_eq!(gate.snapshot().local_deployment_jobs(), 0);
+        assert_eq!(
+            gate.begin_guarded_shared_activation(old, Some(60)).unwrap(),
+            None
+        );
+        let epoch = gate.begin_shared_activation().unwrap();
+        assert!(gate.begin_local_deployment().is_err());
+        assert!(gate.finish_shared_activation(epoch));
+        assert!(gate.begin_local_deployment().is_err());
+        assert!(gate.snapshot().accepting_shared_work);
+        gate.revoke_shared();
+        let after = gate.begin_local_deployment().unwrap();
+        assert!(!gate.finish_shared_activation(epoch));
+        drop(after);
+        assert!(!gate.snapshot().accepting_shared_work);
+        assert_eq!(gate.snapshot().accepted, 0);
+    }
+
+    #[tokio::test]
+    async fn task_owns_local_deployment_active_until_termination() {
+        let gate = Admission::new(1);
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        let (response_tx, response_rx) = tokio::sync::oneshot::channel::<()>();
+        let reservation = gate.begin_local_deployment().unwrap();
+        let task = tokio::spawn(async move {
+            let _reservation = reservation;
+            ready_tx.send(()).unwrap();
+            let _ = response_rx.await;
+        });
+        ready_rx.await.unwrap();
+        assert!(gate.begin_shared_activation().is_err());
+        assert_eq!(gate.snapshot().local_deployment_jobs(), 1);
+        drop(response_tx);
+        task.await.unwrap();
+        assert_eq!(gate.snapshot().local_deployment_jobs(), 0);
+        assert!(!gate.snapshot().accepting_shared_work);
+        assert_eq!(gate.snapshot().accepted, 0);
+    }
+
     #[test]
     fn shared_consent_starts_closed_and_local_resume_does_not_open_it() {
         let gate = Admission::new(2);

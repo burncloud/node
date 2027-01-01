@@ -3,6 +3,9 @@
 import argparse
 import hashlib
 import json
+import os
+import secrets
+import time
 from pathlib import Path
 import runpy
 import subprocess
@@ -29,6 +32,17 @@ def main():
         server=base['Server'](args.binary,Path(root),8)
         server.env['BURNCLOUD_MAX_LOADED_MODELS']='2'
         server.env['BURNCLOUD_P2P']='receive-direct'
+        # This existing CI fixture runs on Linux with a private synthetic key.
+        # No actual account, remote service, or previously saved credential.
+        key_file=Path(root)/'starter-worker.key'
+        fd=os.open(key_file,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
+        with os.fdopen(fd,'w') as out:
+            out.write(secrets.token_hex(32)+'\n')
+        server.env.update(BURNCLOUD_WORKER_PORT='0',
+                          BURNCLOUD_WORKER_MODEL='burncloud-smollm2:135m',
+                          BURNCLOUD_WORKER_SHA256='sha256:'+base['CHAT_SHA'],
+                          BURNCLOUD_WORKER_KEY_FILE=str(key_file),
+                          BURNCLOUD_WORKER_MAX_TOKENS='512')
         source_root=Path(root)/'owned-source'
         source_root.mkdir()
         source=base['Server'](args.binary,source_root,2)
@@ -172,9 +186,36 @@ def main():
                     assert server.checked('/api/p2p')['node_id']=='' and not pulls, 'wrong pin dialed or pulled'
                     assert len(fetches)==1 and fetches[0]['model']=='burncloud-smollm2:135m'
                     # Exact cold P2P -> independent verify -> actual 384-dimension smoke.
+                    old_owner=server.checked('/api/worker/consent')
+                    assert not old_owner['accepting_shared_work'] and old_owner['local_deployment_jobs']==0
                     page.locator('#smartPeerTickets').fill(ticket)
                     page.locator('[data-starter="embedding-small"]').click()
+                    deadline=time.monotonic()+8
+                    active=None
+                    while time.monotonic()<deadline:
+                        observed=server.checked('/api/worker/consent')
+                        if observed['local_deployment_jobs']>0:
+                            active=observed
+                            break
+                        # The actual fetch is intercepted by ctx.route. A blocking
+                        # Python sleep does not dispatch the synchronous Playwright
+                        # callbacks, so it can starve the request we are measuring.
+                        # Keep dispatching browser events between independent API reads.
+                        page.wait_for_timeout(100)
+                    assert active and not active['accepting_shared_work'], 'no actual local starter transfer observed'
+                    assert active['owner_activation_guard']['revision']!=old_owner['owner_activation_guard']['revision']
+                    admitted_before=server.checked('/api/admission')['state']['accepted']
+                    denied,reply=server.request('/api/worker/consent',{'accepting_shared_work':True,
+                        'expected_owner_guard':active['owner_activation_guard'],'lease_seconds':60})
+                    assert denied==409 and reply.get('error',{}).get('code')=='local_deployment_active'
+                    assert server.checked('/api/admission')['state']['accepted']==admitted_before
+                    assert not server.checked('/api/worker/consent')['accepting_shared_work']
                     expect(page.locator('#smartStatus')).to_contain_text('Real inference passed',timeout=90000)
+                    completed_owner=server.checked('/api/worker/consent')
+                    assert completed_owner['local_deployment_jobs']==0 and not completed_owner['accepting_shared_work']
+                    stale,_=server.request('/api/worker/consent',{'accepting_shared_work':True,
+                        'expected_owner_guard':old_owner['owner_activation_guard'],'lease_seconds':60})
+                    assert stale==409
                     expect(page.locator('#smartPeerTickets')).to_have_value('')
                     expect(page.locator('#smartStatus')).to_contain_text('Verified P2P received')
                     expect(page.locator('#smartStatus')).to_contain_text('Origin 0 B')
@@ -188,12 +229,28 @@ def main():
                     assert len(fetches)==2 and fetches[1]=={'starter_profile':'embedding-small','model':'burncloud-minilm:latest',
                         'expected_digest':'sha256:'+base['EMBED_SHA'],'expected_bytes':size,'replace':False,'stream':True}
                     server.verify('burncloud-minilm:latest',base['EMBED_SHA'])
+                    # Explicit actual owner activation after transfer, then
+                    # refuse a fresh starter request without changing data.
+                    server.install('burncloud-smollm2:135m',args.chat,base['CHAT_SHA'])
+                    fresh=server.checked('/api/worker/consent')
+                    opened=server.checked('/api/worker/consent',{'accepting_shared_work':True,
+                        'expected_owner_guard':fresh['owner_activation_guard'],'lease_seconds':60})
+                    assert opened['accepting_shared_work'] and opened['ready']
+                    before_conflict=server.checked('/api/p2p')
+                    status,blocked=server.request('/api/p2p/fetch',{'model':'burncloud-minilm:latest',
+                        'starter_profile':'embedding-small','expected_digest':'sha256:'+base['EMBED_SHA'],
+                        'expected_bytes':size,'replace':False,'stream':False,'tickets':[ticket]})
+                    assert status==409 and blocked['code']=='shared_activation_or_intake_active'
+                    after_conflict=server.checked('/api/p2p')
+                    assert all(after_conflict[k]==before_conflict[k] for k in ('node_id','uploaded','downloaded','shares'))
+                    assert server.checked('/api/worker/consent')['accepting_shared_work']
+                    paused=server.checked('/api/worker/consent',{'accepting_shared_work':False})
+                    assert not paused['accepting_shared_work'] and paused['local_deployment_jobs']==0
                     source.checked('/api/p2p/unshare',{'model':'owned-starter'})
                     shared=False
                     assert source.checked('/api/p2p')['shares']==[]
                     ticket=None
                     # The second deployment reuses both verified local aliases without a source.
-                    server.install('burncloud-smollm2:135m',args.chat,base['CHAT_SHA'])
                     page.locator('#smartRefresh').click()
                     for kind,model,digest in (
                         ('chat-small','burncloud-smollm2:135m',base['CHAT_SHA']),
@@ -226,12 +283,20 @@ def main():
                                 'preflight_full_pin_visible_desktop_and_mobile':True,
                                 'browser_version':browser.version,'viewport':page.viewport_size,
                                 'checks':['read-only exact local deployment plan including size, cache, disk, notice, commercial-price boundary and sharing status','owner cancellation with actual available source before any fetch, inference or upload','wrong alias refused, not loaded or overwritten','missing source refused before endpoint or pull','wrong independent model pin refused before dial','cold exact peer-only embedding followed by real smoke, grant revoked','pinned text and embedding local reuse','no external browser request or registry pull'],
+                                'starter_shared_exclusion':{'active_transfer_observed':True,'fresh_activation_during_transfer_http':denied,
+                                    'no_new_admission_during_refusal':True,'old_guard_http':stale,'explicit_after_transfer_ready':True,
+                                    'starter_during_active_share_http':status,'zero_new_payload_during_refusal':True,'shared_intake_closed_after_pause':True},
                                 'peer_acquisition':{'verified_bytes':size,'origin_bytes':0,'reused_bytes':0,'source_revoked':True,'exact_sha256':base['EMBED_SHA']},
                                 'scope':'actual same-host direct P2P and Chromium CPU smart deployment; no WAN, physical GPU or production' }
                         (out/'smart-ui-evidence.json').write_text(json.dumps(report,indent=2)+'\n')
                         out.rename(args.evidence_dir)
                 except Exception as e:
-                    raise RuntimeError('smart UI acceptance failed: '+type(e).__name__) from None
+                    # Emit only the failing static source line, not exception
+                    # text, browser request data, DOM contents or test tickets.
+                    import traceback
+                    frames = traceback.extract_tb(e.__traceback__)
+                    lines = [str(f.lineno) for f in frames if Path(f.filename).resolve() == Path(__file__).resolve()]
+                    raise RuntimeError('smart UI acceptance failed: '+type(e).__name__+' at test line '+(','.join(lines) or 'unknown')) from None
                 finally:
                     browser.close()
         finally:

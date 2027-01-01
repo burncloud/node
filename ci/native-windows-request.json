@@ -1,5 +1,5 @@
 {
   "schema": 1,
-  "request": "v1-5-d19-fixed-qwen-native-deployment",
-  "reason": "Changes to the fixed Qwen3-4B local deployment entry require one exact native Windows pilot; retain existing archive lifecycle and GPU-refusal controls. No CUDA build or unrelated recurring compilation."
+  "request": "v1-5-d21-t09-d12-native-deployment-interlock",
+  "reason": "Exercise the exact cross-platform shared Worker / local engine and model deployment interlock and lease renewal changes on native Windows; no CUDA compilation or physical GPU claim."
 }

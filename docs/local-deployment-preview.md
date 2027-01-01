@@ -92,3 +92,21 @@ why the complete cold path should not begin, and separately displays the
 standalone engine preflight. No new source authorization or fallback is
 created; real engine start, weight verification and full GPU offload remain
 required. No driver, OS or device setting is changed.
+
+## Local deployment versus shared Worker activation (D21/T09)
+
+The pinned local starter fetch, official browser engine-install job, and new shared intake use the same process-local
+admission lock. A valid starter request reserves a transfer slot after its
+read-only hardware and receive-only checks, before any transfer task starts.
+New official engine installations also reserve this boundary before preflight,
+and hold it through the final blocking commit even if the HTTP request leaves.
+A replay of an existing engine receipt does not reserve a new slot.
+An open shared intake or pending owner activation refuses either operation; starting
+shared warm-up while any local deployment job is running is refused before
+model warm-up and new admission. The slot is owned by the actual transfer task,
+not its streaming HTTP response, so disconnect or cancellation does not release
+it until the task terminates. Concurrent permitted starter downloads retain
+separate slots and the first reservation invalidates previously observed
+owner activation guards. Owner pause/revocation remains unconditional; no
+finished transfer automatically activates sharing. Existing admitted inference
+may finish; no remote authority or production routing is implied.
