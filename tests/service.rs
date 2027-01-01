@@ -1437,3 +1437,92 @@ async fn explicit_desktop_invokes_only_bound_ui_or_keeps_service_on_missing_help
     child.kill().await?;
     Ok(())
 }
+
+#[cfg(windows)]
+#[tokio::test]
+async fn explicit_desktop_windows_manual_fallback_keeps_loopback_ui_alive() -> Result<()> {
+    // Exercise the actual packaged CLI's spawn/bind/HTTP lifecycle on native
+    // Windows without launching a real Explorer/browser from a CI account.
+    // Only the child sees the deliberately nonstandard SystemRoot.
+    for explicit in [false, true] {
+        let root = tempfile::tempdir()?;
+        let mut cmd = Command::new(EXE);
+        for key in std::env::vars_os().map(|(name, _)| name) {
+            let var = key.to_string_lossy().to_ascii_lowercase();
+            if var.starts_with("burncloud_") || var.starts_with("olama_") {
+                cmd.env_remove(key);
+            }
+        }
+        cmd.arg("serve");
+        if explicit {
+            cmd.arg("--open-ui");
+        }
+        let mut child = cmd
+            .env("SystemRoot", root.path().join("nonstandard-system"))
+            .env("HOME", root.path())
+            .env("USERPROFILE", root.path())
+            .env("LOCALAPPDATA", root.path().join("local"))
+            .env("APPDATA", root.path().join("roaming"))
+            .env("BURNCLOUD_HOST", "127.0.0.1:0")
+            .env("BURNCLOUD_MODELS", root.path().join("models"))
+            .env("BURNCLOUD_REGISTRY", "off")
+            .env("BURNCLOUD_P2P", "off")
+            .env("BURNCLOUD_LLAMA_ENGINE_DIR", "off")
+            .stdin(Stdio::null())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()?;
+        let mut lines = BufReader::new(child.stderr.take().context("desktop stderr")?).lines();
+        let url = tokio::time::timeout(Duration::from_secs(15), async {
+            while let Some(line) = lines.next_line().await? {
+                if let Some((_, url)) = line.split_once(" · ") {
+                    return Ok::<String, anyhow::Error>(url.to_owned());
+                }
+                ensure!(
+                    !line.contains("Browser not opened."),
+                    "fallback before bound UI"
+                );
+            }
+            anyhow::bail!("native desktop server exited before listening")
+        })
+        .await??;
+        ensure!(
+            url.starts_with("http://127.0.0.1:") && url.ends_with("/ui"),
+            "native desktop reported an unexpected URL"
+        );
+        let fallback = tokio::time::timeout(
+            if explicit {
+                Duration::from_secs(5)
+            } else {
+                Duration::from_millis(500)
+            },
+            async {
+                while let Some(line) = lines.next_line().await? {
+                    if line.contains("Browser not opened.") {
+                        return Ok::<bool, anyhow::Error>(true);
+                    }
+                }
+                anyhow::bail!("native desktop service unexpectedly exited")
+            },
+        )
+        .await;
+        if explicit {
+            ensure!(fallback??, "explicit desktop must report manual fallback");
+        } else {
+            ensure!(fallback.is_err(), "plain serve must not invoke the helper");
+        }
+        let response = Client::builder()
+            .no_proxy()
+            .build()?
+            .get(&url)
+            .timeout(Duration::from_secs(5))
+            .send()
+            .await?;
+        ensure!(
+            response.status().is_success() && response.text().await?.contains("BurnCloud Node"),
+            "native desktop manual fallback did not keep the local UI alive"
+        );
+        child.kill().await?;
+    }
+    Ok(())
+}
