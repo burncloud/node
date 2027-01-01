@@ -25,7 +25,14 @@ paths and hashes, with these explicit additional arguments:
 The 83°C default is a conservative **test guard**, not a manufacturer's
 safety rating or a guarantee. The owner can explicitly lower it (60–85°C).
 The old 900-second test path is unchanged. The full-day mode refuses
-missing/unparseable temperature. It polls actual local NVIDIA temperature
+missing/unparseable temperature. The isolated local generation, embedding and
+residency HTTP operations have a per-call deadline of at most 10 seconds,
+additionally bounded by the current thermal-observation age (reserve 5 seconds
+of the 30-second ceiling). The generic 180-second HTTP default is not used
+during the full-day workload; cancellation fails the run and enters the
+existing owned cleanup. This limits HTTP waits, not an OS, hardware-driver
+or device hang, and is not a hardware thermal interlock.
+It polls actual local NVIDIA temperature
 and optional board power; a temperature at/above the guard, a missed
 thermal observation, engine/process/identity drift, clock/sleep divergence
 or other failed acceptance check stops the owned workload. Do not leave an

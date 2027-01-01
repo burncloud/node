@@ -9,7 +9,7 @@ $ast=[Management.Automation.Language.Parser]::ParseFile($pilot,[ref]$tokens,[ref
 if ($errors.Count -ne 0) { throw ($errors | Out-String) }
 # Load only the known top-level functions from our own test script; never run
 # its Windows/physical entry point. Substitute read-only synthetic observations.
-$wanted=@('Require','Exact-File','Device','Format-NodeApiFailure','Json-Api','Canonical-ChildPath','Classify-Child','Children','GpuMemory','Model-Placement','Vulkan-Identity','Probe-CudaStartup','Check-EmbeddingResult','P95','Check-ContinuousWindow','Parse-DurabilityThermal','Write-DurabilityCheckpoint','Check-Resident','Check-DurabilityDevice','Run-GpuEndurance','New-FixedProductRequest','Check-FixedProductAnswer','Shared-Integer','Shared-Counters','Shared-Usage','Shared-ObservedTerminal','Shared-Delta','Shared-Same','Shared-FixedAnswer','Shared-NoReasoning','Shared-JsonTerminal','Shared-SseTerminal','Shared-Request','Shared-Catalog','Shared-Guard','Shared-CheckBinding','Shared-Hash','Shared-CheckHead','Shared-PhysicalChat','Remove-SharedFixture')
+$wanted=@('Require','Exact-File','Device','Format-NodeApiFailure','Json-Api','Canonical-ChildPath','Classify-Child','Children','GpuMemory','Model-Placement','Vulkan-Identity','Probe-CudaStartup','Check-EmbeddingResult','P95','Check-ContinuousWindow','Get-DurabilityRequestBudget','Parse-DurabilityThermal','Write-DurabilityCheckpoint','Check-Resident','Check-DurabilityDevice','Run-GpuEndurance','New-FixedProductRequest','Check-FixedProductAnswer','Shared-Integer','Shared-Counters','Shared-Usage','Shared-ObservedTerminal','Shared-Delta','Shared-Same','Shared-FixedAnswer','Shared-NoReasoning','Shared-JsonTerminal','Shared-SseTerminal','Shared-Request','Shared-Catalog','Shared-Guard','Shared-CheckBinding','Shared-Hash','Shared-CheckHead','Shared-PhysicalChat','Remove-SharedFixture')
 $defs=@($ast.EndBlock.Statements | Where-Object {$_ -is [Management.Automation.Language.FunctionDefinitionAst] -and $_.Name -in $wanted})
 if ($defs.Count -ne $wanted.Count) { throw 'Pilot control function missing' }
 . ([ScriptBlock]::Create(($defs | ForEach-Object {$_.Extent.Text}) -join "`n"))
@@ -38,6 +38,30 @@ try {
     Expect-Failure { Json-Api '/api/runtime' } 'loopback'
     $script:base='http://127.0.0.1:12345'
     Expect-Failure { Json-Api '/arbitrary' } 'API path'
+    Require ((Get-DurabilityRequestBudget 12 0) -eq 10000 -and (Get-DurabilityRequestBudget 23 0) -eq 2000) 'Thermal-bounded request budget mismatch';$passes++
+    Expect-Failure {Get-DurabilityRequestBudget 25 0} 'thermal observation too old'
+    Expect-Failure {Get-DurabilityRequestBudget 1 2} 'monotonic timing'
+    Expect-Failure {Get-DurabilityRequestBudget ([double]::NaN) 0} 'monotonic timing'
+    # A real .NET loopback HTTP operation that receives no response, without
+    # launching a server/device or relying on the 180-second generic timeout.
+    Add-Type -AssemblyName System.Net.Http
+    $listener=[Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback,0)
+    $listener.Start()
+    $handler=New-Object System.Net.Http.HttpClientHandler
+    $handler.UseProxy=$false;$handler.AllowAutoRedirect=$false
+    $script:http=New-Object System.Net.Http.HttpClient($handler)
+    $script:http.Timeout=[TimeSpan]::FromSeconds(180)
+    $script:base='http://127.0.0.1:'+$listener.LocalEndpoint.Port
+    try {
+        foreach ($method in @('get','post')) {
+            $watch=[Diagnostics.Stopwatch]::StartNew()
+            if ($method -eq 'get') { Expect-Failure {Json-Api '/api/runtime' -DeadlineMilliseconds 250} 'bounded request deadline' }
+            else { Expect-Failure {Json-Api '/api/generate' @{model='fixture'} -DeadlineMilliseconds 250} 'bounded request deadline' }
+            $watch.Stop()
+            Require ($watch.Elapsed.TotalMilliseconds -ge 100 -and $watch.Elapsed.TotalMilliseconds -lt 5000) 'Bounded HTTP cancellation was not observed';$passes++
+        }
+    } finally { $script:http.Dispose();$listener.Stop();$script:http=$null;$script:base='http://127.0.0.1:12345' }
+
 
     # Exact synthetic Worker terminal/owner evidence; no GPU or network.
     $alias='cuda-pilot-chat:latest'
@@ -504,7 +528,8 @@ try {
         $device=[ordered]@{index=0;name='synthetic 3060';driver='621.24';compute_capability='8.6';total_mib=12288;used_mib=1000}
         $script:report=[ordered]@{source_sha=('a'*40);binary_sha256=('b'*64);engine=@{executable_sha256=('e'*64)};
             chat=@{process_id=1;gpu_layers=37};embedding=@{process_id=2;gpu_layers=7};device_before=$device}
-        function Json-Api($Path,$Body=$null) {
+        function Json-Api($Path,$Body=$null,[int]$DeadlineMilliseconds=0) {
+            Require ($DeadlineMilliseconds -gt 0 -and $DeadlineMilliseconds -le 10000) 'Synthetic durability request lacks live thermal bounded deadline'
             if ($Path -eq '/api/generate') { Require ($Body.think -is [bool] -and -not $Body.think) 'Hard thinking disabled in durability workload'; Start-Sleep -Milliseconds 25; return [pscustomobject]@{done=$true;response='synthetic';eval_count=5;eval_duration=50000000;prompt_eval_count=11} }
             if ($Path -eq '/api/embed') { Start-Sleep -Milliseconds 25; $v=New-Object 'double[]' 384; $v[0]=1.0; return [pscustomobject]@{embeddings=@($v,$v);prompt_eval_count=7} }
             if ($Path -eq '/api/ps') { return [pscustomobject]@{models=@(

@@ -151,16 +151,22 @@ function Format-NodeApiFailure([int]$Status,[string]$Path,[string]$Json) {
     } else { $message='Node error body exceeded diagnostic limit' }
     [ordered]@{http_status=$Status;api_path=$Path;error_message=$message}
 }
-function Json-Api([string]$Path, [object]$Body=$null) {
+function Json-Api([string]$Path, [object]$Body=$null, [ValidateRange(0,30000)][int]$DeadlineMilliseconds=0) {
     Require ($script:base -match '^http://127\.0\.0\.1:[1-9][0-9]{0,4}$') 'Invalid own loopback service address'
     Require ($Path -match '^/api/[a-z]+$' -or ((Get-Variable SharedWorkerOnly -Scope Script -ErrorAction SilentlyContinue) -and $script:SharedWorkerOnly -and $Path -ceq '/api/worker/consent')) 'Unexpected pilot API path'
-    $content=$null; $response=$null
+    $content=$null; $response=$null;$cancellation=$null
     try {
+        if ($DeadlineMilliseconds -gt 0) {
+            $cancellation=New-Object Threading.CancellationTokenSource
+            $cancellation.CancelAfter($DeadlineMilliseconds)
+        }
         if ($null -eq $Body) {
-            $response=$script:http.GetAsync($script:base+$Path).GetAwaiter().GetResult()
+            if ($null -ne $cancellation) { $response=$script:http.GetAsync($script:base+$Path,$cancellation.Token).GetAwaiter().GetResult() }
+            else { $response=$script:http.GetAsync($script:base+$Path).GetAwaiter().GetResult() }
         } else {
             $content=New-Object System.Net.Http.StringContent(($Body | ConvertTo-Json -Compress -Depth 8),[Text.Encoding]::UTF8,'application/json')
-            $response=$script:http.PostAsync($script:base+$Path,$content).GetAwaiter().GetResult()
+            if ($null -ne $cancellation) { $response=$script:http.PostAsync($script:base+$Path,$content,$cancellation.Token).GetAwaiter().GetResult() }
+            else { $response=$script:http.PostAsync($script:base+$Path,$content).GetAwaiter().GetResult() }
         }
         $json=$response.Content.ReadAsStringAsync().GetAwaiter().GetResult()
         if ([int]$response.StatusCode -ne 200) {
@@ -170,9 +176,15 @@ function Json-Api([string]$Path, [object]$Body=$null) {
         }
         Require ($json.Length -le 2000000) 'Unexpected local Node response size'
         $json | ConvertFrom-Json
+    } catch {
+        if ($null -ne $cancellation -and $cancellation.IsCancellationRequested) {
+            throw 'Durability local API observation exceeded its bounded request deadline'
+        }
+        throw
     } finally {
         if ($null -ne $content) { $content.Dispose() }
         if ($null -ne $response) { $response.Dispose() }
+        if ($null -ne $cancellation) { $cancellation.Dispose() }
     }
 }
 # Classify actual engines separately from Windows console infrastructure and
@@ -367,8 +379,9 @@ function Check-ContinuousWindow([double]$Elapsed,[double]$WallElapsed,[double]$P
     Require ($Elapsed -ge $Previous -and ($Elapsed-$Previous) -le $MaxGap) 'Continuous GPU acceptance timing gap or clock regression'
     Require ([Math]::Abs($WallElapsed-$Elapsed) -le 2.0) 'Wall/monotonic divergence: sleep or clock adjustment invalidates endurance'
 }
-function Check-Resident([string]$Name,[string]$Pin,[int]$Layers,[switch]$ObserveLayers) {
-    $resident=@((Json-Api '/api/ps').models | Where-Object {$_.name -eq ($Name+':latest')})
+function Check-Resident([string]$Name,[string]$Pin,[int]$Layers,[switch]$ObserveLayers,[int]$DeadlineMilliseconds=0) {
+    $status=if ($DeadlineMilliseconds -gt 0) { Json-Api '/api/ps' -DeadlineMilliseconds $DeadlineMilliseconds } else { Json-Api '/api/ps' }
+    $resident=@($status.models | Where-Object {$_.name -eq ($Name+':latest')})
     Require ($resident.Count -eq 1) 'GPU endurance model not resident'
     $entry=$resident[0]
     Require ($entry.digest -ceq $Pin -and $entry.engine_gpu_layers -eq $Layers -and $entry.engine_total_layers -eq $Layers -and $Layers -gt 0) 'GPU endurance residency/placement drift'
@@ -384,6 +397,17 @@ function Check-DurabilityDevice([object]$Initial,[object]$Measured,[switch]$Requ
 }
 # A full day is a separate opt-in physical test, never an automatic
 # extension of a 900-second pilot. These records do not constitute a pass.
+# Keep at least 5 seconds of the existing 30-second thermal-observation
+# ceiling for the next hardware query; never wait the generic 180-second
+# HttpClient default inside the full-day loop.
+function Get-DurabilityRequestBudget([double]$Elapsed,[double]$ThermalAt) {
+    Require (-not [double]::IsNaN($Elapsed) -and -not [double]::IsInfinity($Elapsed) -and
+        -not [double]::IsNaN($ThermalAt) -and -not [double]::IsInfinity($ThermalAt) -and
+        $Elapsed -ge $ThermalAt -and $ThermalAt -ge 0) 'Invalid durability request monotonic timing'
+    $remaining=[Math]::Floor((25.0-($Elapsed-$ThermalAt))*1000.0)
+    Require ($remaining -ge 1) 'Durability thermal observation too old for another request'
+    [int][Math]::Min(10000.0,$remaining)
+}
 function Parse-DurabilityThermal([string]$Text,[int]$Limit) {
     $rows=@($Text -split '\r?\n' | Where-Object {-not [string]::IsNullOrWhiteSpace($_)})
     Require ($rows.Count -eq 1 -and $Text.Length -le 4096) 'Durability thermal observation must contain exactly one device'
@@ -505,8 +529,12 @@ function Run-GpuEndurance([string]$ChatAlias,[string]$EmbedAlias,[int]$Seconds) 
         $cycle++
         $t=[Diagnostics.Stopwatch]::StartNew()
         $request=@{model=$ChatAlias;prompt="Summarize practical ways to keep computers cool. Test sequence $cycle.";stream=$false;keep_alive='5m';options=@{num_gpu=-1;num_predict=64;temperature=0;seed=0;num_ctx=1024}}
-        if ($DurabilityEvidence) { $request.think=$false }
-        $chatResult=Json-Api '/api/generate' $request
+        $budget=0
+        if ($DurabilityEvidence) {
+            $request.think=$false
+            $budget=Get-DurabilityRequestBudget $clock.Elapsed.TotalSeconds $thermalAt
+        }
+        $chatResult=Json-Api '/api/generate' $request -DeadlineMilliseconds $budget
         $t.Stop()
         Require ($chatResult.done -eq $true -and -not [string]::IsNullOrWhiteSpace($chatResult.response) -and $chatResult.eval_count -gt 0 -and $chatResult.eval_duration -gt 0 -and $chatResult.prompt_eval_count -gt 0) 'GPU endurance text/token timing missing'
         if ($DurabilityEvidence) {
@@ -521,7 +549,8 @@ function Run-GpuEndurance([string]$ChatAlias,[string]$EmbedAlias,[int]$Seconds) 
         $chatEnd=[Math]::Round($last*1000,3)
         $chatWall=[Math]::Round($t.Elapsed.TotalMilliseconds,3)
         $t.Restart()
-        $vectorResult=Json-Api '/api/embed' @{model=$EmbedAlias;input=@("Local GPU endurance sequence $cycle","Fixed vector test $cycle");truncate=$false;keep_alive='5m';options=@{num_gpu=-1;num_ctx=1024}}
+        $budget=if ($DurabilityEvidence) { Get-DurabilityRequestBudget $clock.Elapsed.TotalSeconds $thermalAt } else {0}
+        $vectorResult=Json-Api '/api/embed' @{model=$EmbedAlias;input=@("Local GPU endurance sequence $cycle","Fixed vector test $cycle");truncate=$false;keep_alive='5m';options=@{num_gpu=-1;num_ctx=1024}} -DeadlineMilliseconds $budget
         $t.Stop()
         Check-EmbeddingResult $vectorResult
         $embedLatencies.Add($t.Elapsed.TotalMilliseconds)
@@ -534,8 +563,10 @@ function Run-GpuEndurance([string]$ChatAlias,[string]$EmbedAlias,[int]$Seconds) 
 
         # Every cycle verifies actual model identity/full GPU layers and both
         # original owned process IDs. Periodically re-measure independent VRAM.
-        $chatLayers=Check-Resident $ChatAlias $script:chatPin ([int]$script:report.chat.gpu_layers) -ObserveLayers:$DurabilityEvidence
-        $embedLayers=Check-Resident $EmbedAlias $script:embedPin ([int]$script:report.embedding.gpu_layers) -ObserveLayers:$DurabilityEvidence
+        $budget=if ($DurabilityEvidence) { Get-DurabilityRequestBudget $clock.Elapsed.TotalSeconds $thermalAt } else {0}
+        $chatLayers=Check-Resident $ChatAlias $script:chatPin ([int]$script:report.chat.gpu_layers) -ObserveLayers:$DurabilityEvidence -DeadlineMilliseconds $budget
+        $budget=if ($DurabilityEvidence) { Get-DurabilityRequestBudget $clock.Elapsed.TotalSeconds $thermalAt } else {0}
+        $embedLayers=Check-Resident $EmbedAlias $script:embedPin ([int]$script:report.embedding.gpu_layers) -ObserveLayers:$DurabilityEvidence -DeadlineMilliseconds $budget
         $children=@(Children)
         Require ($children.Count -eq 2 -and $chatPid -in $children -and $embedPid -in $children) 'GPU endurance owned process continuity lost'
         if ($clock.Elapsed.TotalSeconds -ge $nextSample -or $clock.Elapsed.TotalSeconds -ge $Seconds) {
