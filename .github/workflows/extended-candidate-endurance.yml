@@ -1,69 +1,94 @@
 name: Extended main candidate endurance (4 hours CPU)
 on:
-  workflow_run:
-    workflows: ["Rust"]
-    types: [completed]
-    branches: [main]
+  schedule:
+    - cron: '17 18 * * *' # 02:17 Asia/Shanghai
   workflow_dispatch:
     inputs:
       rust_run_id:
-        description: Successful Rust run ID for this exact main SHA
+        description: Successful Rust main push run ID on the current main history
         required: true
         type: string
 permissions:
   contents: read
   actions: read
 jobs:
-  select-request:
-    # Reruns of the Rust source workflow must not automatically repeat the soak.
+  select-key:
+    # Same repository, successful main push; never a PR/fork artifact.
     if: >-
-      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
-      (github.event_name == 'workflow_run' &&
-      github.event.workflow_run.conclusion == 'success' &&
-      github.event.workflow_run.event == 'push' &&
-      github.event.workflow_run.head_branch == 'main' &&
-      github.event.workflow_run.head_repository.full_name == github.repository &&
-      github.event.workflow_run.run_attempt == 1)
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'workflow_dispatch' || github.event_name == 'schedule')
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
-      enabled: ${{ steps.request.outputs.enabled }}
-    env:
-      SOURCE_SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
+      source_run_id: ${{ steps.source.outputs.source_run_id }}
+      source_sha: ${{ steps.source.outputs.source_sha }}
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ env.SOURCE_SHA }}
+          ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
-      - name: Select explicit one-time request for this exact source
-        id: request
+      - name: Resolve the exact latest successful main Rust candidate
+        id: source
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REQUESTED_RUN: ${{ inputs.rust_run_id }}
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
-            echo "enabled=true" >> "$GITHUB_OUTPUT"
-            exit 0
+            [[ "$REQUESTED_RUN" =~ ^[1-9][0-9]*$ ]]
+            gh api "repos/$GITHUB_REPOSITORY/actions/runs/$REQUESTED_RUN" > "$RUNNER_TEMP/source-runs.json"
+          elif [ "$GITHUB_EVENT_NAME" = schedule ]; then
+            gh api "repos/$GITHUB_REPOSITORY/actions/workflows/check.yml/runs?branch=main&event=push&status=success&per_page=100" > "$RUNNER_TEMP/source-runs.json"
+          else
+            exit 1
           fi
-          # Older successful main runs can finish after this workflow appears.
-          # Do not execute any new script from a pre-marker source.
-          git rev-parse --verify HEAD^ >/dev/null
-          if git diff --quiet HEAD^ HEAD -- ci/extended-endurance-request.json; then
-            echo "enabled=false" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          python3 -c 'import os,runpy; enabled=runpy.run_path("scripts/select-endurance-artifact.py")["auto_requested"](os.environ["SOURCE_SHA"]); print("enabled="+str(enabled).lower())' >> "$GITHUB_OUTPUT"
+          python3 - <<'PY'
+          import json, os, re, runpy, subprocess
+          from pathlib import Path
+
+          verify = runpy.run_path("scripts/select-endurance-artifact.py")["verify_run"]
+          data = json.loads((Path(os.environ["RUNNER_TEMP"]) / "source-runs.json").read_text())
+          # Freeze selection to the trigger's main first-parent history. A
+          # newer main push finishing while this job starts cannot change it.
+          commits = subprocess.check_output(
+              ["git", "rev-list", "--first-parent", "HEAD"], text=True, timeout=20).splitlines()
+          rank = {sha: i for i, sha in enumerate(commits)}
+          manual = os.environ["GITHUB_EVENT_NAME"] == "workflow_dispatch"
+          runs = [data] if manual else data["workflow_runs"]
+          eligible = []
+          for run in runs:
+              run_id = run.get("id")
+              sha = run.get("head_sha")
+              if type(run_id) is not int or run_id <= 0 or not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{40}", sha):
+                  raise SystemExit("invalid source run identity")
+              if manual and str(run_id) != os.environ["REQUESTED_RUN"]:
+                  raise SystemExit("manual source run mismatch")
+              verify(run, str(run_id), sha, os.environ["GITHUB_REPOSITORY"])
+              if sha in rank:
+                  eligible.append((rank[sha], -run_id, sha))
+          if not eligible:
+              raise SystemExit("no successful Rust push on the trigger main history")
+          _, negative_id, source_sha = min(eligible)
+          source_run_id = str(-negative_id)
+          # Outputs are immutable for this run; the original artifact must
+          # still pass the existing exact-ID, SHA and nonexpired checks.
+          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+              f.write(f"source_run_id={source_run_id}\nsource_sha={source_sha}\n")
+          with open(os.environ["GITHUB_ENV"], "a") as f:
+              f.write(f"SOURCE_RUN_ID={source_run_id}\nSOURCE_SHA={source_sha}\n")
+          PY
   exact-main-candidate:
-    needs: select-request
-    if: needs.select-request.outputs.enabled == 'true'
+    needs: select-key
     concurrency:
-      group: extended-main-${{ github.event.workflow_run.head_sha || github.sha }}
+      group: extended-main-${{ needs.select-key.outputs.source_sha }}
       cancel-in-progress: false
     runs-on: ubuntu-24.04
     timeout-minutes: 265
     env:
-      SOURCE_RUN_ID: ${{ github.event.workflow_run.id || inputs.rust_run_id }}
-      SOURCE_SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
+      SOURCE_RUN_ID: ${{ needs.select-key.outputs.source_run_id }}
+      SOURCE_SHA: ${{ needs.select-key.outputs.source_sha }}
     steps:
       - uses: actions/checkout@v4
         with:
