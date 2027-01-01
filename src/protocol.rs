@@ -2,11 +2,11 @@
 use crate::{
     api::{App, frames, json},
     compat::{self, Extra, StreamState},
-    engine::{Event, Output},
+    engine::{Event, Output, SHARED_EXECUTION_UNAVAILABLE_CODE, SharedExecutionUnavailable},
     store::Model,
     tools::{self, Reply},
 };
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Result, bail, ensure};
 use axum::{body::Body, response::Response};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
@@ -113,7 +113,7 @@ pub async fn infer_shared_embedding(
     let mut out = app
         .engine
         .submit_shared_embedding(m, weights, b, epoch, input_cap)?;
-    match next(&mut out).await? {
+    match next(&mut out, true).await? {
         Event::Done(metrics) => {
             ensure!(
                 metrics["prompt_eval_count"]
@@ -165,7 +165,7 @@ async fn infer_with_consent(
             );
             let as_bytes = encoding == "base64";
             let mut out = app.engine.submit(m, weights, b, true)?;
-            return match next(&mut out).await? {
+            return match next(&mut out, false).await? {
                 Event::Done(metrics) => Ok(json(embeddings(path, name, metrics, as_bytes))),
                 _ => bail!("unexpected embedding response"),
             };
@@ -240,12 +240,12 @@ async fn infer_with_consent(
         return Ok(wire.tool_response(reply, metrics, stream));
     }
     if stream {
-        let first = next(&mut rx).await?;
+        let first = next(&mut rx, shared.is_some()).await?;
         return Ok(wire.streaming(first, rx));
     }
     let mut text = String::new();
     loop {
-        match next(&mut rx).await? {
+        match next(&mut rx, shared.is_some()).await? {
             Event::Text(s) => text.push_str(&s),
             Event::Done(metrics) => {
                 ensure!(
@@ -254,18 +254,17 @@ async fn infer_with_consent(
                 );
                 return Ok(json(wire.full(&text, metrics)));
             }
-            Event::Error(e) => bail!("{e}"),
+            Event::Error(e) => return Err(e),
         }
     }
 }
 
-async fn next(rx: &mut Output) -> Result<Event> {
-    match rx.recv().await.context("inference interrupted")? {
-        Event::Error(e) if e == crate::engine::VERIFIED_RESIDENT_LOST => {
-            Err(crate::admission::SharedClosed.into())
-        }
-        Event::Error(e) => bail!("{e}"),
-        v => Ok(v),
+async fn next(rx: &mut Output, shared: bool) -> Result<Event> {
+    match rx.recv().await {
+        Some(Event::Error(e)) => Err(e),
+        Some(v) => Ok(v),
+        None if shared => Err(SharedExecutionUnavailable.into()),
+        None => bail!("inference interrupted"),
     }
 }
 
@@ -489,21 +488,24 @@ impl Wire {
         if let Event::Done(ref metrics) = event
             && !self.valid_terminal(metrics)
         {
-            return self.part(Event::Error(
-                "missing verified shared visible token observation".into(),
-            ));
+            return self.part(Event::Error(anyhow::anyhow!(
+                "missing verified shared visible token observation"
+            )));
         }
         if let Event::Error(error) = event {
+            let unavailable = error.is::<SharedExecutionUnavailable>();
+            let message = format!("{error:#}");
             if let Some(e) = &mut self.extra {
-                return e.error(&error);
+                return e.error(&message);
             }
             if self.kind.native() {
-                return format!("{}\n", json!({"error":error}));
+                return format!("{}\n", json!({"error":message}));
             }
-            return format!(
-                "data: {}\n\ndata: [DONE]\n\n",
-                json!({"error":{"message":error,"type":"server_error"}})
-            );
+            let mut payload = json!({"error":{"message":message,"type":"server_error"}});
+            if unavailable {
+                payload["error"]["code"] = json!(SHARED_EXECUTION_UNAVAILABLE_CODE);
+            }
+            return format!("data: {payload}\n\ndata: [DONE]\n\n");
         }
         let (text, metrics) = match event {
             Event::Text(s) => (s, None),
@@ -554,7 +556,14 @@ impl Wire {
                 let done=!matches!(event,Event::Text(_));
                 yield Ok(self.part(event));
                 if done{break;}
-                event=rx.recv().await.unwrap_or_else(||Event::Error("inference interrupted".into()));
+                event=rx.recv().await.unwrap_or_else(||{
+                    let error=if self.shared_billing {
+                        SharedExecutionUnavailable.into()
+                    } else {
+                        anyhow::anyhow!("inference interrupted")
+                    };
+                    Event::Error(error)
+                });
             }
         };
         frames(sse, Body::from_stream(s))
@@ -564,6 +573,39 @@ impl Wire {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn shared_terminal_channel_reports_unknown_result_without_reclassifying_local_errors() {
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
+        assert!(
+            sender
+                .send(Event::Error(SharedExecutionUnavailable.into()))
+                .await
+                .is_ok()
+        );
+        assert!(
+            matches!(next(&mut receiver, true).await, Err(e) if e.is::<SharedExecutionUnavailable>())
+        );
+        drop(sender);
+        assert!(
+            matches!(next(&mut receiver, true).await, Err(e) if e.is::<SharedExecutionUnavailable>())
+        );
+        assert!(
+            matches!(next(&mut receiver, false).await, Err(e) if !e.is::<SharedExecutionUnavailable>())
+        );
+    }
+
+    #[test]
+    fn shared_failed_stream_has_explicit_error_and_no_usage() {
+        let mut w = Wire::new(Kind::OpenChat, "demo", true);
+        let line = w.part(Event::Error(SharedExecutionUnavailable.into()));
+        assert!(line.contains(SHARED_EXECUTION_UNAVAILABLE_CODE));
+        assert!(line.contains("server_error"));
+        assert!(line.contains("prior result is unknown"));
+        assert!(!line.contains("usage"));
+        assert!(!line.contains("finish_reason"));
+        assert!(line.ends_with("data: [DONE]\n\n"));
+    }
+
     #[test]
     fn sse_openai() {
         let mut w = Wire::new(Kind::OpenChat, "demo", true);

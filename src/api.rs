@@ -755,6 +755,17 @@ pub(crate) fn failure(path: &str, e: anyhow::Error) -> Response {
                 "type":"rate_limit_error","param":null,"code":"worker_queue_full"}})),
         ).into_response();
     }
+    #[cfg(feature = "inference")]
+    if let Some(error) = e.downcast_ref::<crate::engine::SharedExecutionUnavailable>() {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(
+                json!({"error":{"message":error.to_string(),"type":"server_error","param":null,
+                "code":crate::engine::SHARED_EXECUTION_UNAVAILABLE_CODE}}),
+            ),
+        )
+            .into_response();
+    }
     if let Some(body) = peer_receive_failure(path, &e) {
         return (StatusCode::BAD_REQUEST, Json(body)).into_response();
     }

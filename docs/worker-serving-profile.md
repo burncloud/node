@@ -178,3 +178,20 @@ limit. If safe ordinary temperature cannot reach the supported minimum
 synthetic abnormal-control and real normal-operation evidence. This
 is not authorization to perform such a test or replace an already
 authorized earlier pilot; it does not establish 24-hour durability.
+
+### In-flight engine failure classification (T09)
+
+A shared request admitted to a verified worker can fail after the engine
+starts work. Such an infrastructure failure withdraws the old owner epoch
+and the current non-streaming request (or streaming request before its
+first event) returns HTTP 503 with `worker_execution_unavailable` and an
+explicitly unknown prior result. After the stream starts, the same failure
+is an explicit server error frame, not a successful completion or usage
+frame. A channel that disappears before completion also fails closed.
+The unknown result is **not** evidence of nonadmission, permission to retry,
+or a durable billing or delivery receipt. For a chat request carrying the existing trace, the process-local attempt
+remains consumed even after a new owner activation; the trusted Router must
+reconcile its own ledger. Proven input/context refusal remains 400; admission overload
+remains 429. Local-only inference retains its diagnostic behavior. Actual
+controlled CPU fault injection validates this boundary, not production GPU,
+remote Router failover or billing.

@@ -1010,6 +1010,7 @@ impl Worker {
                 match event {
                     Event::Done(v) => return Ok(v),
                     Event::Error(message) => {
+                        let message = format!("{message:#}");
                         // Only fixed categories based on locally generated errors.
                         let category =
                             if message.contains("official completion token accounting mismatch") {
