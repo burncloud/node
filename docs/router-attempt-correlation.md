@@ -40,3 +40,49 @@ reactivation. Actual external Router verification, authenticated device
 assignment/region and physical GPU identity, durable request/attempt
 receipt and settlement remain open. Neither the route nor these local
 headers attest a physical GPU or prove commercial delivery.
+
+
+## Bounded process retirement and external contract
+
+The process-local book deliberately never evicts. An authenticated
+chat Worker exposes a bounded numeric capacity snapshot as
+`burncloud_chat_attempt_capacity` in its existing authenticated
+model-readiness response and `chat_attempt_capacity` in the owner-local status. It reports the limit,
+unique observed attempts consumed, exact remaining slots and a
+deterministic advisory retirement threshold (10% remaining, capped at
+8192 and at least one). The snapshot is not a reservation, completed job
+count, usage, or bill. A trace that passes the local correlation boundary
+may still fail later admission; its consumed slot is not refunded.
+
+Default limit remains 131,072. An explicitly configured
+BURNCLOUD_WORKER_ATTEMPT_LIMIT may only lower it to a canonical positive
+integer, and is accepted only for chat mode. The existing local GUI
+warns near retirement, disables fresh owner activation on exhaustion,
+and retains the ability to pause an open consent. At exhaustion the
+authenticated model listing reports not ready with no model advertised;
+new correlated attempts and new legacy uncorrelated attempts are refused
+with worker_attempt_capacity (HTTP 503). Known already observed IDs
+remain refused as replays. An owner reactivation in the same exhausted
+process is refused before warming or changing consent. A request whose
+capacity check preceded exhaustion and already admitted jobs may finish;
+the state is a snapshot, not a global dispatch transaction. The actual
+low-limit fixture exercises JSON and SSE completion, exhausted refusal
+without new admission or usage, pause, same-process reopen refusal and
+fresh-process default-closed restart. No automatic process restart,
+attempt eviction or cross-process replay permission exists. The external
+Router must drain, remove the old instance, reconcile ambiguous prior
+attempts and explicitly authorize a fresh registered identity.
+
+Read-only review of the public Router main file
+crates/relay-http/src/lib.rs (blob 2469e0e9d6ad3863062e12d62fdb40a2d5da50a9)
+still shows HttpUpstream::send transmitting x-client-request-id but
+constructing UpstreamReply with only status and body. The returned
+authenticated correlation headers are not retained in that revision.
+The external Router integration must retain and check them against its
+assigned attempt, model, profile, registered Node instance and consent
+epoch **before** forwarding a successful response from a self-built
+route. A missing or conflicting head is an unknown outcome requiring
+reconciliation and routing withdrawal, not permission to retry or
+charge. An SSE head is not a terminal usage record. These changes and
+real Router/GPU/T10 acceptance are outside this local Node component;
+no other repository, production service, or commercial ledger is changed.

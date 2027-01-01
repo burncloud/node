@@ -74,9 +74,16 @@ async fn serve_with_engine(
 ) -> Result<()> {
     #[cfg(not(feature = "inference"))]
     ensure!(
-        !["PORT", "MODEL", "SHA256", "KEY_FILE", "MAX_TOKENS"]
-            .iter()
-            .any(|suffix| std::env::var_os(format!("BURNCLOUD_WORKER_{suffix}")).is_some()),
+        ![
+            "PORT",
+            "MODEL",
+            "SHA256",
+            "KEY_FILE",
+            "MAX_TOKENS",
+            "ATTEMPT_LIMIT"
+        ]
+        .iter()
+        .any(|suffix| std::env::var_os(format!("BURNCLOUD_WORKER_{suffix}")).is_some()),
         "this peer-only build cannot serve a shared Worker"
     );
     let url = reqwest::Url::parse(&base_url()).context("invalid BURNCLOUD_HOST")?;

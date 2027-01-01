@@ -392,7 +392,15 @@ fn assert_no_test_capability(root: &Path, ticket: &str, cap: &str) -> Result<()>
                 meta.len() <= 128 * MIB as u64,
                 "unexpected oversized test output"
             );
-            let bytes = std::fs::read(&p)?;
+            let kind = if p.file_name().is_some_and(|name| name == ".daemon.lock") {
+                "daemon lock"
+            } else if p.extension().is_some_and(|ext| ext == "lock") {
+                "transfer lock"
+            } else {
+                "ordinary test cache file"
+            };
+            let bytes = std::fs::read(&p)
+                .with_context(|| format!("read {kind} during persistence audit"))?;
             assert!(!bytes.windows(ticket.len()).any(|x| x == ticket.as_bytes()));
             assert!(!bytes.windows(cap.len()).any(|x| x == cap.as_bytes()));
         }
@@ -3036,7 +3044,10 @@ async fn concurrent_same_weight_install_is_single_transaction_and_warm_verify_is
     assert_eq!(done["last"]["reused_bytes"], 0);
     assert_eq!(sent.load(Ordering::Relaxed), data.len() as u64);
     assert_eq!(
-        tokio::fs::read(receiver.blob(&hash)).await?.as_slice(),
+        tokio::fs::read(receiver.blob(&hash))
+            .await
+            .context("read the completed verified test blob")?
+            .as_slice(),
         data.as_ref()
     );
     receiver.verify("single-install", &hash).await?;
@@ -3060,10 +3071,17 @@ async fn concurrent_same_weight_install_is_single_transaction_and_warm_verify_is
         .await?;
     assert_eq!(again.status(), StatusCode::BAD_REQUEST);
     assert_eq!(sent.load(Ordering::Relaxed), data.len() as u64);
-    assert_no_test_capability(tmp.path(), &ticket, &cap)?;
     sessions.abort_all();
     seed.close().await;
-    receiver.kill().await?;
+    receiver
+        .kill()
+        .await
+        .context("stop the first test receiver before persistence audit")?;
+    // Windows enforces byte-range locks on the daemon/transfer lock files.
+    // Inspect every persisted file after the owned process has exited,
+    // rather than reading an actively locked file or skipping it.
+    assert_no_test_capability(tmp.path(), &ticket, &cap)
+        .context("first stopped receiver persistence audit")?;
     let receiver = Daemon::with_mode(&target, None, None, None, Some("receive-direct")).await?;
     let warm = receiver
         .post("verify", json!({"model":"single-install"}))
@@ -3077,7 +3095,9 @@ async fn concurrent_same_weight_install_is_single_transaction_and_warm_verify_is
     assert_eq!(warm_status["active"], json!([]));
     assert!(warm_status["last"].is_null());
     // Reject a tampered warm copy without seeking a source or activating it.
-    damage(&receiver.blob(&hash), 4 * MIB + 64).await?;
+    damage(&receiver.blob(&hash), 4 * MIB + 64)
+        .await
+        .context("tamper only the test-owned warm blob")?;
     let invalid = receiver
         .client
         .post(format!("{}/api/verify", receiver.url))
@@ -3086,6 +3106,12 @@ async fn concurrent_same_weight_install_is_single_transaction_and_warm_verify_is
         .await?;
     assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
     assert_eq!(receiver.status().await?["downloaded"], 0);
+    receiver
+        .kill()
+        .await
+        .context("stop the warm test receiver before persistence audit")?;
+    assert_no_test_capability(tmp.path(), &ticket, &cap)
+        .context("restarted stopped receiver persistence audit")?;
     eprintln!(
         "concurrent same-weight install: one transaction, {} new direct bytes, zero origin; restarted warm verification: zero new payload; corrupted warm bytes refused",
         data.len()

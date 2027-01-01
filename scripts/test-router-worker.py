@@ -348,6 +348,96 @@ def assert_real(response):
 
 
 
+def attempt_capacity_probe(server, key, report):
+    """Real, deliberately small process-local replay book, existing pinned weights.
+    No untrusted Router, future fee, automatic process reset or replay authority.
+    """
+    server.stop()
+    server.env["BURNCLOUD_WORKER_ATTEMPT_LIMIT"] = "2"
+    server.start()
+    worker = locate_worker(server)
+    before = ready(worker,key,False)
+    def snapshot(consumed, state, expected_ready):
+        listing = ready(worker,key,expected_ready)
+        c = listing.get("burncloud_chat_attempt_capacity")
+        require(c == {"schema":1,"limit":2,"consumed":consumed,
+            "remaining":2-consumed,"retire_at_remaining":1,"state":state},
+            "incorrect bounded attempt-capacity observation")
+        owner = server.checked("/api/worker/consent")
+        require(owner.get("chat_attempt_capacity")==c and owner["ready"] is expected_ready,
+                "owner and authenticated capacity disagree")
+        return c
+    initial = snapshot(0,"available",False)
+    activate_with_fresh_guard(server,worker,key)
+    require_zero_shared_usage(server)
+    pin = {"X-BurnCloud-Model-SHA256":"sha256:"+CHAT_SHA}
+    a="10000000-0000-4000-8000-000000000001"
+    b="10000000-0000-4000-8000-000000000002"
+    c="10000000-0000-4000-8000-000000000003"
+    usage_before=shared_usage(server)
+    code,body,head=send(worker,PATH,payload(4),key=key,
+        headers={**pin,"x-client-request-id":a},correlation=True)
+    tokens=assert_real((code,body))
+    assert_shared_chat_delta(usage_before,shared_usage(server),body["usage"])
+    require(head["x-client-request-id"]==a,"first attempt head not correlated")
+    warning=snapshot(1,"retire-recommended",True)
+    usage_before=shared_usage(server)
+    streamed=payload(16,True)
+    streamed["stream_options"]={"include_usage":True}
+    status,raw,sse_head=send(worker,PATH,streamed,key=key,stream=True,
+        headers={**pin,"x-client-request-id":b},correlation=True)
+    require(status==200 and "data: [DONE]" in raw and sse_head["x-client-request-id"]==b,
+            "last admitted attempt was interrupted by capacity exhaustion")
+    frames=[json.loads(line[6:]) for line in raw.splitlines()
+            if line.startswith("data: ") and line!="data: [DONE]"]
+    usage=[frame["usage"] for frame in frames if isinstance(frame.get("usage"),dict)]
+    require(len(usage)==1 and usage[0]["completion_tokens"]>0,"missing final SSE usage")
+    assert_meter(usage[0])
+    assert_shared_chat_delta(usage_before,shared_usage(server),usage[0])
+    tokens+=usage[0]["total_tokens"]
+    full=snapshot(2,"exhausted",False)
+    before=wait_state(server,lambda s:s["state"]["active"]==0 and s["state"]["queued"]==0)
+    accounted=shared_usage(server)
+    for extras,status,code in [
+        ({"x-client-request-id":a},409,"worker_attempt_replayed"),
+        ({"x-client-request-id":c},503,"worker_attempt_capacity"),
+        ({},503,"worker_attempt_capacity"),
+    ]:
+        actual,error=send(worker,PATH,payload(),key=key,headers={**pin,**extras})
+        require(actual==status and error.get("error",{}).get("code")==code,
+                "attempt history eviction or exhausted legacy bypass")
+        require(server.checked("/api/admission")==before and shared_usage(server)==accounted,
+                "exhausted refusal changed admission or usage")
+    server.checked("/api/worker/consent",{"accepting_shared_work":False})
+    closed_before=server.checked("/api/admission")
+    fresh=owner_guard(server)
+    code,error=server.request("/api/worker/consent",{
+        "accepting_shared_work":True,"expected_owner_guard":fresh,"lease_seconds":60})
+    require(code==503 and error.get("error",{}).get("code")=="worker_attempt_capacity",
+            "owner reactivation bypassed exhausted attempt history")
+    require(server.checked("/api/admission")==closed_before and shared_usage(server)==accounted,
+            "exhausted reactivation warmed or admitted work")
+    snapshot(2,"exhausted",False)
+    # Fixture restart only: no automatic resume and no inference after it.
+    server.stop()
+    server.start()
+    worker=locate_worker(server)
+    restarted=snapshot(0,"available",False)
+    require_zero_shared_usage(server)
+    require(server.checked("/api/worker/consent")["accepting_shared_work"] is False,
+            "restart restored owner authorization")
+    require(send(worker,PATH,payload(),key=key,headers={**pin,"x-client-request-id":a})[0]==503,
+            "restart authorized a previous attempt")
+    report["attempt_capacity_observation"]={
+        "scope":"actual same-host pinned CPU Worker; controlled limit2, not actual Router/24h/durable replay",
+        "initial":initial,"warning":warning,"exhausted":full,"restart_closed":restarted,
+        "last_real_sse_terminal":True,"two_terminal_jobs":accounted["chat"]["completed_jobs"]==2,
+        "new_and_legacy_refused_without_admission_or_usage":True,"duplicate_remained_refused":True,
+        "same_process_owner_reactivation_refused":True,"fresh_process_did_not_autoroute":True,
+    }
+    return tokens
+
+
 def queue_drain_probe(server, worker, key, report):
     """Observe real active+full queue, reject a fourth request, then drain.
 
@@ -1121,9 +1211,11 @@ def main():
                     server.checked("/api/worker/consent",{"accepting_shared_work":True})
                     ready(worker,key)
                 require("ready" not in server.checked("/v1/models"),"normal local catalog altered")
+                tokens+=attempt_capacity_probe(server,key,report)
                 report.update(passed=True,actual_completed_tokens_subset=tokens,
                               checks=["partial/non-private key config and wrong weight pin refused","separate opt-in listener","exact alias","auth incl duplicate","local-only",
                                       "no management routes","bounded input","Router default tier real JSON/SSE with exact meter details; non-default rejected",
+                                      "bounded process-local attempt capacity advertises withdrawal, actual last SSE completes; new and legacy at capacity refused without admission/usage; explicit same-process reactivation refused and restart is closed",
                                       "actual owner-local completed shared terminal token counters agree with JSON and SSE; exclude warmup and refusals; reset after restart",
                                       "actual full shared queue HTTP 429 without admission/usage and owner pause HTTP 503/drain/resume","explicit shared consent",
                                       "actual local owner activation guarded by exact instance, revision and model pin; stale/malformed/refused requests do not warm up, reopen or count work",
