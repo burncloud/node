@@ -711,6 +711,7 @@ fn preflight_engine_view(
     let storage = observe_engine_storage(&selection, &cache, &dest)?;
     Ok(json!({
         "device":device_preflight(backend,hardware),
+        "device_reason":backend.is_cuda().then(||crate::hardware::cuda_candidate_reason(hardware)),
         "storage":match storage {
             Some(estimate)=>estimate.public()?,
             None=>json!({"status":"existing-install-unverified","space_is_snapshot":true}),
@@ -1000,6 +1001,7 @@ pub(crate) fn ui_plan(
                 preflight_engine_view(backend, hardware).unwrap_or_else(|_| {
                     json!({
                         "device":device_preflight(backend,hardware),
+                        "device_reason":backend.is_cuda().then(||crate::hardware::cuda_candidate_reason(hardware)),
                         "storage":{"status":"unavailable","space_is_snapshot":true},
                         "scope":"read-only conservative local deployment preflight unavailable"
                     })

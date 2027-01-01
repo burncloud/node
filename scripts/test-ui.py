@@ -188,6 +188,26 @@ def test(args, base, runtime, capture_dir=None):
                 return n;
             }''')
             assert count==3 and api(base, '/api/engine/install')['phase']=='idle'
+            cuda_hardware_controls=page.evaluate('''() => {
+                const v={schema:1,profile:'qwen3-4b',backend:'cuda13',status:'cold-hardware-estimate-observed',
+                    device_reason:'cuda-candidate-observed',driver_branch_minimum:620,available_gpu_bytes:6*1024**3,required_gpu_bytes:6*1024**3,
+                    available_host_bytes:4*1024**3,required_host_bytes:4*1024**3,actual_gpu_execution_verified:false,observation_is_snapshot:true};
+                const view=el('div','');showFixedCudaColdHardware(view,v);
+                if(view.dataset.fixedCudaColdHardware!=='cold-hardware-estimate-observed'||!view.textContent.includes('real full-GPU inference still required'))throw Error('hardware estimate not shown');
+                let n=1;
+                for(const reason of Object.keys(cudaDeviceReasons).filter(r=>r!=='cuda-candidate-observed')){
+                    const bad={...v,device_reason:reason,status:'cold-hardware-ineligible-or-unobserved'};view.replaceChildren();showFixedCudaColdHardware(view,bad);
+                    if(view.dataset.fixedCudaColdHardware!==bad.status||!view.textContent.includes('do not begin full cold deployment'))throw Error('reason missing');n++;
+                }
+                for(const bad of [{...v,available_gpu_bytes:6*1024**3-1},{...v,available_host_bytes:null},{...v,actual_gpu_execution_verified:true},{...v,device_reason:'untrusted'}]){
+                    view.replaceChildren();showFixedCudaColdHardware(view,bad);
+                    if(view.dataset.fixedCudaColdHardware!=='unavailable')throw Error('inconsistent preflight accepted');n++;
+                }
+                if(enginePreflightAllows({backend:'cuda13',local_preflight:{device:'cuda-candidate-observed',device_reason:'driver-branch-below-required',storage:{status:'cold-capacity-observed',cache_required_if_cold:1,install_required:1,cache_available:2,install_available:2,same_capacity_group:true,space_is_snapshot:true}}}))throw Error('inconsistent device allowed');n++;
+                return n;
+            }''')
+            assert cuda_hardware_controls==16
+            passed('fixed CUDA cold hardware preflight displays specific refusal without claiming GPU readiness')
             # A terminal receipt carries its own transfer accounting; the
             # network-wide 'last' is allowed to represent another request.
             binding_controls=page.evaluate('''() => {

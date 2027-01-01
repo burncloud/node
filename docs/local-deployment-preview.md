@@ -78,3 +78,17 @@ stops deployment. The projection does not contain source identities, raw
 errors or credentials. No new authorization is issued. Controlled concurrent
 local receiver tests use two synthetic verified weights; no WAN, GPU, service
 issuer or commercial acceptance follows from that component test.
+
+## Complete fixed 4B hardware estimate before engine install
+
+The read-only complete-cold plan distinguishes probe busy/missing/invalid,
+no observed device, visibility filters, ambiguous device choice, unverified
+compute/MIG range, unknown versus below-threshold driver, and no available
+GPU memory. The fixed CUDA 4B sample additionally checks at least 6 GiB
+observed free GPU memory and 4 GiB observed host headroom even without an
+active engine. Neither threshold estimates model compatibility or reserves
+capacity. A missing observation is not labelled incompatible. The UI shows
+why the complete cold path should not begin, and separately displays the
+standalone engine preflight. No new source authorization or fallback is
+created; real engine start, weight verification and full GPU offload remain
+required. No driver, OS or device setting is changed.

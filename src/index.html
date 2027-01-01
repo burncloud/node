@@ -1461,11 +1461,50 @@ function engineStoragePreflightAllows(s) {
   }
   return s.cache_available>=cache&&s.install_available>=s.install_required;
 }
+const cudaDeviceReasons=Object.freeze({
+  'gpu-visibility-filtered':'设备可见性已过滤；核对明确设备选择。|Device visibility is filtered; verify explicit device selection.',
+  'gpu-probe-busy':'设备探测忙；稍后刷新，不开始大包下载。|Device probe busy; refresh shortly, no large download.',
+  'gpu-probe-tool-unavailable':'未找到受支持的 NVIDIA 驱动探测工具；请核对驱动安装。|NVIDIA driver probe tool not found; verify driver installation.',
+  'gpu-probe-failed-or-unverified':'NVIDIA 探测失败或数据无效；请核对驱动并刷新。|NVIDIA probe failed or returned invalid data; verify driver and refresh.',
+  'no-nvidia-device-observed':'探测未观察到 NVIDIA 设备。|No NVIDIA device observed by the probe.',
+  'multiple-devices-unselected':'观察到多个设备；此固定样本尚需明确单卡选择。|Multiple devices observed; explicit single-device selection is required for this sample.',
+  'gpu-selection-or-capability-unverified':'计算能力、设备序号或 MIG 条件未满足保守范围。|Compute capability, device index or MIG is outside the conservative observed range.',
+  'driver-version-unobserved':'驱动版本无法核对。|Driver version could not be verified.',
+  'driver-branch-below-required':'驱动低于 CUDA 13.5 的保守 R620 规划线；请核对兼容驱动。|Driver is below the conservative CUDA 13.5 R620 planning threshold; check compatible driver.',
+  'no-free-gpu-memory':'当前没有可用显存。|No free GPU memory currently observed.',
+  'cuda-candidate-observed':'观察到 CUDA 候选设备，安装后仍须实际探测。|CUDA candidate observed; actual device probe still required.'
+});
+function validCudaColdHardware(v) {
+  if(!supportKeys(v,['schema','profile','backend','status','device_reason','driver_branch_minimum','available_gpu_bytes','required_gpu_bytes','available_host_bytes','required_host_bytes','actual_gpu_execution_verified','observation_is_snapshot'])||
+    v.schema!==1||v.profile!=='qwen3-4b'||v.backend!=='cuda13'||!Object.hasOwn(cudaDeviceReasons,v.device_reason)||
+    v.driver_branch_minimum!==620||v.required_gpu_bytes!==6*1024**3||v.required_host_bytes!==4*1024**3||
+    v.actual_gpu_execution_verified!==false||v.observation_is_snapshot!==true||
+    ![v.available_gpu_bytes,v.available_host_bytes].every(n=>n===null||(Number.isSafeInteger(n)&&n>=0))||
+    !['cold-hardware-estimate-observed','cold-hardware-ineligible-or-unobserved'].includes(v.status))return false;
+  if(v.device_reason==='cuda-candidate-observed'&&!(v.available_gpu_bytes>0))return false;
+  const enough=v.device_reason==='cuda-candidate-observed'&&v.available_gpu_bytes!==null&&v.available_gpu_bytes>=v.required_gpu_bytes&&
+    v.available_host_bytes!==null&&v.available_host_bytes>=v.required_host_bytes;
+  return enough===(v.status==='cold-hardware-estimate-observed');
+}
+function showFixedCudaColdHardware(row,v) {
+  row.dataset.fixedCudaColdHardware='unavailable';
+  if(!validCudaColdHardware(v)){
+    row.append(el('div','muted',t('完整4B硬件预检无法核对。|Complete 4B hardware estimate unavailable.')));return;
+  }
+  row.dataset.fixedCudaColdHardware=v.status;
+  const available=n=>n===null?t('未知|Unknown'):size(n);
+  row.append(el('div','muted',t(cudaDeviceReasons[v.device_reason])));
+  row.append(el('div','muted details',t('4B 显存最低估算 |4B GPU memory estimate ')+size(v.required_gpu_bytes)+' · '+t('当前可用|Available')+' '+available(v.available_gpu_bytes)));
+  row.append(el('div','muted details',t('4B 主机内存最低估算 |4B host memory estimate ')+size(v.required_host_bytes)+' · '+t('当前可用|Available')+' '+available(v.available_host_bytes)));
+  row.append(el('div',v.status==='cold-hardware-estimate-observed'?'muted':'warn',v.status==='cold-hardware-estimate-observed'?
+    t('硬件估算通过，仍须安装后真实全GPU推理。|Hardware estimate passes; real full-GPU inference still required after installation.'):
+    t('完整4B硬件条件不足或未知，不应开始完整冷部署。|Complete 4B hardware conditions insufficient or unknown; do not begin full cold deployment.')));
+}
 function enginePreflightAllows(choice) {
   const p=choice?.local_preflight,s=p?.storage;
   if(!engineStoragePreflightAllows(s))return false;
   if(s.status==='existing-install-unverified')return true;
-  if(choice.backend==='cuda13')return p.device==='cuda-candidate-observed';
+  if(choice.backend==='cuda13')return p.device==='cuda-candidate-observed'&&p.device_reason==='cuda-candidate-observed';
   return choice.backend==='cpu'?p.device==='cpu-package':choice.backend==='vulkan'&&p.device==='vulkan-probe-required';
 }
 function showLocalEnginePreflight(row,choice) {
@@ -1476,7 +1515,8 @@ function showLocalEnginePreflight(row,choice) {
     'vulkan-probe-required':t('Vulkan 需安装后实际探测，未声称设备兼容。|Vulkan requires an actual post-install probe; compatibility not established.'),
     'cpu-package':t('CPU 包身份固定。|Pinned CPU package.')
   };
-  if(Object.hasOwn(device,p?.device))row.append(el('div','muted',device[p.device]));
+  if(choice.backend==='cuda13'&&Object.hasOwn(cudaDeviceReasons,p?.device_reason))row.append(el('div','muted',t(cudaDeviceReasons[p.device_reason])));
+  else if(Object.hasOwn(device,p?.device))row.append(el('div','muted',device[p.device]));
   if(s?.status==='existing-install-unverified') {
     row.append(el('div','muted',t('本机已有安装目录；仍须校验全部文件。|Existing local installation directory; full verification still required.')));
   } else if(['cold-capacity-observed','warm-cache-deferred','insufficient'].includes(s?.status)&&s.space_is_snapshot===true&&
@@ -1570,6 +1610,7 @@ function showFixedCudaColdSpace(plan,rows) {
   const v=plan.fixed_cuda_cold_space;
   const row=el('div','engineRow');row.dataset.fixedCudaColdSpace='unavailable';
   row.append(el('strong','',t('固定 4B 完整冷部署容量|Fixed 4B complete cold deployment capacity')));
+  showFixedCudaColdHardware(row,plan.fixed_cuda_cold_hardware);
   if(!validFixedCudaColdSpace(v,choice)){
     row.append(el('div','muted',t('完整冷部署容量无法核对；仅是预检，独立引擎安装另行评估。|Complete cold deployment capacity unavailable; independent engine installation is evaluated separately.')));
     rows.append(row);return;

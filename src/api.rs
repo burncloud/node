@@ -368,6 +368,7 @@ pub fn router(
                     if plan["choices"].as_array().is_some_and(|choices|
                         choices.iter().any(|choice| choice["backend"] == "cuda13"))
                     {
+                        plan["fixed_cuda_cold_hardware"] = crate::hardware::fixed_cuda_cold_hardware(&report.hardware);
                         plan["fixed_cuda_cold_space"] = crate::hardware::profile("qwen3-4b")
                             .and_then(|p| app.store.path(&p.digest()).ok())
                             .and_then(|path| crate::external_engine::install::fixed_cuda_cold_space(path.parent()?).ok())
