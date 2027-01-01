@@ -1,11 +1,11 @@
 name: Extended main candidate endurance (4 hours CPU)
 on:
   schedule:
-    - cron: '17 18 * * *' # 02:17 Asia/Shanghai
+    - cron: '17 18 * * *'
   workflow_dispatch:
     inputs:
       rust_run_id:
-        description: Successful Rust main push run ID on the current main history
+        description: Successful Rust main push run ID for this exact main SHA
         required: true
         type: string
 permissions:
@@ -13,7 +13,6 @@ permissions:
   actions: read
 jobs:
   select-key:
-    # Same repository, successful main push; never a PR/fork artifact.
     if: >-
       github.ref == 'refs/heads/main' &&
       (github.event_name == 'workflow_dispatch' || github.event_name == 'schedule')
@@ -48,10 +47,8 @@ jobs:
           import json, os, re, runpy, subprocess
           from pathlib import Path
 
-          verify = runpy.run_path("scripts/select-endurance-artifact.py")["verify_run"]
+          verify_run = runpy.run_path("scripts/select-endurance-artifact.py")["verify_run"]
           data = json.loads((Path(os.environ["RUNNER_TEMP"]) / "source-runs.json").read_text())
-          # Freeze selection to the trigger's main first-parent history. A
-          # newer main push finishing while this job starts cannot change it.
           commits = subprocess.check_output(
               ["git", "rev-list", "--first-parent", "HEAD"], text=True, timeout=20).splitlines()
           rank = {sha: i for i, sha in enumerate(commits)}
@@ -63,17 +60,22 @@ jobs:
               sha = run.get("head_sha")
               if type(run_id) is not int or run_id <= 0 or not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{40}", sha):
                   raise SystemExit("invalid source run identity")
-              if manual and str(run_id) != os.environ["REQUESTED_RUN"]:
-                  raise SystemExit("manual source run mismatch")
-              verify(run, str(run_id), sha, os.environ["GITHUB_REPOSITORY"])
+              if manual and (str(run_id) != os.environ["REQUESTED_RUN"] or sha != os.environ["GITHUB_SHA"]):
+                  raise SystemExit("manual source run must match exact main SHA")
+              verify_run(run, str(run_id), os.environ["GITHUB_SHA"] if manual else sha, os.environ["GITHUB_REPOSITORY"])
+              attempt = run.get("run_attempt")
+              if type(attempt) is not int or attempt <= 0:
+                  raise SystemExit("invalid source run attempt")
+              if attempt != 1:
+                  if manual:
+                      raise SystemExit("manual source run must be first attempt")
+                  continue
               if sha in rank:
                   eligible.append((rank[sha], -run_id, sha))
           if not eligible:
               raise SystemExit("no successful Rust push on the trigger main history")
           _, negative_id, source_sha = min(eligible)
           source_run_id = str(-negative_id)
-          # Outputs are immutable for this run; the original artifact must
-          # still pass the existing exact-ID, SHA and nonexpired checks.
           with open(os.environ["GITHUB_OUTPUT"], "a") as f:
               f.write(f"source_run_id={source_run_id}\nsource_sha={source_sha}\n")
           with open(os.environ["GITHUB_ENV"], "a") as f:
@@ -105,6 +107,7 @@ jobs:
           test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
           [[ "$SOURCE_RUN_ID" =~ ^[1-9][0-9]*$ ]]
           gh api "repos/$GITHUB_REPOSITORY/actions/runs/$SOURCE_RUN_ID" > "$RUNNER_TEMP/source-run.json"
+          python3 -c 'import json,sys; a=json.load(open(sys.argv[1])).get("run_attempt"); sys.exit(0 if type(a) is int and a == 1 else 1)' "$RUNNER_TEMP/source-run.json"
           gh api "repos/$GITHUB_REPOSITORY/actions/runs/$SOURCE_RUN_ID/artifacts?name=burncloud-node-linux-x86_64&per_page=100" > "$RUNNER_TEMP/candidate-artifacts.json"
           python3 scripts/select-endurance-artifact.py --metadata "$RUNNER_TEMP/candidate-artifacts.json" --source-run "$SOURCE_RUN_ID" --source-sha "$SOURCE_SHA" --run-metadata "$RUNNER_TEMP/source-run.json" --repository "$GITHUB_REPOSITORY" >> "$GITHUB_OUTPUT"
       - uses: actions/download-artifact@v4

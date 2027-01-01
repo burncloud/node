@@ -405,7 +405,7 @@ class Reuse(unittest.TestCase):
             def run(i, sha, **kw):
                 return dict({"id": i, "name": "Rust", "path": ".github/workflows/check.yml",
                              "event": "push", "status": "completed", "conclusion": "success",
-                             "head_branch": "main", "head_sha": sha,
+                             "head_branch": "main", "head_sha": sha, "run_attempt": 1,
                              "repository": ident, "head_repository": ident}, **kw)
             def execute(event, response, wanted=None, request="", sha=head):
                 f, output, env_file = p / "response", p / "out", p / "env"
@@ -437,12 +437,23 @@ class Reuse(unittest.TestCase):
                 ("schedule", {"workflow_runs": [run(100, green, head_repository={"full_name": "other/node", "id": 13})]}, None, ""),
                 ("schedule", {"workflow_runs": [run(100, green, path=".github/workflows/other.yml")]}, None, ""),
                 ("schedule", {"workflow_runs": [run(100, "x"*40)]}, None, ""),
-                ("workflow_dispatch", run(100, old), (100, old), "100"),
-                ("workflow_dispatch", run(100, green), (100, green), "100"),
+                ("workflow_dispatch", run(100, old), None, "100"),
+                ("workflow_dispatch", run(100, green), None, "100"),
+                ("workflow_dispatch", run(100, head), (100, head), "100"),
+                ("workflow_dispatch", run(100, head, run_attempt=2), None, "100"),
+                ("workflow_dispatch", run(100, head, run_attempt=True), None, "100"),
+                ("workflow_dispatch", run(100, head, run_attempt=None), None, "100"),
+                ("workflow_dispatch", {k: v for k, v in run(100, head).items() if k != "run_attempt"}, None, "100"),
+                ("workflow_dispatch", run(100, head, run_attempt="1"), None, "100"),
+                ("schedule", {"workflow_runs": [run(100, head, run_attempt=2), run(99, green)]}, (99, green), ""),
+                ("schedule", {"workflow_runs": [run(100, head, run_attempt=2)]}, None, ""),
+                ("schedule", {"workflow_runs": [run(100, head, run_attempt=False)]}, None, ""),
+                ("schedule", {"workflow_runs": [run(100, head, run_attempt=None)]}, None, ""),
+                ("schedule", {"workflow_runs": [{k: v for k, v in run(100, head).items() if k != "run_attempt"}]}, None, ""),
                 ("workflow_dispatch", run(100, future), None, "100"),
-                ("workflow_dispatch", run(100, old), None, "101"),
+                ("workflow_dispatch", run(100, head), None, "101"),
                 ("workflow_dispatch", run(100, old), None, "1/../../"),
-                ("workflow_dispatch", run(100, old, head_branch="release/test"), None, "100"),
+                ("workflow_dispatch", run(100, head, head_branch="release/test"), None, "100"),
                 ("workflow_run", run(100, old), None, "100"),
             ]
             for i, case in enumerate(cases):
