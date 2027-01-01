@@ -659,6 +659,122 @@ mod tests {
 
     #[cfg(windows)]
     #[tokio::test]
+    async fn authorized_cold_cache_receives_and_publishes_only_while_active() -> Result<()> {
+        use crate::{
+            p2p::{Network, lease::AuthorizedStage, stats::Limits},
+            transport::SeedTransport,
+        };
+        let temp = tempfile::tempdir()?;
+        let seed_root = temp.path().join("seed");
+        std::fs::create_dir_all(seed_root.join("blobs"))?;
+        let mut seed = Network::new_engine(seed_root.clone(), false, true)?;
+        let source = Arc::get_mut(&mut seed.service.0).context("fixture seed shared")?;
+        source.receive_only = false;
+        source.ephemeral_seed = Some(SeedTransport::PrivateIpv4(std::net::Ipv4Addr::LOCALHOST));
+        source.up = Limits::new(16 * 1024 * 1024);
+        let bytes = crate::store::test_gguf();
+        let digest = crate::p2p::hash(&bytes);
+        let size = u64::try_from(bytes.len())?;
+        std::fs::write(
+            seed_root
+                .join("blobs")
+                .join(format!("sha256-{}", raw(&digest)?)),
+            &bytes,
+        )?;
+        let links = json!([seed.share_ephemeral_blob(&digest, size).await?]);
+        let content = Ticket::decode(links[0].as_str().unwrap())?.content;
+        let resource = WireResource {
+            digest: digest.clone(),
+            bytes: size,
+            legacy_only: true,
+            source_version: "fixture".into(),
+        };
+        let owner = own_store(&temp.path().canonicalize()?.join("cold-private"))?;
+        let store = Store::new_authorized_receiver(owner.path.clone())?;
+        let path = store.path(&digest)?;
+        assert!(std::fs::read_dir(path.parent().unwrap())?.next().is_none());
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let fetch = |size| {
+            store
+                .network
+                .receive_model(&store, ALIAS, &links, false, Some((&digest, size)), &tx)
+        };
+        assert!(fetch(size + 1).await.is_err());
+        assert!(store.get(ALIAS).await.is_err());
+        let mut table_seen = false;
+        let received = {
+            let receive = fetch(size);
+            tokio::pin!(receive);
+            loop {
+                tokio::select! {
+                    result = &mut receive => break result?,
+                    p = rx.recv() => {
+                        if p.context("progress closed")?["status"] == "downloading verified pieces" && !table_seen {
+                            let table = std::fs::read(path.with_extension("swarm.hashes"))?;
+                            assert_eq!(table, Sha256::digest(&bytes).to_vec());
+                            table_seen = true;
+                        }
+                    }
+                }
+            }
+        };
+        assert!(table_seen);
+        assert_eq!(
+            std::fs::metadata(path.with_extension("swarm.task"))?.len(),
+            32
+        );
+        assert!(!path.with_extension("swarm.hashes").exists());
+        assert!(!path.with_extension("swarm.part").exists());
+        let accounting = received
+            .accounting
+            .as_ref()
+            .context("missing cold receipt")?;
+        let (_, receipt) = verify_part(&path, &resource, &content, accounting).await?;
+        assert_eq!(receipt.peer_bytes, size);
+        assert_eq!(receipt.reused_bytes, 0);
+        assert_eq!(receipt.origin_bytes, 0);
+        let held = hold_verified_resource(&path, &resource, &content).await?;
+        assert_eq!(
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&path)
+                .err()
+                .context("writer allowed")?
+                .raw_os_error(),
+            Some(32)
+        );
+        let _lock = received.lock;
+        let binding = crate::p2p::lease::tests::wire::tests::fixture_binding()?;
+        for mode in ["expiry", "revoke", "success"] {
+            let manifest = store.prepare_new_manifest(received.model.clone()).await?;
+            assert!(store.get(ALIAS).await.is_err());
+            let (publisher, notices) = status_channel(notice(&binding, 1, ProviderStatus::Active));
+            let expires =
+                Instant::now() + Duration::from_secs(if mode == "expiry" { 0 } else { 10 });
+            if mode == "revoke" {
+                assert!(publisher.publish(&notice(&binding, 1, ProviderStatus::Revoked)));
+            }
+            let stage = AuthorizedStage {
+                value: manifest,
+                binding: binding.clone(),
+                generation: 1,
+                expires,
+                notices,
+            };
+            let result = stage.publish(|manifest| {
+                held.verify()?;
+                owner.publish_manifest(manifest, expires)
+            });
+            assert_eq!(result.is_ok(), mode == "success");
+            assert_eq!(store.get(ALIAS).await.is_ok(), mode == "success");
+        }
+        assert_eq!(store.get(ALIAS).await?.digest, digest);
+        assert_eq!(std::fs::read(&path)?, bytes);
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
     async fn verified_model_hold_spans_delayed_activation_and_manifest_commit() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let root = temp.path().canonicalize()?.join("authorized-private");
