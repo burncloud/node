@@ -19,7 +19,8 @@ param(
     [ValidateSet('smollm2-135m','qwen3-4b-q4km')][string]$ChatProfile='smollm2-135m',
     [ValidateRange(0,86400)][int]$EnduranceSeconds=0,
     [switch]$DurabilityEvidence,
-    [ValidateRange(60,85)][int]$ThermalLimitC=83
+    [ValidateRange(60,85)][int]$ThermalLimitC=83,
+    [ValidateRange(50,80)][int]$SharedThermalLimitC
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -38,6 +39,8 @@ if ($ProductAnswerOnly -and ($StartupDiagnosticOnly -or $EnduranceSeconds -gt 0 
 if ($SharedWorkerOnly -and ($ProductAnswerOnly -or $StartupDiagnosticOnly -or $EnduranceSeconds -gt 0 -or $DurabilityEvidence -or $Backend -ne 'cuda13' -or $ChatProfile -ne 'qwen3-4b-q4km' -or $PSBoundParameters.ContainsKey('Embed') -or $PSBoundParameters.ContainsKey('ArchiveDirectory'))) {
     throw 'SharedWorkerOnly requires pinned Qwen3-4B, installed cuda13, and excludes other modes or import archives'
 }
+if ($SharedWorkerOnly -and -not $PSBoundParameters.ContainsKey('SharedThermalLimitC')) { throw 'SharedWorkerOnly requires explicit owner-selected SharedThermalLimitC (50-80)' }
+if (-not $SharedWorkerOnly -and $PSBoundParameters.ContainsKey('SharedThermalLimitC')) { throw 'SharedThermalLimitC requires SharedWorkerOnly' }
 if (-not $ProductAnswerOnly -and -not $SharedWorkerOnly -and [string]::IsNullOrWhiteSpace($Embed)) { throw 'Embed is required for the full pilot' }
 function Require([bool]$Condition, [string]$Message) {
     if (-not $Condition) { throw $Message }
@@ -248,7 +251,7 @@ function GpuMemory([int]$ProcessId) {
                 Where-Object { $_.Name -match ("^pid_"+$ProcessId+"_") })
             $values=@($rows | ForEach-Object { [long]$_.DedicatedUsage } | Where-Object { $_ -gt 0 })
             if ($values.Count -gt 0) {
-                return [ordered]@{source='windows-wddm-process-dedicated';dedicated_bytes=($values | Measure-Object -Maximum).Maximum}
+                return [ordered]@{source='windows-wddm-process-dedicated';dedicated_bytes=[long](($values | Measure-Object -Maximum).Maximum)}
             }
         } catch { } # Missing WDDM provider is not a successful observation.
         Start-Sleep -Seconds 1
@@ -627,13 +630,28 @@ function Shared-Delta([object]$Before,[object]$After,[object]$Usage) {
 function Shared-Same([object]$A,[object]$B) {
     foreach ($name in @('jobs','input','output','embedding_jobs','embedding_input')) { Require ($A.$name -eq $B.$name) 'Non-shared or refused work changed owner counters' }
 }
-function Shared-JsonTerminal([object]$Data,[string]$Alias) {
-    Require ($Data.model -ceq $Alias -and @($Data.choices).Count -eq 1 -and $Data.choices[0].finish_reason -in @('stop','length') -and $Data.choices[0].message.content -is [string] -and -not [string]::IsNullOrWhiteSpace($Data.choices[0].message.content)) 'Missing real Worker JSON completion'
-    Require ($null -ne $Data.PSObject.Properties['burncloud_token_observation']) 'Missing or invalid fixed Qwen token observation'
-    Shared-ObservedTerminal $Data.usage $Data.burncloud_token_observation $Data.choices[0].finish_reason
+function Shared-FixedAnswer([string]$Text,[string]$Finish) {
+    # Check exact unmodified visible text (no normalization or stripping).
+    Require ($Finish -ceq 'stop' -and $Text -cmatch '\A[ \t\r\n]*\{[ \t\r\n]*"answer"[ \t\r\n]*:[ \t\r\n]*56[ \t\r\n]*\}[ \t\r\n]*\z') 'Fixed shared JSON answer or finish differs'
 }
-function Shared-SseTerminal([string]$Raw,[string]$Alias) {
-    $done=$false;$usage=$null;$finish=$false;$finishReason=$null;$textSeen=$false
+function Shared-NoReasoning([object]$Message) {
+    foreach ($n in @('thinking','reasoning_content')) {
+        if ($Message.PSObject.Properties[$n]) { Require ([string]::IsNullOrEmpty([string]$Message.$n)) 'Separate shared thinking present' }
+    }
+}
+function Shared-JsonTerminal([object]$Data,[string]$Alias,[bool]$Fixed=$false) {
+    Require ($Data.model -ceq $Alias -and @($Data.choices).Count -eq 1 -and $Data.choices[0].finish_reason -in @('stop','length') -and $Data.choices[0].message.content -is [string] -and -not [string]::IsNullOrWhiteSpace($Data.choices[0].message.content)) 'Missing real Worker JSON completion'
+    Shared-NoReasoning $Data.choices[0].message
+    if ($Fixed) { Shared-FixedAnswer $Data.choices[0].message.content $Data.choices[0].finish_reason }
+    Require ($null -ne $Data.PSObject.Properties['burncloud_token_observation']) 'Missing or invalid fixed Qwen token observation'
+    $u=Shared-ObservedTerminal $Data.usage $Data.burncloud_token_observation $Data.choices[0].finish_reason
+    # Only retain the already accepted fixed synthetic answer; never a
+    # failed response, arbitrary input, raw thinking or a customer prompt.
+    if ($Fixed) { $u['fixed_answer']=[string]$Data.choices[0].message.content }
+    $u
+}
+function Shared-SseTerminal([string]$Raw,[string]$Alias,[bool]$Fixed=$false) {
+    $done=$false;$usage=$null;$finish=$false;$finishReason=$null;$textSeen=$false;$text=[Text.StringBuilder]::new()
     Require ($Raw.Length -le 2000000) 'Unexpected Worker SSE size'
     foreach ($line in ($Raw -split '\r?\n')) {
         if ($line -eq '') { continue }
@@ -650,14 +668,19 @@ function Shared-SseTerminal([string]$Raw,[string]$Alias) {
             Require ($null -eq $usage -and -not $finish -and @($f.choices).Count -eq 1) 'Unexpected Worker SSE choice'
             Require (-not $f.PSObject.Properties['burncloud_token_observation']) 'Premature Worker token observation'
             $ch=$f.choices[0]
-            if ($ch.delta.PSObject.Properties['content'] -and $ch.delta.content -is [string] -and -not [string]::IsNullOrWhiteSpace($ch.delta.content)) { $textSeen=$true }
+            Shared-NoReasoning $ch.delta
+            if ($ch.delta.PSObject.Properties['content'] -and $ch.delta.content -is [string]) {
+                $null=$text.Append($ch.delta.content)
+                if (-not [string]::IsNullOrWhiteSpace($ch.delta.content)) { $textSeen=$true }
+            }
             if ($null -ne $ch.finish_reason) { Require ($ch.finish_reason -in @('stop','length')) 'Unexpected Worker SSE terminal';$finish=$true;$finishReason=$ch.finish_reason }
         }
     }
     Require ($done -and $finish -and $textSeen -and $null -ne $usage) 'Incomplete real Worker SSE completion'
+    if ($Fixed) { Shared-FixedAnswer ($text.ToString()) $finishReason; $usage['fixed_answer']=$text.ToString() }
     $usage
 }
-function Shared-Request([string]$Path,[object]$Body=$null,[bool]$Authenticated=$true,[string]$Pin='') {
+function Shared-Request([string]$Path,[object]$Body=$null,[bool]$Authenticated=$true,[string]$Pin='',[string]$Trace='') {
     Require ($script:workerBase -match '^http://127\.0\.0\.1:[1-9][0-9]{0,4}$' -and $script:workerBase -cne $script:base -and $Path -in @('/v1/models','/v1/chat/completions','/api/worker/consent')) 'Invalid isolated Worker endpoint'
     $method=if ($null -eq $Body) {[Net.Http.HttpMethod]::Get} else {[Net.Http.HttpMethod]::Post}
     $request=[Net.Http.HttpRequestMessage]::new($method,$script:workerBase+$Path)
@@ -665,11 +688,24 @@ function Shared-Request([string]$Path,[object]$Body=$null,[bool]$Authenticated=$
     try {
         if ($Authenticated) { $request.Headers.Authorization=[Net.Http.Headers.AuthenticationHeaderValue]::new('Bearer',$script:workerFixtureKey) }
         if ($Pin) { $request.Headers.Add('X-BurnCloud-Model-SHA256','sha256:'+$Pin) }
+        if ($Trace) {
+            Require ($Path -ceq '/v1/chat/completions' -and $Authenticated -and $Trace -cmatch '^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$') 'Invalid synthetic attempt trace'
+            $request.Headers.Add('x-client-request-id',$Trace)
+        }
         if ($null -ne $Body) { $request.Content=[Net.Http.StringContent]::new(($Body|ConvertTo-Json -Compress -Depth 8),[Text.Encoding]::UTF8,'application/json') }
         $response=$script:http.SendAsync($request).GetAwaiter().GetResult()
         $raw=$response.Content.ReadAsStringAsync().GetAwaiter().GetResult()
         Require ($raw.Length -le 2000000) 'Unexpected Worker response size'
-        [ordered]@{status=[int]$response.StatusCode;raw=$raw}
+        $binding=@{}
+        if ($Trace -and [int]$response.StatusCode -eq 200) {
+            foreach ($name in @('x-client-request-id','x-burncloud-model-sha256','x-burncloud-serving-profile-sha256','x-burncloud-worker-instance','x-burncloud-worker-consent-epoch')) {
+                Require ($response.Headers.Contains($name)) 'Missing correlated Worker response header'
+                $values=@($response.Headers.GetValues($name))
+                Require ($values.Count -eq 1) 'Duplicate correlated Worker response header'
+                $binding[$name]=[string]$values[0]
+            }
+        }
+        [ordered]@{status=[int]$response.StatusCode;raw=$raw;binding=$binding}
     } finally {
         if ($null -ne $response) { $response.Dispose() }
         $request.Dispose()
@@ -680,14 +716,49 @@ function Shared-Catalog([string]$Alias,[bool]$Ready,[string]$Pin) {
     Require ($r.status -eq 200) 'Authenticated Worker catalog rejected'
     $d=$r.raw|ConvertFrom-Json
     Require ($d.burncloud_readiness_schema -eq 1 -and $d.ready -is [bool] -and $d.ready -eq $Ready) 'Unexpected Worker readiness'
+    Require ($d.burncloud_gpu_required -is [bool] -and $d.burncloud_gpu_required -and $d.burncloud_model_pin_required -is [bool] -and $d.burncloud_model_pin_required) 'Worker does not require full GPU and model pin'
+    Require ($null -ne $d.PSObject.Properties['burncloud_readiness_observation'] -and $null -ne $d.PSObject.Properties['burncloud_verified_serving_profile_sha256']) 'Authenticated readiness binding unavailable'
     if ($Ready) {
         Require (@($d.data).Count -eq 1 -and $d.data[0].id -ceq $Alias -and $d.data[0].burncloud_model_sha256 -ceq ('sha256:'+$Pin)) 'Worker advertised model pin mismatch'
-    } else { Require (@($d.data).Count -eq 0) 'Closed Worker advertised a model' }
+        $o=$d.burncloud_readiness_observation
+        Require ($null -ne $o -and @($o.PSObject.Properties).Count -eq 7 -and (Shared-Integer $o.schema) -eq 1 -and $o.instance_id -is [string] -and $o.instance_id -cmatch '^[0-9a-f]{32}$' -and $o.consent_epoch -is [string] -and $o.consent_epoch -cmatch '^[1-9][0-9]{0,19}$' -and $o.model_sha256 -ceq ('sha256:'+$Pin) -and $o.serving_profile_sha256 -is [string] -and $o.serving_profile_sha256 -cmatch '^sha256:[0-9a-f]{64}$' -and $o.serving_profile_sha256 -ceq $d.burncloud_verified_serving_profile_sha256 -and $o.gpu_required -is [bool] -and $o.gpu_required -and $o.full_gpu_offload_observed -is [bool] -and $o.full_gpu_offload_observed) 'Worker readiness binding is not fully verified'
+        $o
+    } else {
+        Require (@($d.data).Count -eq 0 -and $null -eq $d.burncloud_readiness_observation -and $null -eq $d.burncloud_verified_serving_profile_sha256) 'Closed Worker advertised model, profile or readiness binding'
+    }
 }
-function Shared-PhysicalChat([string]$Alias,[string]$Pin) {
+function Shared-Guard([object]$Consent,[string]$Pin,[int]$Limit) {
+    $g=$Consent.owner_activation_guard;$t=$Consent.cuda_thermal_admission
+    Require ($Consent.owner_activation_in_progress -is [bool] -and -not $Consent.owner_activation_in_progress -and $Consent.model_pin_required -is [bool] -and $Consent.model_pin_required -and $Consent.gpu_required -is [bool] -and $Consent.gpu_required) 'Owner activation or full GPU policy unavailable'
+    Require ($null -ne $g -and @($g.PSObject.Properties).Count -eq 4 -and (Shared-Integer $g.schema) -eq 1 -and $g.instance_id -is [string] -and $g.instance_id -cmatch '^[0-9a-f]{32}$' -and $g.revision -is [string] -and $g.revision -cmatch '^(0|[1-9][0-9]{0,19})$' -and $g.model_sha256 -ceq ('sha256:'+$Pin)) 'Invalid fresh owner activation guard'
+    Require ($null -ne $t -and @($t.PSObject.Properties).Count -eq 5 -and (Shared-Integer $t.schema) -eq 2 -and (Shared-Integer $t.ceiling_c) -ge 50 -and $t.ceiling_c -le 80 -and $Limit -ge 50 -and $Limit -le $t.ceiling_c) 'Explicit owner temperature exceeds permitted ceiling'
+    $g
+}
+function Shared-CheckBinding([object]$Observation,[object]$Guard,[object]$Consent,[int]$Limit) {
+    $t=$Consent.cuda_thermal_admission
+    Require ($Observation.instance_id -ceq $Guard.instance_id -and $Observation.consent_epoch -ceq $Guard.revision -and $Observation.model_sha256 -ceq $Guard.model_sha256 -and $Observation.serving_profile_sha256 -ceq $Consent.verified_serving_profile.profile_sha256 -and $Consent.verified_serving_profile.profile.full_gpu_offload_observed -is [bool] -and $Consent.verified_serving_profile.profile.full_gpu_offload_observed) 'Readiness does not bind current owner and verified GPU profile'
+    Require ($t.state -ceq 'safe' -and (Shared-Integer $t.limit_c) -eq $Limit -and (Shared-Integer $t.temperature_c) -lt $Limit) 'Owner thermal consent or fresh measurement mismatch'
+}
+function Shared-Hash([string]$Domain,[string[]]$Parts) {
+    # All parts are previously validated canonical ASCII IDs/digests/epochs.
+    # No secrets or raw process/attempt identifiers survive in the report.
+    $h=[Security.Cryptography.SHA256]::Create()
+    try { ([BitConverter]::ToString($h.ComputeHash([Text.Encoding]::UTF8.GetBytes($Domain+'|'+($Parts -join '|'))))).Replace('-','').ToLowerInvariant() } finally { $h.Dispose() }
+}
+function Shared-CheckHead([object]$Response,[object]$Observation,[string]$Trace) {
+    Require ($Response.status -eq 200 -and $Response.binding.Count -eq 5 -and $Response.binding['x-client-request-id'] -ceq $Trace -and $Response.binding['x-burncloud-model-sha256'] -ceq $Observation.model_sha256 -and $Response.binding['x-burncloud-serving-profile-sha256'] -ceq $Observation.serving_profile_sha256 -and $Response.binding['x-burncloud-worker-instance'] -ceq $Observation.instance_id -and $Response.binding['x-burncloud-worker-consent-epoch'] -ceq $Observation.consent_epoch) 'Correlated Worker head differs from fresh authenticated readiness'
+    [ordered]@{
+        readiness_sha256=(Shared-Hash 'burncloud-readiness-v1' @($Observation.instance_id,$Observation.consent_epoch,$Observation.model_sha256,$Observation.serving_profile_sha256))
+        response_binding_sha256=(Shared-Hash 'burncloud-readiness-v1' @($Response.binding['x-burncloud-worker-instance'],$Response.binding['x-burncloud-worker-consent-epoch'],$Response.binding['x-burncloud-model-sha256'],$Response.binding['x-burncloud-serving-profile-sha256']))
+        request_attempt_sha256=(Shared-Hash 'burncloud-attempt-v1' @($Trace))
+        response_attempt_sha256=(Shared-Hash 'burncloud-attempt-v1' @($Response.binding['x-client-request-id']))
+        serving_profile_sha256=$Observation.serving_profile_sha256
+    }
+}
+function Shared-PhysicalChat([string]$Alias,[string]$Pin,[int]$Limit) {
     $script:report.shared_worker_phase='closed-default'
     $wireAlias=$Alias+':latest'
-    $body=@{model=$wireAlias;messages=@(@{role='user';content='Say hello in one short sentence.'});max_tokens=64;temperature=0;seed=0;stream=$false}
+    $body=@{model=$wireAlias;messages=@(@{role='user';content='What is 7 times 8? Respond only with one JSON object having the numeric key "answer". No explanation.'});max_tokens=64;temperature=0;seed=0;top_p=1;think=$false;response_format=@{type='json_object'};stream=$false}
     $zero=[ordered]@{jobs=0;input=0;output=0;embedding_jobs=0;embedding_input=0}
     $consent=Json-Api '/api/worker/consent'
     Require ($consent.accepting_shared_work -eq $false -and $consent.ready -eq $false) 'Shared intake must start closed'
@@ -697,9 +768,14 @@ function Shared-PhysicalChat([string]$Alias,[string]$Pin) {
     Require ((Shared-Request '/v1/chat/completions' $body $true $Pin).status -eq 503) 'Closed Worker admitted shared work'
     Require ((Shared-Request '/api/worker/consent').status -eq 404) 'Owner consent exposed on Worker listener'
     $script:report.shared_worker_phase='verified-activation'
-    $consent=Json-Api '/api/worker/consent' @{accepting_shared_work=$true}
+    $oldGuard=Shared-Guard $consent $Pin $Limit
+    $preThermal=Read-DurabilityThermal $Limit
+    $consent=Json-Api '/api/worker/consent' @{accepting_shared_work=$true;expected_owner_guard=$oldGuard;lease_seconds=900;cuda_thermal_limit_c=$Limit}
     Require ($consent.accepting_shared_work -eq $true -and $consent.ready -eq $true) 'Owner did not activate verified Worker'
-    Shared-Catalog $wireAlias $true $Pin
+    $activeGuard=Shared-Guard $consent $Pin $Limit
+    Require ($activeGuard.instance_id -ceq $oldGuard.instance_id -and [uint64]$activeGuard.revision -eq [uint64]$oldGuard.revision+1) 'Fresh owner epoch did not advance'
+    $readyBinding=Shared-Catalog $wireAlias $true $Pin
+    Shared-CheckBinding $readyBinding $activeGuard $consent $Limit
     Shared-Same $zero (Shared-Counters $consent)
     $placement=Model-Placement $Alias $Pin @()
     Require ($placement.gpu_layers -eq 37 -and $placement.total_layers -eq 37) 'Pinned shared Qwen3-4B full 37-layer GPU offload not proven'
@@ -713,28 +789,40 @@ function Shared-PhysicalChat([string]$Alias,[string]$Pin) {
     Shared-Same $before (Shared-Counters (Json-Api '/api/worker/consent'))
     $script:report.shared_worker_phase='physical-json'
     $watch=[Diagnostics.Stopwatch]::StartNew()
-    $r=Shared-Request '/v1/chat/completions' $body $true $Pin
+    $trace1=[Guid]::NewGuid().ToString('D')
+    $r=Shared-Request '/v1/chat/completions' $body $true $Pin $trace1
     $watch.Stop()
     Require ($r.status -eq 200) 'Actual shared JSON request failed'
-    $u1=Shared-JsonTerminal ($r.raw|ConvertFrom-Json) $wireAlias
+    $jsonBinding=Shared-CheckHead $r $readyBinding $trace1
+    $u1=Shared-JsonTerminal ($r.raw|ConvertFrom-Json) $wireAlias $true
     $after1=Shared-Counters (Json-Api '/api/worker/consent')
     Shared-Delta $before $after1 $u1
     Check-Resident $Alias $Pin 37
     Require (@(Children).Count -eq 1 -and $pidValue -in @(Children)) 'Shared JSON GPU residency changed'
     $jsonGpu=GpuMemory $pidValue
+    $jsonThermal=Read-DurabilityThermal $Limit
     $jsonMs=[Math]::Round($watch.Elapsed.TotalMilliseconds,3)
     $script:report.shared_worker_phase='physical-sse'
     $body.stream=$true;$body.stream_options=@{include_usage=$true}
+    $consent=Json-Api '/api/worker/consent'
+    $freshGuard=Shared-Guard $consent $Pin $Limit
+    $readySse=Shared-Catalog $wireAlias $true $Pin
+    Shared-CheckBinding $readySse $freshGuard $consent $Limit
+    Require ($readySse.instance_id -ceq $readyBinding.instance_id -and $readySse.consent_epoch -ceq $readyBinding.consent_epoch -and $readySse.serving_profile_sha256 -ceq $readyBinding.serving_profile_sha256) 'Shared authenticated readiness binding changed between requests'
+    $trace2=[Guid]::NewGuid().ToString('D')
+    Require ($trace2 -cne $trace1) 'Synthetic attempt ID repeated'
     $watch.Restart()
-    $r=Shared-Request '/v1/chat/completions' $body $true $Pin
+    $r=Shared-Request '/v1/chat/completions' $body $true $Pin $trace2
     $watch.Stop()
     Require ($r.status -eq 200) 'Actual shared SSE request failed'
-    $u2=Shared-SseTerminal $r.raw $wireAlias
+    $sseBinding=Shared-CheckHead $r $readySse $trace2
+    $u2=Shared-SseTerminal $r.raw $wireAlias $true
     $after2=Shared-Counters (Json-Api '/api/worker/consent')
     Shared-Delta $after1 $after2 $u2
     Check-Resident $Alias $Pin 37
     Require (@(Children).Count -eq 1 -and $pidValue -in @(Children)) 'Shared SSE GPU residency changed'
     $sseGpu=GpuMemory $pidValue
+    $sseThermal=Read-DurabilityThermal $Limit
     $sseMs=[Math]::Round($watch.Elapsed.TotalMilliseconds,3)
     $script:report.shared_worker_phase='owner-pause'
     $paused=Json-Api '/api/worker/consent' @{accepting_shared_work=$false}
@@ -743,7 +831,7 @@ function Shared-PhysicalChat([string]$Alias,[string]$Pin) {
     Require ((Shared-Request '/v1/chat/completions' $body $true $Pin).status -eq 503) 'Owner pause did not close shared intake'
     Shared-Same $after2 (Shared-Counters (Json-Api '/api/worker/consent'))
     $script:report.shared_worker_phase='complete'
-    [ordered]@{result='pass';scope='same-host authenticated shared chat, no Router, WAN, payment or delivery attestation';closed_by_default=$true;unauthenticated_refused=$true;owner_api_isolated=$true;wrong_pin_refused=$true;wrong_pin_admission_delta=0;owner_pause_refused=$true;warmup_and_refusals_excluded=$true;placement=$placement;json=@{usage=$u1;wall_ms=$jsonMs;gpu_memory=$jsonGpu};sse=@{usage=$u2;wall_ms=$sseMs;gpu_memory=$sseGpu};owner_terminal_counters=$after2;gpu_residency_proven=$true}
+    [ordered]@{result='pass';scope='same-host authenticated shared chat, no Router, WAN, payment or delivery attestation';closed_by_default=$true;unauthenticated_refused=$true;owner_api_isolated=$true;wrong_pin_refused=$true;wrong_pin_admission_delta=0;owner_pause_refused=$true;warmup_and_refusals_excluded=$true;placement=$placement;json=@{usage=$u1;wall_ms=$jsonMs;gpu_memory=$jsonGpu;binding=$jsonBinding};sse=@{usage=$u2;wall_ms=$sseMs;gpu_memory=$sseGpu;binding=$sseBinding};owner_terminal_counters=$after2;gpu_residency_proven=$true;fixed_answer_json_sse_pass=$true;strict_gpu_and_pin_required=$true;authenticated_readiness_heads_match=$true;owner_guarded_thermal_limit_c=$Limit;observed_temperatures_c=@([int]$preThermal.temperature_c,[int]$jsonThermal.temperature_c,[int]$sseThermal.temperature_c);closed_readiness_binding_absent=$true}
 }
 
 function Remove-SharedFixture([string]$Directory) {
@@ -780,7 +868,7 @@ $parent=$parentItem.FullName
 Require ([IO.Path]::IsPathRooted($EngineDirectory)) 'Specify an absolute engine directory'
 $engine=[IO.Path]::GetFullPath($EngineDirectory)
 foreach ($prefix in @('BURNCLOUD','OLAMA')) {
-    foreach ($suffix in @('PORT','MODEL','SHA256','KEY_FILE','MAX_TOKENS','MODE','EMBED_DIMENSIONS','EMBED_PROFILE_SHA256','EMBED_RECOVERY')) {
+    foreach ($suffix in @('PORT','MODEL','SHA256','KEY_FILE','MAX_TOKENS','MODE','EMBED_DIMENSIONS','EMBED_PROFILE_SHA256','EMBED_RECOVERY','REQUIRE_MODEL_PIN','REQUIRE_FULL_GPU','SERVING_PROFILE_SHA256','ATTEMPT_LIMIT','CUDA_THERMAL_LIMIT_C')) {
         Require (-not (Test-Path ("Env:"+$prefix+"_WORKER_"+$suffix))) 'Use an isolated shell without Worker configuration'
     }
 }
@@ -818,6 +906,24 @@ try {
     Require ($LASTEXITCODE -eq 0 -and $proof.verified -eq $true -and $proof.tag -eq 'b13799' -and $proof.backend -eq $Backend) 'Official GPU bundle verification failed'
     $serverExe=(Get-Item -LiteralPath (Join-Path $engine 'llama-server.exe')).FullName
     $report.engine.executable_sha256=(Get-FileHash -LiteralPath $serverExe -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($SharedWorkerOnly) {
+        # Full official bundle has already been verified by the CLI. Rehash
+        # two pinned backend-specific members independently of that result;
+        # the tiny server EXE alone is shared by CPU and CUDA distributions.
+        $members=@(
+            @{name='ggml-cuda.dll';bytes=218930688;sha256='1be63182a925a81e41cd1d42a511ede77665905c23e105f5b99e86519f0be605'},
+            @{name='cudart64_13.dll';bytes=551024;sha256='16ab35d8150b6105b7e49da264d360db4ece090157ad48d226c1dc7254136008'}
+        )
+        $verifiedMembers=@()
+        foreach ($member in $members) {
+            $path=Exact-File (Join-Path $engine $member.name) $member.sha256
+            $actualBytes=(Get-Item -LiteralPath $path).Length
+            Require ($actualBytes -eq $member.bytes) 'Official CUDA member length mismatch'
+            $verifiedMembers+=@{name=$member.name;bytes=$actualBytes;sha256=$member.sha256}
+        }
+        $report.engine.bundle_verified=$true
+        $report.engine.verified_cuda_members=$verifiedMembers
+    }
     $stage='gpu-device'
     $smi=@("$env:SystemRoot\System32\nvidia-smi.exe", "$env:ProgramFiles\NVIDIA Corporation\NVSMI\nvidia-smi.exe") | Where-Object {Test-Path -LiteralPath $_ -PathType Leaf} | Select-Object -First 1
     Require (-not [string]::IsNullOrEmpty($smi)) 'Trusted local NVIDIA tooling not found'
@@ -860,6 +966,8 @@ try {
         $settings.BURNCLOUD_WORKER_SHA256='sha256:'+$chatPin
         $settings.BURNCLOUD_WORKER_KEY_FILE=$keyItem.FullName
         $settings.BURNCLOUD_WORKER_MAX_TOKENS='64'
+        $settings.BURNCLOUD_WORKER_REQUIRE_MODEL_PIN='true'
+        $settings.BURNCLOUD_WORKER_REQUIRE_FULL_GPU='true'
     }
     foreach ($key in $settings.Keys) {
         $changed[$key]=[Environment]::GetEnvironmentVariable($key,'Process')
@@ -904,7 +1012,7 @@ try {
     $aliases=@($chatAlias)
     if ($SharedWorkerOnly) {
         $stage='physical-shared-worker-chat'
-        $report.shared_worker=Shared-PhysicalChat $chatAlias $chatPin
+        $report.shared_worker=Shared-PhysicalChat $chatAlias $chatPin $SharedThermalLimitC
     } elseif ($ProductAnswerOnly) {
         $stage='visible-answer'
         $report.product_answer=[ordered]@{result='fail';route='/api/generate';stream=$false;non_thinking_requested=$true;hard_thinking_control=$true}

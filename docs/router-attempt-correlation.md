@@ -86,3 +86,35 @@ reconciliation and routing withdrawal, not permission to retry or
 charge. An SSE head is not a terminal usage record. These changes and
 real Router/GPU/T10 acceptance are outside this local Node component;
 no other repository, production service, or commercial ledger is changed.
+
+## Authenticated process/consent readiness observation (T02/T09)
+
+The actual Router main after #180, commit
+[`2f9d371a5ee4988aa89e21513ac5eaab0e786041`](https://github.com/burncloud/router/tree/2f9d371a5ee4988aa89e21513ac5eaab0e786041),
+requires an independently verified GPU probe receipt and heartbeat strictly
+less than 30 seconds old for the exact registered binding. Its database
+contract remains owned by the separate Router workstream: Node does not
+write the database, nominate a probe UUID, or treat an HTTP health check
+as an actual GPU receipt. The verifier must independently run the
+authorized physical inference and match assigned device/region, model,
+profile, process and consent, before maintaining the Router heartbeat.
+
+The existing authenticated loopback GET /v1/models has an additive
+`burncloud_readiness_observation` field (schema 1), non-null only when the
+verified resident profile and exact current owner epoch remain available.
+It exposes only the process-local instance ID, consent epoch (canonical
+decimal string), independently pinned model digest, verified serving
+profile digest, required-GPU flag and locally observed full GPU offload
+boolean. Not-ready has null binding/profile and empty data. A profile
+missing its weight binding, full-GPU observation or canonical digest
+cannot advertise readiness; owner pause, expiry, thermal refusal,
+capacity exhaustion and crash withdraw the observation. No raw physical
+GPU identity, customer, credential, path, or actual Router assignment is
+included. HTTP response heads for correlated chat must match a freshly
+observed process/epoch/model/profile; a new instance or epoch cannot
+renew an old independent receipt. A snapshot is not a lease, reservation,
+signed attestation or proof of a completed request. The Router's
+independent monitor must fail closed on mismatch or unreachable Node
+and obtain a new actual verified receipt before resuming. The actual
+same-host CPU Worker fixture checks these relationships without claiming
+GPU or cross-network production acceptance.

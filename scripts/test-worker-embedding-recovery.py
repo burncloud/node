@@ -106,8 +106,18 @@ def ready(worker,key,expected):
         require(r['data']==[{'id':ALIAS,'object':'model','burncloud_model_sha256':'sha256:'+PIN,
                             'burncloud_modality':'embedding','burncloud_embedding_dimensions':384,
                             'burncloud_serving_profile_sha256':PROFILE}], 'wrong exact ready mapping')
+        observation=r.get('burncloud_readiness_observation')
+        require(type(observation) is dict and set(observation)=={'schema','instance_id','consent_epoch',
+                    'model_sha256','serving_profile_sha256','gpu_required','full_gpu_offload_observed'}
+                and observation['schema']==1 and observation['model_sha256']=='sha256:'+PIN
+                and observation['serving_profile_sha256']==r['burncloud_verified_serving_profile_sha256']
+                and observation['gpu_required'] is False and observation['full_gpu_offload_observed'] is False,
+                'embedding CPU readiness observation is incomplete or wrong')
     else:
-        require(r['data']==[], 'closed Worker advertised model')
+        require(r['data']==[] and 'burncloud_readiness_observation' in r
+                and r['burncloud_readiness_observation'] is None
+                and r.get('burncloud_verified_serving_profile_sha256') is None,
+                'closed Worker advertised model, profile or heartbeat observation')
 
 
 def expect(worker,path,key,status,body_value=None,headers=()):

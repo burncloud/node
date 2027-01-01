@@ -1,5 +1,6 @@
 # Parser and synthetic negative tests only. This does not run GPU inference,
 # touch a remote device, download engines or authorize a physical GPU result.
+param([switch]$CrossCheckWithPython)
 Set-StrictMode -Version Latest
 $ErrorActionPreference='Stop'
 $pilot=Join-Path $PSScriptRoot 'test-native-official-cuda-pilot.ps1'
@@ -8,7 +9,7 @@ $ast=[Management.Automation.Language.Parser]::ParseFile($pilot,[ref]$tokens,[ref
 if ($errors.Count -ne 0) { throw ($errors | Out-String) }
 # Load only the known top-level functions from our own test script; never run
 # its Windows/physical entry point. Substitute read-only synthetic observations.
-$wanted=@('Require','Exact-File','Device','Format-NodeApiFailure','Json-Api','Canonical-ChildPath','Classify-Child','Children','GpuMemory','Model-Placement','Vulkan-Identity','Probe-CudaStartup','Check-EmbeddingResult','P95','Check-ContinuousWindow','Parse-DurabilityThermal','Write-DurabilityCheckpoint','Check-Resident','New-FixedProductRequest','Check-FixedProductAnswer','Shared-Integer','Shared-Counters','Shared-Usage','Shared-ObservedTerminal','Shared-Delta','Shared-Same','Shared-JsonTerminal','Shared-SseTerminal','Shared-Request','Shared-Catalog','Shared-PhysicalChat','Remove-SharedFixture')
+$wanted=@('Require','Exact-File','Device','Format-NodeApiFailure','Json-Api','Canonical-ChildPath','Classify-Child','Children','GpuMemory','Model-Placement','Vulkan-Identity','Probe-CudaStartup','Check-EmbeddingResult','P95','Check-ContinuousWindow','Parse-DurabilityThermal','Write-DurabilityCheckpoint','Check-Resident','New-FixedProductRequest','Check-FixedProductAnswer','Shared-Integer','Shared-Counters','Shared-Usage','Shared-ObservedTerminal','Shared-Delta','Shared-Same','Shared-FixedAnswer','Shared-NoReasoning','Shared-JsonTerminal','Shared-SseTerminal','Shared-Request','Shared-Catalog','Shared-Guard','Shared-CheckBinding','Shared-Hash','Shared-CheckHead','Shared-PhysicalChat','Remove-SharedFixture')
 $defs=@($ast.EndBlock.Statements | Where-Object {$_ -is [Management.Automation.Language.FunctionDefinitionAst] -and $_.Name -in $wanted})
 if ($defs.Count -ne $wanted.Count) { throw 'Pilot control function missing' }
 . ([ScriptBlock]::Create(($defs | ForEach-Object {$_.Extent.Text}) -join "`n"))
@@ -97,46 +98,110 @@ try {
     # hardware observations. No physical or network result is inferred.
     & {
         $script:report=[ordered]@{}
-        $state=@{ready=$false;jobs=0;input=0;output=0;wrong_count=$false;calls=0;gpu_checks=0}
-        $pin='a'*64
+        function New-SyntheticState { @{ready=$false;revision=0;jobs=0;input=0;output=0;wrong_count=$false;wrong_head=$false;wrong_answer=$false;wrong_gpu=$false;wrong_thermal=$false;calls=0;gpu_checks=0} }
+        $state=New-SyntheticState
+        $pin='7485fe6f11af29433bc51cab58009521f205840f5b4ae3a32fa7f92e8534fdf5'
+        $profilePin='sha256:'+('b'*64)
+        $instance='c'*32
         $wireExpected='cuda-pilot-chat:latest'
         function Json-Api($Path,$Body=$null) {
             if ($Path -ceq '/api/admission') { return [pscustomobject]@{state=[pscustomobject]@{accepted=$state.jobs}} }
             Require ($Path -ceq '/api/worker/consent') 'Unexpected synthetic owner path'
-            if ($null -ne $Body) { $state.ready=$Body.accepting_shared_work }
-            $obj=@{ready=$state.ready;accepting_shared_work=$state.ready;shared_usage_observation=@{schema=1;available=$true;reset_on_restart=$true;scope='process-local completed owner-shared engine jobs; not proof of delivery, billing, or payment';chat=@{completed_jobs=$state.jobs;input_tokens=$state.input;output_tokens=$state.output};embedding=@{completed_jobs=0;input_tokens=0}}}
+            if ($null -ne $Body) {
+                if ($Body.accepting_shared_work) {
+                    Require ($Body.expected_owner_guard.instance_id -ceq $instance -and $Body.expected_owner_guard.revision -ceq ([string]$state.revision) -and $Body.expected_owner_guard.model_sha256 -ceq ('sha256:'+$pinValue) -and $Body.cuda_thermal_limit_c -eq 75 -and $Body.lease_seconds -eq 900) 'Synthetic activation missing fresh guarded thermal approval'
+                }
+                $state.ready=$Body.accepting_shared_work;$state.revision++
+            }
+            $obj=@{ready=$state.ready;accepting_shared_work=$state.ready;owner_activation_in_progress=$false;model_pin_required=$true;gpu_required=$true;
+                   owner_activation_guard=@{schema=1;instance_id=$instance;revision=[string]$state.revision;model_sha256=('sha256:'+$pinValue)};
+                   cuda_thermal_admission=@{schema=2;ceiling_c=80;limit_c=if($state.wrong_thermal){76}else{75};state='safe';temperature_c=60};
+                   verified_serving_profile=@{profile_sha256=$profilePin;profile=@{full_gpu_offload_observed=$true}};
+                   shared_usage_observation=@{schema=1;available=$true;reset_on_restart=$true;scope='process-local completed owner-shared engine jobs; not proof of delivery, billing, or payment';chat=@{completed_jobs=$state.jobs;input_tokens=$state.input;output_tokens=$state.output};embedding=@{completed_jobs=0;input_tokens=0}}}
             $obj|ConvertTo-Json -Depth 8|ConvertFrom-Json
         }
-        function Shared-Request($Path,$Body=$null,$Authenticated=$true,$Pin='') {
+        function Shared-Request($Path,$Body=$null,$Authenticated=$true,$Pin='',$Trace='') {
             $state.calls++
             if ($Path -eq '/api/worker/consent') { return @{status=404;raw='{}'} }
             if (-not $Authenticated) { return @{status=401;raw='{}'} }
             if ($Path -eq '/v1/models') {
                 $data=if ($state.ready) {@(@{id=$wireExpected;burncloud_model_sha256=('sha256:'+$pinValue)})} else {@()}
-                return @{status=200;raw=(@{ready=$state.ready;burncloud_readiness_schema=1;data=@($data)}|ConvertTo-Json -Depth 6 -Compress)}
+                $bind=if ($state.ready) {@{schema=1;instance_id=$instance;consent_epoch=[string]$state.revision;model_sha256=('sha256:'+$pinValue);serving_profile_sha256=$profilePin;gpu_required=$true;full_gpu_offload_observed=(-not $state.wrong_gpu)}} else {$null}
+                $verified=if ($state.ready) {$profilePin}else{$null}
+                return @{status=200;raw=(@{ready=$state.ready;burncloud_readiness_schema=1;burncloud_gpu_required=$true;burncloud_model_pin_required=$true;burncloud_readiness_observation=$bind;burncloud_verified_serving_profile_sha256=$verified;data=@($data)}|ConvertTo-Json -Depth 6 -Compress)}
             }
-            Require ($Path -eq '/v1/chat/completions' -and $Body.model -eq $wireExpected -and $Body.max_tokens -eq 64) 'Unexpected synthetic request'
+            Require ($Path -eq '/v1/chat/completions' -and $Body.model -eq $wireExpected -and $Body.max_tokens -eq 64 -and $Body.think -eq $false -and $Body.response_format.type -ceq 'json_object') 'Unexpected synthetic request'
             if (-not $state.ready) { return @{status=503;raw='{}'} }
             if ($Pin -cne $pinValue) { return @{status=409;raw='{"error":{"code":"worker_artifact_pin_mismatch"}}'} }
+            Require ($Trace -cmatch '^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$') 'Synthetic correlated request missing attempt ID'
             $state.jobs++;$state.input+=11;$state.output+=4
             if ($state.wrong_count) { $state.output++ }
-            if ($Body.stream) { return @{status=200;raw=$complete} }
-            return @{status=200;raw=('{"model":"'+$wireExpected+'","choices":[{"finish_reason":"stop","message":{"content":"synthetic text"}}] ,"usage":'+$usage+',"burncloud_token_observation":'+$observation+'}')}
+            $binding=@{'x-client-request-id'=$Trace;'x-burncloud-model-sha256'=('sha256:'+$pinValue);'x-burncloud-serving-profile-sha256'=$profilePin;'x-burncloud-worker-instance'=$instance;'x-burncloud-worker-consent-epoch'=[string]$state.revision}
+            if ($state.wrong_head) { $binding['x-burncloud-worker-consent-epoch']='999' }
+            $answer=if($state.wrong_answer){'{"answer":55}'}else{'{"answer":56}'}
+            $quoted=ConvertTo-Json -InputObject $answer -Compress
+            if ($Body.stream) { return @{status=200;raw=$complete.Replace('"synthetic text"',$quoted);binding=$binding} }
+            return @{status=200;raw=('{"model":"'+$wireExpected+'","choices":[{"finish_reason":"stop","message":{"content":'+$quoted+'}}] ,"usage":'+$usage+',"burncloud_token_observation":'+$observation+'}');binding=$binding}
         }
         function Model-Placement($wireExpected,$Pin,$Before) {
             Require ($wireExpected -eq 'cuda-pilot-chat' -and $Pin -ceq $pinValue -and @($Before).Count -eq 0) 'Unexpected synthetic placement'
-            @{gpu_layers=37;total_layers=37;process_id=477;gpu_memory=@{dedicated_bytes=64000000}}
+            @{gpu_layers=37;total_layers=37;process_id=477;gpu_memory=@{source="windows-wddm-process-dedicated";dedicated_bytes=64000000}}
         }
         function Children { 477 }
         function Check-Resident($wireExpected,$Pin,$Layers) { Require ($wireExpected -eq 'cuda-pilot-chat' -and $Pin -ceq $pinValue -and $Layers -eq 37) 'Unexpected synthetic residency';$state.gpu_checks++ }
-        function GpuMemory($ProcessId) { Require ($ProcessId -eq 477) 'Unexpected synthetic GPU pid';@{dedicated_bytes=64000000} }
+        function GpuMemory($ProcessId) { Require ($ProcessId -eq 477) 'Unexpected synthetic GPU pid';@{source='windows-wddm-process-dedicated';dedicated_bytes=64000000} }
+        function Read-DurabilityThermal($Limit) { Require ($Limit -eq 75) 'Synthetic independent thermal limit mismatch';@{temperature_c=60;power_w=120} }
         $pinValue=$pin
-        $e=Shared-PhysicalChat 'cuda-pilot-chat' $pin
-        Require ($e.result -eq 'pass' -and $e.owner_terminal_counters.jobs -eq 2 -and $e.owner_terminal_counters.input -eq 22 -and $e.owner_terminal_counters.output -eq 8 -and $state.gpu_checks -eq 2 -and -not $state.ready -and $state.calls -ge 9 -and $script:report.shared_worker_phase -eq 'complete') 'Synthetic orchestration missed required gates'
-        $script:passes++
-        $state=@{ready=$false;jobs=0;input=0;output=0;wrong_count=$true;calls=0;gpu_checks=0}
-        Expect-Failure {Shared-PhysicalChat 'cuda-pilot-chat' $pin} 'Owner counters do not reconcile'
+        $e=Shared-PhysicalChat 'cuda-pilot-chat' $pin 75
+        Require ($e.result -eq 'pass' -and $e.owner_terminal_counters.jobs -eq 2 -and $e.owner_terminal_counters.input -eq 22 -and $e.owner_terminal_counters.output -eq 8 -and $state.gpu_checks -eq 2 -and -not $state.ready -and $state.calls -ge 9 -and $script:report.shared_worker_phase -eq 'complete' -and $e.authenticated_readiness_heads_match -and $e.fixed_answer_json_sse_pass -and $e.strict_gpu_and_pin_required -and $e.owner_guarded_thermal_limit_c -eq 75 -and $e.observed_temperatures_c.Count -eq 3) 'Synthetic orchestration missed required gates'
+        Require ($e.json.usage.fixed_answer -ceq '{"answer":56}' -and $e.sse.usage.fixed_answer -ceq '{"answer":56}' -and $e.json.binding.readiness_sha256 -cmatch '^[0-9a-f]{64}$' -and $e.json.binding.readiness_sha256 -ceq $e.json.binding.response_binding_sha256 -and $e.json.binding.readiness_sha256 -ceq $e.sse.binding.readiness_sha256 -and $e.sse.binding.readiness_sha256 -ceq $e.sse.binding.response_binding_sha256 -and $e.json.binding.request_attempt_sha256 -ceq $e.json.binding.response_attempt_sha256 -and $e.sse.binding.request_attempt_sha256 -ceq $e.sse.binding.response_attempt_sha256 -and $e.json.binding.request_attempt_sha256 -cne $e.sse.binding.request_attempt_sha256) 'Synthetic redacted independent receipt digests differ'
+        $script:passes+=2
+        if ($CrossCheckWithPython) {
+            # Synthetic, isolated test only. Do not publish this fixture,
+            # or equate structural consistency with physical attestation.
+            $device=@{index=0;name='Synthetic RTX fixture';driver='fixture-driver';compute_capability='8.6';total_mib=12288;used_mib=980}
+            $e.placement['model']='cuda-pilot-chat';$e.placement['weight_sha256']=$pin;$e.placement['device']=$device
+            $e['unload_proven']=$true;$e['device_baseline_restored']=$true
+            $fixture=@{result='pass';scope='native Windows authenticated loopback shared chat on physical GPU; not actual Router, WAN, billing, or release';
+                source_sha=('a'*40);binary_sha256=('b'*64);version='0.3.2';shared_worker_only=$true;shared_worker_phase='complete';
+                chat_profile='qwen3-4b-q4km';weights=@{chat=$pin};unload_proven=$true;synthetic_fixture_removed=$true;
+                engine=@{kind='official-llama.cpp';tag='b13799';backend='cuda13';executable_sha256='3505b00b7efecec68f0141e8e0714ee5ed2343e57d59edd15c69028454c958d6';bundle_verified=$true;verified_cuda_members=@(
+                    @{name='ggml-cuda.dll';bytes=218930688;sha256='1be63182a925a81e41cd1d42a511ede77665905c23e105f5b99e86519f0be605'},
+                    @{name='cudart64_13.dll';bytes=551024;sha256='16ab35d8150b6105b7e49da264d360db4ece090157ad48d226c1dc7254136008'})};
+                device_before=$device;device_after=$device;shared_worker=$e;
+                start_utc='2027-01-01T00:00:00Z';end_utc='2027-01-01T00:00:30Z'}
+            $path=Join-Path $root 'synthetic-shared-control.json'
+            [IO.File]::WriteAllText($path,($fixture|ConvertTo-Json -Depth 12),(New-Object Text.UTF8Encoding($false)))
+            $sha=(Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()
+            $check=& python (Join-Path $PSScriptRoot 'verify-native-shared-gpu.py') --report $path --source-sha ('a'*40) --binary-sha256 ('b'*64) --report-sha256 $sha --gpu-name 'Synthetic RTX fixture' --driver 'fixture-driver' --thermal-limit-c 75
+            Require ($LASTEXITCODE -eq 0) 'Independent Python verifier refused synthetic exact PowerShell report'
+            $result=$check|ConvertFrom-Json
+            Require ($result.result -ceq 'receipt-consistent' -and $result.independent_physical_attestation -eq $false -and $result.router_probe_authorization -eq $false -and $result.sampled_output_tokens -eq 8 -and $result.visible_output_tokens -eq 6) 'Independent synthetic receipt boundary differs'
+            $script:passes++
+        }
+        $state=New-SyntheticState;$state.wrong_count=$true
+        Expect-Failure {Shared-PhysicalChat 'cuda-pilot-chat' $pin 75} 'Owner counters do not reconcile'
+        $state=New-SyntheticState;$state.wrong_head=$true
+        Expect-Failure {Shared-PhysicalChat 'cuda-pilot-chat' $pin 75} 'Correlated Worker head differs'
+        $state=New-SyntheticState;$state.wrong_answer=$true
+        Expect-Failure {Shared-PhysicalChat 'cuda-pilot-chat' $pin 75} 'Fixed shared JSON answer'
+        $state=New-SyntheticState;$state.wrong_gpu=$true
+        Expect-Failure {Shared-PhysicalChat 'cuda-pilot-chat' $pin 75} 'Worker readiness binding is not fully verified'
+        $state=New-SyntheticState;$state.wrong_thermal=$true
+        Expect-Failure {Shared-PhysicalChat 'cuda-pilot-chat' $pin 75} 'Owner thermal consent or fresh measurement mismatch'
     }
+    # Strict semantic answers and hidden-thinking negatives without a model.
+    Shared-FixedAnswer '{"answer":56}' 'stop';$passes++
+    foreach ($bad in @('{"answer":55}','{"answer":"56"}','{"answer":56,"answer":56}','<think>x</think>{"answer":56}','{"answer":56} trailing')) {
+        Expect-Failure {Shared-FixedAnswer $bad 'stop'} 'Fixed shared JSON answer'
+    }
+    Expect-Failure {Shared-FixedAnswer '{"answer":56}' 'length'} 'Fixed shared JSON answer'
+    Expect-Failure {Shared-NoReasoning ([pscustomobject]@{content='{"answer":56}';reasoning_content='synthetic'})} 'Separate shared thinking present'
+    $answerFrame=$frame2.Replace('"synthetic text"','"{\"answer\":56}"')
+    $fixedSse=$complete.Replace($frame2,$answerFrame)
+    $null=Shared-SseTerminal $fixedSse $alias $true;$passes++
+    Expect-Failure {Shared-SseTerminal ($fixedSse.Replace('56','55')) $alias $true} 'Fixed shared JSON answer'
+    Expect-Failure {Shared-SseTerminal ($fixedSse.Replace('"delta":{"content"','"delta":{"reasoning_content":"synthetic","content"')) $alias $true} 'Separate shared thinking present'
 
     # Conflicting modes fail at parameter validation without accessing files.
     $stub=@{Binary='not-a-real-binary';BinarySha256=('a'*64);SourceSha=('b'*40);Chat='no-model';EngineDirectory='no-engine';WorkParent='no-parent';ChatProfile='qwen3-4b-q4km';SharedWorkerOnly=$true}
@@ -146,6 +211,45 @@ try {
     Expect-Failure { & $pilot @stub -Backend vulkan } 'SharedWorkerOnly requires'
     Expect-Failure { & $pilot @stub -Embed 'no-embedding' } 'SharedWorkerOnly requires'
     Expect-Failure { & $pilot @stub -ArchiveDirectory 'no-archives' } 'SharedWorkerOnly requires'
+    Expect-Failure { & $pilot @stub } 'explicit owner-selected SharedThermalLimitC'
+    Expect-Failure { & $pilot @stub -SharedThermalLimitC 81 } 'Cannot validate argument'
+
+    # Exercise actual .NET response-header extraction, including duplicates,
+    # without a live network connection or real credential.
+    Add-Type -AssemblyName System.Net.Http
+    $script:workerBase='http://127.0.0.1:23456'
+    $script:base='http://127.0.0.1:23457'
+    $script:workerFixtureKey='a'*64
+    $testTrace='12345678-1234-4abc-8abc-123456789abc'
+    function New-SyntheticSharedResponse([string]$Fault) {
+        $response=[Net.Http.HttpResponseMessage]::new([Net.HttpStatusCode]::OK)
+        $response.Content=[Net.Http.StringContent]::new('{"ok":true}')
+        $headers=@{'x-client-request-id'=$testTrace;'x-burncloud-model-sha256'=('sha256:'+('a'*64));'x-burncloud-serving-profile-sha256'=('sha256:'+('b'*64));'x-burncloud-worker-instance'=('c'*32);'x-burncloud-worker-consent-epoch'='1'}
+        foreach ($name in $headers.Keys) {
+            if ($Fault -ceq 'missing' -and $name -ceq 'x-burncloud-worker-instance') { continue }
+            $response.Headers.Add($name,[string]$headers[$name])
+        }
+        if ($Fault -ceq 'duplicate') { $response.Headers.Add('x-burncloud-worker-consent-epoch','2') }
+        $response
+    }
+    function Set-SyntheticSharedResponse([string]$Fault) {
+        $task=[pscustomobject]@{response=(New-SyntheticSharedResponse $Fault)}
+        $task|Add-Member ScriptMethod GetAwaiter {$this}
+        $task|Add-Member ScriptMethod GetResult {$this.response}
+        $script:http=[pscustomobject]@{task=$task}
+        $script:http|Add-Member ScriptMethod SendAsync { param($Request)
+            Require ($Request.RequestUri.Host -ceq '127.0.0.1' -and @($Request.Headers.GetValues('x-client-request-id')).Count -eq 1 -and @($Request.Headers.GetValues('x-client-request-id'))[0] -ceq $testTrace -and $Request.Headers.Authorization.Scheme -ceq 'Bearer') 'Synthetic request header not forwarded'
+            $this.task
+        }
+    }
+    Set-SyntheticSharedResponse 'none'
+    $head=Shared-Request '/v1/chat/completions' @{model='fixture'} $true ('a'*64) $testTrace
+    Require ($head.status -eq 200 -and $head.binding.Count -eq 5 -and $head.binding['x-burncloud-worker-consent-epoch'] -ceq '1' -and $head.binding['x-client-request-id'] -ceq $testTrace) 'Actual header collection mismatch';$passes++
+    Set-SyntheticSharedResponse 'missing'
+    Expect-Failure {Shared-Request '/v1/chat/completions' @{model='fixture'} $true ('a'*64) $testTrace} 'Missing correlated Worker response header'
+    Set-SyntheticSharedResponse 'duplicate'
+    Expect-Failure {Shared-Request '/v1/chat/completions' @{model='fixture'} $true ('a'*64) $testTrace} 'Duplicate correlated Worker response header'
+    $script:workerFixtureKey=$null
 
     # Only synthetic placeholder files, never an existing credential.
     $fixture=Join-Path $root 'worker-pilot-fixture'

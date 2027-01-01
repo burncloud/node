@@ -231,10 +231,19 @@ RTX 3060 with the same already verified Qwen3-4B GGUF and installed official
 CUDA13 engine used for the physical inference pilot. Pass the exact candidate
 binary, binary SHA-256 and source SHA separately, `-ChatProfile
 qwen3-4b-q4km -Backend cuda13`, a fresh work parent on local NTFS, and the
-existing chat model and engine directory; do not pass an embedding, archive,
-startup diagnostic, product-only or endurance parameter. No new model or
-engine download, public listener, firewall change, actual Router or payment
-is involved. Explicit owner supervision of the physical test remains required.
+existing chat model and engine directory. The new thermal/readiness candidate
+also requires the equipment owner's explicit `-SharedThermalLimitC` choice
+from 50 to 80 (at or below the configured ceiling); do not pass an embedding,
+archive, startup diagnostic, product-only or endurance parameter. The pilot
+sets strict full-GPU and artifact-pin admission policy, uses a fresh owner
+activation guard and a bounded 900-second consent, and refuses temperature
+at/above the selected limit or missing telemetry. It does not deliberately
+heat the GPU or alter cooling, fan, driver or power settings. No new model
+or engine download, public listener, firewall change, actual Router or
+payment is involved. Explicit owner supervision and separately approved
+frozen-candidate physical execution remain required. Previously approved
+one-shot older packages are not replaced, rerun or newly authorized by
+this change.
 
 This distinct proof starts the isolated owner and authenticated Worker
 listeners on different loopback ports, creates a fresh owner-only synthetic
@@ -242,13 +251,52 @@ Worker credential, confirms shared work is closed by default and unauthenticated
 catalog access is refused, then activates only the synthetic chat workload.
 It checks the exact model digest, all 37 offloaded layers and positive
 PID-specific dedicated GPU memory, rejects a wrong artifact pin without a
-counter change, executes one authenticated JSON and one SSE chat completion
-with exact visible-text terminal token totals plus the explicit fixed-Qwen
-sampled/visible observation, reconciles each sampled count independently with
-the owner's process-local engine work counters (not billable visible usage),
-and proves the same official GPU child is
-resident for both. It pauses owner sharing, verifies refusal and unchanged
+counter change, executes one authenticated JSON and one SSE chat completion using the fixed
+synthetic arithmetic answer 56, hard non-thinking, and exact unmodified
+visible JSON (no separate reasoning, no extra text, no length truncation).
+For both it independently matches the attempt header, model, serving
+profile, process instance and owner epoch to the fresh authenticated readiness
+observation; only the boolean match is recorded, never raw synthetic IDs.
+It checks exact visible-text terminal token totals plus the explicit
+fixed-Qwen sampled/visible observation, reconciles each sampled count
+independently with the owner's process-local engine work counters (not
+billable visible usage), and proves the same official GPU child is resident
+for both. Independent NVIDIA temperature observations are made before
+activation and after each completion. It pauses owner sharing, verifies
+closed readiness has no model/profile/binding, refusal and unchanged
 counters, unloads the owned child and checks GPU memory returns near baseline.
+This is preparation for the independently verified Router #180 receipt,
+not a receipt issued by the Node or permission to update a real Router.
+The new report retains only the two strictly accepted synthetic JSON answers,
+numeric terminal counters, redacted domain-separated hashes of the ready
+and response bindings and distinct attempt hashes. No raw instance or
+attempt identifier, credential, or arbitrary response is retained. The
+offline package verification covers all bundle members; the pilot also
+independently measures exact `ggml-cuda.dll` and `cudart64_13.dll` to
+distinguish the CUDA bundle from the identical tiny CPU server executable.
+
+For this *new* separately approved frozen candidate, verify the original
+report independently with the exact artifact source/binary hashes, recorded
+owner-selected temperature and expected device/driver, not values copied
+from the untrusted report:
+
+```sh
+python scripts/verify-native-shared-gpu.py --report gpu-pilot-report.json \
+  --source-sha <expected-source> --binary-sha256 <expected-binary> \
+  --report-sha256 <received-original-sha> --gpu-name "<expected-device>" \
+  --driver "<expected-driver>" --thermal-limit-c <approved-limit>
+```
+
+The verifier checks the original file hash, strict mode, CUDA members,
+actual recorded GPU memory and 37-layer placement, temperature samples,
+both raw JSON answers, distinct hashed attempts with matching binding,
+sampled/visible counters, timing and cleanup/VRAM baseline. Its success
+is only `receipt-consistent`, explicitly **not** independent physical
+attestation or a Router probe grant. A trusted external operator must
+independently witness the physical GPU execution, verify identity and
+authorize the real Router receipt; older one-shot reports lacking these
+new fields are not promoted to this schema. Synthetic CI fixtures and
+the PowerShell-to-Python cross-check are not physical evidence.
 The generated fixture credential is removed, not shared or included in the
 evidence. Return only the redacted `gpu-pilot-report.json` and its SHA-256.
 This is not an assertion of shared embedding GPU, real remote dispatch,
