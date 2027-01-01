@@ -471,6 +471,10 @@ enum SeedFault {
     ShortThenReset,
     AlwaysShort,
     WrongHash,
+    TableResetOnce,
+    TableAlwaysReset,
+    TableWrongHash,
+    TablePending,
     ColdProbe,
     SlowCapacityProbe,
     PendingAfterFirst,
@@ -592,10 +596,38 @@ async fn native_seed_fault_counted(
                                             i.checked_mul(PIECE).filter(|&start|start<data.len()).map(|start|data.slice(start..(start+PIECE).min(data.len())))
                                         } else {None};
                                         if let Some(b)=body {
-                                            if request.len()==64 && matches!(fault, SeedFault::DeniedTable) {
-                                                send.write_all(&[1]).await?;
-                                                send.finish()?;
-                                                return Ok(());
+                                            if request.len()==64 && matches!(fault, SeedFault::DeniedTable | SeedFault::TableResetOnce | SeedFault::TableAlwaysReset | SeedFault::TableWrongHash | SeedFault::TablePending) {
+                                                let attempt = first_piece_attempts.fetch_add(1, Ordering::Relaxed);
+                                                match fault {
+                                                    SeedFault::DeniedTable => {
+                                                        send.write_all(&[1]).await?;
+                                                        send.finish()?;
+                                                        return Ok(());
+                                                    }
+                                                    SeedFault::TableResetOnce if attempt==0 => {
+                                                        send.reset(7u32.into())?;
+                                                        return Ok(());
+                                                    }
+                                                    SeedFault::TableAlwaysReset => {
+                                                        send.reset(7u32.into())?;
+                                                        return Ok(());
+                                                    }
+                                                    SeedFault::TablePending => {
+                                                        loop {
+                                                            send.write_all(&[2]).await?;
+                                                            sleep(Duration::from_secs(8)).await;
+                                                        }
+                                                    }
+                                                    SeedFault::TableWrongHash => {
+                                                        let mut bad=b.to_vec();
+                                                        bad[0]^=1;
+                                                        send.write_all(&[0]).await?;
+                                                        send.write_all(&bad).await?;
+                                                        send.finish()?;
+                                                        return Ok(());
+                                                    }
+                                                    _ => {}
+                                                }
                                             }
                                             if request.len()==64 && matches!(fault, SeedFault::DelayedTable | SeedFault::DelayedTablePaced) {
                                                 // Give the initial source time to deliver its
@@ -657,7 +689,7 @@ async fn native_seed_fault_counted(
                                                     first_piece_attempts.fetch_add(100,Ordering::Relaxed);
                                                 }
                                             }
-                                            if request.len()==68 && request[64..]==[0,0,0,0] {
+                                            if request.len()==68 && request[64..]==[0,0,0,0] && !matches!(fault, SeedFault::TableResetOnce) {
                                                 let attempt=first_piece_attempts.fetch_add(1,Ordering::Relaxed);
                                                 match fault {
                                                     SeedFault::ShortThenReset if attempt==0 => {
@@ -1675,6 +1707,117 @@ async fn single_seed_pinned_html_is_quarantined_before_model_publication() -> Re
     receiver.kill().await?;
     assert_no_test_capability(root.path(), &ticket, &cap)?;
     sessions.abort_all();
+    Ok(())
+}
+
+#[tokio::test]
+async fn pinned_table_discovery_recovers_one_transient_reset_and_rejects_invalid_sources()
+-> Result<()> {
+    for (fault, pinned, result_code, table_requests) in [
+        (SeedFault::TableResetOnce, true, "success", 2),
+        (SeedFault::TableAlwaysReset, true, "source-unreachable", 2),
+        (SeedFault::DeniedTable, true, "source-refused", 1),
+        (SeedFault::TableWrongHash, true, "integrity-rejected", 1),
+        (SeedFault::TableResetOnce, false, "source-unreachable", 1),
+        (SeedFault::TablePending, true, "source-unreachable", 2),
+    ] {
+        let data = weights(1);
+        let hash = digest(&data);
+        let tables = Arc::new(AtomicU64::new(0));
+        let payload = Arc::new(AtomicU64::new(0));
+        let (_seed, ticket, cap, mut sessions) = native_seed_fault_counted(
+            data.clone(),
+            None,
+            fault,
+            tables.clone(),
+            Some(payload.clone()),
+        )
+        .await?;
+        let root = tempdir()?;
+        let receiver =
+            Daemon::with_mode(root.path(), None, None, None, Some("receive-direct")).await?;
+        let mut request = json!({"model":"table-reset-fixture","tickets":[ticket],"stream":false});
+        if pinned {
+            request["expected_digest"] = json!(hash);
+            request["expected_bytes"] = json!(data.len());
+        }
+        let start = Instant::now();
+        let response = receiver
+            .client
+            .post(format!("{}/api/p2p/fetch", receiver.url))
+            .json(&request)
+            .send()
+            .await?;
+        let status = response.status();
+        let body: Value = response.json().await?;
+        let record = receiver.status().await?;
+        let last = &record["last"];
+        let phases = &last["phases"];
+        let transport = &phases["transport_observation"];
+        assert_eq!(transport["dial_attempts"], 1);
+        assert_eq!(transport["dial_failures"], 0);
+        eprintln!(
+            "observed HTTP {status}, code={}, actual table requests={}, origin={}",
+            body["code"],
+            tables.load(Ordering::Relaxed),
+            last["origin_bytes"]
+        );
+        assert_eq!(tables.load(Ordering::Relaxed), table_requests);
+        assert_eq!(transport["table_retries"], table_requests - 1);
+        assert_eq!(last["origin_bytes"], 0);
+        if result_code == "success" {
+            assert!(
+                status.is_success(),
+                "first table RESET was not recovered: {body}"
+            );
+            assert_eq!(body["status"], "success");
+            assert_eq!(body["independent_pin_verified"], true);
+            assert_eq!(transport["table_failures"], 1);
+            assert_eq!(phases["verified_table_sources"], 1);
+            assert_eq!(last["retries"], 1);
+            assert_eq!(last["peer_bytes"], data.len());
+            assert_eq!(payload.load(Ordering::Relaxed), data.len() as u64);
+            receiver.verify("table-reset-fixture", &hash).await?;
+            assert_eq!(
+                tokio::fs::read(receiver.blob(&hash)).await?.as_slice(),
+                data.as_ref()
+            );
+        } else {
+            assert_eq!(status, reqwest::StatusCode::BAD_REQUEST);
+            assert_eq!(body["code"], result_code);
+            let failed = if matches!(fault, SeedFault::TablePending) {
+                // First deadline fired; outer deadline canceled the second.
+                1
+            } else {
+                table_requests
+            };
+            assert_eq!(transport["table_failures"], failed);
+            assert_eq!(phases["verified_table_sources"], 0);
+            assert_eq!(last["retries"], failed);
+            assert_eq!(last["peer_bytes"], 0);
+            assert_eq!(payload.load(Ordering::Relaxed), 0);
+            assert!(!receiver.blob(&hash).exists());
+        }
+        if matches!(fault, SeedFault::TablePending) {
+            ensure!(
+                (Duration::from_secs(23)..Duration::from_secs(30)).contains(&start.elapsed()),
+                "retry did not terminate at the original discovery deadline"
+            );
+        } else {
+            ensure!(
+                start.elapsed() < Duration::from_secs(24),
+                "controlled discovery exceeded original outer deadline"
+            );
+        }
+        eprintln!(
+            "controlled table response: {result_code}, pinned={pinned}, requests={table_requests}, peer_bytes={}, origin=0, elapsed {:.3}s",
+            last["peer_bytes"],
+            start.elapsed().as_secs_f64()
+        );
+        receiver.kill().await?;
+        assert_no_test_capability(root.path(), &ticket, &cap)?;
+        sessions.abort_all();
+    }
     Ok(())
 }
 

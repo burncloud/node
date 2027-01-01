@@ -430,6 +430,21 @@ $t=Transport-Observation $transport 1000L
 Require ($t.peers[0].observation.selected.kind -ceq 'relay' -and -not $t.peers[0].Contains('secret') -and -not $t.peers[0].observation.selected.Contains('address')) 'Transport observation redaction failed';$passed++
 Require (-not $t.peers[0].observation.selected.Contains('relay_endpoint_slot')) 'Legacy observation invented a slot';$passed++
 Require (-not $t.peers[0].observation.Contains('reconnect')) 'Legacy observation invented redial metrics';$passed++
+Require (-not $t.Contains('table_retries')) 'Legacy observation invented table retries';$passed++
+$transport.table_failures=2L
+Expect-Failure {Transport-Observation $transport 1000L} 'Invalid discovery accounting'
+$transport | Add-Member -NotePropertyName table_retries -NotePropertyValue 1L
+$t=Transport-Observation $transport 1000L
+Require ($t.table_retries -eq 1L -and $t.table_failures -eq 2L -and $t.dial_attempts -eq 2L) 'Table retry observation was lost';$passed++
+$transport.table_retries=2L
+Expect-Failure {Transport-Observation $transport 1000L} 'Invalid discovery accounting'
+$transport.table_retries=1L;$transport.table_failures=0L
+Expect-Failure {Transport-Observation $transport 1000L} 'Invalid discovery accounting'
+$transport.table_failures=3L
+Expect-Failure {Transport-Observation $transport 1000L} 'Invalid discovery accounting'
+$transport.table_failures=2L;$transport.table_retries='1'
+Expect-Failure {Transport-Observation $transport 1000L} 'Expected integer metric'
+$transport.table_failures=0L;$transport.PSObject.Properties.Remove('table_retries')
 $sample | Add-Member -NotePropertyName reconnect -NotePropertyValue ([pscustomobject]@{connection_generation=1L;attempts=3L;successes=1L;failures=1L;incomplete=1L;closed=$false;private_error='private-example'})
 $t=Transport-Observation $transport 1000L
 Require ($t.peers[0].observation.reconnect.connection_generation -eq 1L -and $t.peers[0].observation.reconnect.attempts -eq 3L -and
@@ -471,6 +486,21 @@ $phases | Add-Member -NotePropertyName peer_recovery_observation -NotePropertyVa
     schema=1L;sources=@([pscustomobject]@{attempt=0L;failures=1L;recoverable_failures=1L;body_deadlines=1L;
         nonrecoverable_failures=0L;consecutive_interruptions=0L;lifetime_interruptions=1L;
         last_disposition='serial_recovery_started';retired_reason=$null;ticket='private-recovery-fixture'})})
+$transport.table_failures=1L
+$transport | Add-Member -NotePropertyName table_retries -NotePropertyValue 1L
+$transport.dial_failures=0L
+$partial.retries=0L
+Expect-Failure {Phase-Observation $partial 600 2} 'Table retries exceed transfer retry count'
+$partial.retries=1L
+Expect-Failure {Phase-Observation $partial 600 2} 'Peer recovery failures exceed scheduler retry count'
+$partial.retries=2L
+$transport.table_failures=2L
+Expect-Failure {Phase-Observation $partial 600 2} 'Invalid verified table accounting'
+$transport.table_failures=1L
+$phaseWithTableRetry=Phase-Observation $partial 600 2
+Require ($phaseWithTableRetry.transport_observation.table_retries -eq 1L -and
+    $phaseWithTableRetry.peer_recovery_observation.sources[0].failures -eq 1L) 'Separate table and piece recovery accounting failed';$passed++
+$transport.table_failures=0L;$transport.PSObject.Properties.Remove('table_retries');$transport.dial_failures=1L;$partial.retries=1L
 $phaseWithRecovery=Phase-Observation $partial 600 2
 Require ($phaseWithRecovery.peer_recovery_observation.sources[0].lifetime_interruptions -eq 1L -and
     $phaseWithRecovery.peer_payload_observation.raw_body_bytes -eq 700L -and
