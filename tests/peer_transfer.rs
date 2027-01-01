@@ -377,6 +377,30 @@ async fn receive_only_rejects_fixed_port_and_saved_source_configuration() -> Res
 }
 
 fn assert_no_test_capability(root: &Path, ticket: &str, cap: &str) -> Result<()> {
+    audit_test_capability(root, ticket, cap, None)
+}
+
+// One cancellation/resume regression must keep the same daemon alive to
+// prove that its in-memory diagnostic is cleared. Windows holds a mandatory
+// byte-range lock on the daemon's empty coordination file. Prove that exact
+// file contains zero bytes while live, read every other leaf, and after the
+// owned daemon exits audit every file (including the lock) for BOTH grants.
+fn assert_no_test_capability_live(root: &Path, ticket: &str, cap: &str) -> Result<()> {
+    let lock = root.join(".daemon.lock");
+    let meta = std::fs::symlink_metadata(&lock)?;
+    ensure!(
+        meta.is_file() && !meta.file_type().is_symlink() && meta.len() == 0,
+        "live daemon coordination file must be an empty ordinary file"
+    );
+    audit_test_capability(root, ticket, cap, Some(&lock))
+}
+
+fn audit_test_capability(
+    root: &Path,
+    ticket: &str,
+    cap: &str,
+    empty_live_lock: Option<&Path>,
+) -> Result<()> {
     for entry in std::fs::read_dir(root)? {
         let entry = entry?;
         let p = entry.path();
@@ -386,8 +410,15 @@ fn assert_no_test_capability(root: &Path, ticket: &str, cap: &str) -> Result<()>
             "unexpected generated test path link"
         );
         if meta.is_dir() {
-            assert_no_test_capability(&p, ticket, cap)?;
+            audit_test_capability(&p, ticket, cap, empty_live_lock)?;
         } else if meta.is_file() {
+            if empty_live_lock == Some(p.as_path()) {
+                ensure!(
+                    meta.len() == 0,
+                    "live daemon lock unexpectedly contains bytes"
+                );
+                continue;
+            }
             ensure!(
                 meta.len() <= 128 * MIB as u64,
                 "unexpected oversized test output"
@@ -405,6 +436,23 @@ fn assert_no_test_capability(root: &Path, ticket: &str, cap: &str) -> Result<()>
             assert!(!bytes.windows(cap.len()).any(|x| x == cap.as_bytes()));
         }
     }
+    Ok(())
+}
+
+#[test]
+fn live_persistence_audit_requires_exact_empty_coordination_file() -> Result<()> {
+    let dir = tempdir()?;
+    let root = dir.path();
+    let lock = root.join(".daemon.lock");
+    std::fs::write(&lock, [])?;
+    std::fs::create_dir(root.join("nested"))?;
+    std::fs::write(
+        root.join("nested").join(".daemon.lock"),
+        b"ordinary fixture",
+    )?;
+    assert_no_test_capability_live(root, "synthetic-ticket", "synthetic-cap")?;
+    std::fs::write(&lock, b"not empty")?;
+    assert!(assert_no_test_capability_live(root, "synthetic-ticket", "synthetic-cap").is_err());
     Ok(())
 }
 
@@ -824,7 +872,7 @@ async fn pinned_receive_stream_reports_stall_and_cancel_resume_retains_local_tas
     .await??;
     assert!(!receiver.blob(&hash).exists());
     assert!(receiver.blob(&hash).with_extension("swarm.part").is_file());
-    assert_no_test_capability(tmp.path(), &ticket, &cap)?;
+    assert_no_test_capability_live(tmp.path(), &ticket, &cap)?;
     pending_sessions.abort_all();
     let (_new_seed, new_ticket, new_cap, mut new_sessions) =
         native_loopback_seed(data.clone()).await?;
@@ -865,6 +913,7 @@ async fn pinned_receive_stream_reports_stall_and_cancel_resume_retains_local_tas
         start.elapsed().as_secs_f64()
     );
     receiver.kill().await?;
+    assert_no_test_capability(tmp.path(), &ticket, &cap)?;
     assert_no_test_capability(tmp.path(), &new_ticket, &new_cap)?;
     new_sessions.abort_all();
     Ok(())

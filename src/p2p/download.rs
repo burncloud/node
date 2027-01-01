@@ -167,9 +167,9 @@ impl Partial {
                 self.data.read_exact(&mut buf[..n]).await?;
                 if valid(index, i as u32, &buf[..n]) {
                     if bit != 1 {
-                        self.map.seek(SeekFrom::Start(i as u64)).await?;
-                        self.map.write_all(&[1]).await?;
-                        self.map.flush().await?;
+                        // A migrated marker is also a new persistent checkpoint.
+                        self.data.sync_data().await?;
+                        self.mark_persisted(i as u32).await?;
                     }
                     p.reused += n as u64;
                     if i % 16 == 0 {
@@ -204,10 +204,20 @@ impl Partial {
             .await?;
         self.data.write_all(data).await?;
         self.data.flush().await?;
+        // A Tokio flush only finishes pending writes; allocation or I/O
+        // errors may still be reported at sync. Never credit a newly verified
+        // piece before the filesystem acknowledges its data and checkpoint.
+        self.data.sync_data().await?;
+        self.mark_persisted(i).await
+    }
+
+    async fn mark_persisted(&mut self, i: u32) -> Result<()> {
         self.map.seek(SeekFrom::Start(i.into())).await?;
         self.map.write_all(&[1]).await?;
-        // A restart rehashes every marked piece, including after a power loss.
         self.map.flush().await?;
+        self.map.sync_data().await?;
+        // A restart still rehashes every marked piece. A file sync is not
+        // a guarantee about a device's power-loss behavior or directory entry.
         Ok(())
     }
     async fn commit(
@@ -1645,6 +1655,68 @@ mod tests {
         partial.data.sync_all().await?;
         assert_eq!(fs::read(&partial.part).await?, data);
         assert_eq!(fs::read(&old).await?, b"previous model must survive");
+        Ok(())
+    }
+
+    #[cfg(all(target_os = "linux", feature = "inference"))]
+    #[tokio::test]
+    async fn kernel_enospc_in_checkpoint_does_not_credit_unmarked_payload() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let receiver = root.path().join("receiver");
+        fs::create_dir_all(receiver.join("blobs")).await?;
+        let store = Store::new_engine_cache(receiver, false, true)?;
+        let old = root.path().join("old-model");
+        fs::write(&old, b"unchanged").await?;
+        let data = [vec![23u8; PIECE as usize], vec![47u8; 128]].concat();
+        let table = data
+            .chunks(PIECE as usize)
+            .flat_map(|piece| Sha256::digest(piece).to_vec())
+            .collect::<Vec<_>>();
+        let c = Content {
+            digest: format!("sha256:{:x}", Sha256::digest(&data)),
+            size: data.len() as u64,
+            index: format!("sha256:{:x}", Sha256::digest(&table)),
+            layout: PieceLayout::Legacy4MiB,
+        };
+        let destination = store.path(&c.digest)?;
+        let _lock = store.transfer_lock(&c.digest)?;
+        let mut partial = Partial::open(destination.clone(), &c).await?;
+        partial.write(0, &data[..PIECE as usize]).await?;
+        assert_eq!(fs::read(&partial.map_path).await?, [1, 0]);
+        // Inject actual kernel ENOSPC on the bitmap write, after the new
+        // payload itself syncs, without filling any disk or touching user data.
+        let full = File::from_std(
+            std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open("/dev/full")?,
+        );
+        let original = std::mem::replace(&mut partial.map, full);
+        let error = partial.write(1, &data[PIECE as usize..]).await.unwrap_err();
+        assert_eq!(
+            crate::diagnostics::DeploymentCode::observed(
+                &error,
+                crate::diagnostics::DeploymentCode::NoSource
+            ),
+            crate::diagnostics::DeploymentCode::Storage
+        );
+        let full = std::mem::replace(&mut partial.map, original);
+        drop(full.into_std().await);
+        assert_eq!(fs::read(&partial.map_path).await?, [1, 0]);
+        assert_eq!(fs::read(&partial.part).await?, data);
+        assert!(!destination.exists());
+        drop(partial);
+        let mut partial = Partial::open(destination.clone(), &c).await?;
+        let stats = crate::p2p::stats::Stats::default();
+        let mut p = stats.begin("storage-error-fixture", &c.digest, c.size, None);
+        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        let remaining = partial.resume(&c, &table, &mut p, &tx).await?;
+        assert_eq!(remaining, VecDeque::from([1]));
+        assert_eq!(p.reused, PIECE);
+        partial.write(1, &data[PIECE as usize..]).await?;
+        partial.commit(&store, &c, false, false).await?;
+        assert_eq!(fs::read(&destination).await?, data);
+        assert_eq!(fs::read(&old).await?, b"unchanged");
         Ok(())
     }
 

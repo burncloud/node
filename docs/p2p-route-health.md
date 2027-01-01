@@ -43,3 +43,11 @@ body reception, cache reuse, and origin bytes do not count as recent P2P data.
 A completed transfer does not display an active stall warning or remaining ETA.
 Inconsistent or missing recent observations do not produce a fabricated recent
 rate. Neither the display nor any estimate establishes production acceptance.
+
+A newly verified piece is counted only after its payload write and filesystem
+data sync succeed, followed by the checkpoint marker write and sync. A local
+storage error stops the transfer before crediting that piece; an unmarked
+payload is not assumed reusable on reopening. Every marked piece is still
+rehash-verified on resume. This ordering does not establish power-loss safety
+of the underlying storage device or prove a physical deployment durability
+test. Disk synchronization time is included in receiver-observed goodput.
