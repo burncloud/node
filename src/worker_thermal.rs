@@ -21,6 +21,24 @@ pub(crate) fn limit(raw: Option<&str>) -> anyhow::Result<u8> {
     );
     Ok(v)
 }
+/// Only a fresh explicitly guarded CUDA activation may choose its limit.
+/// Other backends cannot send this field. Omission is not approval.
+pub(crate) fn consent_limit(
+    ceiling: Option<u8>,
+    requested: Option<u8>,
+    guarded: bool,
+) -> anyhow::Result<Option<u8>> {
+    match (ceiling, requested) {
+        (None, None) => Ok(None),
+        (Some(cap), Some(selected)) if guarded && (50..=cap).contains(&selected) => {
+            Ok(Some(selected))
+        }
+        _ => anyhow::bail!(
+            "CUDA thermal selection requires a fresh guarded activation and a value within the approved ceiling"
+        ),
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Checkpoint {
     epoch: u64,
@@ -48,30 +66,45 @@ impl Status {
 }
 struct State {
     epoch: Option<u64>,
+    selected_limit: u8,
     reading: Option<Checkpoint>,
     latched: Option<Status>,
 }
 pub(crate) struct Guard {
-    limit: u8,
+    ceiling: u8,
     state: Mutex<State>,
 }
 impl Guard {
     pub(crate) fn new(limit: u8) -> Self {
         Self {
-            limit,
+            ceiling: limit,
             state: Mutex::new(State {
                 epoch: None,
+                selected_limit: limit,
                 reading: None,
                 latched: None,
             }),
         }
     }
     // Called only by the serialized explicit owner activation, before warmup.
-    pub(crate) fn begin(&self, epoch: u64) {
+    pub(crate) fn ceiling(&self) -> u8 {
+        self.ceiling
+    }
+    pub(crate) fn begin(&self, epoch: u64, selected: u8) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            (50..=self.ceiling).contains(&selected),
+            "owner thermal choice outside approved ceiling"
+        );
         let mut s = self.state.lock().unwrap();
+        anyhow::ensure!(
+            s.epoch.is_none_or(|previous| epoch > previous),
+            "thermal consent epoch did not advance"
+        );
         s.epoch = Some(epoch);
+        s.selected_limit = selected;
         s.reading = None;
         s.latched = None;
+        Ok(())
     }
     // A late sample from a retired epoch must not overwrite a new activation.
     pub(crate) fn record(&self, epoch: u64, temperature: Option<u8>, now: Instant) -> bool {
@@ -84,19 +117,19 @@ impl Guard {
             at: now,
             temperature,
         });
-        let status = self.status(s.reading, now);
+        let status = Self::status(s.selected_limit, s.reading, now);
         if status != Status::Safe {
             s.latched = Some(status);
         }
         status == Status::Safe
     }
-    fn status(&self, reading: Option<Checkpoint>, now: Instant) -> Status {
+    fn status(limit: u8, reading: Option<Checkpoint>, now: Instant) -> Status {
         let Some(reading) = reading else {
             return Status::Unobserved;
         };
         match reading.temperature {
             None => Status::Unavailable,
-            Some(t) if t >= self.limit => Status::Hot,
+            Some(t) if t >= limit => Status::Hot,
             Some(_)
                 if now
                     .checked_duration_since(reading.at)
@@ -115,7 +148,7 @@ impl Guard {
         {
             return false;
         }
-        let status = self.status(s.reading, now);
+        let status = Self::status(s.selected_limit, s.reading, now);
         if status != Status::Safe {
             s.latched = Some(status);
         }
@@ -137,8 +170,8 @@ impl Guard {
     }
     pub(crate) fn observation(&self, now: Instant) -> serde_json::Value {
         let s = self.state.lock().unwrap();
-        serde_json::json!({"schema":1,"limit_c":self.limit,
-            "state":s.latched.unwrap_or_else(||self.status(s.reading,now)).label(),
+        serde_json::json!({"schema":2,"ceiling_c":self.ceiling,"limit_c":s.selected_limit,
+            "state":s.latched.unwrap_or_else(||Self::status(s.selected_limit,s.reading,now)).label(),
             "temperature_c":s.reading.and_then(|v| v.temperature)})
     }
 }
@@ -158,24 +191,24 @@ mod tests {
     fn thermal_checkpoint_fails_closed_on_hot_unknown_and_stale() {
         let g = Guard::new(80);
         let t = Instant::now();
-        g.begin(1);
+        g.begin(1, 80).unwrap();
         assert!(!g.permits(1, t));
         assert!(g.record(1, Some(79), t));
         assert!(g.permits(1, t + MAX_AGE));
         assert!(!g.permits(1, t + MAX_AGE + Duration::from_millis(1)));
         assert!(!g.record(1, Some(50), t + MAX_AGE));
         assert_eq!(g.observation(t)["state"], "stale");
-        g.begin(2);
+        g.begin(2, 80).unwrap();
         assert!(!g.record(2, Some(80), t));
         assert_eq!(g.observation(t)["state"], "hot");
         assert!(!g.record(2, Some(60), t));
         assert!(!g.permits(2, t));
         assert_eq!(g.observation(t)["state"], "hot");
-        g.begin(3);
+        g.begin(3, 80).unwrap();
         assert!(!g.record(3, None, t));
         assert!(!g.permits(3, t));
         assert_eq!(g.observation(t)["state"], "unavailable");
-        g.begin(4);
+        g.begin(4, 80).unwrap();
         assert!(!g.record(3, Some(50), t));
         assert!(!g.permits(4, t));
         assert!(g.record(4, Some(60), t));
@@ -189,7 +222,7 @@ mod tests {
         let g = Guard::new(80);
         let t = Instant::now();
         let old = gate.begin_shared_activation().unwrap();
-        g.begin(old);
+        g.begin(old, 80).unwrap();
         assert!(g.record(old, Some(79), t));
         assert!(g.enforce(&gate, old, t));
         assert!(gate.finish_shared_activation(old));
@@ -212,7 +245,7 @@ mod tests {
         held.finish(true);
         assert_eq!(gate.snapshot().completed, 1);
         let new = gate.begin_shared_activation().unwrap();
-        g.begin(new);
+        g.begin(new, 80).unwrap();
         assert!(g.record(new, Some(60), t));
         assert!(g.enforce(&gate, new, t));
         assert!(gate.finish_shared_activation(new));
@@ -221,5 +254,41 @@ mod tests {
         assert!(gate.shared_open(new));
         assert!(!g.enforce(&gate, new, t + MAX_AGE + Duration::from_millis(1)));
         assert!(!gate.shared_open(new));
+    }
+    #[test]
+    fn consent_choice_is_epoch_bound_and_never_exceeds_operator_ceiling() {
+        assert_eq!(consent_limit(None, None, false).unwrap(), None);
+        assert_eq!(consent_limit(Some(75), Some(60), true).unwrap(), Some(60));
+        for (cap, value, guarded) in [
+            (None, Some(60), true),
+            (Some(75), None, true),
+            (Some(75), Some(60), false),
+            (Some(75), Some(76), true),
+            (Some(75), Some(49), true),
+        ] {
+            assert!(consent_limit(cap, value, guarded).is_err());
+        }
+        let g = Guard::new(75);
+        let t = Instant::now();
+        assert!(g.begin(1, 76).is_err());
+        g.begin(1, 60).unwrap();
+        assert_eq!(g.observation(t)["ceiling_c"], 75);
+        assert_eq!(g.observation(t)["limit_c"], 60);
+        assert!(g.record(1, Some(59), t));
+        assert!(!g.record(1, Some(60), t));
+        assert!(!g.permits(1, t));
+        assert!(!g.record(1, Some(50), t));
+        assert!(g.begin(1, 65).is_err());
+        assert!(g.begin(0, 65).is_err());
+        assert_eq!(g.observation(t)["limit_c"], 60);
+        assert!(!g.permits(1, t));
+        // Explicit new epoch can select a different lower-only value; old
+        // delayed samples and fault cannot clear or alter the new decision.
+        g.begin(2, 65).unwrap();
+        assert!(!g.record(1, Some(50), t));
+        assert!(!g.permits(2, t));
+        assert!(g.record(2, Some(64), t));
+        assert_eq!(g.observation(t)["limit_c"], 65);
+        assert!(g.permits(2, t));
     }
 }

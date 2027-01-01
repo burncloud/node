@@ -809,6 +809,7 @@ impl Worker {
         &self,
         expected_revision: Option<u64>,
         lease_seconds: Option<u64>,
+        thermal_limit: Option<u8>,
     ) -> Result<()> {
         let _serial = self
             .0
@@ -839,11 +840,11 @@ impl Worker {
             epoch,
             committed: false,
         };
-        let result = self.activate_verified(epoch).await;
+        let result = self.activate_verified(epoch, thermal_limit).await;
         pending.committed = result.is_ok();
         result
     }
-    async fn activate_verified(&self, epoch: u64) -> Result<()> {
+    async fn activate_verified(&self, epoch: u64, thermal_limit: Option<u8>) -> Result<()> {
         *self.0.active.write().await = None;
         let m = self
             .0
@@ -961,7 +962,12 @@ impl Worker {
         // Sample immediately before the GPU warm-up. The post-warm-up
         // sample is required again before publishing readiness.
         if let Some(guard) = &self.0.thermal {
-            guard.begin(epoch);
+            guard
+                .begin(
+                    epoch,
+                    thermal_limit.context(ActivationStage("cuda_thermal"))?,
+                )
+                .context(ActivationStage("cuda_thermal"))?;
             ensure!(
                 self.probe_thermal(epoch).await,
                 ActivationStage("cuda_thermal")
@@ -1160,8 +1166,21 @@ impl Worker {
             }) {
                 return owner_guard_conflict();
             }
+            let thermal_limit = match crate::worker_thermal::consent_limit(
+                self.0.thermal.as_ref().map(|g| g.ceiling()),
+                request.cuda_thermal_limit_c,
+                expected_revision.is_some(),
+            ) {
+                Ok(value) => value,
+                Err(_) => {
+                    return error(
+                        StatusCode::BAD_REQUEST,
+                        "CUDA thermal selection requires explicit current owner guard and an approved limit; other backends must omit it",
+                    );
+                }
+            };
             if let Err(error) = self
-                .activate(expected_revision, request.lease_seconds)
+                .activate(expected_revision, request.lease_seconds, thermal_limit)
                 .await
             {
                 let stage = error
@@ -1186,10 +1205,13 @@ impl Worker {
         } else {
             // Closing consent is deliberately unconditional; a stale snapshot
             // must never stop the owner from revoking further shared work.
-            if request.expected_owner_guard.is_some() || request.lease_seconds.is_some() {
+            if request.expected_owner_guard.is_some()
+                || request.lease_seconds.is_some()
+                || request.cuda_thermal_limit_c.is_some()
+            {
                 return error(
                     StatusCode::BAD_REQUEST,
-                    "pause does not take an activation guard or lease",
+                    "pause does not take an activation guard, lease or thermal selection",
                 );
             }
             self.0.engine.admission().revoke_shared();
@@ -1905,6 +1927,19 @@ where
     Ok(Some(seconds))
 }
 
+fn deserialize_owner_thermal<'de, D>(deserializer: D) -> Result<Option<u8>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let limit = u8::deserialize(deserializer)?;
+    if !(50..=crate::worker_thermal::DEFAULT_LIMIT_C).contains(&limit) {
+        return Err(serde::de::Error::custom(
+            "CUDA thermal limit outside supported range",
+        ));
+    }
+    Ok(Some(limit))
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Consent {
@@ -1913,6 +1948,8 @@ pub struct Consent {
     expected_owner_guard: Option<OwnerActivationGuard>,
     #[serde(default, deserialize_with = "deserialize_owner_lease")]
     lease_seconds: Option<u64>,
+    #[serde(default, deserialize_with = "deserialize_owner_thermal")]
+    cuda_thermal_limit_c: Option<u8>,
 }
 
 #[cfg(test)]
@@ -2106,6 +2143,42 @@ mod tests {
                 .lease_seconds,
             None
         );
+    }
+
+    #[test]
+    fn thermal_owner_selection_wire_is_optional_but_never_null_or_unbounded() {
+        for n in [
+            json!(null),
+            json!("60"),
+            json!(60.5),
+            json!(true),
+            json!(49),
+            json!(81),
+            json!(-1),
+        ] {
+            assert!(
+                serde_json::from_value::<Consent>(
+                    json!({"accepting_shared_work":true,"cuda_thermal_limit_c":n})
+                )
+                .is_err()
+            );
+        }
+        assert!(
+            serde_json::from_value::<Consent>(json!({"accepting_shared_work":true}))
+                .unwrap()
+                .cuda_thermal_limit_c
+                .is_none()
+        );
+        for n in [50, 60, 80] {
+            assert_eq!(
+                serde_json::from_value::<Consent>(
+                    json!({"accepting_shared_work":true,"cuda_thermal_limit_c":n})
+                )
+                .unwrap()
+                .cuda_thermal_limit_c,
+                Some(n)
+            );
+        }
     }
 
     #[test]

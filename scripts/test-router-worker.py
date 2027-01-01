@@ -272,6 +272,27 @@ def activate_with_fresh_guard(server, worker, key, *, exercise_invalid=False):
     require(refused == 400, "bounded lease without explicit fresh owner guard was accepted")
     require(server.checked("/api/admission") == before and shared_usage(server) == usage,
             "invalid lease changed admission or usage")
+    if exercise_invalid:
+        # This is a genuine CPU Worker. CUDA-only fields cannot be accepted
+        # or consume its current owner consent revision.
+        require(server.checked("/api/worker/consent")["cuda_thermal_admission"] is None,
+                "CPU Worker falsely advertised thermal admission")
+        for thermal in [None, 49, 81, 60, "60"]:
+            refused, error = server.request("/api/worker/consent", {
+                "accepting_shared_work": True, "expected_owner_guard": guard,
+                "lease_seconds": 3600, "cuda_thermal_limit_c": thermal,
+            })
+            require(refused==400, "unsupported CPU thermal selection accepted")
+            if thermal != 60:
+                require(error == {"error":"invalid owner consent request"},
+                        "malformed owner request reflected parser details")
+        refused, error = server.request("/api/worker/consent", {
+            "accepting_shared_work": True, "synthetic-private-marker": "synthetic-private-value",
+        })
+        require(refused==400 and error=={"error":"invalid owner consent request"},
+                "unknown owner input not safely refused")
+        require(owner_guard(server)==guard and server.checked("/api/admission")==before
+                and shared_usage(server)==usage, "rejected thermal choice consumed consent or usage")
     status = server.checked("/api/worker/consent", {
         "accepting_shared_work": True, "expected_owner_guard": guard, "lease_seconds": 3600,
     })
@@ -1080,6 +1101,7 @@ def main():
                     "scope": "same-host owner freshness only; not a credential or attestation",
                     "stale_after_local_pause_and_resume_refused": True,
                     "wrong_instance_model_and_malformed_refused": True,
+                    "unsupported_cpu_thermal_selection_refused": True,
                     "fresh_activation_and_replay_refusal": True,
                     "already_open_guard_does_not_warm_up": True,
                     "rejections_do_not_change_admission_or_shared_usage": True,

@@ -357,6 +357,11 @@ dialog footer{margin-top:20px}
     <option value="14400" data-t="4 小时|4 hours">4 小时</option>
     <option value="86400" data-t="24 小时|24 hours">24 小时</option>
    </select>
+   <div id="sharedThermalChoice" hidden>
+    <label for="sharedThermalLimit" data-t="本次 CUDA 新接单温度上限 (°C)|CUDA new-intake temperature limit (°C)"></label>
+    <input id="sharedThermalLimit" type="number" min="50" max="80" step="1" disabled>
+    <p id="sharedThermalCeiling" class="muted"></p>
+   </div>
    <div class="row">
     <button id="sharedConsentEnable" type="button" disabled data-t="授权共享接单|Authorize shared intake"></button>
     <button id="sharedConsentPause" type="button" disabled data-t="关闭共享接单|Close shared intake"></button>
@@ -866,14 +871,15 @@ function validChatAttemptCapacity(v) {
   return {state,remaining:v.remaining,limit:v.limit};
 }
 function validCudaThermalAdmission(v) {
-  if(!v||typeof v!=='object'||Array.isArray(v)||Object.keys(v).length!==4||v.schema!==1||
-     !Number.isSafeInteger(v.limit_c)||v.limit_c<50||v.limit_c>80||
+  if(!v||typeof v!=='object'||Array.isArray(v)||Object.keys(v).length!==5||v.schema!==2||
+     !Number.isSafeInteger(v.ceiling_c)||v.ceiling_c<50||v.ceiling_c>80||
+     !Number.isSafeInteger(v.limit_c)||v.limit_c<50||v.limit_c>v.ceiling_c||
      !['unobserved','safe','hot','unavailable','stale'].includes(v.state))return null;
   if(['unobserved','unavailable'].includes(v.state)) {
     if(v.temperature_c!==null)return null;
   } else if(!Number.isSafeInteger(v.temperature_c)||v.temperature_c<0||v.temperature_c>120||
       (v.state==='hot'?v.temperature_c<v.limit_c:v.temperature_c>=v.limit_c))return null;
-  return {state:v.state,limit:v.limit_c,temperature:v.temperature_c};
+  return {state:v.state,limit:v.limit_c,ceiling:v.ceiling_c,temperature:v.temperature_c};
 }
 function validSharedConsent(report) {
   if(report?.scope!=='authenticated loopback Worker only; closed on restart or local owner pause'||
@@ -918,8 +924,15 @@ function mayChooseSharedLease() {
     s.capacity?.state!=='exhausted'&&
     !ownerBusy&&ownerSnapshot?.state?.accepting_new_work===true&&$('manager').open);
 }
+function selectedSharedThermalLimit() {
+  const s=sharedConsentSnapshot;
+  if(!s?.thermal)return null;
+  const raw=$('sharedThermalLimit').value;
+  return /^(?:[5-7][0-9]|80)$/.test(raw)&&Number(raw)<=s.thermal.ceiling?Number(raw):null;
+}
 function mayEnableShared() {
-  return mayChooseSharedLease()&&selectedSharedLease()!==null;
+  return mayChooseSharedLease()&&selectedSharedLease()!==null&&
+    (!sharedConsentSnapshot.thermal||selectedSharedThermalLimit()!==null);
 }
 function mayPauseShared() {
   const s=sharedConsentSnapshot;
@@ -930,6 +943,11 @@ function renderSharedConsent() {
   const s=sharedConsentSnapshot, active=sharedConsentAction;
   $('sharedConsentControls').hidden=!(s||active||sharedConsentMayBeOpen);
   $('sharedLeaseSeconds').disabled=!mayChooseSharedLease();
+  $('sharedThermalChoice').hidden=!s?.thermal;
+  $('sharedThermalLimit').disabled=!s?.thermal||!mayChooseSharedLease();
+  $('sharedThermalCeiling').textContent=s?.thermal?t('当前运营配置最大允许值：|Configured maximum: ')+s.thermal.ceiling+'°C · '+
+    t('仅影响新共享接单，已接任务可能继续。本次授权生效后不可修改。|New shared intake only; admitted jobs may continue. Cannot change the active authorization.'):'';
+
   $('sharedConsentEnable').disabled=!mayEnableShared();
   $('sharedConsentPause').disabled=!mayPauseShared();
   const lease=s?.lease;
@@ -964,14 +982,23 @@ function renderSharedConsent() {
 }
 function applySharedConsent(report) {
   sharedConsentSnapshot=validSharedConsent(report);
-  if(sharedConsentSnapshot)sharedConsentMayBeOpen=sharedConsentSnapshot.accepting||sharedConsentSnapshot.busy;
+  if(sharedConsentSnapshot) {
+    sharedConsentMayBeOpen=sharedConsentSnapshot.accepting||sharedConsentSnapshot.busy;
+    if(sharedConsentSnapshot.thermal) {
+      $('sharedThermalLimit').max=String(sharedConsentSnapshot.thermal.ceiling);
+      $('sharedThermalLimit').value=String(sharedConsentSnapshot.thermal.limit);
+    } else {
+      $('sharedThermalLimit').value='';
+    }
+  }
 }
 async function setSharedConsent(accepting) {
   if(accepting?!mayEnableShared():!mayPauseShared())return;
   const s=sharedConsentSnapshot,seconds=accepting?selectedSharedLease():null;
+  const thermalLimit=accepting?selectedSharedThermalLimit():null;
   const prompt=accepting?
     t('确认授权本机认证 Worker 接收共享任务？这将校验并预热已配置模型，不代表公网接入或收益。|Authorize this authenticated local Worker to accept shared jobs? This verifies and warms the configured model, not public access or earnings.')+'\n'+t('本次最长共享分钟数（包含校验、预热，不自动续期）|Maximum sharing minutes (includes verification and warm-up, no renewal)')+': '+seconds/60+'\n'+s.model+'\n'+s.guard.model_sha256+
-      (s.thermal?'\n'+t('CUDA 新接单温度上限；已接任务可继续，不是硬件紧急停机。|CUDA new-intake thermal limit; admitted work may continue, not a hardware emergency stop.')+' '+s.thermal.limit+'°C':'')+
+      (s.thermal?'\n'+t('CUDA 新接单温度上限；已接任务可继续，不是硬件紧急停机。|CUDA new-intake thermal limit; admitted work may continue, not a hardware emergency stop.')+' '+thermalLimit+'°C / '+t('配置上限|configured maximum')+' '+s.thermal.ceiling+'°C':'')+
       '\n'+(s.pinRequired?t('每次共享请求必须附正确权重摘要。|Every shared request requires the correct weight pin.'):t('兼容旧接口：请求摘要可省略；不适合已校验路由验收。|Legacy compatibility: request pin optional; not pin-verified routing acceptance.'))+
       (s.profile?'\n'+t('服务配置摘要|Serving profile')+' '+s.profile.digest+'\n'+t('维数|Dimensions')+' '+s.profile.dims+' · '+t('输入上限|Input cap')+' '+s.profile.cap+
         ' · '+t('恢复读取|Recovery')+' '+(s.profile.recovery?t('开启|On'):t('关闭|Off')):''):
@@ -981,6 +1008,7 @@ async function setSharedConsent(accepting) {
   // If pause arrives first it advances the backend revision and makes the
   // old enable stale. A superseded HTTP response must never restore the UI.
   const body=accepting?{accepting_shared_work:true,expected_owner_guard:s.guard,lease_seconds:seconds}:{accepting_shared_work:false};
+  if(accepting&&s.thermal)body.cuda_thermal_limit_c=thermalLimit;
   const prior=sharedConsentAction,controller=new AbortController(),epoch=ownerEpoch;
   const action={kind:accepting?'enable':'pause',controller};sharedConsentAction=action;
   prior?.controller.abort();
@@ -996,7 +1024,8 @@ async function setSharedConsent(accepting) {
     if(sharedConsentAction!==action||epoch!==ownerEpoch)return;
     const usage=validSharedUsage(report),consent=validSharedConsent(report);
     if(!usage||!consent||consent.accepting!==accepting||
-       (accepting&&(!consent.ready||consent.busy||consent.lease.state!=='bounded'||consent.lease.duration!==seconds||consent.lease.remaining===0))||
+       (accepting&&(!consent.ready||consent.busy||consent.lease.state!=='bounded'||consent.lease.duration!==seconds||consent.lease.remaining===0||
+        (s.thermal?(!consent.thermal||consent.thermal.limit!==thermalLimit||consent.thermal.ceiling!==s.thermal.ceiling||consent.thermal.state!=='safe'):!!consent.thermal)))||
        (!accepting&&(consent.ready||consent.lease.state!=='closed')))throw new Error('unconfirmed action');
     sharedUsageSnapshot={...usage,observed:new Date().toISOString()};sharedUsageState='ready';
     applySharedConsent(report);sharedConsentState=accepting?'enabled':'paused';
@@ -1016,6 +1045,7 @@ async function setSharedConsent(accepting) {
   }
 }
 $('sharedLeaseSeconds').onchange=renderSharedConsent;
+$('sharedThermalLimit').oninput=renderSharedConsent;
 $('sharedConsentEnable').onclick=()=>setSharedConsent(true);
 $('sharedConsentPause').onclick=()=>setSharedConsent(false);
 function validSharedUsage(report) {

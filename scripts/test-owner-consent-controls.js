@@ -31,10 +31,16 @@ let passed=0;function bad(f){const x=report();f(x);assert.equal(validSharedConse
 function good(f){const x=report();f(x);assert.ok(validSharedConsent(x));passed++}
 (async()=>{
  good(()=>{});good(x=>x.owner_activation_guard.revision='18446744073709551615');
- const heat=(state,temperature_c)=>({schema:1,limit_c:80,state,temperature_c});
+ const heat=(state,temperature_c,limit_c=80,ceiling_c=80)=>({schema:2,limit_c,ceiling_c,state,temperature_c});
  good(x=>x.cuda_thermal_admission=heat('unobserved',null));
  good(x=>x.cuda_thermal_admission=heat('hot',80));
  good(x=>x.cuda_thermal_admission=heat('stale',70));
+ good(x=>x.cuda_thermal_admission=heat('safe',59,60,75));
+ bad(x=>x.cuda_thermal_admission=heat('safe',59,76,75));
+ bad(x=>x.cuda_thermal_admission={...heat('safe',59,60,75),schema:1});
+ bad(x=>x.cuda_thermal_admission=heat('safe',59,60,81));
+ bad(x=>x.cuda_thermal_admission=heat('safe',39,49,75));
+
  bad(x=>x.cuda_thermal_admission=heat('hot',79));
  bad(x=>x.cuda_thermal_admission=heat('safe',80));
  bad(x=>x.cuda_thermal_admission=heat('unavailable',0));
@@ -115,6 +121,38 @@ function good(f){const x=report();f(x);assert.ok(validSharedConsent(x));passed++
  assert.equal(mayEnableShared(),true);assert.equal(sharedConsentSnapshot.lease.state,'expired');assert.ok($('sharedLeaseStatus').textContent.includes('expired'));passed++;
  handler=()=>response(200,{shared_usage_observation:{schema:1,available:true,chat:{completed_jobs:'sensitive-text'}}});await readSharedUsage();
  assert.equal(sharedUsageSnapshot,null);assert.equal(sharedConsentSnapshot,null);assert.ok(!$('sharedUsageState').textContent.includes('sensitive-text'));passed++;
+ // Only a freshly guarded, explicit lower-only selection is sent.
+ const thermalClosed=report('13');thermalClosed.cuda_thermal_admission=heat('unobserved',null,70,75);
+ handler=()=>response(200,thermalClosed);await readSharedUsage();
+ assert.equal($('sharedThermalChoice').hidden,false);assert.equal($('sharedThermalLimit').disabled,false);
+ assert.equal($('sharedThermalLimit').value,'70');assert.equal($('sharedThermalLimit').max,'75');passed++;
+ const beforeThermal=calls.length;
+ for(const badValue of ['76','49','60.5','060','','1e2']){
+   $('sharedThermalLimit').value=badValue;assert.equal(mayEnableShared(),false);await setSharedConsent(true);
+   assert.equal(calls.length,beforeThermal);passed++;
+ }
+ $('sharedThermalLimit').value='60';assert.equal(mayEnableShared(),true);acceptPrompt=false;
+ await setSharedConsent(true);assert.equal(calls.length,beforeThermal);
+ assert.ok(prompts.at(-1).includes('60°C / configured maximum 75°C'));passed++;
+ acceptPrompt=true;
+ const thermalOpen={...report('14',true),owner_shared_lease:{schema:1,state:'bounded',duration_seconds:900,remaining_ms:899000},
+  cuda_thermal_admission:heat('safe',59,60,75)};
+ handler=()=>response(200,thermalOpen);await setSharedConsent(true);
+ assert.deepEqual(calls.at(-1).body,{accepting_shared_work:true,expected_owner_guard:thermalClosed.owner_activation_guard,
+   lease_seconds:900,cuda_thermal_limit_c:60});
+ assert.equal(sharedConsentState,'enabled');assert.equal($('sharedThermalLimit').disabled,true);
+ assert.equal($('sharedThermalLimit').value,'60');assert.equal(mayEnableShared(),false);passed++;
+ const closedAgain={...report('15'),cuda_thermal_admission:heat('hot',60,60,75)};
+ handler=()=>response(200,closedAgain);await setSharedConsent(false);
+ assert.deepEqual(calls.at(-1).body,{accepting_shared_work:false});
+ assert.equal(sharedConsentState,'paused');assert.equal($('sharedThermalLimit').value,'60');passed++;
+ handler=()=>response(200,closedAgain);await readSharedUsage();
+ $('sharedThermalLimit').value='55';
+ // A successful-looking result with a different effective limit may not
+ // be acknowledged as our authorization. Only explicit pause can follow.
+ handler=()=>response(200,{...thermalOpen,cuda_thermal_admission:heat('safe',59,60,75)});
+ await setSharedConsent(true);assert.equal(calls.at(-1).body.cuda_thermal_limit_c,55);
+ assert.equal(sharedConsentState,'unknown');assert.equal(mayPauseShared(),true);passed++;
  assert.ok(calls.every(c=>c.u==='/api/worker/consent'));console.log('PASS',passed,'exact guard and explicit browser-control state/race tests (synthetic DOM/HTTP)');
 })().catch(e=>{console.error(e);process.exitCode=1});
 
