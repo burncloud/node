@@ -688,13 +688,20 @@ namespace BurnCloudPilot {
                 Task<string> output=p.StandardOutput.ReadToEndAsync(), error=p.StandardError.ReadToEndAsync();
                 if(!p.WaitForExit(5000)) {try{p.Kill();p.WaitForExit(1000);}catch{} throw new TimeoutException("Thermal sensor timeout");}
                 if(!Task.WaitAll(new Task[]{output,error},1000) || p.ExitCode!=0 || output.Result.Length>4096 || error.Result.Length>4096) throw new IOException("Thermal observation unavailable");
-                string[] rows=output.Result.Trim().Split(new char[]{'\r','\n'},StringSplitOptions.RemoveEmptyEntries);
-                int temp;
-                if(rows.Length!=1) throw new IOException("Ambiguous thermal observation");
-                string[] cols=rows[0].Split(',');
-                if(cols.Length!=2 || cols[0].Trim()!="0" || !Int32.TryParse(cols[1].Trim(),NumberStyles.None,CultureInfo.InvariantCulture,out temp) || temp<0 || temp>120) throw new IOException("Invalid thermal observation");
-                return temp;
+                return ParseNvidiaTemperature(output.Result);
             }
+        }
+        public static int ParseNvidiaTemperature(string text) {
+            if(text==null || text.Length>4096) throw new IOException("Thermal observation unavailable");
+            string[] rows=text.Trim().Split(new char[]{'\r','\n'},StringSplitOptions.RemoveEmptyEntries);
+            if(rows.Length!=1) throw new IOException("Ambiguous thermal observation");
+            string[] cols=rows[0].Split(',');
+            decimal measured;
+            if(cols.Length!=2 || cols[0].Trim()!="0" ||
+               !System.Text.RegularExpressions.Regex.IsMatch(cols[1].Trim(), @"\A[0-9]{1,3}(?:\.[0-9]{1,6})?\z") ||
+               !Decimal.TryParse(cols[1].Trim(),NumberStyles.AllowDecimalPoint,CultureInfo.InvariantCulture,out measured) ||
+               measured<0 || measured>120) throw new IOException("Invalid thermal observation");
+            return (int)Math.Ceiling(measured);
         }
         public static bool HasStopMarker(string stopPath) {
             // Treat a directory, file or reparse entry as stop; an inaccessible
@@ -746,9 +753,10 @@ function Parse-DurabilityThermal([string]$Text,[int]$Limit) {
     $rows=@($Text -split '\r?\n' | Where-Object {-not [string]::IsNullOrWhiteSpace($_)})
     Require ($rows.Count -eq 1 -and $Text.Length -le 4096) 'Durability thermal observation must contain exactly one device'
     $row=@($rows[0] -split ',' | ForEach-Object {$_.Trim()})
-    Require ($row.Count -eq 3 -and $row[0] -ceq '0' -and $row[1] -match '^\d{1,3}$') 'Durability thermal telemetry unavailable'
-    $temp=[int]$row[1]
-    Require ($temp -ge 0 -and $temp -le 120) 'Invalid measured GPU temperature'
+    Require ($row.Count -eq 3 -and $row[0] -ceq '0' -and $row[1] -cmatch '\A[0-9]{1,3}(?:\.[0-9]{1,6})?\z') 'Durability thermal telemetry unavailable'
+    $measured=[decimal]0
+    Require ([decimal]::TryParse($row[1],[Globalization.NumberStyles]::AllowDecimalPoint,[Globalization.CultureInfo]::InvariantCulture,[ref]$measured) -and $measured -ge 0 -and $measured -le 120) 'Invalid measured GPU temperature'
+    $temp=[int][Math]::Ceiling($measured)
     Require ($temp -lt $Limit) 'Owner thermal guard reached; stop isolated GPU endurance'
     $power=$null
     if ($row[2] -notin @('N/A','[Not Supported]')) {
