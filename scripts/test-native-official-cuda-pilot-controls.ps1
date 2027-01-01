@@ -635,8 +635,11 @@ try {
         $script:syntheticDecodeDuration=5000000L;$script:syntheticVectorCalls=0
         function Json-Api($Path,$Body=$null,[int]$DeadlineMilliseconds=0) {
             Require ($DeadlineMilliseconds -gt 0 -and $DeadlineMilliseconds -le 10000) 'Synthetic durability request lacks live thermal bounded deadline'
-            if ($Path -eq '/api/generate') { Require ($Body.think -is [bool] -and -not $Body.think) 'Hard thinking disabled in durability workload'; Start-Sleep -Milliseconds 25; return [pscustomobject]@{done=$true;response='synthetic';eval_count=5;eval_duration=$script:syntheticDecodeDuration;prompt_eval_count=11} }
-            if ($Path -eq '/api/embed') { $script:syntheticVectorCalls++; Start-Sleep -Milliseconds 25; $v=New-Object 'double[]' 384; $v[0]=1.0; return [pscustomobject]@{embeddings=@($v,$v);prompt_eval_count=7} }
+            # The earlier diagnostic fixtures deliberately shadow Start-Sleep
+            # with a no-op. The measured timing producer must not inherit it:
+            # use an actual short .NET delay in this synthetic request only.
+            if ($Path -eq '/api/generate') { Require ($Body.think -is [bool] -and -not $Body.think) 'Hard thinking disabled in durability workload'; [Threading.Thread]::Sleep(30); return [pscustomobject]@{done=$true;response='synthetic';eval_count=5;eval_duration=$script:syntheticDecodeDuration;prompt_eval_count=11} }
+            if ($Path -eq '/api/embed') { $script:syntheticVectorCalls++; [Threading.Thread]::Sleep(30); $v=New-Object 'double[]' 384; $v[0]=1.0; return [pscustomobject]@{embeddings=@($v,$v);prompt_eval_count=7} }
             if ($Path -eq '/api/ps') { return [pscustomobject]@{models=@(
                 [pscustomobject]@{name='test-chat:latest';digest=$script:chatPin;engine_gpu_layers=37;engine_total_layers=37},
                 [pscustomobject]@{name='test-embed:latest';digest=$script:embedPin;engine_gpu_layers=7;engine_total_layers=7})} }
