@@ -767,6 +767,28 @@ pub(super) fn registered_source(
     registered_from_guard(selection, &guard)
 }
 
+/// Last local authorization snapshot before new archive payload. Do not use
+/// the captured links if another committed generation is now current or the
+/// registry is missing/invalid. This is not remote source revocation and
+/// cannot serialize against a hostile same-user concurrent filesystem edit.
+pub(super) fn require_current_registration(
+    selection: &Selection,
+    captured: &RegisteredSource,
+) -> Result<()> {
+    use crate::diagnostics::DeploymentCode;
+    let current = captured
+        .path
+        .parent()
+        .and_then(|root| registered_source(selection, root).ok().flatten());
+    if !current.is_some_and(|c| {
+        c.generation == captured.generation && c.path == captured.path && c.links == captured.links
+    }) {
+        return Err(DeploymentCode::SourceChanged
+            .error("official engine source registration changed before acquisition"));
+    }
+    Ok(())
+}
+
 pub(super) fn register_source(
     selection: &Selection,
     root: &Path,
@@ -1823,13 +1845,21 @@ mod tests {
         let recorded = registered_source(&selection, &root)?.unwrap();
         assert_eq!(recorded.generation, 1);
         assert_eq!(recorded.links, links);
-        let old = recorded.path;
+        require_current_registration(&selection, &recorded)?;
+        let old = recorded.path.clone();
         let next = make_ticket('b')?;
         assert_eq!(register_source(&selection, &root, next.as_bytes())?, (2, 1));
+        let current = registered_source(&selection, &root)?.unwrap();
+        assert_eq!(current.links, vec![next.clone()]);
         assert_eq!(
-            registered_source(&selection, &root)?.unwrap().links,
-            vec![next.clone()]
+            crate::diagnostics::DeploymentCode::observed(
+                &require_current_registration(&selection, &recorded)
+                    .expect_err("stale registration accepted"),
+                crate::diagnostics::DeploymentCode::LocalSetup
+            ),
+            crate::diagnostics::DeploymentCode::SourceChanged
         );
+        require_current_registration(&selection, &current)?;
         assert_eq!(read_tickets(&old)?, links);
         let guard = open_private_dir(&root, false)?;
         // An interrupted registration leaves an uncommitted immutable file.
@@ -1843,6 +1873,7 @@ mod tests {
                 .generation,
             2
         );
+        require_current_registration(&selection, &current)?;
         assert_eq!(
             register_source(&selection, &root, first.as_bytes())?,
             (4, 1)
@@ -1857,6 +1888,7 @@ mod tests {
         write_private_new(&generation_path(&guard.path, 5, "tickets"), next.as_bytes())?;
         write_private_new(&generation_path(&guard.path, 5, "commit"), b"bad")?;
         assert!(registered_source(&selection, &root).is_err());
+        assert!(require_current_registration(&selection, &current).is_err());
         assert_eq!(read_tickets(&old)?, links);
         Ok(())
     }

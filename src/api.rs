@@ -152,6 +152,7 @@ fn engine_source_registration_requires_unambiguous_consent_json() {
 #[cfg(feature = "inference")]
 async fn engine_source_register(
     State(app): State<App>,
+    axum::Extension(jobs): axum::Extension<engine_install::Jobs>,
     headers: axum::http::HeaderMap,
     raw: Bytes,
 ) -> Response {
@@ -185,7 +186,12 @@ async fn engine_source_register(
     // Never expose parser errors, home paths, capability strings, or
     // raw request bodies. Registering source metadata opens no connection.
     match tokio::task::spawn_blocking(move || {
-        crate::external_engine::install::register_browser_source(&request.backend, &request.tickets)
+        jobs.register_when_idle(|| {
+            crate::external_engine::install::register_browser_source(
+                &request.backend,
+                &request.tickets,
+            )
+        })
     })
     .await
     {

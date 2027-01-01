@@ -790,6 +790,7 @@ impl BrowserInstall {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(e.into()),
         }
+        peer::require_current_registration(&self.selection, &self.registered)?;
         let receipt = peer::receive_links_observed(
             &self.selection,
             self.registered.links.clone(),
@@ -1274,6 +1275,7 @@ async fn ensure_installed_from_selected_source(
             ));
         }
         let (receipt, generation) = if let Some(registered) = registered {
+            peer::require_current_registration(&selection, &registered)?;
             let receipt = peer::receive_links(
                 &selection,
                 registered.links,

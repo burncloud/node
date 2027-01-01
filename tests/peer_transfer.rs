@@ -2264,6 +2264,35 @@ async fn receive_native_engine_archive(relay: Option<iroh::RelayUrl>) -> Result<
             assert_eq!(joined["job_id"], id);
             let active_guard = read_guard().await?;
             assert_eq!(active_guard["previous_job_id"], id);
+            // Real same-origin source registration must not change the
+            // captured authorization while an install owns its local slot.
+            let competing_source = client
+                .post(&endpoint)
+                .header("Origin", url.as_str())
+                .json(&request("vulkan", true))
+                .send()
+                .await?;
+            assert_eq!(competing_source.status(), StatusCode::BAD_REQUEST);
+            let refused: Value = competing_source.json().await?;
+            assert_eq!(
+                refused,
+                json!({"error":"official engine source registration refused"})
+            );
+            let current_plan: Value = client
+                .get(format!("{url}/api/recommendations"))
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+            assert!(
+                current_plan["official_engine_plan"]["choices"]
+                    .as_array()
+                    .context("engine choices")?
+                    .iter()
+                    .any(|c| c["backend"] == "vulkan" && c["source_generation"] == 1)
+            );
+            assert_eq!(read_guard().await?, active_guard);
             for body in [
                 install_body(2, true, &accepted_guard),
                 install_body(1, true, &active_guard),

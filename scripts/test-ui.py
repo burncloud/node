@@ -208,6 +208,22 @@ def test(args, base, runtime, capture_dir=None):
             }''')
             assert cuda_hardware_controls==16
             passed('fixed CUDA cold hardware preflight displays specific refusal without claiming GPU readiness')
+            blocked_registration=page.evaluate('''() => {
+                const old=[engineSourceBusy,engineInstallBusy,engineInstallPhase,engineRegistrationObserved];let n=0;
+                try {
+                    engineSourceBusy=false;engineInstallBusy=false;engineRegistrationObserved=false;
+                    for(const phase of ['unknown','acquiring','cancelling','finalizing']){
+                        engineInstallPhase=phase;if(!sourceRegistrationBlocked())throw Error('active install source rotation permitted');n++;
+                    }
+                    engineInstallPhase='idle';if(sourceRegistrationBlocked())throw Error('idle source registration refused');n++;
+                    engineInstallBusy=true;if(!sourceRegistrationBlocked())throw Error('pending install source rotation permitted');n++;
+                    engineInstallBusy=false;engineSourceBusy=true;if(!sourceRegistrationBlocked())throw Error('competing source registration permitted');n++;
+                    engineSourceBusy=false;engineRegistrationObserved=true;if(!sourceRegistrationBlocked())throw Error('other tab registration permitted');n++;
+                    return n;
+                } finally {[engineSourceBusy,engineInstallBusy,engineInstallPhase,engineRegistrationObserved]=old;}
+            }''')
+            assert blocked_registration==8
+            passed('source registration and installation controls are mutually exclusive while active')
             # A terminal receipt carries its own transfer accounting; the
             # network-wide 'last' is allowed to represent another request.
             binding_controls=page.evaluate('''() => {
