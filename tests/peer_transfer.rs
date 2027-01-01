@@ -884,6 +884,12 @@ async fn pinned_receive_stream_reports_stall_and_cancel_resume_retains_local_tas
         )
         .await?;
     assert_eq!(resumed["local_resource_task_id"], task_id);
+    let owned = &resumed["transfer_accounting"];
+    assert_eq!(owned["local_resource_task_id"], task_id);
+    assert_eq!(owned["reused_bytes"], 4 * MIB as u64);
+    assert_eq!(owned["peer_bytes"], data.len() as u64 - 4 * MIB as u64);
+    assert_eq!(owned["origin_bytes"], 0);
+    assert_eq!(owned["completed"], data.len() as u64);
     let status = receiver.status().await?;
     assert_eq!(status["last"]["local_resource_task_id"], task_id);
     assert_eq!(status["last"]["reused_bytes"], 4 * MIB as u64);
@@ -3494,6 +3500,12 @@ async fn abrupt_exit_resumes_only_verified_pieces() -> Result<()> {
     assert_eq!(last["local_resource_task_id"], original_task);
     let reused = last["reused_bytes"].as_u64().context("no resume counter")?;
     assert_eq!(reused, verified as u64);
+    let owned = &result["transfer_accounting"];
+    assert_eq!(owned["local_resource_task_id"], original_task);
+    assert_eq!(owned["reused_bytes"], reused);
+    assert_eq!(owned["peer_bytes"], data.len() as u64 - reused);
+    assert_eq!(owned["origin_bytes"], 0);
+    assert_eq!(owned["completed"], data.len() as u64);
     assert!(!part.exists() && !map.exists());
     assert_eq!(
         last["peer_bytes"].as_u64().unwrap() + reused,
