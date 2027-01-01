@@ -147,10 +147,8 @@ pub(super) async fn authorize_fetch(app: &App, body: &Value) -> Result<()> {
             && body["replace"] == false,
         "starter acquisition differs from the exact catalog pin"
     );
-    ensure!(
-        !shared_open(app),
-        "close shared inference intake before local starter deployment"
-    );
+    #[cfg(feature = "inference")]
+    ensure!(!shared_open(app), crate::admission::LocalDeploymentBusy);
     ensure!(
         receive_only_allowed(&app.store.network.status()),
         "starter acquisition requires an owner-configured receive-only transport without auto-seeding or public relay"
@@ -172,7 +170,7 @@ pub(super) async fn authorize_fetch(app: &App, body: &Value) -> Result<()> {
             "starter engine or observed local hardware does not qualify"
         );
         // Consent may change during the bounded observation above.
-        ensure!(!shared_open(app), "shared inference intake changed");
+        ensure!(!shared_open(app), crate::admission::LocalDeploymentBusy);
         Ok(())
     }
     #[cfg(not(feature = "inference"))]

@@ -827,8 +827,8 @@ impl Worker {
         );
         let gate = self.0.engine.admission();
         ensure!(
-            gate.snapshot().local_starter_transfers() == 0,
-            ActivationStage("local_starter_transfer")
+            gate.snapshot().local_deployment_jobs() == 0,
+            ActivationStage("local_deployment_active")
         );
         let epoch = match expected_revision {
             Some(revision) => gate
@@ -1117,7 +1117,7 @@ impl Worker {
         let mut status = json!({"accepting_shared_work":admission.accepting_shared_work,
                "ready":ready,"model":self.0.config.model,
                "owner_activation_in_progress":owner_activation_busy,
-               "local_starter_transfers":admission.local_starter_transfers(),
+               "local_deployment_jobs":admission.local_deployment_jobs(),
                "owner_activation_guard":owner_guard,
                "owner_shared_lease":admission.shared_lease_observation(),
                "model_pin_required":self.0.config.require_model_pin,
@@ -1194,11 +1194,11 @@ impl Worker {
                 if stage == "owner_guard_stale" {
                     return owner_guard_conflict();
                 }
-                if stage == "local_starter_transfer" {
+                if stage == "local_deployment_active" {
                     return trace_refused(
                         StatusCode::CONFLICT,
-                        "local_starter_transfer",
-                        "local starter deployment is still running; wait or cancel before authorizing shared work",
+                        "local_deployment_active",
+                        "local deployment is still running; wait or cancel before authorizing shared work",
                     );
                 }
                 if stage == "attempt_capacity" {

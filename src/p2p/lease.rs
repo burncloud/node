@@ -13,8 +13,10 @@ use std::{
 const MAX_LEASE: Duration = Duration::from_secs(7200);
 const MAX_GENERATIONS: usize = 32;
 
-/// Semantic identity from the trusted owner assignment and pinned artifact,
+/// Semantic identity from the trusted receive assignment and pinned artifact,
 /// kept apart from the independently increasing transport lease generation.
+/// The receiving account here does not imply commercial owner/device binding.
+/// The real resource service must define the first receive subject separately.
 /// This is not the wire format of burncloud/next, nor an authorization by
 /// construction: the real provider adapter must authenticate all fields.
 #[derive(Clone, Eq, PartialEq)]
@@ -32,7 +34,7 @@ pub(super) struct AssignmentScope {
 pub(super) struct Binding {
     // A fresh process-local challenge prevents replay after restart. The
     // provider must verify the signed scope and challenge against the
-    // authenticated owner request. A resource digest or bearer ticket alone
+    // authenticated local receive request. A resource digest or bearer ticket alone
     // is not evidence of assignment, manifest or account authority.
     pub(super) scope: AssignmentScope,
     pub(super) challenge: [u8; 32],
@@ -678,7 +680,7 @@ mod tests {
 
     #[test]
     fn no_renewal_early_wrong_generation_or_replayed_capability() -> Result<()> {
-        for mutation in 0..11 {
+        for mutation in 0..18 {
             let now = Instant::now();
             let expiry = now + Duration::from_secs(60);
             let mut s = session()?;
@@ -701,6 +703,13 @@ mod tests {
                     next.resources.remove(1);
                 }
                 10 => next.resources.swap(0, 2),
+                11 => next.binding.scope.account = [9; 32],
+                12 => next.binding.scope.device = [9; 32],
+                13 => next.binding.scope.intent = [9; 32],
+                14 => next.receive_only = false,
+                15 => expired.binding.scope.account = [9; 32],
+                16 => expired.binding.scope.device = [9; 32],
+                17 => next.binding.challenge = [9; 32],
                 _ => {}
             }
             assert!(s.renew(when, expired, next).is_err());

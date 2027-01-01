@@ -683,12 +683,12 @@ pub(crate) fn failure(path: &str, e: anyhow::Error) -> Response {
         ).into_response();
     }
     #[cfg(feature = "inference")]
-    if e.downcast_ref::<crate::admission::LocalStarterBusy>()
+    if e.downcast_ref::<crate::admission::LocalDeploymentBusy>()
         .is_some()
     {
         return (
             StatusCode::CONFLICT,
-            Json(json!({"error":"pause shared inference and wait for owner activation before local starter deployment",
+            Json(json!({"error":"pause shared inference and wait for owner activation before local deployment",
                 "code":"shared_activation_or_intake_active"})),
         ).into_response();
     }
@@ -915,7 +915,7 @@ async fn dispatch(app: App, path: &str, b: Value) -> Result<Response> {
                     #[cfg(feature = "inference")]
                     {
                         deployment_preview::authorize_fetch(&app, &b).await?;
-                        let guard = app.engine.admission().begin_local_starter()?;
+                        let guard = app.engine.admission().begin_local_deployment()?;
                         return transfer(
                             s.clone(),
                             normalize(field(&b, "model")?)?,
@@ -1131,7 +1131,7 @@ async fn create(s: &Store, name: &str, b: &Value) -> Result<Response> {
 }
 
 #[cfg(feature = "inference")]
-type TransferGuard = Option<crate::admission::LocalStarterTransfer>;
+type TransferGuard = Option<crate::admission::LocalDeploymentJob>;
 #[cfg(not(feature = "inference"))]
 type TransferGuard = Option<()>;
 
@@ -1233,8 +1233,8 @@ mod tests {
         // Isolated cache, no registry credentials or saved source configuration.
         let store = Store::new_engine_cache(tmp.path().to_owned(), false, true)?;
         let gate = crate::admission::Admission::new(1);
-        let guard = gate.begin_local_starter()?;
-        assert_eq!(gate.snapshot().local_starter_transfers(), 1);
+        let guard = gate.begin_local_deployment()?;
+        assert_eq!(gate.snapshot().local_deployment_jobs(), 1);
         let refused = transfer(
             store,
             "test:latest".to_owned(),
@@ -1244,11 +1244,11 @@ mod tests {
         )
         .await;
         assert!(refused.is_err());
-        assert_eq!(gate.snapshot().local_starter_transfers(), 0);
+        assert_eq!(gate.snapshot().local_deployment_jobs(), 0);
         assert!(!gate.snapshot().accepting_shared_work);
         let epoch = gate.begin_shared_activation()?;
         let err = gate
-            .begin_local_starter()
+            .begin_local_deployment()
             .err()
             .context("starter must refuse")?;
         assert_eq!(

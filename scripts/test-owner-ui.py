@@ -9,6 +9,8 @@ import secrets
 from pathlib import Path
 import runpy
 import tempfile
+import urllib.request
+import urllib.error
 
 from playwright.sync_api import expect, sync_playwright
 
@@ -130,7 +132,8 @@ def check_shared_usage_ui(browser, server, out):
     with os.fdopen(fd, "w") as f:
         f.write(key + "\n")
     alias = "resilience-chat:latest"
-    server.env.update(BURNCLOUD_WORKER_PORT="0", BURNCLOUD_WORKER_MODEL=alias,
+    server.env.update(BURNCLOUD_P2P="direct", BURNCLOUD_P2P_PORT="0",
+                      BURNCLOUD_WORKER_PORT="0", BURNCLOUD_WORKER_MODEL=alias,
                       BURNCLOUD_WORKER_SHA256="sha256:" + base["CHAT_SHA"],
                       BURNCLOUD_WORKER_KEY_FILE=str(key_path),
                       BURNCLOUD_WORKER_MAX_TOKENS="32", BURNCLOUD_WORKER_REQUIRE_MODEL_PIN="true")
@@ -233,6 +236,32 @@ def check_shared_usage_ui(browser, server, out):
         assert active["owner_shared_lease"]["state"] == "bounded" and active["owner_shared_lease"]["duration_seconds"] == 1800
         assert 0 < active["owner_shared_lease"]["remaining_ms"] <= 1800000
         expect(page.locator("#sharedLeaseStatus")).to_contain_text("Remaining at observation")
+        # This isolated direct-capable Node has active shared intake. A new
+        # official engine operation must refuse before source/driver preflight
+        # or payload even though the explicit local install route is enabled.
+        prior_peer=server.checked("/api/p2p")
+        prior_job=server.checked("/api/engine/install")
+        engine_request={"backend":"cpu","generation":1,"owner_confirmed":True,
+                        "owner_intent_guard":prior_job["owner_intent_guard"]}
+        def engine_post():
+            req=urllib.request.Request(server.base+"/api/engine/install",
+                data=json.dumps(engine_request).encode(),
+                headers={"Content-Type":"application/json","Origin":server.base})
+            try:
+                with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req,timeout=10) as result:
+                    return result.status,json.load(result)
+            except urllib.error.HTTPError as result:
+                with result:return result.code,json.load(result)
+        engine_status,engine_denied=engine_post()
+        assert engine_status==409 and engine_denied["phase"]=="failed"
+        assert engine_denied["failure"]=={"job_id":engine_denied["job_id"],"stage":"preflight",
+            "code":"shared-intake-active","next_step":"pause-shared-intake-before-deployment"}
+        replay_status,replay=engine_post()
+        assert replay_status==200 and replay["existing_job"] is True and replay["job_id"]==engine_denied["job_id"]
+        assert server.checked("/api/diagnostics")["engine_install_failure"]==engine_denied["failure"]
+        peer_after=server.checked("/api/p2p")
+        assert all(peer_after[k]==prior_peer[k] for k in ("node_id","uploaded","downloaded","shares"))
+        assert server.checked("/api/worker/consent")["accepting_shared_work"]
         # Execute one bounded authenticated synthetic chat over the separate
         # loopback listener; the read-only counters update only on click.
         status, response = helper["send"](worker, "/v1/chat/completions",
@@ -322,6 +351,8 @@ def check_shared_usage_ui(browser, server, out):
         assert len(consent_posts) == 4
         return {"method": "GET", "read_count": requests.count("GET"), "actual_chat_jobs": 1,
                 "owner_consent_post_count": len(consent_posts), "dismissed_no_post": True,
+                "active_shared_engine_install_http":engine_status,"engine_install_replay_http":replay_status,
+                "engine_install_refused_before_preflight_payload":True, "engine_install_typed_diagnostic":True,
                 "stale_guard_refused_without_reopen": True, "fresh_guard_activated": True,
                 "shared_only_pause_kept_local_intake": True, "guard_not_rendered": True, "full_pin_wrap_desktop_and_mobile": True, "strict_model_pin_visible_and_confirmed": True,
                 "default_bounded_lease_seconds": 1800, "explicit_selected_lease_seconds": 900,

@@ -22,7 +22,7 @@ const report=(revision='0',accepting=false,busy=false)=>({
  scope:'authenticated loopback Worker only; closed on restart or local owner pause',
  accepting_shared_work:accepting,ready:accepting&&!busy,model_pin_required:false,model:'resilience-chat:latest',modality:'chat',
  chat_attempt_capacity:{schema:1,limit:131072,consumed:0,remaining:131072,retire_at_remaining:8192,state:'available'},
- local_starter_transfers:0,owner_activation_in_progress:busy,owner_activation_guard:busy?null:{schema:1,instance_id:instance,revision,model_sha256:pin},
+ local_deployment_jobs:0,owner_activation_in_progress:busy,owner_activation_guard:busy?null:{schema:1,instance_id:instance,revision,model_sha256:pin},
  owner_shared_lease:accepting?{schema:1,state:'bounded',duration_seconds:1800,remaining_ms:1799000}:{schema:1,state:'closed',duration_seconds:null,remaining_ms:null},
  shared_usage_observation:{schema:1,available:true,reset_on_restart:true,scope:'process-local completed owner-shared engine jobs; not proof of delivery, billing, or payment',chat:{completed_jobs:0,input_tokens:0,output_tokens:0},embedding:{completed_jobs:0,input_tokens:0}}
 });
@@ -30,9 +30,9 @@ const response=(status,body)=>({status,ok:status>=200&&status<300,json:async()=>
 let passed=0;function bad(f){const x=report();f(x);assert.equal(validSharedConsent(x),null);passed++}
 function good(f){const x=report();f(x);assert.ok(validSharedConsent(x));passed++}
 (async()=>{
- good(()=>{});good(x=>x.local_starter_transfers=2);
- bad(x=>delete x.local_starter_transfers);bad(x=>x.local_starter_transfers=-1);bad(x=>x.local_starter_transfers="1");bad(x=>x.local_starter_transfers=0.5);
- bad(x=>{x.local_starter_transfers=1;x.accepting_shared_work=true;});
+ good(()=>{});good(x=>x.local_deployment_jobs=2);
+ bad(x=>delete x.local_deployment_jobs);bad(x=>x.local_deployment_jobs=-1);bad(x=>x.local_deployment_jobs="1");bad(x=>x.local_deployment_jobs=0.5);
+ bad(x=>{x.local_deployment_jobs=1;x.accepting_shared_work=true;});
  good(x=>x.owner_activation_guard.revision='18446744073709551615');
  const heat=(state,temperature_c,limit_c=80,ceiling_c=80)=>({schema:2,limit_c,ceiling_c,state,temperature_c});
  good(x=>x.cuda_thermal_admission=heat('unobserved',null));
@@ -78,9 +78,9 @@ function good(f){const x=report();f(x);assert.ok(validSharedConsent(x));passed++
  good(embed);bad(x=>{embed(x);x.model_pin_required=false});bad(x=>{embed(x);x.embedding_dimensions=0});bad(x=>{embed(x);x.embedding_input_token_cap=15});
  bad(x=>{embed(x);x.serving_profile_sha256='bad'});bad(x=>{embed(x);x.embedding_recovery_enabled='false'});
  ownerSnapshot={state:{accepting_new_work:true}}; $('manager').open=true;$('sharedLeaseSeconds').value='1800';renderSharedUsage();
- const localTransfer=report();localTransfer.local_starter_transfers=2;
+ const localTransfer=report();localTransfer.local_deployment_jobs=2;
  applySharedConsent(localTransfer);renderSharedConsent();
- assert.ok($('sharedConsentState').textContent.includes('Local model deployment is running'));
+ assert.ok($('sharedConsentState').textContent.includes('Local deployment is running'));
  assert.equal(mayEnableShared(),false);assert.equal($('sharedConsentEnable').disabled,true);
  await setSharedConsent(true);assert.equal(calls.length,0);passed++;
  sharedConsentSnapshot=null;sharedConsentMayBeOpen=false;renderSharedConsent();

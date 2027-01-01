@@ -187,14 +187,14 @@ def main():
                     assert len(fetches)==1 and fetches[0]['model']=='burncloud-smollm2:135m'
                     # Exact cold P2P -> independent verify -> actual 384-dimension smoke.
                     old_owner=server.checked('/api/worker/consent')
-                    assert not old_owner['accepting_shared_work'] and old_owner['local_starter_transfers']==0
+                    assert not old_owner['accepting_shared_work'] and old_owner['local_deployment_jobs']==0
                     page.locator('#smartPeerTickets').fill(ticket)
                     page.locator('[data-starter="embedding-small"]').click()
                     deadline=time.monotonic()+8
                     active=None
                     while time.monotonic()<deadline:
                         observed=server.checked('/api/worker/consent')
-                        if observed['local_starter_transfers']>0:
+                        if observed['local_deployment_jobs']>0:
                             active=observed
                             break
                         time.sleep(.1)
@@ -203,12 +203,12 @@ def main():
                     admitted_before=server.checked('/api/admission')['state']['accepted']
                     denied,reply=server.request('/api/worker/consent',{'accepting_shared_work':True,
                         'expected_owner_guard':active['owner_activation_guard'],'lease_seconds':60})
-                    assert denied==409 and reply.get('error',{}).get('code')=='local_starter_transfer'
+                    assert denied==409 and reply.get('error',{}).get('code')=='local_deployment_active'
                     assert server.checked('/api/admission')['state']['accepted']==admitted_before
                     assert not server.checked('/api/worker/consent')['accepting_shared_work']
                     expect(page.locator('#smartStatus')).to_contain_text('Real inference passed',timeout=90000)
                     completed_owner=server.checked('/api/worker/consent')
-                    assert completed_owner['local_starter_transfers']==0 and not completed_owner['accepting_shared_work']
+                    assert completed_owner['local_deployment_jobs']==0 and not completed_owner['accepting_shared_work']
                     stale,_=server.request('/api/worker/consent',{'accepting_shared_work':True,
                         'expected_owner_guard':old_owner['owner_activation_guard'],'lease_seconds':60})
                     assert stale==409
@@ -233,15 +233,15 @@ def main():
                         'expected_owner_guard':fresh['owner_activation_guard'],'lease_seconds':60})
                     assert opened['accepting_shared_work'] and opened['ready']
                     before_conflict=server.checked('/api/p2p')
-                    status,_=server.request('/api/p2p/fetch',{'model':'burncloud-minilm:latest',
+                    status,blocked=server.request('/api/p2p/fetch',{'model':'burncloud-minilm:latest',
                         'starter_profile':'embedding-small','expected_digest':'sha256:'+base['EMBED_SHA'],
                         'expected_bytes':size,'replace':False,'stream':False,'tickets':[ticket]})
-                    assert status==400
+                    assert status==409 and blocked['code']=='shared_activation_or_intake_active'
                     after_conflict=server.checked('/api/p2p')
                     assert all(after_conflict[k]==before_conflict[k] for k in ('node_id','uploaded','downloaded','shares'))
                     assert server.checked('/api/worker/consent')['accepting_shared_work']
                     paused=server.checked('/api/worker/consent',{'accepting_shared_work':False})
-                    assert not paused['accepting_shared_work'] and paused['local_starter_transfers']==0
+                    assert not paused['accepting_shared_work'] and paused['local_deployment_jobs']==0
                     source.checked('/api/p2p/unshare',{'model':'owned-starter'})
                     shared=False
                     assert source.checked('/api/p2p')['shares']==[]

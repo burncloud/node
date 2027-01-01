@@ -903,26 +903,26 @@ function validSharedConsent(report) {
        typeof report.embedding_recovery_enabled!=='boolean')return null;
     profile={dims,cap,digest,recovery:report.embedding_recovery_enabled};
   }
-  const localStarter=report.local_starter_transfers;
-  if(!Number.isSafeInteger(localStarter)||localStarter<0||(localStarter>0&&report.accepting_shared_work))return null;
+  const localDeployment=report.local_deployment_jobs;
+  if(!Number.isSafeInteger(localDeployment)||localDeployment<0||(localDeployment>0&&report.accepting_shared_work))return null;
   const busy=report.owner_activation_in_progress,g=report.owner_activation_guard;
   const lease=validSharedLease(report.owner_shared_lease,report.accepting_shared_work,busy);
   if(!lease)return null;
   if(busy) {
     if(g!==null)return null;
-    return {accepting:report.accepting_shared_work,ready:report.ready,busy,localStarter,model:report.model,modality:report.modality,profile,capacity,thermal,lease,pinRequired:report.model_pin_required,guard:null};
+    return {accepting:report.accepting_shared_work,ready:report.ready,busy,localDeployment,model:report.model,modality:report.modality,profile,capacity,thermal,lease,pinRequired:report.model_pin_required,guard:null};
   }
   if(!g||typeof g!=='object'||Object.keys(g).length!==4||g.schema!==1||
      typeof g.instance_id!=='string'||!/^[0-9a-f]{32}$/.test(g.instance_id)||
      typeof g.model_sha256!=='string'||!/^sha256:[0-9a-f]{64}$/.test(g.model_sha256)||
      typeof g.revision!=='string'||!/^(0|[1-9][0-9]{0,19})$/.test(g.revision)||
      (g.revision.length===20&&g.revision>'18446744073709551615'))return null;
-  return {accepting:report.accepting_shared_work,ready:report.ready,busy,localStarter,model:report.model,modality:report.modality,profile,capacity,thermal,lease,pinRequired:report.model_pin_required,
+  return {accepting:report.accepting_shared_work,ready:report.ready,busy,localDeployment,model:report.model,modality:report.modality,profile,capacity,thermal,lease,pinRequired:report.model_pin_required,
     guard:{schema:1,instance_id:g.instance_id,revision:g.revision,model_sha256:g.model_sha256}};
 }
 function mayChooseSharedLease() {
   const s=sharedConsentSnapshot;
-  return !!(s?.guard&&!s.accepting&&!s.busy&&!s.localStarter&&!sharedConsentAction&&!sharedUsageReader&&
+  return !!(s?.guard&&!s.accepting&&!s.busy&&!s.localDeployment&&!sharedConsentAction&&!sharedUsageReader&&
     s.capacity?.state!=='exhausted'&&
     !ownerBusy&&ownerSnapshot?.state?.accepting_new_work===true&&$('manager').open);
 }
@@ -972,7 +972,7 @@ function renderSharedConsent() {
     active?.kind==='pause'?t('正在关闭共享接单…|Closing shared intake…'):
     sharedConsentState==='conflict'?t('接单状态已变化；请读取当前状态并重新确认。|Intake changed; read the current state and confirm again.'):
     sharedConsentState==='unknown'?t('操作结果未确认；请读取状态或关闭共享接单。|Action outcome unconfirmed; read state or close shared intake.'):
-    s?.localStarter>0?t('本地模型正在部署，请等待完成或取消后重新读取状态并明确授权共享。|Local model deployment is running. Wait or cancel, then read state and explicitly authorize sharing.'):
+    s?.localDeployment>0?t('本地引擎或模型正在部署，请等待完成或取消后重新读取状态并明确授权共享。|Local deployment is running. Wait or cancel, then read state and explicitly authorize sharing.'):
     s?.thermal?.state==='hot'?t('已达到 CUDA 接单温度上限，停止新共享接单；已接或本机任务可能仍在运行。请冷却后重新明确授权。|CUDA intake thermal limit reached; new shared work is closed. Admitted or local jobs may still run. Cool the device and explicitly authorize again.'):
     ['stale','unavailable'].includes(s?.thermal?.state)?t('CUDA 温度观测失效，停止新共享接单；请检查单卡温度遥测，再明确授权。|CUDA thermal telemetry expired or unavailable; new shared intake is closed. Check single-device telemetry and explicitly authorize again.'):
     s?.capacity?.state==='exhausted'?t('请求记录容量已耗尽；已接任务可完成。核对旧请求结果后才可授权新进程。|Attempt capacity exhausted; admitted jobs may finish. Reconcile old attempts before authorizing a fresh process.'):
@@ -1373,6 +1373,7 @@ const deploymentActions=Object.freeze({
  'integrity-rejected':['verify-pinned-resource-and-retain-cache','数据未通过完整性校验；核对固定资源并保留已校验缓存。|Integrity rejected; check the pinned resource and retain verified cache.'],
  'cache-entry-refused':['check-local-cache-path-and-retain-files','缓存路径不安全；请保留文件并核对本机缓存目录，不会自动修复链接。|Unsafe cache entry; retain files and inspect local cache paths. No automatic link repair.'],
  'insufficient-storage':['check-caller-storage-and-retain-cache','当前用户可用空间不足；检查存储并保留已校验缓存。|Insufficient caller storage; check space and retain verified cache.'],
+ 'shared-intake-active':['pause-shared-intake-before-deployment','共享接单或机主预热正在进行。先暂停共享并等待关闭，再重新确认安装。|Shared intake or owner warm-up is active. Pause sharing and wait for closure, then reconfirm installation.'],
  'local-setup-refused':['check-local-engine-setup','本机引擎配置拒绝请求；核对本机配置。|Local engine setup refused; check local settings.'],
  'cuda-device-unverified':['check-compatible-cuda-driver-and-device','未观察到满足保守条件的 CUDA 设备/驱动；检查驱动和设备可见性，不会下载大包或切换 CPU。|Compatible CUDA device/driver not observed; check driver and device visibility. No large download or CPU fallback.'],
  'installation-failed':['check-local-engine-setup','本机安装失败；核对引擎配置和安装目录。|Local installation failed; check engine setup and installation directory.'],

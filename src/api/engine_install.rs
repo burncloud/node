@@ -414,6 +414,27 @@ pub(super) async fn install(
         }
         Start::Conflict => return refusal(StatusCode::CONFLICT),
     };
+    // New installs (not idempotent receipt replays) share the same local
+    // deployment boundary as starter weights. Hold it before preflight and
+    // through acquisition and even detached blocking finalization.
+    let deployment = match app.engine.admission().begin_local_deployment() {
+        Ok(guard) => guard,
+        Err(error) => {
+            let code = if error
+                .downcast_ref::<crate::admission::LocalDeploymentBusy>()
+                .is_some()
+            {
+                DeploymentCode::SharedActive
+            } else {
+                DeploymentCode::LocalSetup
+            };
+            return (
+                StatusCode::CONFLICT,
+                Json(job.fail("failed", "preflight", code)),
+            )
+                .into_response();
+        }
+    };
     let plan = match prepare_browser_install(&request.backend, request.generation) {
         Ok(plan) => plan,
         Err(error) => {
@@ -485,13 +506,16 @@ pub(super) async fn install(
     // Fixed catalog archives only, atomic local staging and verification.
     // The request cannot cancel finalization or admit a competing install.
     // Even an abandoned request retains the guard inside this blocking task.
-    match tokio::task::spawn_blocking(move || match plan.finish(archives) {
-        Ok(receipt) => job.finish("complete", Some(receipt)),
-        Err(error) => job.fail(
-            "failed",
-            "installation",
-            DeploymentCode::observed(&error, DeploymentCode::InstallFailed),
-        ),
+    match tokio::task::spawn_blocking(move || {
+        let _deployment = deployment;
+        match plan.finish(archives) {
+            Ok(receipt) => job.finish("complete", Some(receipt)),
+            Err(error) => job.fail(
+                "failed",
+                "installation",
+                DeploymentCode::observed(&error, DeploymentCode::InstallFailed),
+            ),
+        }
     })
     .await
     {
@@ -503,6 +527,33 @@ pub(super) async fn install(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn deployment_gate_survives_blocking_install_finalization() {
+        let jobs = Jobs::default();
+        let gate = crate::admission::Admission::new(1);
+        let (job, _) = jobs.begin("cpu", 1).unwrap();
+        let deployment = gate.begin_local_deployment().unwrap();
+        assert!(job.begin_acquisition());
+        assert!(job.finalize());
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        let (finish_tx, finish_rx) = std::sync::mpsc::channel();
+        let task = tokio::task::spawn_blocking(move || {
+            let _deployment = deployment;
+            ready_tx.send(()).unwrap();
+            finish_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap();
+            job.finish("complete", None)
+        });
+        ready_rx.await.unwrap();
+        assert!(gate.begin_shared_activation().is_err());
+        assert_eq!(gate.snapshot().local_deployment_jobs(), 1);
+        finish_tx.send(()).unwrap();
+        assert_eq!(task.await.unwrap()["phase"], "complete");
+        assert_eq!(gate.snapshot().local_deployment_jobs(), 0);
+        assert!(!gate.snapshot().accepting_shared_work);
+    }
 
     #[test]
     fn single_slot_cancellation_and_finalization_are_ordered() {
