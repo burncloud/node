@@ -118,3 +118,37 @@ independent monitor must fail closed on mismatch or unreachable Node
 and obtain a new actual verified receipt before resuming. The actual
 same-host CPU Worker fixture checks these relationships without claiming
 GPU or cross-network production acceptance.
+
+## Transient queue pressure versus verified identity (T09)
+
+The readiness listing used by scheduling remains deliberately strict. A
+healthy consented Worker with a full bounded queue still returns
+`ready=false`, empty model data, and null readiness/profile observations.
+The actual admission boundary rejects an additional request with HTTP 429
+before admission or metering. Do not dispatch using the liveness field.
+
+The same authenticated loopback listing additionally exposes
+`burncloud_liveness_observation` with schema 1, a typed state
+(`dispatchable` or `queue_saturated`) and the exact verified local
+instance/epoch/model/profile binding. This is present only after the live
+resident verification, GPU-required policy, thermal guard, exact current
+consent and non-exhausted process attempt-capacity checks. Admission
+availability is classified under the same lock: a transient full queue
+does not erase an otherwise healthy identity. Closed admission, consent
+expiry/revocation, invalid profile, child loss, thermal fault, restart or
+permanent trace-capacity exhaustion all withhold liveness. A subsequent
+actual admission still requires its existing reservation checks.
+
+Router #180 distinguishes a 429 from an invalid physical probe and demands
+a matching independent GPU receipt refreshed strictly less than 30 seconds
+apart. An external independent verifier may use this proposed additional
+observation to distinguish bounded temporary pressure from unavailable or
+changed identity while it validates its existing receipt under its own
+policy. It must not mint a receipt, renew a stale or changed binding, infer
+physical health from a Node response, or send work while readiness is
+closed. The external monitor and its receipt/heartbeat/dispatch logic
+remain to be independently agreed and tested; this repository does not
+write its database or change Router authorization. The actual same-host
+CPU bounded-queue test checks authenticated saturation, 429, same-epoch
+natural drain, in-flight owner pause and withdrawal; it is not real
+Router, GPU receipt, WAN, or a measured 30-second overload guarantee.
