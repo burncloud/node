@@ -102,7 +102,7 @@ class ExactWorkflowRun(unittest.TestCase):
         identity = {"full_name": repo, "id": 10}
         original = {"id": 123, "name": "Rust", "path": ".github/workflows/check.yml",
                     "event": "push", "status": "completed", "conclusion": "success",
-                    "head_branch": "main", "head_sha": SOURCE,
+                    "head_branch": "main", "head_sha": SOURCE, "run_attempt": 1,
                     "repository": identity.copy(), "head_repository": identity.copy()}
         verify(original, RUN, SOURCE, repo)
         wrong = {"id": 124, "name": "unrelated", "path": ".github/workflows/other.yml",
@@ -115,6 +115,13 @@ class ExactWorkflowRun(unittest.TestCase):
                 verify(dict(original, **{key: value}), RUN, SOURCE, repo)
         with self.assertRaises(ValueError):
             verify(original, "1/../../", SOURCE, repo)
+        for attempt in (None, False, True, 0, -1, 2, 1.0, "1"):
+            with self.subTest(run_attempt=attempt, attempt_type=type(attempt).__name__), self.assertRaises(ValueError):
+                verify(dict(original, run_attempt=attempt), RUN, SOURCE, repo)
+        without_attempt = dict(original)
+        del without_attempt["run_attempt"]
+        with self.assertRaises(ValueError):
+            verify(without_attempt, RUN, SOURCE, repo)
 
 
 class OneTimeRequest(unittest.TestCase):
