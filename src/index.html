@@ -105,6 +105,9 @@ p code{background:var(--hover);padding:2px 5px;border-radius:4px;font-size:.91em
 #quick{display:flex;justify-content:center;flex-wrap:wrap;gap:8px;margin-top:18px}
 #quick button{font-size:13px;color:var(--sub);border-radius:22px;border:1px solid var(--line);padding:7px 13px}
 #quick .icon{width:15px;height:15px}
+#setupEntry{max-width:610px;margin:0 auto 14px;text-align:center;border:1px solid var(--line);border-radius:16px;padding:13px;background:var(--side)}
+#setupEntry p{margin-bottom:9px}
+#openDeployment{max-width:100%;white-space:normal}
 #introPull{max-width:610px;margin:auto}
 #openImport,#chooseImport{width:100%;text-align:left;justify-content:flex-start;gap:13px;border:1px dashed var(--focus);border-radius:16px;white-space:normal;padding:15px;background:var(--side)}
 #openImport{margin-bottom:14px}
@@ -288,6 +291,10 @@ dialog footer{margin-top:20px}
   </div>
   <div id="bottom" class="width">
    <div id="alert" class="warn" role="alert" hidden></div>
+   <div id="setupEntry" hidden>
+    <p id="setupStatus" class="muted" role="status" aria-live="polite"></p>
+    <button id="openDeployment" type="button" class="primary" aria-controls="manager"></button>
+   </div>
    <div id="introPull" hidden>
     <div id="pullPanel">
      <button type="button" id="openImport" aria-haspopup="dialog" aria-controls="importDialog">
@@ -609,7 +616,7 @@ function write(key, value) {
 let english = read('english',false), dark = read('dark',matchMedia('(prefers-color-scheme: dark)').matches);
 let historyList = read('history',[]), settings = read('settings',{}), selected = read('model','');
 let current = null, models = [], running = [], connected = null, working = null, pulling = null;
-let toastTimer, refreshId = 0, deploying = false, inference = true, registry = true, externalEngine = null;
+let toastTimer, refreshId = 0, deploying = false, inference = false, registry = false, externalEngine = null, setupBusy = false;
 const t = pair => pair.split('|')[english ? 1 : 0];
 function toast(text) {
   $('toast').textContent = text;
@@ -725,24 +732,27 @@ async function refresh() {
   try {
     const [all,active] = await Promise.all([api('tags').then(r=>r.json()),api('ps').then(r=>r.json())]);
     if (id !== refreshId) return;
-    models = all.models || [];
-    inference = all.inference !== false;
+    models = Array.isArray(all.models) ? all.models : [];
+    inference = all.inference === true;
     externalEngine = all.engine || null;
-    registry = all.registry !== false;
-    $('pullForm').hidden = $('registryOnly').parentElement.hidden = !registry;
-    $('warmOption').hidden = !inference || !registry;
-    $('warmImportOption').hidden = !inference;
-    running = active.models || [];
+    registry = all.registry === true;
+    running = Array.isArray(active.models) ? active.models : [];
     connected = true;
     if (!models.some(m => m.name === selected)) selected = models.find(m=>!embedding(m.name))?.name || models[0]?.name || '';
     inspectKind(selected);
   } catch {
     if (id !== refreshId) return;
     connected = false;
+    inference = registry = false;
+    externalEngine = null;
   }
   renderModels();
 }
 function renderModels() {
+  $('pullForm').hidden = $('registryOnly').parentElement.hidden = connected !== true || !registry;
+  $('warmOption').hidden = connected !== true || !inference || !registry;
+  $('warmImportOption').hidden = connected !== true || !inference;
+  $('peerReceive').disabled = connected !== true;
   $('statusText').textContent = t(connected === null ? '正在连接…|Connecting…' : connected ? '本地服务已连接|Local server connected' : '本地服务未连接|Local server offline');
   $('engineStatus').textContent = connected !== true ? '' : externalEngine?.bundle_verified === true
     ? t('官方外部推理引擎已校验|Official external engine verified')+' · '+externalEngine.tag+' · '+externalEngine.backend
@@ -782,7 +792,7 @@ function renderModels() {
     if (loaded) row.append(action('stop',t('卸载运行中的模型|Unload model'),()=>manageModel(m,'stop')));
     row.append(action('network',t('P2P 共享|P2P share'),()=>openPeer('sharing',m.name)));
     row.append(action('trash',t('删除模型|Delete model'),()=>manageModel(m,'delete')));
-    if (deploying) row.querySelectorAll('button').forEach(b=>b.disabled=true);
+    if (deploying || connected !== true) row.querySelectorAll('button').forEach(b=>b.disabled=true);
     list.append(row);
   }
   ($('manager').open ? $('managerPull') : $('introPull')).append($('pullPanel'));
@@ -2133,6 +2143,21 @@ $('manager').onclose = () => {
   layout();
 };
 $('manage').onclick = manager;
+$('openDeployment').onclick = async () => {
+  if (setupBusy || working || connected === null) return;
+  if (connected !== true) {
+    setupBusy = true;
+    layout();
+    try { await refresh(); }
+    finally { setupBusy = false; layout(); }
+    return;
+  }
+  if (!$('manager').open) {
+    manager();
+    $('smartPanel').scrollIntoView({block:'start'});
+    $('smartRefresh').focus({preventScroll:true});
+  }
+};
 $('refresh').onclick = refresh;
 function selectModel(name) {
   selected = name;
@@ -2895,18 +2920,33 @@ $('settings').onsubmit = event => {
   $('preferences').close();
   layout();
 };
+function canInfer() {
+  return connected === true && inference === true && models.some(m=>m.name === selected);
+}
 function layout() {
   const empty = !current?.messages.length;
-  const ready = !!selected || !!working;
+  const ready = canInfer() || !!working;
   $('workspace').classList.toggle('empty',empty);
   $('hero').hidden = !empty;
   $('welcome').textContent = t(ready ? '今天想聊什么？|What’s on your mind?' : '用 BurnCloud Node 开始对话|Get started with BurnCloud Node');
   $('intro').hidden = ready;
-  $('intro').textContent = t(registry
-    ? '导入本地文件，或从仓库和 P2P 节点获取模型。|Import a file or get a model from a registry or P2P peers.'
-    : '导入本地文件，或通过 P2P 接收模型。|Import a file or receive a model from P2P peers.');
-  $('openImport').disabled = !!working || !!pulling || deploying;
-  const vector = embedding(selected);
+  $('intro').textContent = t(connected !== true
+    ? connected === null ? '正在检查本机服务。|Checking the local Node.' : '本机服务未连接，对话记录仍在本浏览器中。|Local Node is offline. Chat history remains in this browser.'
+    : !inference ? '官方推理引擎未就绪。先检查本机配置，已保存的模型不会启动推理。|No inference engine is ready. Check local deployment first; stored models do not mean inference is available.'
+    : '先检查本机部署方案，也可导入本地文件。|Review local deployment first, or import a local file.');
+  const setup=$('openDeployment');
+  $('setupEntry').hidden = ready;
+  const setupLabel=t(connected === true ? '检测硬件与部署|Check hardware & deployment'
+    : connected === null || setupBusy ? '正在连接…|Connecting…' : '重试本机连接|Retry local connection');
+  setup.textContent=setupLabel;
+  label(setup,setupLabel);
+  setup.disabled=setupBusy || connected === null;
+  if(connected === true)setup.setAttribute('aria-haspopup','dialog');else setup.removeAttribute('aria-haspopup');
+  $('setupStatus').textContent=t(connected === true
+    ? '只读查看硬件、空间与引擎方案，不会自动下载、启动或共享。|Review hardware, disk space and engine plan. No automatic download, launch or sharing.'
+    : '若 Node 未启动，请从普通应用入口启动后重试。|If Node is stopped, start it from the ordinary app entry and retry.');
+  $('openImport').disabled = connected !== true || !!working || !!pulling || deploying;
+  const vector = ready && embedding(selected);
   $('vectorLabel').hidden = !vector;
   $('system').hidden = vector;
   $('prompt').placeholder = t(vector ? '输入要转换成向量的文本…|Enter text to embed…' : $('prompt').dataset.placeholder);
@@ -2915,12 +2955,13 @@ function layout() {
     $('intro').hidden = false;
     $('intro').textContent = t('当前模型只转换本次输入，不使用对话历史。|This model embeds only your latest input.');
   }
-  $('introPull').hidden = ready;
+  $('introPull').hidden = ready || connected !== true;
   $('composer').hidden = !ready;
-  $('model').disabled = !!working;
+  $('model').disabled = !!working || connected !== true;
+  document.querySelectorAll('[data-chat-retry]').forEach(button=>button.disabled=!!working||!canInfer());
   $('system').classList.toggle('active',!!settings.system);
   $('hint').hidden = empty;
-  $('quick').hidden = !empty || vector || (!ready && !registry);
+  $('quick').hidden = !empty || vector || connected !== true || (!ready && (!registry || !inference));
   $('quick').replaceChildren();
   if (empty) {
     const choices = ready ? [
@@ -2952,7 +2993,7 @@ function resize() {
 }
 function updateSend() {
   const send = $('send');
-  send.disabled = !working && (!$('prompt').value.trim() || !selected);
+  send.disabled = !working && (!$('prompt').value.trim() || !canInfer());
   send.replaceChildren(icon(working ? 'stop' : 'up'));
   label(send,t(working ? '停止生成|Stop generating' : '发送|Send'));
 }
@@ -3060,6 +3101,8 @@ function renderThread() {
       if (last && !working && selected) {
         const retry = el('button','muted',t('重新生成|Retry'));
         retry.prepend(icon('refresh'));
+        retry.dataset.chatRetry='';
+        retry.disabled=!canInfer();
         retry.onclick = () => send(true);
         $('thread').append(retry);
       }
@@ -3072,7 +3115,12 @@ function renderThread() {
       } else markdown(body,message.content);
       const tools = el('div','row muted tools');
       tools.append(copyButton(message.content));
-      if (last && !working && selected) tools.append(action('refresh',t('重新生成|Regenerate'),()=>send(true)));
+      if (last && !working && selected) {
+        const retry=action('refresh',t('重新生成|Regenerate'),()=>send(true));
+        retry.dataset.chatRetry='';
+        retry.disabled=!canInfer();
+        tools.append(retry);
+      }
       if (message.tokens) tools.append(el('span','',message.tokens+' tokens'));
       answer.append(body,tools);
     }
@@ -3081,7 +3129,7 @@ function renderThread() {
 const bottom = () => $('messages').scrollTop = $('messages').scrollHeight;
 async function send(retry) {
   const input = $('prompt').value.trim();
-  if (working || !selected || (!input && !retry)) return;
+  if (working || !canInfer() || (!input && !retry)) return;
   if (!current) current = {messages:[]};
   const chat = current;
   chat.model = selected;
