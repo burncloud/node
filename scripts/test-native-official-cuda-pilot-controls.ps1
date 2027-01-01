@@ -569,6 +569,41 @@ try {
     Expect-Failure {Parse-DurabilityThermal '0, N/A, 100' 83} 'thermal telemetry unavailable'
     Expect-Failure {Parse-DurabilityThermal "0, 70, 120`n1, 72, 110" 83} 'exactly one device'
     Expect-Failure {Parse-DurabilityThermal '0, 70, NaN' 83} 'Invalid measured GPU power'
+
+    $observed=Parse-DurabilityThermal '0, 36.00, 19.73' 75
+    Require ($observed.temperature_c -is [int] -and $observed.temperature_c -eq 36 -and $observed.power_w -eq 19.73 -and [BurnCloudPilot.ThermalGuard]::ParseNvidiaTemperature('0, 36.00') -eq 36) 'Fractional NVIDIA driver output refused';$passes++
+    foreach ($fixture in @(@('0.00',0),@('36.01',37),@('73.999999',74),@('74.00',74))) {
+        $observed=Parse-DurabilityThermal ('0, '+$fixture[0]+', 19.73') 75
+        Require ($observed.temperature_c -eq $fixture[1] -and [BurnCloudPilot.ThermalGuard]::ParseNvidiaTemperature('0, '+$fixture[0]) -eq $fixture[1]) 'Both thermal observers must round conservatively upward';$passes++
+    }
+    foreach ($fixture in @('74.000001','74.99','75.00','75.01','120.00')) {
+        Expect-Failure {Parse-DurabilityThermal ('0, '+$fixture+', 19.73') 75} 'thermal guard reached'
+        Require ([BurnCloudPilot.ThermalGuard]::ParseNvidiaTemperature('0, '+$fixture) -ge 75) 'Independent watchdog must stop at the conservative ceiling';$passes++
+    }
+    foreach ($fixture in @('NaN','Infinity','-0.01','+36.0','36,00','36.','36e0','.36','36.0000001','abc','')) {
+        Expect-Failure {Parse-DurabilityThermal ('0, '+$fixture+', 19.73') 75} 'thermal telemetry unavailable'
+        Expect-Failure {[BurnCloudPilot.ThermalGuard]::ParseNvidiaTemperature('0, '+$fixture)} 'Invalid thermal observation'
+    }
+    foreach ($fixture in @('120.000001','121','999.00')) {
+        Expect-Failure {Parse-DurabilityThermal ('0, '+$fixture+', 19.73') 75} 'Invalid measured GPU temperature'
+        Expect-Failure {[BurnCloudPilot.ThermalGuard]::ParseNvidiaTemperature('0, '+$fixture)} 'Invalid thermal observation'
+    }
+    Expect-Failure {[BurnCloudPilot.ThermalGuard]::ParseNvidiaTemperature("")} 'Ambiguous thermal observation'
+    Expect-Failure {[BurnCloudPilot.ThermalGuard]::ParseNvidiaTemperature("0, 36.00`n1, 37.00")} 'Ambiguous thermal observation'
+    Expect-Failure {[BurnCloudPilot.ThermalGuard]::ParseNvidiaTemperature("1, 36.00")} 'Invalid thermal observation'
+    Expect-Failure {[BurnCloudPilot.ThermalGuard]::ParseNvidiaTemperature("0, 36.00, 19.73")} 'Invalid thermal observation'
+    Expect-Failure {[BurnCloudPilot.ThermalGuard]::ParseNvidiaTemperature(('0, '+('3'*4096)))} 'Thermal observation unavailable'
+
+    $fractionalGuard=[BurnCloudPilot.ThermalGuardControl]::new($null,50,350)
+    try {
+        Require ($fractionalGuard.Guard.WaitReady(1500)) 'Fractional synthetic independent watchdog not ready'
+        $fractionalGuard.Temperature=[BurnCloudPilot.ThermalGuard]::ParseNvidiaTemperature('0, 79.99')
+        Require ($fractionalGuard.Guard.Token.WaitHandle.WaitOne(2500)) 'Independent watchdog did not stop at conservative ceil'
+        $sample=$fractionalGuard.Guard.Snapshot()
+        Require ($sample.tripped -and $sample.reason -ceq 'thermal-limit' -and $sample.termination_succeeded -and $fractionalGuard.Stops -eq 1) 'Fractional independent watchdog termination proof mismatch';$passes++
+    } finally {$fractionalGuard.Dispose()}
+
+
     $checkpointRoot=Join-Path $root 'durability-control'
     [IO.Directory]::CreateDirectory($checkpointRoot)|Out-Null
     $id=[ordered]@{source_sha=('a'*40);binary_sha256=('b'*64);chat_sha256=('c'*64);embedding_sha256=('d'*64);engine_sha256=('e'*64)}
