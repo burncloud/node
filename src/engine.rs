@@ -1,6 +1,6 @@
 //! One bounded Rust worker owns explicitly authenticated external llama-server processes.
 use crate::{
-    admission::{Admission, LocalDeploymentJob, Ticket},
+    admission::{Admission, LocalDeploymentJob, SharedClosed, Ticket},
     diagnostics::EngineStartFailure,
     external_engine::{ExternalProcess, VerifiedBundle},
     options::{Options, keep_alive},
@@ -25,11 +25,32 @@ use tokio::sync::mpsc::{Receiver, Sender, channel};
 pub enum Event {
     Text(String),
     Done(Value),
-    Error(String),
+    Error(anyhow::Error),
 }
 pub type Output = Receiver<Event>;
-/// Internal terminal marker translated into a retryable shared-unavailable response.
-pub(crate) const VERIFIED_RESIDENT_LOST: &str = "verified shared model mapping no longer resident";
+
+#[derive(Debug)]
+pub(crate) struct SharedExecutionUnavailable;
+impl std::fmt::Display for SharedExecutionUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("shared Worker execution unavailable; prior result is unknown")
+    }
+}
+impl std::error::Error for SharedExecutionUnavailable {}
+
+pub(crate) const SHARED_EXECUTION_UNAVAILABLE_CODE: &str = "worker_execution_unavailable";
+
+fn terminal_error(error: anyhow::Error, shared: Option<SharedJob>) -> anyhow::Error {
+    if shared.is_some_and(|job| job.ready) {
+        if error.is::<InputRejected>() || error.is::<SharedClosed>() {
+            error
+        } else {
+            SharedExecutionUnavailable.into()
+        }
+    } else {
+        anyhow::anyhow!("{error:#}")
+    }
+}
 /// Local validation rejected input before decode. The verified child and
 /// shared consent are unaffected; the request itself still fails.
 #[derive(Debug)]
@@ -276,10 +297,7 @@ impl Cache {
             epoch, ready: true, ..
         }) = j.shared
         {
-            ensure!(
-                self.has_verified_mapping(j, epoch),
-                "{VERIFIED_RESIDENT_LOST}"
-            );
+            ensure!(self.has_verified_mapping(j, epoch), SharedClosed);
         }
         self.remove_where(runtime, |r| {
             !r.process.alive() || (r.name == j.model.name && !r.matches(j))
@@ -468,7 +486,7 @@ impl Engine {
                         && !cache.has_verified_mapping(&req, epoch)
                     {
                         worker_gate.revoke_shared_epoch(epoch);
-                        Err(anyhow::anyhow!(VERIFIED_RESIDENT_LOST))
+                        Err(SharedClosed.into())
                     } else {
                         let result = process(&runtime, bundle.as_ref(), &mut cache, &req).and_then(
                             |metrics| {
@@ -506,7 +524,7 @@ impl Engine {
                             metrics["total_duration"] = json!(nanos(req.start));
                             Event::Done(metrics)
                         }
-                        Err(e) => Event::Error(format!("{e:#}")),
+                        Err(e) => Event::Error(terminal_error(e, req.shared)),
                     };
                     let _ = post(&req.tx, last);
                 }
@@ -1291,6 +1309,35 @@ mod tests {
         assert!(duration_from_ms(&json!(-1)).is_err());
         assert!(duration_from_ms(&json!(null)).is_err());
     }
+    #[test]
+    fn shared_terminal_failures_retain_explicit_input_refusal_and_hide_backend_details() {
+        let job = SharedJob {
+            epoch: 1,
+            ready: true,
+            embedding_input_cap: None,
+        };
+        let error = terminal_error(anyhow::anyhow!("internal fixture detail"), Some(job));
+        assert!(error.is::<SharedExecutionUnavailable>());
+        assert!(!error.to_string().contains("internal fixture detail"));
+        assert!(
+            terminal_error(InputRejected("context exceeded").into(), Some(job))
+                .is::<InputRejected>()
+        );
+        assert!(terminal_error(SharedClosed.into(), Some(job)).is::<SharedClosed>());
+        let activation = SharedJob {
+            ready: false,
+            ..job
+        };
+        assert_eq!(
+            terminal_error(anyhow::anyhow!("local diagnostic"), Some(activation)).to_string(),
+            "local diagnostic"
+        );
+        assert_eq!(
+            terminal_error(anyhow::anyhow!("local diagnostic"), None).to_string(),
+            "local diagnostic"
+        );
+    }
+
     #[test]
     fn shared_context_refusal_is_typed_without_truncation_or_engine_loss() {
         assert!(require_shared_context(1023, 1024, true).is_ok());

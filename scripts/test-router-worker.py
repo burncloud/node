@@ -197,6 +197,83 @@ def guarded_denied(server, worker, key, guard, want, ready_after=False):
     ready(worker, key, ready_after)
 
 
+def active_child_crash_probe(server, worker, key, report):
+    # Only the separately verified child of this test-owned daemon.
+    require(sys.platform.startswith("linux") and hasattr(os,"pidfd_open")
+            and hasattr(signal,"pidfd_send_signal"), "safe Linux pidfd unavailable")
+    guard=owner_guard(server)
+    usage=shared_usage(server)
+    before=server.checked("/api/admission")
+    children=server.engine_processes()
+    require(len(children)==1 and server.proc.poll() is None, "expected one owned engine child")
+    child=children[0]
+    fd=os.pidfd_open(child,0)
+    killed=False
+    resumed=False
+    trace={"X-BurnCloud-Model-SHA256":"sha256:"+CHAT_SHA,
+           "x-client-request-id":"12345678-1234-4abc-8abc-123456789abf"}
+    try:
+        require(server.engine_processes()==children and server.proc.poll() is None,
+                "owned child identity changed")
+        signal.pidfd_send_signal(fd,signal.SIGSTOP)
+        deadline=time.monotonic()+3
+        while time.monotonic()<deadline:
+            if re.search(r"^State:\s+T\b",Path(f"/proc/{child}/status").read_text(),re.M):
+                break
+            time.sleep(.01)
+        else:
+            raise AssertionError("owned engine child failed to pause")
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            future=pool.submit(send,worker,PATH,payload(512),key,trace)
+            try:
+                active=wait_state(server,lambda s:s["state"]["active"]==1,seconds=10)
+                require(active["state"]["accepted"]==before["state"]["accepted"]+1,
+                        "failure fixture request was not admitted")
+                time.sleep(.4)
+                require(not future.done() and server.proc.poll() is None,
+                        "admitted request unexpectedly finished before crash")
+                signal.pidfd_send_signal(fd,signal.SIGKILL)
+                killed=True
+                poller=select.poll();poller.register(fd,select.POLLIN)
+                require(bool(poller.poll(5000)),"owned engine child did not exit")
+                status,body=future.result(timeout=20)
+            finally:
+                if not killed:
+                    try: signal.pidfd_send_signal(fd,signal.SIGCONT)
+                    except ProcessLookupError: pass
+                    resumed=True
+    finally:
+        if not killed and not resumed:
+            try: signal.pidfd_send_signal(fd,signal.SIGCONT)
+            except ProcessLookupError: pass
+        os.close(fd)
+    require(status==503 and body.get("error",{}).get("code")=="worker_execution_unavailable"
+            and body["error"].get("type")=="server_error" and "usage" not in body,
+            "admitted engine failure was not explicitly classified as unavailable")
+    closed=wait_state(server,lambda s:s["shared_intake_open"] is False,seconds=5)
+    require(int(closed["shared_intake_revision"])>int(guard["revision"])
+            and server.proc.poll() is None
+            and closed["state"]["accepted"]==before["state"]["accepted"]+1,
+            "in-flight crash did not withdraw old consent exactly once")
+    ready(worker,key,False)
+    require(send(worker,PATH,payload(),key=key)[0]==503,"crashed Worker accepted new work")
+    guarded_denied(server,worker,key,guard,409)
+    require(shared_usage(server)==usage,"failed shared engine work was counted as completed")
+    activate_with_fresh_guard(server,worker,key)
+    post=server.checked("/api/admission")
+    status,body=send(worker,PATH,payload(),key=key,headers=trace)
+    require(status==409 and body.get("error",{}).get("code")=="worker_attempt_replayed"
+            and server.checked("/api/admission")==post and shared_usage(server)==usage,
+            "failed admitted trace could be executed again after fresh owner activation")
+    completed=assert_real(send(worker,PATH,payload(),key=key))
+    report["active_engine_crash"]={"scope":"actual controlled Linux CPU child crash after admission, not GPU or Router",
+        "owned_child_identity_checked":True,"worker_http_status":503,
+        "worker_error_code":"worker_execution_unavailable","failed_request_not_counted_complete":True,
+        "old_consent_withdrawn":True,"same_trace_refused_after_new_consent":True,
+        "actual_shared_inference_after_rewarm":True}
+    return completed
+
+
 def idle_child_crash_probe(server, worker, key, report):
     # Only the exact separately verified child of this test-owned daemon.
     # A Linux pidfd binds the signal to its process identity, not a reused PID.
@@ -1297,6 +1374,7 @@ def main():
                 report["strict_model_pin"].update({"strict_readiness_advertised":True,
                     "missing_pin_refused_before_admission":True,"matching_pin_inference":True})
                 if sys.platform.startswith("linux"):
+                    tokens+=active_child_crash_probe(server,worker,key,report)
                     tokens+=idle_child_crash_probe(server,worker,key,report)
                 server.checked("/api/generate",{"model":ALIAS,"keep_alive":0,"stream":False})
                 ready(worker,key,False)
