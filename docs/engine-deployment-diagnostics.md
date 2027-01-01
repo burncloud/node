@@ -11,6 +11,7 @@ Successful installation does not imply startup, GPU compatibility, or inference.
 | Code | Meaning / action |
 |---|---|
 | source-unreachable | No registered source, or no verified source table was reached. Check approved source availability. |
+| source-exhausted | An observed peer stream failed until all available source attempts were exhausted. Retain verified cache and refresh approved sources and current authorization. Does not establish expiry or revocation. |
 | source-refused | At least one source explicitly refused the request and no table was accepted, or the final transfer error was an explicit refusal. Check current owner authorization. This does not prove expiry, revocation, or the state of other sources. |
 | source-changed | The registered generation changed. Refresh and verify authorization. |
 | integrity-rejected | An observed table, piece or original archive failed its independent validation. Inspect the approved pin; retain verified cache. |

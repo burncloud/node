@@ -680,7 +680,11 @@ async function stream(path, body, consume, signal) {
   function line(raw) {
     if (!raw.trim()) return;
     const data = JSON.parse(raw);
-    if (data.error) throw new Error(data.error);
+    if (data.error) {
+      const error=new Error(data.error);
+      if(typeof data.code==='string'&&/^[a-z0-9_-]{1,80}$/.test(data.code))error.errorCode=data.code;
+      throw error;
+    }
     consume(data);
   }
   try {
@@ -1373,6 +1377,7 @@ function installButtons() {
 }
 const deploymentActions=Object.freeze({
  'source-unreachable':['check-approved-source-online','检查已批准来源是否在线。|Check that the approved source is online.'],
+ 'source-exhausted':['check-approved-source-and-retain-cache','当前可用来源的恢复尝试已耗尽；核对来源和授权，保留缓存。|Available source recovery attempts are exhausted; check sources and authorization, retain cache.'],
  'source-refused':['check-current-owner-authorization','有来源明确拒绝当前请求；核对当前机主授权。|A source refused the request; check current owner authorization.'],
  'source-changed':['check-current-owner-authorization','来源已变更；刷新并核对当前机主授权。|Source changed; refresh and verify current owner authorization.'],
  'integrity-rejected':['verify-pinned-resource-and-retain-cache','数据未通过完整性校验；核对固定资源并保留已校验缓存。|Integrity rejected; check the pinned resource and retain verified cache.'],
@@ -1877,6 +1882,10 @@ function starterAcquisitionError(e) {
   // Do not surface raw API/transport errors or private ticket text here.
   if(e.httpStatus===409&&e.errorCode==='shared_activation_or_intake_active')
     return t('共享接单或机主预热已开始。请先暂停共享并等待关闭，再刷新方案并重新确认部署。不会自动重试或上传。|Shared intake or owner warm-up has started. Pause sharing and wait for closure, then refresh and explicitly reconfirm deployment. No automatic retry or upload.');
+  if(e.errorCode==='source-unreachable')
+    return t('当前已批准来源不可达。请刷新当前授权和部署状态，保留已校验缓存，不回退源站。|Approved sources are not reachable. Refresh current authorization and deployment status; retain verified cache, no origin fallback.');
+  if(['source-exhausted','source-refused','integrity-rejected','cache-entry-refused'].includes(e.errorCode))
+    return peerFetchError(e);
   if(e.message==='insufficient model cache storage; retain verified pieces and free space before retrying')
     return t('模型缓存磁盘空间不足。请保留已校验分片并释放空间后重试，不会覆盖现有可用模型。|Insufficient model cache storage. Retain verified pieces and free disk space before retrying; no existing model is replaced.');
   if(e.message==='another transfer is active for this weight; observe its progress before retrying')
@@ -2017,6 +2026,7 @@ const modelFailureNext={
  'insufficient-storage':'check-caller-storage-and-retain-cache',
  'cache-entry-refused':'check-local-cache-path-and-retain-files',
  'source-unreachable':'check-approved-source-online',
+ 'source-exhausted':'check-approved-source-and-retain-cache',
  'source-refused':'check-current-owner-authorization',
  'integrity-rejected':'verify-pinned-resource-and-retain-cache',
  'request-interrupted':'refresh-status-before-resuming',
@@ -2143,14 +2153,30 @@ $('model').onchange = () => {
 const peerDialog = $('peerManager');
 let peerState, peerTimer, peerRevision=0, peerBusy=false, receiving=null, peerEpoch=0, preferredShare;
 let peerReachability=null;
-function peerFetchError(message,mode) {
-  if(message==='insufficient model cache storage; retain verified pieces and free space before retrying')
+function peerFetchError(error,mode) {
+  const message=error.message,code=error.errorCode;
+  if(code==='source-exhausted')
+    return t('所有可用来源的恢复尝试已耗尽。保留已校验缓存，刷新来源和当前授权后再决定是否重试。|All available source recovery attempts are exhausted. Retain verified cache, refresh sources and current authorization before retrying.');
+  if(code==='source-refused')
+    return t('来源已拒绝当前取件。请核对当前机主授权，不要自动重试；保留已校验缓存。|A source refused this request. Check current owner authorization, do not retry automatically, and retain verified cache.');
+  if(code==='integrity-rejected')
+    return t('数据完整性校验失败。核对固定资源并保留已校验缓存。|Integrity verification failed. Check the pinned resource and retain verified cache.');
+  if(code==='cache-entry-refused')
+    return t('本机缓存路径不安全。保留文件，检查缓存目录，不会自动修复链接。|Unsafe local cache entry. Retain files and inspect the cache directory; no automatic link repair.');
+  if(code==='insufficient-storage'||message==='insufficient model cache storage; retain verified pieces and free space before retrying')
     return t('模型缓存磁盘空间不足。请保留已校验分片并释放空间后重试。|Insufficient model cache storage. Retain verified pieces and free disk space before retrying.');
   if(message==='another transfer is active for this weight; observe its progress before retrying')
     return t('相同权重已有下载任务。请查看进度，完成后重新校验；未启动第二次下载。|This weight already has an active download. Observe its progress and verify after completion; no duplicate download started.');
   if (message==='peer ticket does not match independent GGUF pin') return t('凭证与独立校验的 SHA-256 或字节数不一致；未开始传输。请核对可信发布方的校验值和凭证。|Ticket does not match the independent SHA-256 or byte count. No transfer started. Check the trusted publisher pins and ticket.');
-  if (message!=='no reachable peer provided the pinned piece table') return message;
-  const retry=t('未找到可访问的已授权来源。请确认分享端在线，重新获取模型凭证后再试。|No authorized source was reachable. Check that the source is online, obtain fresh tickets, and try again.');
+  if(code==='shared_activation_or_intake_active') return starterAcquisitionError(error);
+  if (code!=='source-unreachable'&&message!=='no reachable peer provided the pinned piece table') {
+    // Keep locally constructed proof failures, but never display arbitrary
+    // raw transport details, source addresses, paths or unknown codes.
+    if(error.localProofMismatch===true)return message;
+    if(message==='model digest mismatch')return message;
+    return t('下载未确认完成。请核对当前授权和来源、保留已校验缓存，刷新后再决定是否重试。|Download not confirmed. Check current authorization and sources, retain verified cache, and refresh before retrying.');
+  }
+  const retry=t('未找到可访问的已授权来源。请确认分享端在线，重新获取模型凭证后再试；保留已校验缓存。|No authorized source was reachable. Check that the source is online, obtain fresh tickets, and try again; retain verified cache.');
   return mode==='direct' ? retry+' '+t('当前传输仅允许直连。若所有设备拥有者及网络策略允许，可由双方手动配置受信任的中继，重新获取凭证；中继可能暴露连接元数据。不会自动切换。|This transfer allowed direct connections only. If all device owners and network policies permit it, manually configure a trusted relay on both sides and obtain fresh tickets; relays may expose connection metadata. No automatic switch.') : retry;
 }
 // The Node exposes a conservative recent window of newly verified peer
@@ -2621,7 +2647,7 @@ $('peerForm').onsubmit=async event=>{
       success=p.status==='success';
       if(success && pin.expected_digest &&
         (p.independent_pin_verified!==true || p.digest!==pin.expected_digest || p.bytes!==pin.expected_bytes))
-        throw new Error(t('未收到与独立校验值一致的完成证明；请勿将此次下载视为通过独立校验。|Completion proof did not match the independent pins. Do not treat this download as independently verified.'));
+        throw Object.assign(new Error(t('未收到与独立校验值一致的完成证明；请勿将此次下载视为通过独立校验。|Completion proof did not match the independent pins. Do not treat this download as independently verified.')),{localProofMismatch:true});
       $('peerProgress').textContent=[transferLabel(p.status),progressText(p),peerRemaining(p)?.text,peerHealthText(p),peerPhaseText(p),peerRawText(p)].filter(Boolean).join(' · ');
       showMeter($('peerBar'),p);
     },receiving.signal);
@@ -2635,7 +2661,7 @@ $('peerForm').onsubmit=async event=>{
     const match=models.find(m=>[model.toLowerCase(),model.toLowerCase()+':latest'].includes(m.name));
     if (match && !working) selectModel(match.name);
   }catch(e){
-    const msg=receiving.signal.aborted ? t('下载已停止，可用同一凭证继续。|Cancelled. Reuse the same tickets to resume.') : peerFetchError(e.message,transferMode);
+    const msg=receiving.signal.aborted ? t('已取消。保留已校验缓存，恢复前刷新并核对当前授权。|Cancelled. Retain verified cache; refresh and check current authorization before resuming.') : peerFetchError(e,transferMode);
     if(peerDialog.open) $('peerError').textContent=msg;
     else toast(msg);
   }finally{

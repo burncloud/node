@@ -1303,7 +1303,30 @@ async fn single_seed_repeated_short_fin_is_bounded_and_wrong_hash_never_retried(
         let tmp = tempdir()?;
         let receiver =
             Daemon::with_mode(tmp.path(), None, None, None, Some("receive-direct")).await?;
-        assert!(receiver.post("p2p/fetch",json!({"model":"refused","tickets":[ticket],"expected_digest":hash,"expected_bytes":data.len(),"stream":false})).await.is_err());
+        let response = receiver
+            .client
+            .post(format!("{}/api/p2p/fetch", receiver.url))
+            .json(
+                &json!({"model":"refused","tickets":[ticket],"expected_digest":hash,
+                "expected_bytes":data.len(),"stream":true}),
+            )
+            .send()
+            .await?
+            .error_for_status()?;
+        let text = response.text().await?;
+        let frames = text
+            .lines()
+            .map(serde_json::from_str::<Value>)
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let terminal = frames.last().context("missing terminal model refusal")?;
+        let code = if matches!(fault, SeedFault::WrongHash) {
+            "integrity-rejected"
+        } else {
+            "source-exhausted"
+        };
+        assert_eq!(terminal["code"], code);
+        assert!(terminal["error"].is_string() && frames.iter().all(|f| f["status"] != "success"));
+        assert!(!text.contains(&ticket) && !text.contains(&cap));
         assert!(!receiver.blob(&hash).exists());
         let map = tokio::fs::read(receiver.blob(&hash).with_extension("swarm.map")).await?;
         assert_eq!(
@@ -1334,7 +1357,11 @@ async fn single_seed_repeated_short_fin_is_bounded_and_wrong_hash_never_retried(
                 "verify-pinned-resource-and-retain-cache"
             );
         } else {
-            assert_eq!(failure["code"], "acquisition-failed");
+            assert_eq!(failure["code"], "source-exhausted");
+            assert_eq!(
+                failure["next_step"],
+                "check-approved-source-and-retain-cache"
+            );
         }
         let public = diagnostic.to_string();
         assert!(
@@ -1554,16 +1581,42 @@ async fn single_seed_model_diagnostic_distinguishes_declined_and_unreachable_tab
         let root = tempdir()?;
         let receiver =
             Daemon::with_mode(root.path(), None, None, None, Some("receive-direct")).await?;
-        assert!(
-            receiver
-                .post(
-                    "p2p/fetch",
-                    json!({"model":"diagnostic-fixture","tickets":[ticket],
-            "expected_digest":hash,"expected_bytes":data.len(),"stream":false})
-                )
-                .await
-                .is_err()
-        );
+        let code = if refused {
+            "source-refused"
+        } else {
+            "source-unreachable"
+        };
+        // A declined or unreachable live source must be classified in the
+        // actual HTTP/NDJSON response, not only a later global diagnostic.
+        // Keep both paths in this existing small isolated fixture.
+        for stream in [false, true] {
+            let response = receiver
+                .client
+                .post(format!("{}/api/p2p/fetch", receiver.url))
+                .json(&json!({"model":"diagnostic-fixture","tickets":[ticket],
+                    "expected_digest":hash,"expected_bytes":data.len(),"stream":stream}))
+                .send()
+                .await?;
+            let status = response.status();
+            let text = response.text().await?;
+            let failure: Value = if stream && status.is_success() {
+                let frames = text
+                    .lines()
+                    .map(serde_json::from_str::<Value>)
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                assert!(frames.iter().all(|frame| frame["status"] != "success"));
+                frames
+                    .last()
+                    .cloned()
+                    .context("missing terminal peer refusal")?
+            } else {
+                assert_eq!(status, reqwest::StatusCode::BAD_REQUEST);
+                serde_json::from_str(&text)?
+            };
+            assert_eq!(failure["code"], code);
+            assert!(failure["error"].is_string());
+            assert!(!text.contains(&ticket) && !text.contains(&cap));
+        }
         let state = receiver.status().await?;
         assert_eq!(state["downloaded"], 0);
         assert_eq!(state["last"]["origin_bytes"], 0);

@@ -11,6 +11,7 @@ const BODY_LIMIT: usize = 64 * 1024;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DeploymentCode {
     NoSource,
+    SourcesExhausted,
     SourceRefused,
     Integrity,
     Storage,
@@ -39,6 +40,7 @@ impl DeploymentCode {
     pub(crate) fn label(self) -> &'static str {
         match self {
             Self::NoSource => "source-unreachable",
+            Self::SourcesExhausted => "source-exhausted",
             Self::SourceRefused => "source-refused",
             Self::Integrity => "integrity-rejected",
             Self::Storage => "insufficient-storage",
@@ -58,6 +60,7 @@ impl DeploymentCode {
     pub(crate) fn next(self) -> &'static str {
         match self {
             Self::NoSource => "check-approved-source-online",
+            Self::SourcesExhausted => "check-approved-source-and-retain-cache",
             Self::SourceRefused | Self::SourceChanged => "check-current-owner-authorization",
             Self::Integrity => "verify-pinned-resource-and-retain-cache",
             Self::Storage => "check-caller-storage-and-retain-cache",
@@ -75,14 +78,17 @@ impl DeploymentCode {
             detail: detail.into(),
         })
     }
-    pub(crate) fn observed(error: &anyhow::Error, fallback: Self) -> Self {
+    pub(crate) fn typed(error: &anyhow::Error) -> Option<Self> {
         if let Some(problem) = error.downcast_ref::<DeploymentProblem>() {
-            return problem.code;
+            return Some(problem.code);
         }
         if storage_exhausted(error) {
-            return Self::Storage;
+            return Some(Self::Storage);
         }
-        fallback
+        None
+    }
+    pub(crate) fn observed(error: &anyhow::Error, fallback: Self) -> Self {
+        Self::typed(error).unwrap_or(fallback)
     }
 }
 
@@ -172,6 +178,9 @@ impl ModelTransferFailure {
             match code {
                 Some(DeploymentCode::NoSource) => {
                     ("source-unreachable", "check-approved-source-online")
+                }
+                Some(DeploymentCode::SourcesExhausted) => {
+                    ("source-exhausted", "check-approved-source-and-retain-cache")
                 }
                 Some(DeploymentCode::SourceRefused) => {
                     ("source-refused", "check-current-owner-authorization")
@@ -544,6 +553,11 @@ mod tests {
                 DeploymentCode::NoSource.error("fixture-private-address"),
                 "source-unreachable",
                 "check-approved-source-online",
+            ),
+            (
+                DeploymentCode::SourcesExhausted.error("fixture-private-stream"),
+                "source-exhausted",
+                "check-approved-source-and-retain-cache",
             ),
             (
                 DeploymentCode::SourceRefused.error("fixture-secret-ticket"),

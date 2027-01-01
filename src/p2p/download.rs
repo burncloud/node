@@ -1022,8 +1022,20 @@ impl PieceJob<'_> {
             }
         }
         if !tasks.is_empty() {
-            return Err(last_error.unwrap_or_else(|| anyhow::anyhow!("no available sources")))
-                .context("no healthy source for remaining pieces");
+            let error = last_error.unwrap_or_else(|| anyhow::anyhow!("no available sources"));
+            // For a peer-only receive, exhausted connections are an observed
+            // availability failure, not evidence of authorization expiry.
+            // Keep a source's typed refusal or integrity cause if supplied.
+            if sources
+                .iter()
+                .all(|s| matches!(s.as_ref(), Source::Seed { .. }))
+                && error.downcast_ref::<RecoverablePeerStream>().is_some()
+                && crate::diagnostics::DeploymentCode::typed(&error).is_none()
+            {
+                return Err(crate::diagnostics::DeploymentCode::SourcesExhausted
+                    .error("no healthy source for remaining pieces"));
+            }
+            return Err(error).context("no healthy source for remaining pieces");
         }
         Ok(())
     }

@@ -687,6 +687,11 @@ mod tests {
                 "check-approved-source-online",
             ),
             (
+                DeploymentCode::SourcesExhausted,
+                "source-exhausted",
+                "check-approved-source-and-retain-cache",
+            ),
+            (
                 DeploymentCode::SourceRefused,
                 "source-refused",
                 "check-current-owner-authorization",
