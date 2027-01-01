@@ -203,7 +203,7 @@ impl Authority {
             let id = q["activation_id"]
                 .as_str()
                 .context("fixture activation id")?;
-            let receipt = digest(json!([
+            let receipt = digest(&json!([
                 "burncloud/d12/verified/v1",
                 42,
                 q["binding"],

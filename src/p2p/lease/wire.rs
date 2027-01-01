@@ -1,4 +1,4 @@
-//! Strict codec for Console D12. A checked reply is not a VerifiedGrant:
+//! Strict codec for Console D12. A checked reply is not a `VerifiedGrant`:
 //! the adapter must authenticate TLS against independently approved enrollment.
 use crate::p2p::lease::{Binding, MAX_GENERATIONS, MAX_LEASE};
 use crate::p2p::{Content, Ticket, raw};
@@ -26,7 +26,7 @@ const NAMES: [&str; 2] = [
 const MODEL: &str = "qwen3-4b-pilot:q4_k_m";
 const MAX_REPLY: usize = 64 * 1024;
 
-fn digest(value: Value) -> String {
+fn digest(value: &Value) -> String {
     URL_SAFE_NO_PAD.encode(Sha256::digest(value.to_string().as_bytes()))
 }
 #[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
@@ -163,6 +163,7 @@ struct Contract {
     files: Files,
     resources: [WireResource; 3],
 }
+#[derive(Clone, Copy)]
 struct Stamp {
     wall_ms: i64,
     sent: Instant,
@@ -207,7 +208,7 @@ impl Contract {
         );
         ensure!(
             task > 0
-                && task <= i64::MAX as u64
+                && i64::try_from(task).is_ok()
                 && binding.challenge != [0; 32]
                 && (1..=i64::MAX as u64).contains(&binding.scope.assignment_epoch)
                 && (1..=i64::MAX as u64).contains(&binding.scope.deployment_generation),
@@ -217,7 +218,7 @@ impl Contract {
         let binding = WireBinding::from(binding);
         ensure!(
             binding.scope.artifact_manifest
-                == digest(json!(["burncloud/d12/v1", MODEL, files, resources])),
+                == digest(&json!(["burncloud/d12/v1", MODEL, files, resources])),
             "assignment does not bind fixed resources"
         );
         Ok(Self {
@@ -252,7 +253,7 @@ impl Contract {
             raw(known[i])?;
         }
         let id = hex::encode(id);
-        let receipt = digest(json!([
+        let receipt = digest(&json!([
             "burncloud/d12/verified/v1",
             self.task,
             self.binding,
@@ -292,7 +293,7 @@ impl Contract {
                 && match action {
                     Action::Authorize => generation == 0,
                     Action::Revoke => true,
-                    _ => generation > 0,
+                    Action::Status | Action::Renew | Action::Activate => generation > 0,
                 },
             "invalid request generation"
         );
@@ -347,7 +348,8 @@ enum State {
 struct Status {
     binding: WireBinding,
     generation: u64,
-    status: State,
+    #[serde(rename = "status")]
+    state: State,
 }
 
 // Option values which must be present (explicit null on initial issuance).
@@ -417,15 +419,13 @@ fn correlation(request: &Request, nonce: &str, server_ms: i64, now: Instant) -> 
     // The authenticated service checks request clock skew at receipt. Its reply
     // may be later by at most the local request budget. Do not use wall clock
     // changes to prolong a lease.
+    let elapsed_ms = i64::try_from(elapsed.as_millis())?;
     ensure!(
         nonce == request.nonce
             && server_ms > 0
             && elapsed <= Duration::from_secs(15)
             && server_ms >= request.sent_ms.saturating_sub(15_000)
-            && server_ms
-                <= request
-                    .sent_ms
-                    .saturating_add(15_000 + elapsed.as_millis() as i64),
+            && server_ms <= request.sent_ms.saturating_add(15_000 + elapsed_ms),
         "authority response correlation failed"
     );
     Ok(())
@@ -433,17 +433,18 @@ fn correlation(request: &Request, nonce: &str, server_ms: i64, now: Instant) -> 
 fn deadline(request: &Request, server_ms: i64, expires: i64, now: Instant) -> Result<Instant> {
     let remaining = expires
         .checked_sub(server_ms)
-        .filter(|n| *n > 0 && *n <= MAX_LEASE.as_millis() as i64)
+        .and_then(|n| u64::try_from(n).ok())
+        .filter(|n| *n > 0 && u128::from(*n) <= MAX_LEASE.as_millis())
         .ok_or_else(|| anyhow::anyhow!("invalid authority expiry"))?;
     let end = request
         .sent
-        .checked_add(Duration::from_millis(remaining as u64))
+        .checked_add(Duration::from_millis(remaining))
         .ok_or_else(|| anyhow::anyhow!("invalid authority deadline"))?;
     ensure!(now < end, "authority expired before response");
     Ok(end)
 }
 fn status_ok(status: &Status, c: &Contract, generation: u64, state: State) -> bool {
-    status.binding == c.binding && status.generation == generation && status.status == state
+    status.binding == c.binding && status.generation == generation && status.state == state
 }
 struct Continuity {
     contents: [Content; 3],
@@ -459,13 +460,13 @@ struct CheckedGrant {
 }
 fn check_grant(
     c: &Contract,
-    request: Request,
+    request: &Request,
     bytes: &[u8],
     now: Instant,
     old: Option<&Continuity>,
 ) -> Result<CheckedGrant> {
     let reply: GrantReply = parse(bytes)?;
-    correlation(&request, &reply.nonce, reply.server_time_ms, now)?;
+    correlation(request, &reply.nonce, reply.server_time_ms, now)?;
     let g = reply.grant;
     ensure!(
         g.binding == c.binding
@@ -486,7 +487,7 @@ fn check_grant(
                 && status_ok(&prior, c, old.generation, State::NaturallyExpired) => {}
         _ => anyhow::bail!("invalid authorization handover"),
     }
-    let end = deadline(&request, reply.server_time_ms, g.expires_at_ms, now)?;
+    let end = deadline(request, reply.server_time_ms, g.expires_at_ms, now)?;
     let mut contents = Vec::new();
     let mut seen = old.map_or_else(BTreeSet::new, |old| old.seen.clone());
     for (link, resource) in g.links.iter().zip(&c.resources) {
@@ -504,15 +505,14 @@ fn check_grant(
             "unexpected authority capability pin"
         );
         ensure!(
-            t.addr.addrs.iter().all(|addr| match addr {
-                iroh::TransportAddr::Ip(std::net::SocketAddr::V4(a)) =>
-                    a.port() >= 1024
+            t.addr.addrs.iter().all(|addr| matches!(addr,
+                iroh::TransportAddr::Ip(std::net::SocketAddr::V4(a))
+                    if a.port() >= 1024
                         && !a.ip().is_unspecified()
                         && !a.ip().is_link_local()
                         && !a.ip().is_broadcast()
-                        && !a.ip().is_multicast(),
-                _ => false,
-            }),
+                        && !a.ip().is_multicast()
+            )),
             "unexpected authority capability route"
         );
         let cap: [u8; 32] = Sha256::digest(format!("{}:{}", t.addr.id, t.cap)).into();
@@ -539,20 +539,20 @@ fn check_grant(
 }
 fn check_status(
     c: &Contract,
-    request: Request,
+    request: &Request,
     bytes: &[u8],
     now: Instant,
     current: &Continuity,
 ) -> Result<State> {
     let r: StatusReply = parse(bytes)?;
-    correlation(&request, &r.nonce, r.server_time_ms, now)?;
+    correlation(request, &r.nonce, r.server_time_ms, now)?;
     ensure!(
         matches!(request.action, Action::Status | Action::Revoke)
             && request.generation <= current.generation
-            && status_ok(&r.status, c, request.generation, r.status.status),
+            && status_ok(&r.status, c, request.generation, r.status.state),
         "invalid authorization status"
     );
-    match r.status.status {
+    match r.status.state {
         State::Active => ensure!(
             request.action == Action::Status
                 && request.generation == current.generation
@@ -564,11 +564,11 @@ fn check_status(
         State::NaturallyExpired | State::Revoked => ensure!(
             r.expires_at_ms.is_none()
                 && r.publish.is_none()
-                && (request.action == Action::Status || r.status.status == State::Revoked),
+                && (request.action == Action::Status || r.status.state == State::Revoked),
             "invalid terminal status"
         ),
     }
-    Ok(r.status.status)
+    Ok(r.status.state)
 }
 struct Decision {
     nonce: String,
