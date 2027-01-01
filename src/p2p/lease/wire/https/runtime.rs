@@ -203,7 +203,9 @@ fn require_clean_policy() -> Result<()> {
 struct OwnedStore {
     path: PathBuf,
     #[cfg(windows)]
-    _dirs: Vec<cigar_windows_ipc::PrivateStorageDirectory>,
+    _root: cigar_windows_ipc::PrivateStorageDirectory,
+    #[cfg(windows)]
+    blobs: crate::store::worker_hold::PublicationDirectory,
     #[cfg(windows)]
     manifests: crate::store::worker_hold::PublicationDirectory,
     #[cfg(windows)]
@@ -212,22 +214,21 @@ struct OwnedStore {
 
 #[cfg(windows)]
 fn own_store(root: &Path) -> Result<OwnedStore> {
+    use crate::store::worker_hold::PublicationDirectory;
     use cigar_windows_ipc::PrivateStorageDirectory;
     let root = PrivateStorageDirectory::open(root, !root.try_exists()?)?;
     let path = root.path().to_path_buf();
     let blobs = path.join("blobs");
-    let blobs = PrivateStorageDirectory::open(&blobs, !blobs.try_exists()?)?;
+    let blobs = PublicationDirectory::open(&blobs, !blobs.try_exists()?)?;
     let manifests = path.join("manifests");
-    let manifests = crate::store::worker_hold::PublicationDirectory::open(
-        &manifests,
-        !manifests.try_exists()?,
-    )?;
+    let manifests = PublicationDirectory::open(&manifests, !manifests.try_exists()?)?;
     let lock = crate::store::cache_file::open_write(&path.join(".daemon.lock"))?;
     lock.try_lock()
         .context("model store in use; stop the local Node first")?;
     Ok(OwnedStore {
         path,
-        _dirs: vec![root, blobs],
+        _root: root,
+        blobs,
         manifests,
         _lock: lock,
     })
@@ -243,6 +244,7 @@ impl OwnedStore {
         ensure!(self.path.is_absolute(), "invalid owner store path");
         #[cfg(windows)]
         {
+            self.blobs.verify()?;
             self.manifests.verify()?;
             ensure!(
                 manifest.publication_parent()?.canonicalize()? == self.manifests.path(),
@@ -558,6 +560,8 @@ pub(in crate::p2p) async fn run() -> Result<()> {
         })
         .collect();
     let session = Session::new(trust.scope.clone(), resources)?;
+    #[cfg(windows)]
+    owner.blobs.verify()?;
     let mut provider = HttpsProvider::new(trust, Some(ReceiveApproval))?;
     let received =
         Box::pin(session.acquire_prepared(&mut provider, |groups| stage(&store, groups))).await;
@@ -690,6 +694,7 @@ mod tests {
             source_version: "fixture".into(),
         };
         let owner = own_store(&temp.path().canonicalize()?.join("cold-private"))?;
+        assert!(std::fs::rename(owner.blobs.path(), owner.path.join("renamed")).is_err());
         let store = Store::new_authorized_receiver(owner.path.clone())?;
         let path = store.path(&digest)?;
         assert!(std::fs::read_dir(path.parent().unwrap())?.next().is_none());
@@ -707,7 +712,7 @@ mod tests {
             tokio::pin!(receive);
             loop {
                 tokio::select! {
-                    result = &mut receive => break result?,
+                    result = &mut receive => break result.context("cold receiver")?,
                     p = rx.recv() => {
                         if p.context("progress closed")?["status"] == "downloading verified pieces" && !table_seen {
                             let table = std::fs::read(path.with_extension("swarm.hashes"))?;
