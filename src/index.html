@@ -1386,6 +1386,11 @@ function renderEngineInstall(status) {
   const v=status.transfer;
   if(status.phase==='acquiring'&&v&&[v.completed,v.total,v.reused_bytes,v.speed_bps,v.peers].every(n=>Number.isSafeInteger(n)&&n>=0)&&v.completed<=v.total) {
     state.textContent+=' '+t('当前压缩包|Current archive')+' '+size(v.completed)+' / '+size(v.total)+' · '+size(v.speed_bps)+'/s · '+t('复用|Reused')+' '+size(v.reused_bytes)+' · '+t('来源|Peers')+' '+v.peers;
+    const health=peerHealthText(v), warning=peerHealthWarning(v);
+    if(health)state.textContent+=' · '+health;
+    if(warning)state.textContent+=' · '+warning;
+    if(health&&Number.isSafeInteger(v.serial_source_handoffs)&&v.serial_source_handoffs>0&&v.serial_source_handoffs<=8)
+      state.textContent+=' · '+t('已验证备用来源切换次数：|Verified alternate source switches: ')+v.serial_source_handoffs;
   }
   if(status.phase==='acquiring'&&Number.isSafeInteger(status.job_id)&&status.job_id>0) {
     cancel.hidden=false;cancel.disabled=false;

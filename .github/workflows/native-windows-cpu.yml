@@ -271,6 +271,17 @@ jobs:
           "BURNCLOUD_TEST_ENGINE_ARCHIVE=$fixture" >> $env:GITHUB_ENV
           cargo test --locked --release --test peer_transfer engine_archive_native_receiver_publishes_verified_piece_table -- --ignored --exact --nocapture --test-threads=1
           if ($LASTEXITCODE -ne 0) { throw 'actual native Windows archive download/resume failed' }
+      - name: Actual single-stream official archive alternate (reuse exact existing fixture)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:GITHUB_EVENT_NAME -eq 'pull_request') {
+            $changed = @(git diff --name-only HEAD^1 HEAD)
+            if ($LASTEXITCODE -ne 0) { throw 'cannot check changed source paths' }
+            if (@($changed | Where-Object { $_ -match '^(src/p2p/download\.rs|tests/peer_transfer\.rs|\.github/workflows/native-windows-cpu\.yml)$' }).Count -eq 0) { Write-Output 'Archive scheduler unchanged'; exit 0 }
+          }
+          cargo test --locked --release --test peer_transfer engine_archive_native_single_stream_switches_verified_alternate -- --ignored --exact --nocapture --test-threads=1
+          if ($LASTEXITCODE -ne 0) { throw 'actual native archive single-stream alternate failed' }
       - name: Detect native leased engine source changes
         id: engine_seed_changed
         shell: pwsh

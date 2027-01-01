@@ -1750,6 +1750,157 @@ async fn engine_archive_native_receiver_relay_only() -> Result<()> {
 }
 
 #[cfg(feature = "inference")]
+#[tokio::test]
+#[ignore = "requires the independently pinned original official Windows Vulkan archive"]
+async fn engine_archive_native_single_stream_switches_verified_alternate() -> Result<()> {
+    // Real archive receiver CLI and two separately authenticated, exact
+    // loopback source endpoints. The primary supplies one verified piece
+    // then PENDING; the alternate supplies the same pinned table. This is
+    // not a carrier/WAN, physical GPU or engine activation test.
+    const NAME: &str = "llama-b13799-bin-win-vulkan-x64.zip";
+    const PIN: &str = "sha256:beb10e8a3fc3319606796edf76b3d0798a97619b5e78a48014bd33037d1eec5b";
+    const SIZE: usize = 31_226_193;
+    let archive = PathBuf::from(
+        std::env::var_os("BURNCLOUD_TEST_ENGINE_ARCHIVE").context("pinned archive path")?,
+    );
+    let data = Bytes::from(tokio::fs::read(archive).await?);
+    ensure!(
+        data.len() == SIZE && digest(&data) == PIN,
+        "wrong official archive"
+    );
+    let primary_bytes = Arc::new(AtomicU64::new(0));
+    let alternate_bytes = Arc::new(AtomicU64::new(0));
+    let (_primary, first, cap1, mut first_sessions) = native_seed_fault_counted(
+        data.clone(),
+        None,
+        SeedFault::PendingAfterFirst,
+        Arc::new(AtomicU64::new(0)),
+        Some(primary_bytes.clone()),
+    )
+    .await?;
+    let (_alternate, second, cap2, mut second_sessions) = native_seed_fault_counted(
+        data.clone(),
+        None,
+        SeedFault::DelayedTable,
+        Arc::new(AtomicU64::new(0)),
+        Some(alternate_bytes.clone()),
+    )
+    .await?;
+    let root = tempdir()?;
+    let private = root.path().join("private").join("archive.tickets");
+    let cache = root.path().join("archive cache");
+    let mut import = Daemon::command()
+        .args([
+            "engine",
+            "peer-source-import",
+            "--backend",
+            "vulkan",
+            "--target-os",
+            "windows",
+            "--output",
+        ])
+        .arg(&private)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    import
+        .stdin
+        .take()
+        .context("ticket import stdin")?
+        .write_all(format!("{first}\n{second}\n").as_bytes())
+        .await?;
+    let imported = timeout(TIMEOUT, import.wait_with_output()).await??;
+    ensure!(imported.status.success(), "two pinned sources not accepted");
+    let start = Instant::now();
+    let received = timeout(
+        Duration::from_secs(90),
+        Daemon::command()
+            .args([
+                "engine",
+                "peer-fetch",
+                "--backend",
+                "vulkan",
+                "--target-os",
+                "windows",
+                "--ticket-file",
+            ])
+            .arg(&private)
+            .arg("--cache-dir")
+            .arg(&cache)
+            .env("BURNCLOUD_P2P_PARALLELISM", "1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output(),
+    )
+    .await??;
+    ensure!(
+        received.status.success(),
+        "single-stream official archive alternate failed"
+    );
+    let result: Value = serde_json::from_slice(&received.stdout)?;
+    let progress = &result["transfers"][0];
+    assert_eq!(result["verified"], true);
+    assert_eq!(progress["status"], "success");
+    assert_eq!(progress["digest"], PIN);
+    assert_eq!(progress["completed"], SIZE as u64);
+    assert_eq!(progress["peer_bytes"], SIZE as u64);
+    assert_eq!(progress["origin_bytes"], 0);
+    assert_eq!(progress["reused_bytes"], 0);
+    assert_eq!(progress["peers"], 2);
+    assert_eq!(progress["serial_source_handoffs"], 1);
+    assert_eq!(progress["hedges"], 0);
+    assert_eq!(progress["retries"], 1);
+    assert_eq!(progress["phases"]["verified_table_sources"], 2);
+    assert_eq!(
+        progress["phases"]["peer_payload_observation"]["peak_piece_requests"],
+        1
+    );
+    assert_eq!(
+        progress["phases"]["peer_payload_observation"]["active_piece_requests"],
+        0
+    );
+    assert!(
+        progress["local_resource_task_id"].is_null(),
+        "archive minted a model task identity"
+    );
+    let handoff = progress["last_serial_handoff_ms"]
+        .as_u64()
+        .context("missing archive handoff")?;
+    ensure!(
+        (30_000..=45_000).contains(&handoff),
+        "unexpected archive handoff time: {handoff}"
+    );
+    let max_gap = progress["verified_route_health"]["max_gap_ms"]
+        .as_u64()
+        .context("missing verified archive gap")?;
+    ensure!(
+        max_gap <= 60_000,
+        "archive verified progress gap exceeded gate: {max_gap}"
+    );
+    assert_eq!(primary_bytes.load(Ordering::Relaxed), 4 * MIB as u64);
+    assert_eq!(
+        alternate_bytes.load(Ordering::Relaxed),
+        (SIZE - 4 * MIB) as u64
+    );
+    let exported = cache.join("archives").join(NAME);
+    let raw = tokio::fs::read(exported).await?;
+    assert_eq!(digest(&raw), PIN);
+    assert_eq!(raw.as_slice(), data.as_ref());
+    assert!(!cache.join("manifests").exists());
+    assert_no_test_capability(&cache, &first, &cap1)?;
+    assert_no_test_capability(&cache, &second, &cap2)?;
+    first_sessions.abort_all();
+    second_sessions.abort_all();
+    eprintln!(
+        "Controlled official archive handoff {handoff}ms, max gap {max_gap}ms, peak streams 1, exact {SIZE} direct bytes, origin 0, elapsed {:.2}s",
+        start.elapsed().as_secs_f64()
+    );
+    Ok(())
+}
+
+#[cfg(feature = "inference")]
 async fn receive_native_engine_archive(relay: Option<iroh::RelayUrl>) -> Result<()> {
     const NAME: &str = "llama-b13799-bin-win-vulkan-x64.zip";
     const PIN: &str = "sha256:beb10e8a3fc3319606796edf76b3d0798a97619b5e78a48014bd33037d1eec5b";

@@ -219,6 +219,27 @@ def run(browser_path):
                        ['No new verified P2P piece for at least 55 s','Estimated remaining'])
         state['active']=[]; state.pop('last',None)
 
+        # Reuse the same conservative verified-byte window on the official
+        # engine installation panel. Inject only a synthetic status frame,
+        # not an installation request or real archive transfer.
+        engine_status={'phase':'acquiring','stage':'acquisition','backend':'cuda13','job_id':9,
+                       'owner_intent_guard':{'schema':1,'instance_id':'a'*32,'previous_job_id':9},
+                       'transfer':{**stalled,'serial_source_handoffs':1}}
+        def engine_progress(status, english, expected, absent):
+            if (page.locator('html').get_attribute('lang') == 'en') != english:
+                page.locator('#lang').click()
+            result=page.evaluate('s=>{renderEngineInstall(s);return document.getElementById("engineInstallState").textContent}',status)
+            for word in expected: assert word in result,word
+            for word in absent: assert word not in result,word
+        engine_progress(engine_status,True,['Recent verified P2P (120 s): 0 B/s',
+            'No new verified P2P piece for at least 55 s','Verified alternate source switches: 1'],
+            ['not-for-display','synthetic-4b'])
+        engine_progress(engine_status,False,['近期已校验 P2P（120 秒）：0 B/s','至少 55 秒没有新的已校验 P2P 分片',
+            '已验证备用来源切换次数：1'],['not-for-display'])
+        broken={**engine_status,'transfer':{**engine_status['transfer'],
+            'verified_route_health':{**stalled['verified_route_health'],'recent_bps':999}}}
+        engine_progress(broken,True,['Current archive'],['Recent verified P2P','Verified alternate source switches','No new verified P2P piece'])
+        engine_progress({'phase':'idle','owner_intent_guard':{'schema':1,'instance_id':'a'*32,'previous_job_id':0}},True,[],[])
         en = attempt(False, True)
         assert 'No authorized source was reachable.' in en and 'direct connections only' in en
         assert 'If all device owners and network policies permit it' in en and 'No automatic switch.' in en
