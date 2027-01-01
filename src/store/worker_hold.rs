@@ -119,6 +119,72 @@ pub(super) fn open(path: &Path) -> Result<(PathBuf, Arc<File>)> {
     Ok((canonical, Arc::new(file)))
 }
 
+pub(crate) struct PrivateReadHold {
+    parent: cigar_windows_ipc::PrivateStorageDirectory,
+    path: PathBuf,
+    file: Arc<File>,
+    identity: (u64, u64),
+}
+
+impl PrivateReadHold {
+    pub(crate) fn open(path: &Path) -> Result<Self> {
+        let parent = cigar_windows_ipc::PrivateStorageDirectory::open(
+            path.parent()
+                .context("verified resource parent unavailable")?,
+            false,
+        )?;
+        let leaf = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .context("invalid resource leaf")?;
+        parent.inspect_file(leaf)?;
+        let (path, file) = open(&parent.path().join(leaf))?;
+        let identity = Self::file_identity(&file)?;
+        let hold = Self {
+            parent,
+            path,
+            file,
+            identity,
+        };
+        hold.verify()?;
+        Ok(hold)
+    }
+
+    fn file_identity(file: &File) -> Result<(u64, u64)> {
+        let info = winapi_util::file::information(file)?;
+        ensure!(
+            info.number_of_links() == 1,
+            "verified resource must have one link"
+        );
+        Ok((info.volume_serial_number(), info.file_index()))
+    }
+
+    pub(crate) fn verify(&self) -> Result<()> {
+        self.parent.verify()?;
+        let leaf = self
+            .path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .context("invalid resource leaf")?;
+        self.parent.inspect_file(leaf)?;
+        let (_, current) = open(&self.path)?;
+        ensure!(
+            Self::file_identity(&self.file)? == self.identity
+                && Self::file_identity(&current)? == self.identity,
+            "verified resource identity changed"
+        );
+        Ok(())
+    }
+
+    pub(crate) fn identity(&self) -> (u64, u64) {
+        self.identity
+    }
+
+    pub(crate) fn reader(&self) -> Result<File> {
+        Ok(self.file.try_clone()?)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

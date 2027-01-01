@@ -27,7 +27,7 @@ pub(crate) mod capacity;
 mod direct;
 mod download;
 #[cfg(all(windows, feature = "inference"))]
-mod worker_hold;
+pub(crate) mod worker_hold;
 
 #[derive(Debug)]
 pub(crate) struct WorkerWeightInUse;

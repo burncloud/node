@@ -200,17 +200,37 @@ fn require_clean_policy() -> Result<()> {
     );
     Ok(())
 }
-fn own_store(root: &Path) -> Result<File> {
-    std::fs::create_dir_all(root)?;
-    let lock = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(root.join(".daemon.lock"))?;
+struct OwnedStore {
+    path: PathBuf,
+    #[cfg(windows)]
+    _dirs: Vec<cigar_windows_ipc::PrivateStorageDirectory>,
+    #[cfg(windows)]
+    _lock: File,
+}
+
+#[cfg(windows)]
+fn own_store(root: &Path) -> Result<OwnedStore> {
+    use cigar_windows_ipc::PrivateStorageDirectory;
+    let root = PrivateStorageDirectory::open(root, !root.try_exists()?)?;
+    let path = root.path().to_path_buf();
+    let mut dirs = vec![root];
+    for name in ["blobs", "manifests"] {
+        let dir = path.join(name);
+        dirs.push(PrivateStorageDirectory::open(&dir, !dir.try_exists()?)?);
+    }
+    let lock = crate::store::cache_file::open_write(&path.join(".daemon.lock"))?;
     lock.try_lock()
         .context("model store in use; stop the local Node first")?;
-    Ok(lock)
+    Ok(OwnedStore {
+        path,
+        _dirs: dirs,
+        _lock: lock,
+    })
+}
+
+#[cfg(not(windows))]
+fn own_store(_: &Path) -> Result<OwnedStore> {
+    anyhow::bail!("protected native Windows receiver storage required")
 }
 
 #[derive(Serialize)]
@@ -265,14 +285,17 @@ async fn verify_part(
 }
 
 async fn verify_bytes(path: &Path, resource: &WireResource, content: &Content) -> Result<()> {
+    let file = crate::store::cache_file::open_read(path)?.context("verified resource missing")?;
+    verify_open_file(file, resource, content).await
+}
+
+async fn verify_open_file(file: File, resource: &WireResource, content: &Content) -> Result<()> {
     ensure!(
         content.digest == resource.digest && content.size == resource.bytes,
         "resource identity mismatch"
     );
     content.check()?;
-    let mut file = tokio::fs::File::from_std(
-        crate::store::cache_file::open_read(path)?.context("verified resource missing")?,
-    );
+    let mut file = tokio::fs::File::from_std(file);
     ensure!(
         file.metadata().await?.len() == resource.bytes,
         "resource length mismatch"
@@ -306,23 +329,79 @@ struct Staged {
     contents: [Content; 3],
     paths: [PathBuf; 3],
 }
-impl Staged {
-    async fn reverify(&self) -> Result<()> {
-        self.engine.reverify()?;
-        for i in 0..3 {
-            verify_bytes(&self.paths[i], &self.proof[i].resource, &self.contents[i]).await?;
+struct PublicationHold {
+    engine: install::AuthorizedEngineHold,
+    #[cfg(windows)]
+    resources: Vec<crate::store::worker_hold::PrivateReadHold>,
+}
+
+impl PublicationHold {
+    fn verify(&self) -> Result<()> {
+        #[cfg(windows)]
+        for resource in &self.resources {
+            resource.verify()?;
         }
-        Ok(())
+        self.engine.verify()
+    }
+}
+
+#[cfg(windows)]
+async fn hold_verified_resource(
+    path: &Path,
+    resource: &WireResource,
+    content: &Content,
+) -> Result<crate::store::worker_hold::PrivateReadHold> {
+    let hold = crate::store::worker_hold::PrivateReadHold::open(path)?;
+    verify_open_file(hold.reader()?, resource, content).await?;
+    hold.verify()?;
+    Ok(hold)
+}
+
+impl Staged {
+    async fn reverify(&self) -> Result<PublicationHold> {
+        let engine = self.engine.reverify()?;
+        #[cfg(windows)]
+        {
+            let mut resources = Vec::new();
+            for i in 0..3 {
+                resources.push(
+                    hold_verified_resource(
+                        &self.paths[i],
+                        &self.proof[i].resource,
+                        &self.contents[i],
+                    )
+                    .await?,
+                );
+            }
+            Ok(PublicationHold { engine, resources })
+        }
+        #[cfg(not(windows))]
+        {
+            for i in 0..3 {
+                verify_bytes(&self.paths[i], &self.proof[i].resource, &self.contents[i]).await?;
+            }
+            Ok(PublicationHold { engine })
+        }
     }
 
     fn preflight(&self) -> Result<()> {
         self.manifest.preflight()?;
         self.engine.preflight()
     }
-    fn publish(self, deadline: Instant) -> Result<[Receipt; 3]> {
+    fn publish(self, hold: PublicationHold, deadline: Instant) -> Result<[Receipt; 3]> {
         self.preflight()?;
+        hold.verify()?;
         ensure!(Instant::now() < deadline, "activation expired");
-        self.engine.publish()?;
+        let installed = self.engine.publish(hold.engine, deadline)?;
+        ensure!(
+            Instant::now() < deadline,
+            "activation expired before manifest publication"
+        );
+        #[cfg(windows)]
+        for resource in &hold.resources {
+            resource.verify()?;
+        }
+        installed.verify()?;
         ensure!(
             Instant::now() < deadline,
             "activation expired before manifest publication"
@@ -431,9 +510,9 @@ pub(in crate::p2p) async fn run() -> Result<()> {
         )
     })?;
     let root = crate::config::models()?;
-    let _owner = own_store(&root)?;
-    install::authorized_cuda_preflight(&root).await?;
-    let store = Store::new_authorized_receiver(root)?;
+    let owner = own_store(&root)?;
+    let _engine_storage = install::authorized_cuda_preflight(&owner.path).await?;
+    let store = Store::new_authorized_receiver(owner.path.clone())?;
     store.check_destination(ALIAS, false).await?;
     let (_, fixed) = fixed_resources()?;
     let resources = fixed
@@ -455,7 +534,7 @@ pub(in crate::p2p) async fn run() -> Result<()> {
             "publish",
             "Publish these three completely verified resources for the next local Node start?",
         )?;
-        prepared.prepared().reverify().await?;
+        let hold = prepared.prepared().reverify().await?;
         prepared.prepared().preflight()?;
         let plan = provider.activation_plan(Some(PublishApproval), &prepared.prepared().proof)?;
         let decision = match provider.activate(&plan, None).await {
@@ -464,7 +543,7 @@ pub(in crate::p2p) async fn run() -> Result<()> {
             }
             other => other?,
         };
-        let receipts = prepared.publish(|staged| staged.publish(decision.end))?;
+        let receipts = prepared.publish(|staged| staged.publish(hold, decision.end))?;
         Ok::<_, anyhow::Error>((decision, receipts))
     }
     .await;
@@ -542,6 +621,90 @@ mod tests {
                 .is_err()
         );
         Ok(())
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn verified_model_hold_spans_delayed_activation_and_manifest_commit() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?.join("authorized-private");
+        let owner = own_store(&root)?;
+        let store = Store::new_authorized_receiver(owner.path.clone())?;
+        let bytes = crate::store::test_gguf();
+        let digest = crate::p2p::hash(&bytes);
+        let path = store.path(&digest)?;
+        std::fs::write(&path, &bytes)?;
+        let resource = WireResource {
+            digest: digest.clone(),
+            bytes: u64::try_from(bytes.len())?,
+            legacy_only: true,
+            source_version: "fixture".into(),
+        };
+        let content = Content {
+            digest: digest.clone(),
+            size: resource.bytes,
+            index: crate::p2p::hash(&Sha256::digest(&bytes)),
+            layout: PieceLayout::Legacy4MiB,
+        };
+        let staged = store
+            .prepare_new_manifest(crate::store::Model {
+                name: ALIAS.into(),
+                digest: digest.clone(),
+                ..crate::store::Model::default()
+            })
+            .await?;
+        let existing_writer = std::fs::OpenOptions::new().write(true).open(&path)?;
+        assert!(
+            hold_verified_resource(&path, &resource, &content)
+                .await
+                .is_err()
+        );
+        assert!(store.get(ALIAS).await.is_err());
+        drop(existing_writer);
+        let mut wrong = bytes.clone();
+        wrong[0] ^= 1;
+        std::fs::write(&path, wrong)?;
+        assert!(
+            hold_verified_resource(&path, &resource, &content)
+                .await
+                .is_err()
+        );
+        assert!(store.get(ALIAS).await.is_err());
+        std::fs::write(&path, &bytes)?;
+        let held = hold_verified_resource(&path, &resource, &content).await?;
+        let other_path = path.clone();
+        let other = tokio::task::spawn_blocking(move || -> Result<()> {
+            let attempt = std::fs::OpenOptions::new().write(true).open(&other_path);
+            assert_eq!(
+                attempt
+                    .err()
+                    .context("writer unexpectedly opened")?
+                    .raw_os_error(),
+                Some(32)
+            );
+            assert!(std::fs::rename(&other_path, other_path.with_extension("renamed")).is_err());
+            let parent = other_path.parent().context("missing fixture parent")?;
+            assert!(std::fs::rename(parent, parent.with_extension("parent-renamed")).is_err());
+            Ok(())
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        other.await??;
+        assert!(store.get(ALIAS).await.is_err());
+        held.verify()?;
+        staged.publish()?;
+        assert_eq!(store.get(ALIAS).await?.digest, digest);
+        assert_eq!(std::fs::read(&path)?, bytes);
+        drop(held);
+        let writer = std::fs::OpenOptions::new().write(true).open(&path)?;
+        drop(writer);
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn verified_bundle_identity_survives_private_rename() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        install::prove_protected_bundle_rename(&temp.path().canonicalize()?.join("engine-private"))
     }
 
     #[test]
