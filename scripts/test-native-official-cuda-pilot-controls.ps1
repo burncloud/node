@@ -632,7 +632,7 @@ try {
         $device=[ordered]@{index=0;name='synthetic 3060';driver='621.24';compute_capability='8.6';total_mib=12288;used_mib=1000}
         $script:report=[ordered]@{source_sha=('a'*40);binary_sha256=('b'*64);engine=@{executable_sha256=('e'*64)};
             chat=@{process_id=1;gpu_layers=37};embedding=@{process_id=2;gpu_layers=7};device_before=$device}
-        $script:syntheticDecodeDuration=20000000L;$script:syntheticVectorCalls=0
+        $script:syntheticDecodeDuration=5000000L;$script:syntheticVectorCalls=0
         function Json-Api($Path,$Body=$null,[int]$DeadlineMilliseconds=0) {
             Require ($DeadlineMilliseconds -gt 0 -and $DeadlineMilliseconds -le 10000) 'Synthetic durability request lacks live thermal bounded deadline'
             if ($Path -eq '/api/generate') { Require ($Body.think -is [bool] -and -not $Body.think) 'Hard thinking disabled in durability workload'; Start-Sleep -Milliseconds 25; return [pscustomobject]@{done=$true;response='synthetic';eval_count=5;eval_duration=$script:syntheticDecodeDuration;prompt_eval_count=11} }
@@ -666,7 +666,7 @@ try {
         # before the next request or a durability checkpoint is credited.
         $script:work=Join-Path $root 'durability-bad-decode-control'
         [IO.Directory]::CreateDirectory($script:work)|Out-Null
-        $script:syntheticDecodeDuration=1000000000L;$script:syntheticVectorCalls=0
+        $script:syntheticDecodeDuration=60000000000L;$script:syntheticVectorCalls=0
         Expect-Failure {Run-GpuEndurance 'test-chat' 'test-embed' 1} 'decode duration exceeds measured request wall time'
         Require ($script:syntheticVectorCalls -eq 0 -and @(Get-ChildItem -LiteralPath (Join-Path $script:work 'durability-checkpoints') -Filter 'checkpoint-*.json').Count -eq 0) 'Impossible decode timing credited later work or checkpoint'
         $passes++
