@@ -194,3 +194,34 @@ Keep these acceptance cases separate:
 The local unit controls inject these identity and renewal mismatches using
 synthetic data. No external account, first-receive service, anonymous grant,
 commercial device binding or remote authorization is created or claimed.
+
+
+## Final local publication gate
+
+A completed receive is not yet permission to activate a model or choose a
+new engine. The production model downloader separates its verified cache
+result and digest lock from manifest registration. A new manifest can be
+written and synced to a hidden temporary file with the local write lock
+held, then published with a synchronous no-clobber operation. The existing
+manually requested replacement behavior remains separate. Official engine
+extraction likewise verifies its private staging directory before renaming
+it into its final bundle destination; selection prepares an uncommitted
+fixed-catalog record before writing the commit marker. None of these
+preparation steps creates a new visible model manifest or engine selection.
+
+The test-only authority adapter can return this prepared work with its
+still-live status watch and exact generation and expiry. Immediately
+before short synchronous local publication it rechecks binding, active
+status, channel availability and monotonic expiry, holding the watch read
+guard through the callback. A refused or cancelled prepared value must
+leave the independently verified cache and previous active state intact.
+The controlled test uses actual loopback pinned model acquisition into
+a fresh cache, actual manifest preparation, a verified synthetic ZIP extraction, and isolated engine selection
+records, then checks active revocation, status loss, wrong generation,
+expiry, cancellation, late manifest conflict (no overwrite), and success between preparation and activation.
+No account, provider wire, signed release or GPU is involved. This is a
+local final-check boundary, not a remote atomic transaction, not a
+cross-filesystem two-resource commit, and not permission to replace an
+existing model. The real provider still must authenticate status and
+coordinate revocation and activation policy before automatic deployment is
+exposed.

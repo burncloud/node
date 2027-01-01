@@ -1157,6 +1157,14 @@ fn pinned_model_accounting(
     )
 }
 
+pub(super) struct ReceivedModel {
+    pub(super) model: Model,
+    pub(super) lock: std::fs::File,
+    content: Content,
+    resource_task_id: Option<String>,
+    accounting: Option<Value>,
+}
+
 impl Network {
     pub async fn fetch(
         &self,
@@ -1167,6 +1175,62 @@ impl Network {
         pin: Option<(&str, u64)>,
         tx: Sender<Value>,
     ) -> Result<()> {
+        let ReceivedModel {
+            model,
+            lock: _lock,
+            content: c,
+            resource_task_id,
+            accounting,
+        } = self
+            .receive_model(store, name, links, replace, pin, &tx)
+            .await?;
+        let mut stage = ModelReceiveStage::Registration;
+        let result: Result<()> = async {
+            tx.send(json!({"status":"writing manifest"})).await?;
+            let name = model.name.clone();
+            store.put_checked(model, replace).await?;
+            let auto_seed = if pin.is_some() {
+                self.auto_seed_verified(store, &name, &c.digest).await
+            } else {
+                "not-independently-pinned"
+            };
+            stage = ModelReceiveStage::Receipt;
+            let mut receipt = json!({"status":"success","digest":c.digest,"bytes":c.size,
+                "independent_pin_verified":pin.is_some(),"auto_seed":auto_seed,
+                "local_resource_task_id":resource_task_id});
+            if let Some(accounting) = accounting {
+                receipt["transfer_accounting"] = accounting;
+            }
+            tx.send(receipt).await?;
+            Ok(())
+        }
+        .await;
+        if let Some(id) = resource_task_id.as_deref() {
+            match &result {
+                Ok(()) => self.service.0.stats.clear_model_failure(id),
+                Err(error) => {
+                    self.service
+                        .0
+                        .stats
+                        .record_model_failure(id, stage, error, tx.is_closed())
+                }
+            }
+        }
+        result
+    }
+
+    /// The verified bytes and digest lock are returned without publishing
+    /// a model manifest or enabling sharing. A resource-authority adapter
+    /// can stage a new manifest and make its final status check separately.
+    pub(super) async fn receive_model(
+        &self,
+        store: &Store,
+        name: &str,
+        links: &Value,
+        replace: bool,
+        pin: Option<(&str, u64)>,
+        tx: &Sender<Value>,
+    ) -> Result<ReceivedModel> {
         let list = tickets(links)?;
         if let Some((digest, size)) = pin {
             super::raw(digest)?;
@@ -1215,14 +1279,14 @@ impl Network {
             None
         };
         let mut stage = ModelReceiveStage::Preflight;
-        let result: Result<()> = async {
+        let result: Result<Option<Value>> = async {
             let observed = self
                 .run_with_lock(
                     store,
                     &m,
                     list,
                     None,
-                    &tx,
+                    tx,
                     LockedTransfer {
                         _guard: &lock,
                         resource_task_id: resource_task_id.as_deref(),
@@ -1238,39 +1302,29 @@ impl Network {
                 .as_deref()
                 .map(|id| pinned_model_accounting(&observed, &m.name, &c.digest, c.size, id))
                 .transpose()?;
-            stage = ModelReceiveStage::Registration;
-            crate::starter_notice::fill_if_empty(&mut m.license, &m.digest, m.size);
-            tx.send(json!({"status":"writing manifest"})).await?;
-            let name = m.name.clone();
-            store.put_checked(m, replace).await?;
-            let auto_seed = if pin.is_some() {
-                self.auto_seed_verified(store, &name, &c.digest).await
-            } else {
-                "not-independently-pinned"
-            };
-            stage = ModelReceiveStage::Receipt;
-            let mut receipt = json!({"status":"success","digest":c.digest,"bytes":c.size,
-                "independent_pin_verified":pin.is_some(),"auto_seed":auto_seed,
-                "local_resource_task_id":resource_task_id});
-            if let Some(accounting) = accounting {
-                receipt["transfer_accounting"] = accounting;
-            }
-            tx.send(receipt).await?;
-            Ok(())
+            Ok(accounting)
         }
         .await;
-        if let Some(id) = resource_task_id.as_deref() {
-            match &result {
-                Ok(()) => self.service.0.stats.clear_model_failure(id),
-                Err(error) => {
+        let accounting = match result {
+            Ok(accounting) => accounting,
+            Err(error) => {
+                if let Some(id) = resource_task_id.as_deref() {
                     self.service
                         .0
                         .stats
-                        .record_model_failure(id, stage, error, tx.is_closed())
+                        .record_model_failure(id, stage, &error, tx.is_closed());
                 }
+                return Err(error);
             }
-        }
-        result
+        };
+        crate::starter_notice::fill_if_empty(&mut m.license, &m.digest, m.size);
+        Ok(ReceivedModel {
+            model: m,
+            lock,
+            content: c,
+            resource_task_id,
+            accounting,
+        })
     }
 
     /// Pinned executable archive transfer, without registering a model.

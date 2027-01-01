@@ -207,7 +207,22 @@ pub(super) fn preferred_backend(home: &Path) -> Result<Option<Backend>> {
     }
 }
 
-pub(crate) fn save_preferred_backend(label: &str) -> Result<serde_json::Value> {
+pub(crate) struct PreparedPreferredBackend {
+    label: String,
+    selection: peer::PreparedStartupSelection,
+}
+
+impl PreparedPreferredBackend {
+    pub(crate) fn publish(self) -> Result<serde_json::Value> {
+        let generation = self.selection.publish()?;
+        Ok(
+            json!({"saved":true,"backend":self.label,"generation":generation,
+            "scope":"next ordinary local start only; no launch, network or GPU proof"}),
+        )
+    }
+}
+
+pub(crate) fn prepare_preferred_backend(label: &str) -> Result<PreparedPreferredBackend> {
     ensure!(
         startup_preference_allowed(),
         "explicit owner or Worker configuration prevents local startup selection"
@@ -217,10 +232,66 @@ pub(crate) fn save_preferred_backend(label: &str) -> Result<serde_json::Value> {
         let record = Selection::current(backend)?.record;
         VerifiedBundle::verify(&default_directory(&home, backend), record, backend)?;
     }
-    let generation = peer::save_startup_selection(&startup_selection_root(&home), label)?;
-    Ok(
-        json!({"saved":true,"backend":label,"generation":generation,"scope":"next ordinary local start only; no launch, network or GPU proof"}),
-    )
+    let selection = peer::prepare_startup_selection(&startup_selection_root(&home), label)?;
+    Ok(PreparedPreferredBackend {
+        label: label.to_owned(),
+        selection,
+    })
+}
+
+pub(crate) fn save_preferred_backend(label: &str) -> Result<serde_json::Value> {
+    prepare_preferred_backend(label)?.publish()
+}
+
+#[cfg(test)]
+pub(crate) fn prepare_fixture_startup_selection(
+    root: &Path,
+    label: &str,
+) -> Result<impl FnOnce() -> Result<u64> + use<>> {
+    let staged = peer::prepare_startup_selection(root, label)?;
+    Ok(move || staged.publish())
+}
+
+#[cfg(test)]
+pub(crate) fn prepare_fixture_engine_bundle(
+    root: &Path,
+) -> Result<impl FnOnce() -> Result<()> + use<>> {
+    fs::create_dir(root)?;
+    let archive = root.join("fixture.zip");
+    let member = b"synthetic engine fixture; never run";
+    let mut zip = zip::ZipWriter::new(File::create(&archive)?);
+    zip.start_file(
+        "fixture-server",
+        zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored),
+    )?;
+    zip.write_all(member)?;
+    drop(zip.finish()?);
+    let bytes = fs::read(&archive)?;
+    let selection = Selection {
+        record: BundleRecord {
+            executable: "fixture-server".into(),
+            entries: vec![Entry {
+                path: "fixture-server".into(),
+                bytes: Some(member.len() as u64),
+                sha256: Some(hex::encode(Sha256::digest(member))),
+                symlink: None,
+            }],
+        },
+        tag: "synthetic-inventory-only".into(),
+        assets: vec![Asset {
+            name: "fixture.zip".into(),
+            bytes: bytes.len() as u64,
+            sha256: hex::encode(Sha256::digest(&bytes)),
+            url: "https://invalid.example/never-access".into(),
+        }],
+    };
+    let prepared = prepare_install(selection, Backend::Cpu, &root.join("engine"), root)?;
+    Ok(move || prepared.publish())
+}
+
+#[cfg(test)]
+pub(crate) fn fixture_startup_selection(root: &Path) -> Result<Option<(u64, String)>> {
+    peer::startup_selection(root)
 }
 
 // The ordinary Windows application starts with model P2P off. An owner
@@ -2470,7 +2541,39 @@ fn unarchive(
     Ok(())
 }
 
+struct PreparedEngineBundle {
+    _temporary: tempfile::TempDir,
+    stage: PathBuf,
+    destination: PathBuf,
+}
+
+impl PreparedEngineBundle {
+    fn publish(self) -> Result<()> {
+        must_not_exist(&self.destination)?;
+        #[cfg(target_os = "linux")]
+        rustix::fs::renameat_with(
+            rustix::fs::CWD,
+            &self.stage,
+            rustix::fs::CWD,
+            &self.destination,
+            rustix::fs::RenameFlags::NOREPLACE,
+        )?;
+        #[cfg(not(target_os = "linux"))]
+        fs::rename(&self.stage, &self.destination)?;
+        Ok(())
+    }
+}
+
 fn install(selection: Selection, backend: Backend, dest: &Path, archive_dir: &Path) -> Result<()> {
+    prepare_install(selection, backend, dest, archive_dir)?.publish()
+}
+
+fn prepare_install(
+    selection: Selection,
+    backend: Backend,
+    dest: &Path,
+    archive_dir: &Path,
+) -> Result<PreparedEngineBundle> {
     must_not_exist(dest)?;
     let parent = dest.parent().context("engine destination has no parent")?;
     prepare_parent(parent)?;
@@ -2510,17 +2613,11 @@ fn install(selection: Selection, backend: Backend, dest: &Path, archive_dir: &Pa
     );
     VerifiedBundle::verify(&stage, selection.record, backend)?;
     must_not_exist(dest)?;
-    #[cfg(target_os = "linux")]
-    rustix::fs::renameat_with(
-        rustix::fs::CWD,
-        &stage,
-        rustix::fs::CWD,
-        dest,
-        rustix::fs::RenameFlags::NOREPLACE,
-    )?;
-    #[cfg(not(target_os = "linux"))]
-    fs::rename(&stage, dest)?;
-    Ok(())
+    Ok(PreparedEngineBundle {
+        _temporary: temp,
+        stage,
+        destination: dest.to_owned(),
+    })
 }
 
 #[cfg(test)]
@@ -3216,7 +3313,9 @@ mod tests {
         );
         let dest = root.path().join("engine");
         let selection = Selection::current(Backend::Cpu)?;
-        install(selection, Backend::Cpu, &dest, &archive)?;
+        let staged = prepare_install(selection, Backend::Cpu, &dest, &archive)?;
+        assert!(!dest.exists());
+        staged.publish()?;
         VerifiedBundle::verify(
             &dest,
             Selection::current(Backend::Cpu)?.record,
