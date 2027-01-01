@@ -67,6 +67,7 @@ struct Config {
     require_full_gpu: bool,
     serving_profile_sha256: Option<String>,
     attempt_limit: usize,
+    thermal_limit: Option<u8>,
 }
 
 fn config_value(name: &str) -> Result<Option<String>> {
@@ -202,6 +203,7 @@ impl Config {
         let require_full_gpu = config_value("BURNCLOUD_WORKER_REQUIRE_FULL_GPU")?;
         let serving_profile = config_value("BURNCLOUD_WORKER_SERVING_PROFILE_SHA256")?;
         let attempt_limit = config_value("BURNCLOUD_WORKER_ATTEMPT_LIMIT")?;
+        let thermal = config_value("BURNCLOUD_WORKER_CUDA_THERMAL_LIMIT_C")?;
         if port.is_none()
             && model.is_none()
             && digest.is_none()
@@ -215,6 +217,7 @@ impl Config {
             && require_full_gpu.is_none()
             && serving_profile.is_none()
             && attempt_limit.is_none()
+            && thermal.is_none()
         {
             return Ok(None);
         }
@@ -261,6 +264,14 @@ impl Config {
         let attempt_limit = attempt_limit_policy(attempt_limit.as_deref(), &mode)?;
         let require_model_pin = model_pin_policy(&mode, require_model_pin.as_deref())?;
         let require_full_gpu = gpu_policy(require_full_gpu.as_deref(), require_model_pin)?;
+        let thermal_limit = thermal
+            .as_deref()
+            .map(|s| crate::worker_thermal::limit(Some(s)))
+            .transpose()?;
+        ensure!(
+            thermal_limit.is_none() || require_full_gpu,
+            "CUDA thermal limit requires full GPU Worker policy"
+        );
         let serving_profile_sha256 = serving_profile_policy(serving_profile, require_model_pin)?;
         ensure!(
             !require_full_gpu || serving_profile_sha256.is_some(),
@@ -322,6 +333,7 @@ impl Config {
             require_full_gpu,
             serving_profile_sha256,
             attempt_limit,
+            thermal_limit,
         }))
     }
 }
@@ -543,6 +555,7 @@ struct Inner {
     activation: Mutex<()>,
     recovery: Mutex<Cache>,
     chat_traces: Mutex<ProcessTraces>,
+    thermal: Option<crate::worker_thermal::Guard>,
 }
 #[derive(Clone)]
 pub struct Worker(Arc<Inner>);
@@ -574,6 +587,18 @@ impl Worker {
             !config.require_full_gpu || engine.supports_gpu_offload(),
             "GPU-required Worker has no verified external GPU capability"
         );
+        let cuda_thermal = config.require_full_gpu && engine.descriptor()["backend"] == "cuda13";
+        ensure!(
+            config.thermal_limit.is_none() || cuda_thermal,
+            "CUDA thermal limit only applies to a full GPU CUDA13 Worker"
+        );
+        let thermal = cuda_thermal.then(|| {
+            crate::worker_thermal::Guard::new(
+                config
+                    .thermal_limit
+                    .unwrap_or(crate::worker_thermal::DEFAULT_LIMIT_C),
+            )
+        });
         let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, config.port))
             .await
             .context("cannot bind Worker loopback port")?;
@@ -592,7 +617,28 @@ impl Worker {
             activation: Mutex::new(()),
             recovery: Mutex::new(Cache::default()),
             chat_traces: Mutex::new(ProcessTraces::default()),
+            thermal,
         }));
+        if worker.0.thermal.is_some() {
+            let weak = Arc::downgrade(&worker.0);
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(crate::worker_thermal::POLL).await;
+                    let Some(inner) = weak.upgrade() else { break };
+                    let worker = Worker(inner);
+                    let candidate = worker.0.active.read().await.as_ref().map(|a| a.epoch);
+                    if let Some(epoch) = candidate
+                        && worker.0.engine.admission().shared_open(epoch)
+                        && worker.check_thermal(epoch).is_ok()
+                    {
+                        // Revoke even if there are no incoming Router requests.
+                        // A late result is scoped to this epoch and cannot
+                        // open intake or invalidate a newer explicit consent.
+                        let _ = worker.probe_thermal(epoch).await;
+                    }
+                }
+            });
+        }
         if recovery_enabled {
             let weak = Arc::downgrade(&worker.0);
             tokio::spawn(async move {
@@ -676,6 +722,28 @@ impl Worker {
                     .is_some_and(|value| value["profile_sha256"].as_str() == Some(expected))
             })
     }
+    async fn probe_thermal(&self, epoch: u64) -> bool {
+        let Some(guard) = &self.0.thermal else {
+            return true;
+        };
+        let started = Instant::now();
+        let temperature = crate::hardware::cuda_thermal_celsius().await;
+        guard.record(epoch, temperature, started);
+        guard.enforce(self.0.engine.admission(), epoch, Instant::now())
+    }
+    fn check_thermal(&self, epoch: u64) -> Result<()> {
+        if self
+            .0
+            .thermal
+            .as_ref()
+            .is_some_and(|guard| !guard.enforce(self.0.engine.admission(), epoch, Instant::now()))
+        {
+            bail!(
+                "CUDA shared intake thermal observation is unavailable, stale or above the owner limit"
+            );
+        }
+        Ok(())
+    }
     async fn current(&self) -> Result<Active> {
         let a = self
             .0
@@ -686,6 +754,7 @@ impl Worker {
             .context("Worker not activated")?;
         let gate = self.0.engine.admission();
         ensure!(gate.shared_open(a.epoch), "Worker consent closed");
+        self.check_thermal(a.epoch)?;
         let integrity: Result<()> = async {
             let m = self.0.store.get(&self.0.config.model).await?;
             ensure!(
@@ -719,6 +788,7 @@ impl Worker {
             gate.revoke_shared_epoch(a.epoch);
             return Err(error);
         }
+        self.check_thermal(a.epoch)?;
         ensure!(gate.shared_open(a.epoch), "Worker no longer ready");
         Ok(a)
     }
@@ -888,6 +958,15 @@ impl Worker {
                 ActivationStage("fixed_qwen_template_drift")
             );
         }
+        // Sample immediately before the GPU warm-up. The post-warm-up
+        // sample is required again before publishing readiness.
+        if let Some(guard) = &self.0.thermal {
+            guard.begin(epoch);
+            ensure!(
+                self.probe_thermal(epoch).await,
+                ActivationStage("cuda_thermal")
+            );
+        }
         // Real bounded local warm-up, not a fabricated readiness flag.
         let mut out = match &self.0.config.mode {
             Mode::Chat => self
@@ -985,6 +1064,10 @@ impl Worker {
             self.profile_matches(&m, epoch),
             ActivationStage("serving_profile_pin")
         );
+        ensure!(
+            self.probe_thermal(epoch).await,
+            ActivationStage("cuda_thermal")
+        );
         // Recheck after a potentially long warm-up, before publishing readiness.
         self.verify_key()
             .await
@@ -1032,6 +1115,7 @@ impl Worker {
                "expected_serving_profile_sha256":self.0.config.serving_profile_sha256,
                "shared_usage_observation":self.0.engine.shared_usage_observation(),
                "chat_attempt_capacity":capacity,
+               "cuda_thermal_admission":self.0.thermal.as_ref().map(|g|g.observation(Instant::now())),
                "scope":"authenticated loopback Worker only; closed on restart or local owner pause"});
         match &self.0.config.mode {
             Mode::Chat => status["modality"] = json!("chat"),
@@ -1088,6 +1172,13 @@ impl Worker {
                 }
                 if stage == "attempt_capacity" {
                     return attempt_capacity_refused();
+                }
+                if stage == "cuda_thermal" {
+                    return trace_refused(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "worker_cuda_thermal_guard",
+                        "CUDA shared intake thermal guard refused activation; check cooling and supported single-device telemetry, then explicitly authorize again",
+                    );
                 }
                 eprintln!("worker_activation_failed stage={stage}");
                 return unavailable();

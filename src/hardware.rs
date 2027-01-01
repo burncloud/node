@@ -356,6 +356,69 @@ async fn nvidia_gpus() -> (&'static str, Vec<Gpu>) {
     }
 }
 
+/// A sample for the native CUDA0 single-device Worker only. Missing,
+/// filtered, duplicate, multi-device or malformed telemetry is unknown, not
+/// a safe zero. No driver setting, power limit or executable is modified.
+#[cfg(feature = "inference")]
+pub(crate) async fn cuda_thermal_celsius() -> Option<u8> {
+    if std::env::var_os("CUDA_VISIBLE_DEVICES").is_some()
+        || std::env::var_os("NVIDIA_VISIBLE_DEVICES").is_some_and(|v| v != "all")
+    {
+        return None;
+    }
+    let tool = NVIDIA_TOOLS
+        .iter()
+        .copied()
+        .find(|p| Path::new(p).is_file())?;
+    let output = bounded_probe(
+        tool,
+        &[
+            "--query-gpu=index,temperature.gpu",
+            "--format=csv,noheader,nounits",
+        ],
+        4096,
+        3,
+    )
+    .await?;
+    parse_cuda_temperature(&output)
+}
+
+#[cfg(any(feature = "inference", test))]
+fn parse_cuda_temperature(text: &str) -> Option<u8> {
+    let mut lines = text.lines();
+    let (index, degrees) = lines.next()?.split_once(',')?;
+    if index.trim() != "0" || lines.next().is_some() {
+        return None;
+    }
+    let degrees = degrees.trim();
+    if degrees.is_empty() || !degrees.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    degrees.parse::<u8>().ok().filter(|n| *n <= 120)
+}
+
+#[cfg(test)]
+#[test]
+fn thermal_probe_requires_exactly_one_native_gpu_zero() {
+    assert_eq!(parse_cuda_temperature("0, 79\r\n"), Some(79));
+    assert_eq!(parse_cuda_temperature("0, 0\n"), Some(0));
+    for raw in [
+        "",
+        "0, N/A",
+        "1, 60",
+        "0, 50\n1, 55",
+        "0, 50\n0, 51",
+        "0, -1",
+        "0, +2",
+        "0, 121",
+        "0, 37, 42",
+        "0, 30.5",
+        "0, 30\n\n",
+    ] {
+        assert_eq!(parse_cuda_temperature(raw), None, "{raw}");
+    }
+}
+
 fn supported_device(gpu: &Gpu) -> bool {
     let mig = gpu.mig_mode.to_ascii_lowercase();
     let mig = mig.trim_matches(['[', ']']);

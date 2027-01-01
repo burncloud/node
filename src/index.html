@@ -865,6 +865,16 @@ function validChatAttemptCapacity(v) {
   if(v.state!==state)return null;
   return {state,remaining:v.remaining,limit:v.limit};
 }
+function validCudaThermalAdmission(v) {
+  if(!v||typeof v!=='object'||Array.isArray(v)||Object.keys(v).length!==4||v.schema!==1||
+     !Number.isSafeInteger(v.limit_c)||v.limit_c<50||v.limit_c>80||
+     !['unobserved','safe','hot','unavailable','stale'].includes(v.state))return null;
+  if(['unobserved','unavailable'].includes(v.state)) {
+    if(v.temperature_c!==null)return null;
+  } else if(!Number.isSafeInteger(v.temperature_c)||v.temperature_c<0||v.temperature_c>120||
+      (v.state==='hot'?v.temperature_c<v.limit_c:v.temperature_c>=v.limit_c))return null;
+  return {state:v.state,limit:v.limit_c,temperature:v.temperature_c};
+}
 function validSharedConsent(report) {
   if(report?.scope!=='authenticated loopback Worker only; closed on restart or local owner pause'||
      typeof report.accepting_shared_work!=='boolean'||typeof report.ready!=='boolean'||
@@ -876,6 +886,8 @@ function validSharedConsent(report) {
   const capacity=report.modality==='chat'?validChatAttemptCapacity(report.chat_attempt_capacity):null;
   if((report.modality==='chat'&&(!capacity||(capacity.state==='exhausted'&&report.ready)))||
      (report.modality==='embedding'&&report.chat_attempt_capacity!==null))return null;
+  const thermal=report.cuda_thermal_admission==null?null:validCudaThermalAdmission(report.cuda_thermal_admission);
+  if((report.cuda_thermal_admission!=null&&!thermal)||(thermal&&report.ready&&thermal.state!=='safe'))return null;
   let profile=null;
   if(report.modality==='embedding'){
     if(!report.model_pin_required)return null;
@@ -890,14 +902,14 @@ function validSharedConsent(report) {
   if(!lease)return null;
   if(busy) {
     if(g!==null)return null;
-    return {accepting:report.accepting_shared_work,ready:report.ready,busy,model:report.model,modality:report.modality,profile,capacity,lease,pinRequired:report.model_pin_required,guard:null};
+    return {accepting:report.accepting_shared_work,ready:report.ready,busy,model:report.model,modality:report.modality,profile,capacity,thermal,lease,pinRequired:report.model_pin_required,guard:null};
   }
   if(!g||typeof g!=='object'||Object.keys(g).length!==4||g.schema!==1||
      typeof g.instance_id!=='string'||!/^[0-9a-f]{32}$/.test(g.instance_id)||
      typeof g.model_sha256!=='string'||!/^sha256:[0-9a-f]{64}$/.test(g.model_sha256)||
      typeof g.revision!=='string'||!/^(0|[1-9][0-9]{0,19})$/.test(g.revision)||
      (g.revision.length===20&&g.revision>'18446744073709551615'))return null;
-  return {accepting:report.accepting_shared_work,ready:report.ready,busy,model:report.model,modality:report.modality,profile,capacity,lease,pinRequired:report.model_pin_required,
+  return {accepting:report.accepting_shared_work,ready:report.ready,busy,model:report.model,modality:report.modality,profile,capacity,thermal,lease,pinRequired:report.model_pin_required,
     guard:{schema:1,instance_id:g.instance_id,revision:g.revision,model_sha256:g.model_sha256}};
 }
 function mayChooseSharedLease() {
@@ -931,6 +943,8 @@ function renderSharedConsent() {
     (s.guard?' · '+s.guard.model_sha256:'')+
     ' · '+(s.pinRequired?t('请求必须附权重摘要|Request weight pin required'):t('兼容旧接口：请求摘要可省略|Legacy mode: request pin optional'))+
     (s.capacity?' · '+t('剩余进程请求记录|Remaining process attempt slots')+' '+s.capacity.remaining+'/'+s.capacity.limit:'')+
+    (s.thermal?' · '+t('CUDA 接单温度上限|CUDA intake thermal limit')+' '+s.thermal.limit+'°C'+
+      (s.thermal.temperature===null?'':(' · '+t('最近观测|Last observation')+' '+s.thermal.temperature+'°C')):'')+
     (s.profile?' · '+t('维数|Dimensions')+' '+s.profile.dims+' · '+t('输入上限|Input cap')+' '+s.profile.cap+
       ' · '+t('服务配置摘要|Serving profile')+' '+s.profile.digest+
       ' · '+t('恢复读取|Recovery')+' '+(s.profile.recovery?t('开启|On'):t('关闭|Off')):'')):'';
@@ -938,6 +952,8 @@ function renderSharedConsent() {
     active?.kind==='pause'?t('正在关闭共享接单…|Closing shared intake…'):
     sharedConsentState==='conflict'?t('接单状态已变化；请读取当前状态并重新确认。|Intake changed; read the current state and confirm again.'):
     sharedConsentState==='unknown'?t('操作结果未确认；请读取状态或关闭共享接单。|Action outcome unconfirmed; read state or close shared intake.'):
+    s?.thermal?.state==='hot'?t('已达到 CUDA 接单温度上限，停止新共享接单；已接或本机任务可能仍在运行。请冷却后重新明确授权。|CUDA intake thermal limit reached; new shared work is closed. Admitted or local jobs may still run. Cool the device and explicitly authorize again.'):
+    ['stale','unavailable'].includes(s?.thermal?.state)?t('CUDA 温度观测失效，停止新共享接单；请检查单卡温度遥测，再明确授权。|CUDA thermal telemetry expired or unavailable; new shared intake is closed. Check single-device telemetry and explicitly authorize again.'):
     s?.capacity?.state==='exhausted'?t('请求记录容量已耗尽；已接任务可完成。核对旧请求结果后才可授权新进程。|Attempt capacity exhausted; admitted jobs may finish. Reconcile old attempts before authorizing a fresh process.'):
     s?.capacity?.state==='retire-recommended'?t('请求记录容量接近上限；建议停止派单，核对旧请求后再授权新进程。|Attempt capacity nearing its limit; plan drain and reconciliation before authorizing a fresh process.'):
     sharedConsentState==='paused'?t('已确认共享接单关闭；已接任务可能仍在运行。|Shared intake confirmed closed; admitted work may still run.'):
@@ -955,6 +971,7 @@ async function setSharedConsent(accepting) {
   const s=sharedConsentSnapshot,seconds=accepting?selectedSharedLease():null;
   const prompt=accepting?
     t('确认授权本机认证 Worker 接收共享任务？这将校验并预热已配置模型，不代表公网接入或收益。|Authorize this authenticated local Worker to accept shared jobs? This verifies and warms the configured model, not public access or earnings.')+'\n'+t('本次最长共享分钟数（包含校验、预热，不自动续期）|Maximum sharing minutes (includes verification and warm-up, no renewal)')+': '+seconds/60+'\n'+s.model+'\n'+s.guard.model_sha256+
+      (s.thermal?'\n'+t('CUDA 新接单温度上限；已接任务可继续，不是硬件紧急停机。|CUDA new-intake thermal limit; admitted work may continue, not a hardware emergency stop.')+' '+s.thermal.limit+'°C':'')+
       '\n'+(s.pinRequired?t('每次共享请求必须附正确权重摘要。|Every shared request requires the correct weight pin.'):t('兼容旧接口：请求摘要可省略；不适合已校验路由验收。|Legacy compatibility: request pin optional; not pin-verified routing acceptance.'))+
       (s.profile?'\n'+t('服务配置摘要|Serving profile')+' '+s.profile.digest+'\n'+t('维数|Dimensions')+' '+s.profile.dims+' · '+t('输入上限|Input cap')+' '+s.profile.cap+
         ' · '+t('恢复读取|Recovery')+' '+(s.profile.recovery?t('开启|On'):t('关闭|Off')):''):

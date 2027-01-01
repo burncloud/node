@@ -31,6 +31,16 @@ let passed=0;function bad(f){const x=report();f(x);assert.equal(validSharedConse
 function good(f){const x=report();f(x);assert.ok(validSharedConsent(x));passed++}
 (async()=>{
  good(()=>{});good(x=>x.owner_activation_guard.revision='18446744073709551615');
+ const heat=(state,temperature_c)=>({schema:1,limit_c:80,state,temperature_c});
+ good(x=>x.cuda_thermal_admission=heat('unobserved',null));
+ good(x=>x.cuda_thermal_admission=heat('hot',80));
+ good(x=>x.cuda_thermal_admission=heat('stale',70));
+ bad(x=>x.cuda_thermal_admission=heat('hot',79));
+ bad(x=>x.cuda_thermal_admission=heat('safe',80));
+ bad(x=>x.cuda_thermal_admission=heat('unavailable',0));
+ bad(x=>{x.cuda_thermal_admission=heat('safe',70);x.cuda_thermal_admission.raw='private';});
+ bad(x=>{x.cuda_thermal_admission=heat('hot',80);x.accepting_shared_work=true;x.ready=true;x.owner_shared_lease={schema:1,state:'manual',duration_seconds:null,remaining_ms:null};});
+
  good(x=>{x.owner_activation_in_progress=true;x.owner_activation_guard=null});
  bad(x=>delete x.model_pin_required);bad(x=>x.model_pin_required='false');good(x=>x.model_pin_required=true);
  bad(x=>x.scope='other');bad(x=>x.ready=true);bad(x=>x.model='bad\nname');bad(x=>x.modality='other');
@@ -59,6 +69,11 @@ function good(f){const x=report();f(x);assert.ok(validSharedConsent(x));passed++
  good(embed);bad(x=>{embed(x);x.model_pin_required=false});bad(x=>{embed(x);x.embedding_dimensions=0});bad(x=>{embed(x);x.embedding_input_token_cap=15});
  bad(x=>{embed(x);x.serving_profile_sha256='bad'});bad(x=>{embed(x);x.embedding_recovery_enabled='false'});
  ownerSnapshot={state:{accepting_new_work:true}}; $('manager').open=true;$('sharedLeaseSeconds').value='1800';renderSharedUsage();
+ const hot=report();hot.cuda_thermal_admission=heat('hot',80);applySharedConsent(hot);renderSharedConsent();
+ assert.ok($('sharedConsentState').textContent.includes('thermal limit reached'));assert.ok($('sharedConsentTarget').textContent.includes('80°C'));
+ assert.equal(mayEnableShared(),true);assert.equal(calls.length,0);passed++;
+ sharedConsentSnapshot=null;sharedConsentMayBeOpen=false;renderSharedConsent();
+
  assert.equal(calls.length,0);assert.equal($('sharedConsentControls').hidden,true);passed++;
  const full=report();full.chat_attempt_capacity={schema:1,limit:2,consumed:2,remaining:0,retire_at_remaining:1,state:'exhausted'};
  applySharedConsent(full);renderSharedConsent();

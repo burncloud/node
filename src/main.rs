@@ -40,6 +40,8 @@ mod worker;
 mod worker_key_windows;
 #[cfg(feature = "inference")]
 mod worker_recovery;
+#[cfg(feature = "inference")]
+mod worker_thermal;
 
 use anyhow::{Context, Result, ensure};
 
