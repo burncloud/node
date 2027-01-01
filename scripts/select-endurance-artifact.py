@@ -34,7 +34,7 @@ def select(data, run, source):
 
 
 def verify_run(data, run, source, repository):
-    """Require the requested successful Rust push for the exact main checkout."""
+    """Require the requested first-attempt successful Rust push for the exact main checkout."""
     if (not run.isdecimal() or int(run) <= 0
             or not re.fullmatch(r"[0-9a-f]{40}", source)
             or not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository)):
@@ -44,7 +44,8 @@ def verify_run(data, run, source, repository):
             or data.get("path") != ".github/workflows/check.yml"
             or data.get("event") != "push" or data.get("status") != "completed"
             or data.get("conclusion") != "success" or data.get("head_branch") != "main"
-            or data.get("head_sha") != source):
+            or data.get("head_sha") != source
+            or type(data.get("run_attempt")) is not int or data["run_attempt"] != 1):
         raise ValueError("not the required successful Rust main push")
     for key in ("repository", "head_repository"):
         obj = data.get(key)

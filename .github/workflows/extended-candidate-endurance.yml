@@ -62,7 +62,6 @@ jobs:
                   raise SystemExit("invalid source run identity")
               if manual and (str(run_id) != os.environ["REQUESTED_RUN"] or sha != os.environ["GITHUB_SHA"]):
                   raise SystemExit("manual source run must match exact main SHA")
-              verify_run(run, str(run_id), os.environ["GITHUB_SHA"] if manual else sha, os.environ["GITHUB_REPOSITORY"])
               attempt = run.get("run_attempt")
               if type(attempt) is not int or attempt <= 0:
                   raise SystemExit("invalid source run attempt")
@@ -70,6 +69,7 @@ jobs:
                   if manual:
                       raise SystemExit("manual source run must be first attempt")
                   continue
+              verify_run(run, str(run_id), os.environ["GITHUB_SHA"] if manual else sha, os.environ["GITHUB_REPOSITORY"])
               if sha in rank:
                   eligible.append((rank[sha], -run_id, sha))
           if not eligible:
