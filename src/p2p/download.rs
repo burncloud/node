@@ -1500,6 +1500,16 @@ impl Network {
             // peers must not consume the eight large index-buffer slots.
             let table_slots = tokio::sync::Semaphore::new(8);
             let phases = p.phases.clone();
+            let retry_pinned_table = transfer.independently_pinned_receive;
+            // An unreachable contact must not block a healthy source. Keep
+            // both discovery and any table retry bounded by the original
+            // deadline, while starting useful transfer after the first table.
+            let seconds = match (origin.is_some(), s.relay) {
+                (false, _) => 24,
+                (true, true) => 8,
+                (true, false) => 3,
+            };
+            let deadline = Instant::now() + Duration::from_secs(seconds);
             let mut connected = stream::iter(contacts.enumerate())
                 .map(|(ordinal, ticket)| {
                     let content = &c;
@@ -1516,23 +1526,51 @@ impl Network {
                         };
                         phases.handshake();
                         phases.register_transport(ordinal, &peer);
-                        let _permit = slots.acquire().await?;
-                        let table: Result<Vec<u8>> = async {
-                            let buf = timeout(Duration::from_secs(15), peer.get(&ticket.cap, None))
-                                .await??;
-                            content.check_index(&buf)?;
-                            Ok(buf)
-                        }
-                        .await;
-                        match table {
-                            Ok(buf) => {
-                                phases.verified_table();
-                                Ok((ordinal, peer, ticket, buf))
+                        let mut retrying = false;
+                        loop {
+                            let permit = slots.acquire().await?;
+                            if retrying {
+                                ensure!(
+                                    Instant::now() < deadline,
+                                    "peer table retry discovery deadline elapsed"
+                                );
+                                phases.table_retry();
                             }
-                            Err(error) => {
-                                phases.table_failed();
-                                phases.register_transport(ordinal, &peer);
-                                Err(error)
+                            let table: Result<Vec<u8>> = async {
+                                let buf =
+                                    timeout(Duration::from_secs(15), peer.get(&ticket.cap, None))
+                                        .await??;
+                                content.check_index(&buf)?;
+                                Ok(buf)
+                            }
+                            .await;
+                            drop(permit);
+                            match table {
+                                Ok(buf) => {
+                                    phases.verified_table();
+                                    return Ok((ordinal, peer, ticket, buf));
+                                }
+                                Err(error) => {
+                                    phases.table_failed();
+                                    phases.register_transport(ordinal, &peer);
+                                    if retry_pinned_table
+                                        && !retrying
+                                        && Instant::now() < deadline
+                                        && crate::diagnostics::DeploymentCode::typed(&error)
+                                            .is_none()
+                                        && (error.downcast_ref::<RecoverablePeerStream>().is_some()
+                                            || error
+                                                .downcast_ref::<tokio::time::error::Elapsed>()
+                                                .is_some())
+                                    {
+                                        // Same identity and authorization. Rejoin the table
+                                        // semaphore queue without extending the discovery
+                                        // deadline; never retry refusal or integrity errors.
+                                        retrying = true;
+                                        continue;
+                                    }
+                                    return Err(error);
+                                }
                             }
                         }
                     }
@@ -1540,15 +1578,6 @@ impl Network {
                 .buffer_unordered(super::MAX_PEERS);
             let mut seeds = Vec::new();
             let mut index = None;
-            // An unreachable contact must not block a healthy source. Keep
-            // discovery bounded by this original deadline but start useful
-            // transfers immediately after the first valid piece table.
-            let seconds = match (origin.is_some(), s.relay) {
-                (false, _) => 24,
-                (true, true) => 8,
-                (true, false) => 3,
-            };
-            let deadline = Instant::now() + Duration::from_secs(seconds);
             use crate::diagnostics::DeploymentCode;
             let mut discovery_failure = DeploymentCode::NoSource;
             while let Ok(Some(result)) = timeout_at(deadline, connected.next()).await {
