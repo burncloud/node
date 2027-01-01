@@ -13,6 +13,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(target_os = "linux")]
+#[path = "wire/https.rs"]
+mod https;
 #[path = "wire/tests.rs"]
 mod tests;
 
