@@ -44,6 +44,18 @@ paths or private data. Actual clean standard-user 4B GPU first answer and
 other release gates are separate; preparation can precede field testing, but
 a prepared handoff is not authorization to activate the download.
 
+The native verifier now offers an optional, local **handoff envelope**. Supply
+`-ConsolePublisher $approvedPublicPublisher` together with the existing
+`-Mode AllThree` arguments only. It performs all three native signature checks
+in that same invocation and emits `console-release-handoff-prepared-not-approved`
+with an exact four-field `record`, derived relative path, and complete native
+verification receipt. The expected Setup filename must match the frozen
+version. It cannot import a previously serialized receipt as signature
+attestation, create a site record, or publish. `SetupOnly` with this option
+is refused. Without the option the original receipt schema is unchanged.
+The public publisher is supplied from the independent approval record;
+it is not inferred from an installer or certificate display string.
+
 Only after the release reviewer matches the real Setup to the independent
 approved signing record, mechanically project these four public fields (the
 values below are descriptions/placeholders, deliberately not a valid record):

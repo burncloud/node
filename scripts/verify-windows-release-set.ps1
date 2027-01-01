@@ -7,7 +7,10 @@ param(
     [string]$Setup, [string]$SetupSha256, [long]$SetupBytes, [string]$SetupSignerSha256,
     [string]$Runtime, [string]$RuntimeSha256, [long]$RuntimeBytes, [string]$RuntimeSignerSha256,
     [string]$Uninstaller, [string]$UninstallerSha256, [long]$UninstallerBytes, [string]$UninstallerSignerSha256,
-    [string]$SdkSignTool, [string]$SdkSignToolSha256
+    [string]$SdkSignTool, [string]$SdkSignToolSha256,
+    # Optional public display name from the independently approved signing
+    # record, not an identity derived from the candidate or Registry metadata.
+    [string]$ConsolePublisher
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -116,7 +119,55 @@ function Invoke-ReleaseSetVerification($Plan,[string]$Stage,[string]$SetupPath,
     }
 }
 
+# Pure projection of the verified three-role result. The public CLI never
+# accepts an input receipt: native verification must run in this invocation.
+# Synthetic direct calls only exercise projection rules; they are not proof
+# of a signer, official release approval, or Console activation.
+function New-ConsoleReleaseHandoff($Plan,$Receipt,[string]$SetupName,[string]$Publisher) {
+    $version=[string]$Plan.version
+    if ($version -cnotmatch '^(0|[1-9][0-9]{0,9})\.(0|[1-9][0-9]{0,9})\.(0|[1-9][0-9]{0,9})$' -or
+        $SetupName -cne "BurnCloud-Node-Setup-$version.exe" -or
+        [string]::IsNullOrEmpty($Publisher) -or $Publisher.Trim() -cne $Publisher -or
+        [Text.Encoding]::UTF8.GetByteCount($Publisher) -gt 256 -or
+        $Publisher -match '[\p{Cc}]') { throw 'Exact Console release version, Setup filename and independently approved public publisher required' }
+    if ($null -eq $Receipt -or $Receipt.schema -ne 1 -or $Receipt.result -cne 'three-exact-signatures-pass' -or
+        $Receipt.stage -cne 'AllThree' -or $Receipt.asserted_version -cne $version -or
+        $Receipt.asserted_source_sha -cne $Plan.source_sha -or $Receipt.asserted_ci_run_id -cne $Plan.ci_run_id -or
+        $Receipt.signtool_sha256 -cne $Plan.signtool_sha256 -or
+        $Receipt.expected_roles.Count -ne 3 -or $Receipt.verified_roles.Count -ne 3) {
+        throw 'Complete native three-role verification required before handoff projection'
+    }
+    foreach ($role in @('setup','runtime','uninstaller')) {
+        $pin=$Plan.expected_roles[$role];$declared=$Receipt.expected_roles[$role];$actual=$Receipt.verified_roles[$role]
+        if ($null -eq $pin -or $null -eq $declared -or $null -eq $actual -or
+            $pin.role -cne $role -or $declared.role -cne $role -or $actual.role -cne $role -or
+            $actual.result -cne 'native-windows-authenticode-verification-pass' -or
+            $declared.sha256 -cne $pin.sha256 -or $actual.sha256 -cne $pin.sha256 -or
+            $declared.bytes -ne $pin.bytes -or $actual.bytes -ne $pin.bytes -or
+            $declared.signer_certificate_sha256 -cne $pin.signer_certificate_sha256 -or
+            $actual.signer_certificate_sha256 -cne $pin.signer_certificate_sha256) {
+            throw 'Three-role evidence differs from independent release pins'
+        }
+        Assert-ReleaseHex $actual.timestamp_certificate_sha256
+        $checked=[DateTimeOffset]::ParseExact($actual.checked_utc,'o',[Globalization.CultureInfo]::InvariantCulture)
+        if ($checked.Offset -ne [TimeSpan]::Zero) { throw 'Expected UTC native signature observation' }
+    }
+    $setup=$Plan.expected_roles.setup
+    return [ordered]@{schema=1;result='console-release-handoff-prepared-not-approved';
+        record=[ordered]@{version=$version;bytes=$setup.bytes;sha256=$setup.sha256;publisher=$Publisher};
+        relative_path="/downloads/node/$SetupName";native_verification=$Receipt;
+        scope='candidate projection only; publisher display name asserted by operator from independent approval record; no site activation, release approval, installation chronology, runtime or GPU proof'}
+}
+
 if ($MyInvocation.InvocationName -ne '.') {
     $plan=New-ReleaseSet $Version $SourceSha $CiRunId $SetupSha256 $SetupBytes $SetupSignerSha256 $RuntimeSha256 $RuntimeBytes $RuntimeSignerSha256 $UninstallerSha256 $UninstallerBytes $UninstallerSignerSha256 $SdkSignToolSha256
-    Invoke-ReleaseSetVerification $plan $Mode $Setup $Runtime $Uninstaller $SdkSignTool | ConvertTo-Json -Depth 10 -Compress
+    if ($PSBoundParameters.ContainsKey('ConsolePublisher') -and ($Mode -cne 'AllThree' -or [string]::IsNullOrEmpty($ConsolePublisher))) {
+        throw 'Console handoff requires the complete native three-role stage and independently approved public publisher'
+    }
+    $verified=Invoke-ReleaseSetVerification $plan $Mode $Setup $Runtime $Uninstaller $SdkSignTool
+    if ($PSBoundParameters.ContainsKey('ConsolePublisher')) {
+        New-ConsoleReleaseHandoff $plan $verified ([IO.Path]::GetFileName($Setup)) $ConsolePublisher | ConvertTo-Json -Depth 12 -Compress
+    } else {
+        $verified | ConvertTo-Json -Depth 10 -Compress
+    }
 }

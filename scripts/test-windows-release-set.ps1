@@ -29,6 +29,30 @@ foreach ($key in @('result','artifact_type','artifact_sha256','signer_certificat
     Reject { Confirm-RoleObservation $plan.expected_roles.setup $receipt $sdk 10 }
     $receipt[$key]=$old
 }
+# A pure projection is intentionally covered by synthetic receipts in memory.
+# No native signature or actual approved publication is asserted by this fixture.
+$fakeRoles=[ordered]@{}
+foreach($role in $plan.expected_roles.Keys) {
+    $pin=$plan.expected_roles[$role]
+    $observation=[ordered]@{result='native-windows-authenticode-verification-pass';artifact_type='.exe';artifact_sha256=$pin.sha256;signer_certificate_sha256=$pin.signer_certificate_sha256;signtool_sha256=$sdk;timestamp_certificate_sha256=('2'*64);checked_utc=[DateTimeOffset]::UtcNow.ToString('o')}
+    $fakeRoles[$role]=Confirm-RoleObservation $pin $observation $sdk $pin.bytes
+}
+$allFake=[ordered]@{schema=1;result='three-exact-signatures-pass';stage='AllThree';asserted_version=$plan.version;asserted_source_sha=$source;asserted_ci_run_id=$run;signtool_sha256=$sdk;expected_roles=$plan.expected_roles;verified_roles=$fakeRoles;scope='synthetic no approval'}
+$name='BurnCloud-Node-Setup-0.3.2.exe'
+$handoff=New-ConsoleReleaseHandoff $plan $allFake $name 'Fixture Publisher'
+Need ($handoff.result -ceq 'console-release-handoff-prepared-not-approved' -and $handoff.record.Count -eq 4 -and $handoff.record.version -ceq '0.3.2' -and $handoff.record.bytes -eq 10 -and $handoff.record.sha256 -ceq $s -and $handoff.record.publisher -ceq 'Fixture Publisher' -and $handoff.relative_path -ceq "/downloads/node/$name") 'Exact public Console projection from synthetic Setup role only, not approval'
+foreach($invalidPublisher in @('',' ',' Fixture','Fixture ',"Fixture`nName",(([string][char]0x5B57)*86),('a'*257))) { Reject { New-ConsoleReleaseHandoff $plan $allFake $name $invalidPublisher } }
+foreach($badName in @('Setup.exe','BurnCloud-Node-Setup-0.3.1.exe','BurnCloud-Node-Setup-0.3.2.exe.zip','BurnCloud-Node-Setup-0.3.2.exe?bad')) { Reject { New-ConsoleReleaseHandoff $plan $allFake $badName 'Fixture' } }
+foreach($key in @('result','stage','asserted_version','asserted_source_sha','asserted_ci_run_id','signtool_sha256')) {
+    $old=$allFake[$key];$allFake[$key]='wrong';Reject { New-ConsoleReleaseHandoff $plan $allFake $name 'Fixture' };$allFake[$key]=$old
+}
+foreach($role in @('setup','runtime','uninstaller')) {
+    foreach($field in @('role','result','sha256','bytes','signer_certificate_sha256','timestamp_certificate_sha256','checked_utc')) {
+        $old=$fakeRoles[$role][$field];$fakeRoles[$role][$field]='wrong';Reject { New-ConsoleReleaseHandoff $plan $allFake $name 'Fixture' };$fakeRoles[$role][$field]=$old
+    }
+}
+$old=$fakeRoles['uninstaller'];$fakeRoles.Remove('uninstaller');Reject { New-ConsoleReleaseHandoff $plan $allFake $name 'Fixture' };$fakeRoles['uninstaller']=$old
+Need ((New-ConsoleReleaseHandoff $plan $allFake $name ('a'*256)).record.publisher.Length -eq 256) 'Publisher UTF-8 limit accepts exact 256 bytes'
 if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) {
     $root=Join-Path ([IO.Path]::GetTempPath()) ('bc-release-set-'+[Guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory -Path $root | Out-Null
