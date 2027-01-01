@@ -6,7 +6,7 @@ Do not start without explicit owner approval for one 24-hour run on the
 existing 3060 and an available isolated work area. No new rent, origin
 downloads, model changes, driver changes, power/fan/clock settings, firewall
 changes, remote service changes or production exposure. Existing GGUF and
-official verified b13799 cuda13 engine are reused. The exact candidate
+official verified b13799 cuda13 engine are reused. Before the full-day run, the official bundle is verified and the two fixed backend-specific CUDA DLL identities are independently rehashed; a server EXE digest alone is not backend evidence. The exact candidate
 binary and source pins are supplied by the separately verified release
 candidate when ready, never by a ticket or arbitrary file.
 
@@ -19,13 +19,42 @@ paths and hashes, with these explicit additional arguments:
     -Chat $ExistingPinnedQwen3_4B -Embed $ExistingPinnedEmbedding `
     -EngineDirectory $ExistingVerifiedOfficialCuda13 -WorkParent $NewIsolatedParent `
     -ExpectedGpuName 'NVIDIA GeForce RTX 3060' -Backend cuda13 -ChatProfile qwen3-4b-q4km `
-    -EnduranceSeconds 86400 -DurabilityEvidence -ThermalLimitC 83
+    -EnduranceSeconds 86400 -DurabilityEvidence -ThermalLimitC $OwnerApprovedThermalLimitC
 ```
 
-The 83°C default is a conservative **test guard**, not a manufacturer's
-safety rating or a guarantee. The owner can explicitly lower it (60–85°C).
+The device owner must explicitly select the **test guard** within 60–80°C; there is no implicit default. This is not a manufacturer's safety rating or a guarantee.
 The old 900-second test path is unchanged. The full-day mode refuses
-missing/unparseable temperature. It polls actual local NVIDIA temperature
+missing/unparseable temperature. The isolated local generation, embedding and
+residency HTTP operations have a per-call deadline of at most 10 seconds,
+additionally bounded by the current thermal-observation age (reserve 5 seconds
+of the 30-second ceiling). The generic 180-second HTTP default is not used
+during the full-day workload; cancellation fails the run and enters the
+existing owned cleanup. This limits HTTP waits. During the full-day test only, a private anonymous
+Windows Job Object is created with kill-on-close. The exact Node root starts
+suspended with only its three redirected stdio handles inherited, is assigned
+to the job, and is resumed only after membership succeeds. Verified engine
+children must also be proven members. Failure to create/assign the job refuses
+the workload; no PID-based kill or unrelated process control occurs. Closing the
+private handle and termination affect only this owned test job. Normal cleanup
+must independently observe zero active job processes.
+
+A separate managed monitor samples the same preselected local NVIDIA
+temperature tool without waiting for HTTP or inference, with a five-second
+sensor-process deadline, nominal ten-second sample cadence, and an independent
+staleness timer (30 seconds). It cancels the linked local API and terminates the
+private job on unsafe temperature, telemetry failure, stale observation or an
+explicit owner stop marker named `stop-durability.request` within the new test
+work directory. The marker is not removed by the test. The device owner can
+create it at any time; no signal or process name is used as authority. The
+monitor must establish a safe reading before model work and remain active
+until unload. The final report retains fixed reason labels and numeric coverage
+and requires healthy full-day monitoring plus empty job; raw sensor strings,
+paths and process identities are not exported in this monitor section. This
+does not guarantee recovery from an OS, hardware-driver or device hang and is
+not a hardware thermal interlock. Native Windows synthetic containment and
+monitor controls must pass before any physical run.
+
+The request loop also polls actual local NVIDIA temperature
 and optional board power; a temperature at/above the guard, a missed
 thermal observation, engine/process/identity drift, clock/sleep divergence
 or other failed acceptance check stops the owned workload. Do not leave an
@@ -37,13 +66,34 @@ stop arriving, the owner should inspect their isolated pilot and stop it
 safely, never kill an unrelated process or change system controls.
 
 Every roughly 60 seconds the owned isolated pilot writes a separate
-numbered incomplete observation file under `durability-checkpoints`. It
-contains the pinned source/binary/engine/weights, wall/monotonic time,
-completed work, independent memory samples and thermal readings. Each
-record commits the previous SHA-256; files are exclusive create, not
-overwritten. The final report must prove the entire 86,400s, full GPU
-placement, correct product response, unload, bounded sample gaps and the
-last checkpoint chain hash. Partial checkpoints do not count as a pass.
+numbered incomplete observation file under `durability-checkpoints`. The
+schema-2 checkpoint records **every completed text/embedding request pair**
+in sequence, with numeric terminal token counts, decode duration, latencies
+and monotonic times. A row is written only after both requests succeed,
+the exact pinned model identities and layer placement still hold and both
+original owned engine processes are observed. The row records the actual
+observed 37/7 GPU layers and two matching owned process count. Each full-day text request explicitly disables thinking and fails on visible/separate thinking; chat input counts are also reconciled. Sampled
+GPU identity is compared to the original device throughout; successful
+unload must also restore memory to within 128 MiB of the original baseline. Each actual independently
+sampled VRAM/temperature/power observation is linked to its cycle. No raw
+prompt, response, process ID, private path, address or key is included.
+The per-checkpoint batch is limited to 1,000 pairs and 512 KiB (actual
+storage depends on throughput); an incomplete or unwriteable batch fails
+the run rather than silently dropping observations. The old 900-second
+path is unchanged.
+
+Each record also contains the pinned source/binary/engine/weights,
+wall/monotonic time, running totals and previous SHA-256; files are
+exclusive create, not overwritten. The independent verifier recomputes
+request totals, latency P95, decode throughput, temperature and power
+peaks, minimum dedicated memory, device-memory peak and GPU sample
+cadence from the ordered numeric records. Merely editing an aggregate
+and recalculating the chain tip cannot satisfy the semantic checks.
+Schema-1 aggregates alone are not accepted for this frozen D20 audit.
+The final report must prove the entire 86,400s, full GPU placement,
+correct product response, unload, bounded gaps and the last chain hash.
+Partial checkpoints do not count as a pass. The checkpoint hashes are
+not device attestation; a synthetic chain is not physical evidence.
 
 After the owner has completed the run, return only the final original
 `gpu-pilot-report.json` and numbered original checkpoint files (e.g., in one

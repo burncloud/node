@@ -19,7 +19,7 @@ param(
     [ValidateSet('smollm2-135m','qwen3-4b-q4km')][string]$ChatProfile='smollm2-135m',
     [ValidateRange(0,86400)][int]$EnduranceSeconds=0,
     [switch]$DurabilityEvidence,
-    [ValidateRange(60,85)][int]$ThermalLimitC=83,
+    [ValidateRange(60,80)][int]$ThermalLimitC,
     [ValidateRange(50,80)][int]$SharedThermalLimitC
 )
 Set-StrictMode -Version Latest
@@ -33,6 +33,7 @@ if (($DurabilityEvidence -or $EnduranceSeconds -eq 86400) -and
     (-not $DurabilityEvidence -or $EnduranceSeconds -ne 86400 -or $Backend -ne 'cuda13' -or $ChatProfile -ne 'qwen3-4b-q4km')) {
     throw '24-hour durability requires explicit DurabilityEvidence, cuda13, and Qwen3-4B'
 }
+if ($DurabilityEvidence -and -not $PSBoundParameters.ContainsKey('ThermalLimitC')) { throw '24-hour durability requires explicit owner-selected ThermalLimitC (60-80)' }
 if (-not $DurabilityEvidence -and $PSBoundParameters.ContainsKey('ThermalLimitC')) { throw 'ThermalLimitC requires explicit DurabilityEvidence' }
 if ($StartupDiagnosticOnly -and $EnduranceSeconds -gt 0) { throw 'Startup diagnostic is not endurance' }
 if ($ProductAnswerOnly -and ($StartupDiagnosticOnly -or $EnduranceSeconds -gt 0 -or $ChatProfile -ne 'qwen3-4b-q4km')) { throw 'ProductAnswerOnly requires Qwen3-4B and excludes startup diagnostics/endurance' }
@@ -151,16 +152,26 @@ function Format-NodeApiFailure([int]$Status,[string]$Path,[string]$Json) {
     } else { $message='Node error body exceeded diagnostic limit' }
     [ordered]@{http_status=$Status;api_path=$Path;error_message=$message}
 }
-function Json-Api([string]$Path, [object]$Body=$null) {
+function Json-Api([string]$Path, [object]$Body=$null, [ValidateRange(0,30000)][int]$DeadlineMilliseconds=0) {
     Require ($script:base -match '^http://127\.0\.0\.1:[1-9][0-9]{0,4}$') 'Invalid own loopback service address'
     Require ($Path -match '^/api/[a-z]+$' -or ((Get-Variable SharedWorkerOnly -Scope Script -ErrorAction SilentlyContinue) -and $script:SharedWorkerOnly -and $Path -ceq '/api/worker/consent')) 'Unexpected pilot API path'
-    $content=$null; $response=$null
+    $content=$null; $response=$null;$cancellation=$null;$guard=$null
     try {
+        $guardVariable=Get-Variable -Name durabilityWatchdog -Scope Script -ErrorAction SilentlyContinue
+        $guard=if ($null -ne $guardVariable) {$guardVariable.Value} else {$null}
+        if ($null -ne $guard) {
+            $cancellation=[Threading.CancellationTokenSource]::CreateLinkedTokenSource($guard.Token,[Threading.CancellationToken]::None)
+        } elseif ($DeadlineMilliseconds -gt 0) {
+            $cancellation=New-Object Threading.CancellationTokenSource
+        }
+        if ($DeadlineMilliseconds -gt 0) { $cancellation.CancelAfter($DeadlineMilliseconds) }
         if ($null -eq $Body) {
-            $response=$script:http.GetAsync($script:base+$Path).GetAwaiter().GetResult()
+            if ($null -ne $cancellation) { $response=$script:http.GetAsync($script:base+$Path,$cancellation.Token).GetAwaiter().GetResult() }
+            else { $response=$script:http.GetAsync($script:base+$Path).GetAwaiter().GetResult() }
         } else {
             $content=New-Object System.Net.Http.StringContent(($Body | ConvertTo-Json -Compress -Depth 8),[Text.Encoding]::UTF8,'application/json')
-            $response=$script:http.PostAsync($script:base+$Path,$content).GetAwaiter().GetResult()
+            if ($null -ne $cancellation) { $response=$script:http.PostAsync($script:base+$Path,$content,$cancellation.Token).GetAwaiter().GetResult() }
+            else { $response=$script:http.PostAsync($script:base+$Path,$content).GetAwaiter().GetResult() }
         }
         $json=$response.Content.ReadAsStringAsync().GetAwaiter().GetResult()
         if ([int]$response.StatusCode -ne 200) {
@@ -170,9 +181,16 @@ function Json-Api([string]$Path, [object]$Body=$null) {
         }
         Require ($json.Length -le 2000000) 'Unexpected local Node response size'
         $json | ConvertFrom-Json
+    } catch {
+        if ($null -ne $guard -and $guard.Token.IsCancellationRequested) { throw 'Independent durability watchdog stopped the owned workload' }
+        if ($null -ne $cancellation -and $cancellation.IsCancellationRequested) {
+            throw 'Durability local API observation exceeded its bounded request deadline'
+        }
+        throw
     } finally {
         if ($null -ne $content) { $content.Dispose() }
         if ($null -ne $response) { $response.Dispose() }
+        if ($null -ne $cancellation) { $cancellation.Dispose() }
     }
 }
 # Classify actual engines separately from Windows console infrastructure and
@@ -219,7 +237,15 @@ function Children {
         $unknown=@($observed | Where-Object {$_.classification -in @('unknown','nvidia-hardware-probe')})
         if ($unknown.Count -eq 0) {
             foreach ($entry in $observed) {
-                if ($entry.classification -eq 'verified-engine-path') { [int]$entry.process_id }
+                if ($entry.classification -eq 'verified-engine-path') {
+                    $jobVariable=Get-Variable -Name durabilityJob -Scope Script -ErrorAction SilentlyContinue
+                    if ($null -ne $jobVariable -and $null -ne $jobVariable.Value) {
+                        $observedProcess=Get-Process -Id ([int]$entry.process_id) -ErrorAction Stop
+                        try { Require ($jobVariable.Value.Contains($observedProcess)) 'Verified engine is outside the owned durability job' }
+                        finally { $observedProcess.Dispose() }
+                    }
+                    [int]$entry.process_id
+                }
             }
             return
         }
@@ -367,14 +393,352 @@ function Check-ContinuousWindow([double]$Elapsed,[double]$WallElapsed,[double]$P
     Require ($Elapsed -ge $Previous -and ($Elapsed-$Previous) -le $MaxGap) 'Continuous GPU acceptance timing gap or clock regression'
     Require ([Math]::Abs($WallElapsed-$Elapsed) -le 2.0) 'Wall/monotonic divergence: sleep or clock adjustment invalidates endurance'
 }
-function Check-Resident([string]$Name,[string]$Pin,[int]$Layers) {
-    $resident=@((Json-Api '/api/ps').models | Where-Object {$_.name -eq ($Name+':latest')})
+function Check-Resident([string]$Name,[string]$Pin,[int]$Layers,[switch]$ObserveLayers,[int]$DeadlineMilliseconds=0) {
+    $status=if ($DeadlineMilliseconds -gt 0) { Json-Api '/api/ps' -DeadlineMilliseconds $DeadlineMilliseconds } else { Json-Api '/api/ps' }
+    $resident=@($status.models | Where-Object {$_.name -eq ($Name+':latest')})
     Require ($resident.Count -eq 1) 'GPU endurance model not resident'
     $entry=$resident[0]
     Require ($entry.digest -ceq $Pin -and $entry.engine_gpu_layers -eq $Layers -and $entry.engine_total_layers -eq $Layers -and $Layers -gt 0) 'GPU endurance residency/placement drift'
+    if ($ObserveLayers) { [int]$entry.engine_gpu_layers }
+}
+function Check-DurabilityDevice([object]$Initial,[object]$Measured,[switch]$RequireRestored) {
+    foreach ($key in @('index','name','driver','compute_capability','total_mib')) {
+        Require ($null -ne $Initial[$key] -and $Initial[$key] -ceq $Measured[$key]) 'Physical GPU identity changed during durability'
+    }
+    if ($RequireRestored) {
+        Require ($Measured.used_mib -le $Initial.used_mib+128) 'Durability GPU unload did not return near the original device baseline'
+    }
 }
 # A full day is a separate opt-in physical test, never an automatic
 # extension of a 900-second pilot. These records do not constitute a pass.
+# Keep at least 5 seconds of the existing 30-second thermal-observation
+# ceiling for the next hardware query; never wait the generic 180-second
+# HttpClient default inside the full-day loop.
+# Compiled only for this opt-in physical test and its synthetic controls;
+# it is not part of the Rust runtime or ordinary 900-second pilot.
+function Initialize-DurabilityGuard {
+    if (-not ('BurnCloudPilot.DurabilityJob' -as [type])) {
+        Add-Type -Language CSharp -TypeDefinition @'
+using System;
+using System.ComponentModel;
+using System.Diagnostics;
+using System.Globalization;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
+using Microsoft.Win32.SafeHandles;
+
+namespace BurnCloudPilot {
+    // Test-harness containment only. No named or existing job is ever opened.
+    public sealed class DurabilityJob : IDisposable {
+        const uint KillOnClose = 0x2000;
+        const uint Suspended = 0x4, ExtendedStartup = 0x80000, NoWindow = 0x08000000;
+        const uint UseStdHandles = 0x100;
+        readonly object gate = new object();
+        SafeFileHandle job;
+        bool rootAttempted;
+        [StructLayout(LayoutKind.Sequential)] struct BasicLimit {
+            public long PerProcessTime, PerJobTime;
+            public uint Flags;
+            public UIntPtr MinWorkingSet, MaxWorkingSet;
+            public uint ActiveLimit;
+            public UIntPtr Affinity;
+            public uint Priority, SchedulingClass;
+        }
+        [StructLayout(LayoutKind.Sequential)] struct IoCounts {
+            public ulong ReadOps, WriteOps, OtherOps, ReadBytes, WriteBytes, OtherBytes;
+        }
+        [StructLayout(LayoutKind.Sequential)] struct ExtendedLimit {
+            public BasicLimit Basic;
+            public IoCounts Io;
+            public UIntPtr ProcessMemory, JobMemory, PeakProcess, PeakJob;
+        }
+        [StructLayout(LayoutKind.Sequential)] struct Accounting {
+            public long UserTime, KernelTime, PeriodUser, PeriodKernel;
+            public uint PageFaults, TotalProcesses, ActiveProcesses, TerminatedProcesses;
+        }
+        [StructLayout(LayoutKind.Sequential)] struct SecurityAttributes {
+            public int Length;
+            public IntPtr Descriptor;
+            [MarshalAs(UnmanagedType.Bool)] public bool Inherit;
+        }
+        [StructLayout(LayoutKind.Sequential, CharSet=CharSet.Unicode)] struct Startup {
+            public uint Size;
+            public IntPtr Reserved, Desktop, Title;
+            public uint X,Y,XSize,YSize,XChars,YChars,Fill,Flags;
+            public ushort Show, Reserved2;
+            public IntPtr Reserved3, Input, Output, Error;
+        }
+        [StructLayout(LayoutKind.Sequential)] struct StartupEx {
+            public Startup Info;
+            public IntPtr Attributes;
+        }
+        [StructLayout(LayoutKind.Sequential)] struct ProcessInfo {
+            public IntPtr Process, Thread;
+            public uint ProcessId, ThreadId;
+        }
+        [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)] static extern SafeFileHandle CreateJobObjectW(IntPtr attr, string name);
+        [DllImport("kernel32.dll", SetLastError=true)] static extern bool SetInformationJobObject(SafeFileHandle handle, int kind, ref ExtendedLimit value, uint length);
+        [DllImport("kernel32.dll", SetLastError=true)] static extern bool QueryInformationJobObject(SafeFileHandle handle,int kind,out Accounting value,uint length,IntPtr returned);
+        [DllImport("kernel32.dll", SetLastError=true)] static extern bool AssignProcessToJobObject(SafeFileHandle job, IntPtr process);
+        [DllImport("kernel32.dll", SetLastError=true)] static extern bool IsProcessInJob(IntPtr process, SafeFileHandle job, out bool result);
+        [DllImport("kernel32.dll", SetLastError=true)] static extern bool TerminateJobObject(SafeFileHandle job,uint exitCode);
+        [DllImport("kernel32.dll", SetLastError=true)] static extern bool TerminateProcess(IntPtr process,uint exitCode);
+        [DllImport("kernel32.dll", SetLastError=true)] static extern uint WaitForSingleObject(IntPtr handle,uint milliseconds);
+        [DllImport("kernel32.dll", SetLastError=true)] static extern uint ResumeThread(IntPtr thread);
+        [DllImport("kernel32.dll", SetLastError=true)] static extern bool CloseHandle(IntPtr handle);
+        [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)] static extern SafeFileHandle CreateFileW(string name,uint access,uint share,ref SecurityAttributes attributes,uint creation,uint flags,IntPtr template);
+        [DllImport("kernel32.dll", SetLastError=true)] static extern bool InitializeProcThreadAttributeList(IntPtr list,int count,int flags,ref IntPtr size);
+        [DllImport("kernel32.dll", SetLastError=true)] static extern bool UpdateProcThreadAttribute(IntPtr list,uint flags,IntPtr attribute,IntPtr value,IntPtr size,IntPtr previous,IntPtr returned);
+        [DllImport("kernel32.dll")] static extern void DeleteProcThreadAttributeList(IntPtr list);
+        [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)] static extern bool CreateProcessW(string application,StringBuilder command,IntPtr processAttributes,IntPtr threadAttributes,bool inherit,uint flags,IntPtr environment,string workingDirectory,ref StartupEx startup,out ProcessInfo process);
+        static void Check(bool ok, string operation) {
+            if (!ok) throw new Win32Exception(Marshal.GetLastWin32Error(), operation);
+        }
+        public DurabilityJob() {
+            if (Environment.OSVersion.Platform != PlatformID.Win32NT) throw new PlatformNotSupportedException("Native Windows job required");
+            job=CreateJobObjectW(IntPtr.Zero,null);
+            if(job==null || job.IsInvalid) throw new Win32Exception(Marshal.GetLastWin32Error(),"Create private job");
+            ExtendedLimit limit=new ExtendedLimit();
+            limit.Basic.Flags=KillOnClose;
+            try { Check(SetInformationJobObject(job,9,ref limit,(uint)Marshal.SizeOf(typeof(ExtendedLimit))),"Set owned job kill-on-close"); }
+            catch { job.Dispose(); throw; }
+        }
+        void CheckOpen() { if(job==null || job.IsClosed) throw new ObjectDisposedException("DurabilityJob"); }
+        public bool Contains(Process process) {
+            lock(gate) { CheckOpen(); bool member; Check(IsProcessInJob(process.Handle,job,out member),"Check owned job membership"); return member; }
+        }
+        uint Active() {
+            lock(gate) { CheckOpen(); Accounting a; Check(QueryInformationJobObject(job,1,out a,(uint)Marshal.SizeOf(typeof(Accounting)),IntPtr.Zero),"Count owned job processes"); return a.ActiveProcesses; }
+        }
+        public uint ActiveProcesses { get { return Active(); } }
+        // New suspended process; no user task, Node or model runs until assignment succeeds.
+        // Restrict inherited handles to the three specific stdio handles, no broad inheritable handles.
+        public Process StartOwned(string executable,string arguments,string work,string stdout,string stderr) {
+            lock(gate) {
+                CheckOpen();
+                if(rootAttempted || Active()!=0) throw new InvalidOperationException("Job already has a root process or attempt");
+                rootAttempted=true;
+                executable=Path.GetFullPath(executable);
+                work=Path.GetFullPath(work);
+                stdout=Path.GetFullPath(stdout); stderr=Path.GetFullPath(stderr);
+                if(executable.IndexOf('"')>=0 || !File.Exists(executable) || !Directory.Exists(work) ||
+                   !String.Equals(Path.GetDirectoryName(stdout),work,StringComparison.OrdinalIgnoreCase) ||
+                   !String.Equals(Path.GetDirectoryName(stderr),work,StringComparison.OrdinalIgnoreCase) ||
+                   String.Equals(stdout,stderr,StringComparison.OrdinalIgnoreCase)) throw new ArgumentException("Invalid owned process or log path");
+                SecurityAttributes sa=new SecurityAttributes(); sa.Length=Marshal.SizeOf(typeof(SecurityAttributes));sa.Inherit=true;
+                using(SafeFileHandle input=CreateFileW("NUL",0x80000000,3,ref sa,3,0,IntPtr.Zero))
+                using(SafeFileHandle output=CreateFileW(stdout,0x40000000,1,ref sa,1,0x80,IntPtr.Zero))
+                using(SafeFileHandle error=CreateFileW(stderr,0x40000000,1,ref sa,1,0x80,IntPtr.Zero)) {
+                    if(input.IsInvalid || output.IsInvalid || error.IsInvalid) throw new IOException("Unable to open fresh owned stdio");
+                    IntPtr size=IntPtr.Zero, list=IntPtr.Zero, handles=IntPtr.Zero;
+                    bool initialized=false, resumed=false; ProcessInfo pi=new ProcessInfo(); Process result=null;
+                    try {
+                        InitializeProcThreadAttributeList(IntPtr.Zero,1,0,ref size);
+                        if(size.ToInt64()<=0 || size.ToInt64()>65536) throw new InvalidOperationException("Invalid handle list size");
+                        list=Marshal.AllocHGlobal(size);
+                        Check(InitializeProcThreadAttributeList(list,1,0,ref size),"Initialize restricted handle list");initialized=true;
+                        handles=Marshal.AllocHGlobal(IntPtr.Size*3);
+                        Marshal.WriteIntPtr(handles,0,input.DangerousGetHandle());
+                        Marshal.WriteIntPtr(handles,IntPtr.Size,output.DangerousGetHandle());
+                        Marshal.WriteIntPtr(handles,IntPtr.Size*2,error.DangerousGetHandle());
+                        Check(UpdateProcThreadAttribute(list,0,new IntPtr(0x00020002),handles,new IntPtr(IntPtr.Size*3),IntPtr.Zero,IntPtr.Zero),"Restrict inherited stdio");
+                        StartupEx startup=new StartupEx();
+                        startup.Info.Size=(uint)Marshal.SizeOf(typeof(StartupEx));startup.Info.Flags=UseStdHandles;
+                        startup.Info.Input=input.DangerousGetHandle();startup.Info.Output=output.DangerousGetHandle();startup.Info.Error=error.DangerousGetHandle();startup.Attributes=list;
+                        StringBuilder cmd=new StringBuilder("\""+executable+"\" "+arguments);
+                        Check(CreateProcessW(executable,cmd,IntPtr.Zero,IntPtr.Zero,true,Suspended|ExtendedStartup|NoWindow,IntPtr.Zero,work,ref startup,out pi),"Create suspended owned root");
+                        Check(AssignProcessToJobObject(job,pi.Process),"Assign suspended root to private job");
+                        result=Process.GetProcessById(checked((int)pi.ProcessId));
+                        if(!Contains(result)) throw new InvalidOperationException("Owned root membership unproven");
+                        if(ResumeThread(pi.Thread)==UInt32.MaxValue) throw new Win32Exception(Marshal.GetLastWin32Error(),"Resume owned root");
+                        resumed=true;
+                        return result;
+                    } finally {
+                        bool cleanupUnproven=false;
+                        if(!resumed && pi.Process!=IntPtr.Zero) {
+                            // The exact still-suspended handle, never a PID, even on assignment failure.
+                            TerminateProcess(pi.Process,1);
+                            cleanupUnproven=WaitForSingleObject(pi.Process,5000)!=0;
+                        }
+                        if(pi.Thread!=IntPtr.Zero) CloseHandle(pi.Thread);
+                        if(pi.Process!=IntPtr.Zero) CloseHandle(pi.Process);
+                        if(!resumed && result!=null) result.Dispose();
+                        if(initialized) DeleteProcThreadAttributeList(list);
+                        if(list!=IntPtr.Zero) Marshal.FreeHGlobal(list);
+                        if(handles!=IntPtr.Zero) Marshal.FreeHGlobal(handles);
+                        if(cleanupUnproven) throw new IOException("Suspended owned-root cleanup unproven; workload was not started");
+                    }
+                }
+            }
+        }
+        // Sole termination scope is this anonymous job, never any discovered PID.
+        public bool Terminate() { lock(gate) { CheckOpen(); return Active()==0 || TerminateJobObject(job,1); } }
+        public bool TerminateAndWait(int milliseconds) {
+            if(milliseconds<1 || milliseconds>10000) throw new ArgumentOutOfRangeException("milliseconds");
+            if(!Terminate()) return false;
+            Stopwatch watch=Stopwatch.StartNew();
+            do { if(Active()==0) return true; Thread.Sleep(50); } while(watch.ElapsedMilliseconds<milliseconds);
+            return Active()==0;
+        }
+        public void Dispose() { lock(gate) { if(job!=null) { job.Dispose(); job=null; } } }
+    }
+    public sealed class ThermalGuardReport {
+        public long samples, elapsed_ms, max_gap_ms, last_sample_age_ms;
+        public int peak_c, limit_c;
+        public bool ready, stopped, tripped, termination_succeeded;
+        public string reason;
+    }
+    // Managed worker thread, no PowerShell callback/runspace or synchronous HTTP dependency.
+    public sealed class ThermalGuard : IDisposable {
+        readonly object gate=new object();
+        readonly Func<int> read;
+        readonly Func<bool> ownerStop;
+        readonly Func<bool> terminate;
+        readonly int limit, interval, maxGap;
+        readonly CancellationTokenSource cancellation=new CancellationTokenSource();
+        readonly ManualResetEvent stop=new ManualResetEvent(false);
+        readonly ManualResetEvent first=new ManualResetEvent(false);
+        readonly Stopwatch time=Stopwatch.StartNew();
+        readonly Thread thread;
+        readonly Timer staleTimer;
+        long samples,last,maxGapSeen;
+        int peak;
+        bool ready,stopped,tripped,terminationSucceeded;
+        string reason="none";
+        public ThermalGuard(Func<int> read,Func<bool> ownerStop,Func<bool> terminate,int limit,int interval,int maxGap) {
+            if(read==null || ownerStop==null || terminate==null || limit<60 || limit>80 || interval<20 || maxGap<interval) throw new ArgumentException("Invalid thermal guard");
+            this.read=read;this.ownerStop=ownerStop;this.terminate=terminate;this.limit=limit;this.interval=interval;this.maxGap=maxGap;
+            thread=new Thread(Run);thread.IsBackground=true;
+            // Separate timer can stop the job if a sensor call itself stalls.
+            int tick=Math.Max(10, Math.Min(1000,maxGap/4));
+            staleTimer=new Timer(CheckStale,null,tick,tick);thread.Start();
+        }
+        public CancellationToken Token { get { return cancellation.Token; } }
+        public bool WaitReady(int timeoutMs) { if(!first.WaitOne(timeoutMs)) return false;lock(gate) {return ready&&!tripped;} }
+        void CheckStale(object unused) {
+            try {
+                if(stop.WaitOne(0)) return;
+                bool stale;
+                lock(gate) {stale=time.ElapsedMilliseconds-last>maxGap;}
+                if(stale && !stop.WaitOne(0)) Trip("sensor-gap");
+            } catch (ObjectDisposedException) { }
+        }
+        void Trip(string why) {
+            lock(gate) { if(tripped) return;tripped=true;reason=why;}
+            bool done=false;
+            try { done=terminate(); } catch {}
+            lock(gate) { terminationSucceeded=done;}
+            try { cancellation.Cancel(); } catch {}
+            first.Set();stop.Set();
+        }
+        void Run() {
+            try {
+                while(!stop.WaitOne(0)) {
+                    if(ownerStop()) {Trip("owner-stop");break;}
+                    int value;
+                    try {value=read();} catch {Trip("sensor-unavailable");break;}
+                    long now=time.ElapsedMilliseconds;
+                    lock(gate) {
+                        long gap=now-last; maxGapSeen=Math.Max(maxGapSeen,gap); last=now; samples++;peak=Math.Max(peak,value);
+                        if(value>=0 && value<limit && gap<=maxGap) ready=true;
+                    }
+                    if(value<0 || value>120) {Trip("sensor-invalid");break;}
+                    if(value>=limit) {Trip("thermal-limit");break;}
+                    if(maxGapSeen>maxGap) {Trip("sensor-gap");break;}
+                    first.Set();
+                    long next=now+interval;
+                    while(time.ElapsedMilliseconds<next && !stop.WaitOne(100)) {
+                        if(ownerStop()) {Trip("owner-stop");break;}
+                    }
+                }
+            } catch { Trip("monitor-error"); }
+            finally { lock(gate) {stopped=true;} first.Set(); }
+        }
+        public ThermalGuardReport Snapshot() {
+            lock(gate) {return new ThermalGuardReport{samples=samples,elapsed_ms=time.ElapsedMilliseconds,max_gap_ms=maxGapSeen,last_sample_age_ms=time.ElapsedMilliseconds-last,peak_c=peak,limit_c=limit,ready=ready,stopped=stopped,tripped=tripped,termination_succeeded=terminationSucceeded,reason=reason};}
+        }
+        readonly object finishGate=new object();
+        bool timerDisposed,timerDrained;
+        public bool Finish(int timeoutMs) {
+            lock(finishGate) {
+                stop.Set();
+                if(!timerDisposed) {
+                    timerDisposed=true;
+                    using(ManualResetEvent drained=new ManualResetEvent(false)) {
+                        timerDrained=staleTimer.Dispose(drained) && drained.WaitOne(3000);
+                    }
+                }
+                return thread.Join(timeoutMs)&&timerDrained;
+            }
+        }
+        // Read only the exact preselected local NVIDIA tool. No clocks, fan,
+        // power or driver modification. A missing/ambiguous reading refuses.
+        public static int ReadNvidiaTemperature(string executable) {
+            using(Process p=new Process()) {
+                p.StartInfo=new ProcessStartInfo(executable,"--query-gpu=index,temperature.gpu --format=csv,noheader,nounits");
+                p.StartInfo.UseShellExecute=false;p.StartInfo.CreateNoWindow=true;
+                p.StartInfo.RedirectStandardOutput=true;p.StartInfo.RedirectStandardError=true;
+                if(!p.Start()) throw new IOException("No thermal sensor process");
+                Task<string> output=p.StandardOutput.ReadToEndAsync(), error=p.StandardError.ReadToEndAsync();
+                if(!p.WaitForExit(5000)) {try{p.Kill();p.WaitForExit(1000);}catch{} throw new TimeoutException("Thermal sensor timeout");}
+                if(!Task.WaitAll(new Task[]{output,error},1000) || p.ExitCode!=0 || output.Result.Length>4096 || error.Result.Length>4096) throw new IOException("Thermal observation unavailable");
+                string[] rows=output.Result.Trim().Split(new char[]{'\r','\n'},StringSplitOptions.RemoveEmptyEntries);
+                int temp;
+                if(rows.Length!=1) throw new IOException("Ambiguous thermal observation");
+                string[] cols=rows[0].Split(',');
+                if(cols.Length!=2 || cols[0].Trim()!="0" || !Int32.TryParse(cols[1].Trim(),NumberStyles.None,CultureInfo.InvariantCulture,out temp) || temp<0 || temp>120) throw new IOException("Invalid thermal observation");
+                return temp;
+            }
+        }
+        public static bool HasStopMarker(string stopPath) {
+            // Treat a directory, file or reparse entry as stop; an inaccessible
+            // parent is a monitor failure, never interpreted as approval.
+            if(!Path.IsPathRooted(stopPath)||Path.GetFileName(stopPath)!="stop-durability.request"||
+                !Directory.Exists(Path.GetDirectoryName(stopPath))) throw new IOException("Private stop marker directory unavailable");
+            try { File.GetAttributes(stopPath); return true; }
+            catch(FileNotFoundException) { return false; }
+        }
+        public static ThermalGuard StartNvidia(string executable,string stopPath,DurabilityJob job,int limit) {
+            if(!Path.IsPathRooted(executable)||!File.Exists(executable)||job==null||HasStopMarker(stopPath)) throw new ArgumentException("Invalid private monitor inputs or owner stop");
+            return new ThermalGuard(delegate{return ReadNvidiaTemperature(executable);},delegate{return HasStopMarker(stopPath);},delegate{return job.Terminate();},limit,10000,30000);
+        }
+        public void Dispose() {
+            if(Finish(7000)) {first.Dispose();stop.Dispose();cancellation.Dispose();}
+        }
+    }
+    // Synthetic controls use the same managed worker and cancellation logic,
+    // never the NVIDIA executable. The physical entry point cannot select this.
+    public sealed class ThermalGuardControl : IDisposable {
+        public volatile int Temperature=70;
+        public volatile bool FailRead,OwnerStop;
+        public volatile int DelayMs;
+        int stops;
+        readonly DurabilityJob job;
+        public readonly ThermalGuard Guard;
+        public ThermalGuardControl(DurabilityJob job,int interval,int maxGap) {
+            this.job=job;
+            Guard=new ThermalGuard(Read,delegate{return OwnerStop;},Terminate,80,interval,maxGap);
+        }
+        int Read() {int delay=DelayMs;if(delay>0) Thread.Sleep(delay);if(FailRead) throw new IOException("Synthetic sensor failure");return Temperature;}
+        bool Terminate() {Interlocked.Increment(ref stops);return job==null || job.Terminate();}
+        public int Stops {get {return Interlocked.CompareExchange(ref stops,0,0);}}
+        public void Dispose() {Guard.Dispose();}
+    }
+}
+'@
+    }
+}
+function Get-DurabilityRequestBudget([double]$Elapsed,[double]$ThermalAt) {
+    Require (-not [double]::IsNaN($Elapsed) -and -not [double]::IsInfinity($Elapsed) -and
+        -not [double]::IsNaN($ThermalAt) -and -not [double]::IsInfinity($ThermalAt) -and
+        $Elapsed -ge $ThermalAt -and $ThermalAt -ge 0) 'Invalid durability request monotonic timing'
+    $remaining=[Math]::Floor((25.0-($Elapsed-$ThermalAt))*1000.0)
+    Require ($remaining -ge 1) 'Durability thermal observation too old for another request'
+    [int][Math]::Min(10000.0,$remaining)
+}
 function Parse-DurabilityThermal([string]$Text,[int]$Limit) {
     $rows=@($Text -split '\r?\n' | Where-Object {-not [string]::IsNullOrWhiteSpace($_)})
     Require ($rows.Count -eq 1 -and $Text.Length -le 4096) 'Durability thermal observation must contain exactly one device'
@@ -414,20 +778,38 @@ function Read-DurabilityThermal([int]$Limit) {
 }
 function Write-DurabilityCheckpoint([string]$Root,[int]$Number,[string]$PriorSha,[object]$Snapshot,[object]$Identity) {
     Require ($Number -ge 1 -and $Number -le 2000 -and $PriorSha -cmatch '^[0-9a-f]{64}$') 'Invalid durability checkpoint sequence'
-    $record=[ordered]@{schema=1;scope='incomplete physical GPU observation, not a release or pass';sequence=$Number;
+    $record=[ordered]@{schema=2;scope='incomplete physical GPU observation, not a release or pass';sequence=$Number;
         previous_sha256=$PriorSha;observed_utc=[DateTime]::UtcNow.ToString('o');
         source_sha=$Identity.source_sha;binary_sha256=$Identity.binary_sha256;chat_sha256=$Identity.chat_sha256;
         embedding_sha256=$Identity.embedding_sha256;engine_sha256=$Identity.engine_sha256;
         requested_seconds=86400;elapsed_seconds=[Math]::Round([double]$Snapshot.elapsed_seconds,3);
-        cycles=[long]$Snapshot.cycles;output_tokens=[long]$Snapshot.output_tokens;embedding_tokens=[long]$Snapshot.embedding_tokens;
+        cycles=[long]$Snapshot.cycles;chat_input_tokens=[long]$Snapshot.chat_input_tokens;output_tokens=[long]$Snapshot.output_tokens;embedding_tokens=[long]$Snapshot.embedding_tokens;
         gpu_samples=[long]$Snapshot.gpu_samples;temperature_c=[int]$Snapshot.temperature_c;temperature_peak_c=[int]$Snapshot.temperature_peak_c;
         thermal_sample_elapsed_seconds=[Math]::Round([double]$Snapshot.thermal_sample_elapsed_seconds,3);
         maximum_thermal_gap_seconds=[Math]::Round([double]$Snapshot.maximum_thermal_gap_seconds,3);
         power_w=$Snapshot.power_w;power_peak_w=$Snapshot.power_peak_w;device_peak_mib=[long]$Snapshot.device_peak_mib;
-        chat_min_dedicated_bytes=[long]$Snapshot.chat_min_dedicated_bytes;embed_min_dedicated_bytes=[long]$Snapshot.embed_min_dedicated_bytes}
+        chat_min_dedicated_bytes=[long]$Snapshot.chat_min_dedicated_bytes;embed_min_dedicated_bytes=[long]$Snapshot.embed_min_dedicated_bytes;
+        observations=@($Snapshot.observations)}
+    Require ($record.observations.Count -ge 1 -and $record.observations.Count -le 1000) 'Invalid durability per-cycle batch'
+    # Only numeric observations generated by the owned loop enter each
+    # chunk. No request text, model path, PID, host, key or response body.
+    foreach ($entry in $record.observations) {
+        Require ($entry.Count -eq 15 -and @($entry.Keys | Where-Object {$_ -cnotin @('cycle','chat_end_ms','chat_wall_ms','chat_input_tokens','chat_output_tokens','chat_eval_ns','embed_end_ms','embed_wall_ms','embed_input_tokens','cycle_end_ms','chat_gpu_layers','embed_gpu_layers','owned_engine_processes','non_thinking_observed','gpu')}).Count -eq 0) 'Invalid durability per-cycle schema'
+        Require ($entry.cycle -gt 0 -and $entry.chat_input_tokens -gt 0 -and $entry.chat_output_tokens -gt 0 -and $entry.chat_output_tokens -le 64 -and
+            $entry.chat_eval_ns -gt 0 -and $entry.embed_input_tokens -gt 0 -and
+            $entry.chat_end_ms -gt 0 -and $entry.chat_wall_ms -gt 0 -and $entry.embed_end_ms -gt $entry.chat_end_ms -and
+            $entry.embed_wall_ms -gt 0 -and $entry.cycle_end_ms -ge $entry.embed_end_ms -and
+            $entry.chat_gpu_layers -eq 37 -and $entry.embed_gpu_layers -eq 7 -and $entry.owned_engine_processes -eq 2 -and $entry.non_thinking_observed -is [bool] -and $entry.non_thinking_observed) 'Invalid durability request observation'
+        if ($null -ne $entry.gpu) {
+            Require ($entry.gpu.Count -eq 6 -and @($entry.gpu.Keys | Where-Object {$_ -cnotin @('observed_ms','temperature_c','power_w','chat_dedicated_bytes','embed_dedicated_bytes','device_used_mib')}).Count -eq 0 -and
+                $entry.gpu.observed_ms -ge $entry.embed_end_ms -and $entry.gpu.observed_ms -le $entry.cycle_end_ms -and
+                $entry.gpu.chat_dedicated_bytes -gt 0 -and $entry.gpu.embed_dedicated_bytes -gt 0 -and $entry.gpu.device_used_mib -gt 0) 'Invalid durability GPU observation'
+        }
+    }
+    Require ($record.observations[-1].cycle -eq $record.cycles -and [Math]::Abs($record.observations[-1].cycle_end_ms/1000.0-$record.elapsed_seconds) -le 0.002) 'Durability batch does not match checkpoint terminal'
     Require ($record.source_sha -cmatch '^[0-9a-f]{40}$') 'Invalid durability source identity'
     foreach ($key in @('binary_sha256','chat_sha256','embedding_sha256','engine_sha256')) { Require ($record[$key] -cmatch '^[0-9a-f]{64}$') 'Invalid durability pinned identity' }
-    Require (-not [double]::IsNaN($record.elapsed_seconds) -and -not [double]::IsInfinity($record.elapsed_seconds) -and $record.elapsed_seconds -gt 0 -and $record.cycles -gt 0 -and $record.output_tokens -gt 0 -and
+    Require (-not [double]::IsNaN($record.elapsed_seconds) -and -not [double]::IsInfinity($record.elapsed_seconds) -and $record.elapsed_seconds -gt 0 -and $record.cycles -gt 0 -and $record.chat_input_tokens -gt 0 -and $record.output_tokens -gt 0 -and
         $record.embedding_tokens -gt 0 -and $record.gpu_samples -gt 0 -and $record.temperature_c -ge 0 -and
         $record.thermal_sample_elapsed_seconds -ge 0 -and $record.thermal_sample_elapsed_seconds -le $record.elapsed_seconds -and
         ($record.elapsed_seconds-$record.thermal_sample_elapsed_seconds) -le 30 -and
@@ -435,7 +817,8 @@ function Write-DurabilityCheckpoint([string]$Root,[int]$Number,[string]$PriorSha
         $record.temperature_peak_c -ge $record.temperature_c -and $record.chat_min_dedicated_bytes -gt 0 -and
         $record.embed_min_dedicated_bytes -gt 0) 'Invalid incomplete durability observation'
     $path=Join-Path $Root ('checkpoint-{0:D4}.json' -f $Number)
-    $bytes=(New-Object Text.UTF8Encoding($false)).GetBytes(($record | ConvertTo-Json -Depth 5 -Compress))
+    $bytes=(New-Object Text.UTF8Encoding($false)).GetBytes(($record | ConvertTo-Json -Depth 8 -Compress))
+    Require ($bytes.Length -le 524288) 'Durability checkpoint exceeds observation bound'
     $stream=[IO.File]::Open($path,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::Read)
     try {$stream.Write($bytes,0,$bytes.Length);$stream.Flush($true)} finally {$stream.Dispose()}
     (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -446,7 +829,7 @@ function Run-GpuEndurance([string]$ChatAlias,[string]$EmbedAlias,[int]$Seconds) 
     Require ($chatPid -ne $embedPid) 'Distinct GPU processes required'
     $clock=[Diagnostics.Stopwatch]::StartNew()
     $wall=[DateTime]::UtcNow
-    $last=0.0; $cycle=0; $tokens=0L; $evalNs=0.0; $embedTokens=0L; $samples=0
+    $last=0.0; $cycle=0; $tokens=0L; $chatInputs=0L; $evalNs=0.0; $embedTokens=0L; $samples=0
     $chatLatencies=New-Object 'System.Collections.Generic.List[double]'
     $embedLatencies=New-Object 'System.Collections.Generic.List[double]'
     $maxDevice=0L; $minChat=[long]::MaxValue; $minEmbed=[long]::MaxValue
@@ -455,6 +838,7 @@ function Run-GpuEndurance([string]$ChatAlias,[string]$EmbedAlias,[int]$Seconds) 
     $checkpointCount=0;$checkpointAt=0.0;$nextCheckpoint=0.0;$checkpointHash=('0'*64)
     $thermal=$null;$peakTemperature=0;$peakPower=$null;$thermalAt=0.0;$maxThermalGap=0.0
     $checkpointRoot=$null;$identity=$null
+    $observations=New-Object 'System.Collections.Generic.List[object]'
     if ($DurabilityEvidence) {
         $checkpointRoot=Join-Path $script:work 'durability-checkpoints'
         Require (-not (Test-Path -LiteralPath $checkpointRoot)) 'Refuse existing durability checkpoint directory'
@@ -470,31 +854,50 @@ function Run-GpuEndurance([string]$ChatAlias,[string]$EmbedAlias,[int]$Seconds) 
         $peakTemperature=[int]$thermal.temperature_c
         $peakPower=$thermal.power_w
         $maxThermalGap=$thermalAt
+        $script:report.endurance.initial_thermal=[ordered]@{observed_ms=[Math]::Round($thermalAt*1000,3);temperature_c=[int]$thermal.temperature_c;power_w=$thermal.power_w}
     }
     do {
         $cycle++
         $t=[Diagnostics.Stopwatch]::StartNew()
-        $chatResult=Json-Api '/api/generate' @{model=$ChatAlias;prompt="Summarize practical ways to keep computers cool. Test sequence $cycle.";stream=$false;keep_alive='5m';options=@{num_gpu=-1;num_predict=64;temperature=0;seed=0;num_ctx=1024}}
+        $request=@{model=$ChatAlias;prompt="Summarize practical ways to keep computers cool. Test sequence $cycle.";stream=$false;keep_alive='5m';options=@{num_gpu=-1;num_predict=64;temperature=0;seed=0;num_ctx=1024}}
+        $budget=0
+        if ($DurabilityEvidence) {
+            $request.think=$false
+            $budget=Get-DurabilityRequestBudget $clock.Elapsed.TotalSeconds $thermalAt
+        }
+        $chatResult=Json-Api '/api/generate' $request -DeadlineMilliseconds $budget
         $t.Stop()
         Require ($chatResult.done -eq $true -and -not [string]::IsNullOrWhiteSpace($chatResult.response) -and $chatResult.eval_count -gt 0 -and $chatResult.eval_duration -gt 0 -and $chatResult.prompt_eval_count -gt 0) 'GPU endurance text/token timing missing'
+        if ($DurabilityEvidence) {
+            Require ($chatResult.response -is [string] -and $chatResult.response -notmatch '(?i)</?think>' -and
+                (-not $chatResult.PSObject.Properties['thinking'] -or [string]::IsNullOrWhiteSpace([string]$chatResult.thinking))) 'Durability response exposed thinking despite hard disable'
+        }
+        $chatInputs+=[long]$chatResult.prompt_eval_count
         $chatLatencies.Add($t.Elapsed.TotalMilliseconds)
         $tokens+=[long]$chatResult.eval_count; $evalNs+=[double]$chatResult.eval_duration
         Check-ContinuousWindow $clock.Elapsed.TotalSeconds (([DateTime]::UtcNow-$wall).TotalSeconds) $last 60
         $last=$clock.Elapsed.TotalSeconds
-
+        $chatEnd=[Math]::Round($last*1000,3)
+        $chatWall=[Math]::Round($t.Elapsed.TotalMilliseconds,3)
         $t.Restart()
-        $vectorResult=Json-Api '/api/embed' @{model=$EmbedAlias;input=@("Local GPU endurance sequence $cycle","Fixed vector test $cycle");truncate=$false;keep_alive='5m';options=@{num_gpu=-1;num_ctx=1024}}
+        $budget=if ($DurabilityEvidence) { Get-DurabilityRequestBudget $clock.Elapsed.TotalSeconds $thermalAt } else {0}
+        $vectorResult=Json-Api '/api/embed' @{model=$EmbedAlias;input=@("Local GPU endurance sequence $cycle","Fixed vector test $cycle");truncate=$false;keep_alive='5m';options=@{num_gpu=-1;num_ctx=1024}} -DeadlineMilliseconds $budget
         $t.Stop()
         Check-EmbeddingResult $vectorResult
         $embedLatencies.Add($t.Elapsed.TotalMilliseconds)
         $embedTokens+=[long]$vectorResult.prompt_eval_count
         Check-ContinuousWindow $clock.Elapsed.TotalSeconds (([DateTime]::UtcNow-$wall).TotalSeconds) $last 60
         $last=$clock.Elapsed.TotalSeconds
+        $embedEnd=[Math]::Round($last*1000,3)
+        $embedWall=[Math]::Round($t.Elapsed.TotalMilliseconds,3)
+        $gpuRow=$null
 
         # Every cycle verifies actual model identity/full GPU layers and both
         # original owned process IDs. Periodically re-measure independent VRAM.
-        Check-Resident $ChatAlias $script:chatPin ([int]$script:report.chat.gpu_layers)
-        Check-Resident $EmbedAlias $script:embedPin ([int]$script:report.embedding.gpu_layers)
+        $budget=if ($DurabilityEvidence) { Get-DurabilityRequestBudget $clock.Elapsed.TotalSeconds $thermalAt } else {0}
+        $chatLayers=Check-Resident $ChatAlias $script:chatPin ([int]$script:report.chat.gpu_layers) -ObserveLayers:$DurabilityEvidence -DeadlineMilliseconds $budget
+        $budget=if ($DurabilityEvidence) { Get-DurabilityRequestBudget $clock.Elapsed.TotalSeconds $thermalAt } else {0}
+        $embedLayers=Check-Resident $EmbedAlias $script:embedPin ([int]$script:report.embedding.gpu_layers) -ObserveLayers:$DurabilityEvidence -DeadlineMilliseconds $budget
         $children=@(Children)
         Require ($children.Count -eq 2 -and $chatPid -in $children -and $embedPid -in $children) 'GPU endurance owned process continuity lost'
         if ($clock.Elapsed.TotalSeconds -ge $nextSample -or $clock.Elapsed.TotalSeconds -ge $Seconds) {
@@ -502,6 +905,7 @@ function Run-GpuEndurance([string]$ChatAlias,[string]$EmbedAlias,[int]$Seconds) 
             $minChat=[Math]::Min($minChat,[long]$chatMemory.dedicated_bytes);$minEmbed=[Math]::Min($minEmbed,[long]$embedMemory.dedicated_bytes)
             $maxDevice=[Math]::Max($maxDevice,[long]$device.used_mib); $samples++
             if ($DurabilityEvidence) {
+                Check-DurabilityDevice $script:report.device_before $device
                 Require ($clock.Elapsed.TotalSeconds-$thermalAt -le 30.0) 'Durability thermal sampling gap'
                 $thermal=Read-DurabilityThermal $ThermalLimitC
                 $nowThermal=$clock.Elapsed.TotalSeconds
@@ -512,6 +916,8 @@ function Run-GpuEndurance([string]$ChatAlias,[string]$EmbedAlias,[int]$Seconds) 
                 if ($null -ne $thermal.power_w) {
                     $peakPower=if ($null -eq $peakPower) {[double]$thermal.power_w} else {[Math]::Max($peakPower,[double]$thermal.power_w)}
                 }
+                $gpuRow=[ordered]@{observed_ms=[Math]::Round($thermalAt*1000,3);temperature_c=[int]$thermal.temperature_c;power_w=$thermal.power_w;
+                    chat_dedicated_bytes=[long]$chatMemory.dedicated_bytes;embed_dedicated_bytes=[long]$embedMemory.dedicated_bytes;device_used_mib=[long]$device.used_mib}
             }
             $nextSample=$clock.Elapsed.TotalSeconds+15
         }
@@ -521,15 +927,25 @@ function Run-GpuEndurance([string]$ChatAlias,[string]$EmbedAlias,[int]$Seconds) 
         $script:report.endurance.elapsed_seconds=[Math]::Round($last,3)
         $script:report.endurance.output_tokens=$tokens
         $script:report.endurance.embedding_tokens=$embedTokens
+        if ($DurabilityEvidence) {
+            # Recorded only after both actual request terminals, full-layer
+            # residency and both original owned process identities passed.
+            $observations.Add([ordered]@{cycle=$cycle;chat_end_ms=$chatEnd;chat_wall_ms=$chatWall;
+                chat_input_tokens=[long]$chatResult.prompt_eval_count;chat_output_tokens=[long]$chatResult.eval_count;chat_eval_ns=[long]$chatResult.eval_duration;
+                embed_end_ms=$embedEnd;embed_wall_ms=$embedWall;embed_input_tokens=[long]$vectorResult.prompt_eval_count;
+                cycle_end_ms=[Math]::Round($last*1000,3);chat_gpu_layers=$chatLayers;embed_gpu_layers=$embedLayers;
+                owned_engine_processes=$children.Count;non_thinking_observed=$true;gpu=$gpuRow})
+        }
         if ($DurabilityEvidence -and ($last -ge $nextCheckpoint -or $last -ge $Seconds)) {
             Require ($null -ne $thermal -and $last-$checkpointAt -le 75.0) 'Durability checkpoint sampling gap'
             $checkpointCount++
-            $snapshot=[ordered]@{elapsed_seconds=$last;cycles=$cycle;output_tokens=$tokens;embedding_tokens=$embedTokens;
+            $snapshot=[ordered]@{elapsed_seconds=$last;cycles=$cycle;chat_input_tokens=$chatInputs;output_tokens=$tokens;embedding_tokens=$embedTokens;
                 gpu_samples=$samples;temperature_c=$thermal.temperature_c;temperature_peak_c=$peakTemperature;
                 thermal_sample_elapsed_seconds=$thermalAt;maximum_thermal_gap_seconds=$maxThermalGap;
                 power_w=$thermal.power_w;power_peak_w=$peakPower;device_peak_mib=$maxDevice;
-                chat_min_dedicated_bytes=$minChat;embed_min_dedicated_bytes=$minEmbed}
+                chat_min_dedicated_bytes=$minChat;embed_min_dedicated_bytes=$minEmbed;observations=$observations.ToArray()}
             $checkpointHash=Write-DurabilityCheckpoint $checkpointRoot $checkpointCount $checkpointHash $snapshot $identity
+            $observations.Clear()
             $checkpointAt=$last;$nextCheckpoint=$last+60.0
             $script:report.endurance.checkpoints=$checkpointCount
             $script:report.endurance.checkpoint_chain_sha256=$checkpointHash
@@ -541,12 +957,13 @@ function Run-GpuEndurance([string]$ChatAlias,[string]$EmbedAlias,[int]$Seconds) 
     } while ($last -lt $Seconds)
     Require ($cycle -gt 0 -and $samples -gt 0 -and $last -ge $Seconds) 'Incomplete GPU endurance'
     if ($DurabilityEvidence) {
-        Require ($checkpointCount -ge [Math]::Ceiling($Seconds/75.0) -and $checkpointAt -ge $Seconds -and $checkpointHash -cmatch '^[0-9a-f]{64}$') 'Incomplete durability evidence chain'
+        Require ($checkpointCount -ge [Math]::Ceiling($Seconds/75.0) -and $checkpointAt -ge $Seconds -and $checkpointHash -cmatch '^[0-9a-f]{64}$' -and $observations.Count -eq 0) 'Incomplete durability evidence chain'
     }
     $clock.Stop()
     $script:report.endurance.result='pass'
     $script:report.endurance.wall_seconds=[Math]::Round(([DateTime]::UtcNow-$wall).TotalSeconds,3)
     $script:report.endurance.chat_requests=$cycle
+    if ($DurabilityEvidence) { $script:report.endurance.chat_input_tokens=$chatInputs }
     $script:report.endurance.embedding_requests=$cycle
     $script:report.endurance.embedding_vectors=2*$cycle
     $script:report.endurance.chat_latency_p95_ms=P95 ($chatLatencies.ToArray())
@@ -893,6 +1310,8 @@ $workerFixtureKey=$null;$workerKeyDir=$null;$workerBase=''
 $stage='engine-package'
 $node=$null
 $http=$null
+$script:durabilityJob=$null
+$script:durabilityWatchdog=$null
 $changed=@{}
 try {
     if (-not (Test-Path -LiteralPath $engine)) {
@@ -906,7 +1325,7 @@ try {
     Require ($LASTEXITCODE -eq 0 -and $proof.verified -eq $true -and $proof.tag -eq 'b13799' -and $proof.backend -eq $Backend) 'Official GPU bundle verification failed'
     $serverExe=(Get-Item -LiteralPath (Join-Path $engine 'llama-server.exe')).FullName
     $report.engine.executable_sha256=(Get-FileHash -LiteralPath $serverExe -Algorithm SHA256).Hash.ToLowerInvariant()
-    if ($SharedWorkerOnly) {
+    if ($SharedWorkerOnly -or $DurabilityEvidence) {
         # Full official bundle has already been verified by the CLI. Rehash
         # two pinned backend-specific members independently of that result;
         # the tiny server EXE alone is shared by CPU and CUDA distributions.
@@ -976,7 +1395,23 @@ try {
     }
     $stdout=Join-Path $work 'node-stdout.log'
     $stderr=Join-Path $work 'node-stderr.log'
-    $node=Start-Process -FilePath $exe -ArgumentList 'serve' -WorkingDirectory $work -NoNewWindow -RedirectStandardOutput $stdout -RedirectStandardError $stderr -PassThru
+    if ($DurabilityEvidence) {
+        $stage='durability-containment'
+        Initialize-DurabilityGuard
+        $script:durabilityJob=New-Object BurnCloudPilot.DurabilityJob
+        $node=$script:durabilityJob.StartOwned($exe,'serve',$work,$stdout,$stderr)
+        Require ($script:durabilityJob.Contains($node)) 'Owned Node job membership not proven'
+        $report.durability_owned_job_started=$true
+        $stopPath=Join-Path $work 'stop-durability.request'
+        Require (-not (Test-Path -LiteralPath $stopPath)) 'Existing owner stop marker refuses workload'
+        $stage='durability-independent-watchdog'
+        $script:durabilityWatchdog=[BurnCloudPilot.ThermalGuard]::StartNvidia($smi,$stopPath,$script:durabilityJob,$ThermalLimitC)
+        Require ($script:durabilityWatchdog.WaitReady(8000)) 'Independent thermal monitor did not establish a safe initial observation'
+        Require (-not $script:durabilityWatchdog.Token.IsCancellationRequested) 'Independent thermal monitor already stopped workload'
+        $stage='isolated-service'
+    } else {
+        $node=Start-Process -FilePath $exe -ArgumentList 'serve' -WorkingDirectory $work -NoNewWindow -RedirectStandardOutput $stdout -RedirectStandardError $stderr -PassThru
+    }
     $deadline=[DateTime]::UtcNow.AddSeconds(45)
     $base=''
     while ([DateTime]::UtcNow -lt $deadline) {
@@ -1096,6 +1531,10 @@ try {
         Require (-not (Get-Process -Id $id -ErrorAction SilentlyContinue)) 'Expected external child PID still resident'
     }
     $report.device_after=Device
+    if ($DurabilityEvidence) {
+        Check-DurabilityDevice $report.device_before $report.device_after -RequireRestored
+        $report.endurance.device_baseline_restored=$true
+    }
     $report.unload_proven=$true
     if ($SharedWorkerOnly) {
         $report.shared_worker.unload_proven=$true
@@ -1118,8 +1557,46 @@ try {
         [Console]::Error.WriteLine("Shared GPU pilot failed at ${stage}: "+$report.failure_type)
     } else { [Console]::Error.WriteLine("GPU pilot failed at ${stage}: "+$_.Exception.Message) }
 } finally {
-    if ($null -ne $http) { $http.Dispose() }
-    if ($null -ne $node -and -not $node.HasExited) {
+    if ($null -ne $http) {
+        try { $http.Dispose() } catch { $report.result='fail';$report.failure_stage='http-cleanup' }
+    }
+    if ($DurabilityEvidence) {
+        if ($report.result -ne 'pass' -and $null -ne $script:durabilityJob) {
+            # Failure stops the owned job before waiting for observer shutdown.
+            try { $null=$script:durabilityJob.Terminate() } catch { }
+        }
+        # Stop the observer, preserve only numeric/fixed-label evidence, then
+        # terminate the exact private job even if the Node API or child failed.
+        if ($null -ne $script:durabilityWatchdog) {
+            try {
+                $finished=$script:durabilityWatchdog.Finish(8000)
+                $watch=$script:durabilityWatchdog.Snapshot()
+                $report.durability_independent_watchdog=[ordered]@{samples=$watch.samples;elapsed_ms=$watch.elapsed_ms;
+                    max_gap_ms=$watch.max_gap_ms;last_sample_age_ms=$watch.last_sample_age_ms;
+                    peak_c=$watch.peak_c;limit_c=$watch.limit_c;ready=$watch.ready;stopped=$watch.stopped;
+                    tripped=$watch.tripped;reason=$watch.reason;termination_succeeded=$watch.termination_succeeded}
+                if (-not $finished -or -not $watch.ready -or $watch.tripped -or $watch.last_sample_age_ms -gt 30000 -or
+                    ($report.result -eq 'pass' -and ($watch.elapsed_ms -lt 86400000 -or $watch.samples -lt 2880 -or
+                     $watch.max_gap_ms -gt 30000 -or $watch.peak_c -ge $ThermalLimitC))) {
+                    $report.result='fail';$report.failure_stage='durability-independent-watchdog'
+                }
+            } catch { $report.result='fail';$report.failure_stage='durability-independent-watchdog' }
+            finally {
+                try { $script:durabilityWatchdog.Dispose() } catch { $report.result='fail';$report.failure_stage='durability-independent-watchdog' }
+                $script:durabilityWatchdog=$null
+            }
+        }
+        if ($null -ne $script:durabilityJob) {
+            try {
+                $report.durability_owned_job_empty=$script:durabilityJob.TerminateAndWait(10000)
+                Require ($report.durability_owned_job_empty) 'Owned durability job cleanup not proven'
+            } catch { $report.result='fail';$report.failure_stage='owned-process-cleanup' }
+            finally {
+                try { $script:durabilityJob.Dispose() } catch { $report.result='fail';$report.failure_stage='owned-process-cleanup' }
+                $script:durabilityJob=$null
+            }
+        }
+    } elseif ($null -ne $node -and -not $node.HasExited) {
         try { $node.Kill(); Require ($node.WaitForExit(10000)) 'Owned Node cleanup timed out'  } catch { $report.result='fail'; $report.failure_stage='owned-process-cleanup' }
     }
     if ($SharedWorkerOnly -and $null -ne $workerKeyDir -and (Test-Path -LiteralPath $workerKeyDir)) {

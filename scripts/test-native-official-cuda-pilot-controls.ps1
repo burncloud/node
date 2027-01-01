@@ -9,7 +9,7 @@ $ast=[Management.Automation.Language.Parser]::ParseFile($pilot,[ref]$tokens,[ref
 if ($errors.Count -ne 0) { throw ($errors | Out-String) }
 # Load only the known top-level functions from our own test script; never run
 # its Windows/physical entry point. Substitute read-only synthetic observations.
-$wanted=@('Require','Exact-File','Device','Format-NodeApiFailure','Json-Api','Canonical-ChildPath','Classify-Child','Children','GpuMemory','Model-Placement','Vulkan-Identity','Probe-CudaStartup','Check-EmbeddingResult','P95','Check-ContinuousWindow','Parse-DurabilityThermal','Write-DurabilityCheckpoint','Check-Resident','New-FixedProductRequest','Check-FixedProductAnswer','Shared-Integer','Shared-Counters','Shared-Usage','Shared-ObservedTerminal','Shared-Delta','Shared-Same','Shared-FixedAnswer','Shared-NoReasoning','Shared-JsonTerminal','Shared-SseTerminal','Shared-Request','Shared-Catalog','Shared-Guard','Shared-CheckBinding','Shared-Hash','Shared-CheckHead','Shared-PhysicalChat','Remove-SharedFixture')
+$wanted=@('Require','Exact-File','Device','Format-NodeApiFailure','Json-Api','Canonical-ChildPath','Classify-Child','Children','GpuMemory','Model-Placement','Vulkan-Identity','Probe-CudaStartup','Check-EmbeddingResult','P95','Check-ContinuousWindow','Get-DurabilityRequestBudget','Initialize-DurabilityGuard','Parse-DurabilityThermal','Write-DurabilityCheckpoint','Check-Resident','Check-DurabilityDevice','Run-GpuEndurance','New-FixedProductRequest','Check-FixedProductAnswer','Shared-Integer','Shared-Counters','Shared-Usage','Shared-ObservedTerminal','Shared-Delta','Shared-Same','Shared-FixedAnswer','Shared-NoReasoning','Shared-JsonTerminal','Shared-SseTerminal','Shared-Request','Shared-Catalog','Shared-Guard','Shared-CheckBinding','Shared-Hash','Shared-CheckHead','Shared-PhysicalChat','Remove-SharedFixture')
 $defs=@($ast.EndBlock.Statements | Where-Object {$_ -is [Management.Automation.Language.FunctionDefinitionAst] -and $_.Name -in $wanted})
 if ($defs.Count -ne $wanted.Count) { throw 'Pilot control function missing' }
 . ([ScriptBlock]::Create(($defs | ForEach-Object {$_.Extent.Text}) -join "`n"))
@@ -38,7 +38,129 @@ try {
     Expect-Failure { Json-Api '/api/runtime' } 'loopback'
     $script:base='http://127.0.0.1:12345'
     Expect-Failure { Json-Api '/arbitrary' } 'API path'
+    Require ((Get-DurabilityRequestBudget 12 0) -eq 10000 -and (Get-DurabilityRequestBudget 23 0) -eq 2000) 'Thermal-bounded request budget mismatch';$passes++
+    Expect-Failure {Get-DurabilityRequestBudget 25 0} 'thermal observation too old'
+    Expect-Failure {Get-DurabilityRequestBudget 1 2} 'monotonic timing'
+    Expect-Failure {Get-DurabilityRequestBudget ([double]::NaN) 0} 'monotonic timing'
+    # A real .NET loopback HTTP operation that receives no response, without
+    # launching a server/device or relying on the 180-second generic timeout.
+    Add-Type -AssemblyName System.Net.Http
+    $listener=[Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback,0)
+    $listener.Start()
+    $handler=New-Object System.Net.Http.HttpClientHandler
+    $handler.UseProxy=$false;$handler.AllowAutoRedirect=$false
+    $script:http=New-Object System.Net.Http.HttpClient($handler)
+    $script:http.Timeout=[TimeSpan]::FromSeconds(180)
+    $script:base='http://127.0.0.1:'+$listener.LocalEndpoint.Port
+    try {
+        foreach ($method in @('get','post')) {
+            $watch=[Diagnostics.Stopwatch]::StartNew()
+            if ($method -eq 'get') { Expect-Failure {Json-Api '/api/runtime' -DeadlineMilliseconds 250} 'bounded request deadline' }
+            else { Expect-Failure {Json-Api '/api/generate' @{model='fixture'} -DeadlineMilliseconds 250} 'bounded request deadline' }
+            $watch.Stop()
+            Require ($watch.Elapsed.TotalMilliseconds -ge 100 -and $watch.Elapsed.TotalMilliseconds -lt 5000) 'Bounded HTTP cancellation was not observed';$passes++
+        }
+    } finally { $script:http.Dispose();$listener.Stop();$script:http=$null;$script:base='http://127.0.0.1:12345' }
 
+
+    # Independent managed observer tests; no GPU, no real sensor invocation.
+    Initialize-DurabilityGuard
+    $stopFixture=Join-Path $root 'stop-marker';[IO.Directory]::CreateDirectory($stopFixture)|Out-Null
+    $stopFile=Join-Path $stopFixture 'stop-durability.request'
+    Require (-not [BurnCloudPilot.ThermalGuard]::HasStopMarker($stopFile)) 'Absent exact stop marker must not cancel';$passes++
+    [IO.File]::WriteAllText($stopFile,'')
+    Require ([BurnCloudPilot.ThermalGuard]::HasStopMarker($stopFile)) 'Explicit owner stop marker not observed';$passes++
+    Expect-Failure {[BurnCloudPilot.ThermalGuard]::HasStopMarker((Join-Path $root 'not-an-owner-marker'))} 'stop marker directory unavailable'
+    foreach ($reason in @('thermal-limit','sensor-unavailable','owner-stop','sensor-gap')) {
+        $control=[BurnCloudPilot.ThermalGuardControl]::new($null,50,350)
+        try {
+            Require ($control.Guard.WaitReady(1500)) 'Synthetic independent watchdog not ready'
+            $watch=[Diagnostics.Stopwatch]::StartNew()
+            switch ($reason) {
+                'thermal-limit' {$control.Temperature=80}
+                'sensor-unavailable' {$control.FailRead=$true}
+                'owner-stop' {$control.OwnerStop=$true}
+                'sensor-gap' {$control.DelayMs=1200}
+            }
+            Require ($control.Guard.Token.WaitHandle.WaitOne(2500)) 'Independent watchdog did not cancel'
+            $watch.Stop()
+            $observation=$control.Guard.Snapshot()
+            Require ($observation.tripped -and $observation.reason -ceq $reason -and $observation.termination_succeeded -and $control.Stops -eq 1) 'Independent watchdog trip evidence mismatch'
+            if ($reason -eq 'sensor-gap') {Require ($watch.ElapsedMilliseconds -lt 1100) 'Stale timer waited for blocked sensor call'}
+            Require ($control.Guard.Finish(4000)) 'Synthetic independent monitor did not stop'
+            $passes++
+        } finally {$control.Dispose()}
+    }
+    $control=[BurnCloudPilot.ThermalGuardControl]::new($null,50,350)
+    try {
+        Require ($control.Guard.WaitReady(1500) -and $control.Guard.Finish(4000)) 'Normal observer did not finish'
+        $watch=$control.Guard.Snapshot()
+        Require ($watch.stopped -and -not $watch.tripped -and $watch.reason -ceq 'none' -and $watch.samples -gt 0 -and $control.Stops -eq 0) 'Normal observer incorrectly tripped';$passes++
+    } finally {$control.Dispose()}
+    # Actual loopback HTTP blocked while the independent sensor trips.
+    $listener=[Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback,0);$listener.Start()
+    $handler=New-Object System.Net.Http.HttpClientHandler;$handler.UseProxy=$false
+    $script:http=New-Object System.Net.Http.HttpClient($handler)
+    $script:http.Timeout=[TimeSpan]::FromSeconds(180)
+    $script:base='http://127.0.0.1:'+$listener.LocalEndpoint.Port
+    $control=[BurnCloudPilot.ThermalGuardControl]::new($null,250,1500)
+    $script:durabilityWatchdog=$control.Guard
+    try {
+        Require ($control.Guard.WaitReady(1500)) 'Synthetic linked cancellation monitor not ready'
+        $control.Temperature=81
+        $clock=[Diagnostics.Stopwatch]::StartNew()
+        Expect-Failure {Json-Api '/api/runtime'} 'Independent durability watchdog stopped the owned workload'
+        $clock.Stop()
+        Require ($clock.ElapsedMilliseconds -ge 100 -and $clock.ElapsedMilliseconds -lt 4000 -and $control.Stops -eq 1) 'Independent watchdog did not cancel blocked HTTP';$passes++
+    } finally {
+        $script:durabilityWatchdog=$null;$control.Dispose();$script:http.Dispose();$listener.Stop();$script:http=$null;$script:base='http://127.0.0.1:12345'
+    }
+    # Native-only real containment regression. Both processes are fresh
+    # synthetic sleepers; no real device process is touched or identified.
+    if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) {
+        $ownedRoot=Join-Path $root 'job-containment';[IO.Directory]::CreateDirectory($ownedRoot)|Out-Null
+        $hostExe=(Get-Process -Id $PID -ErrorAction Stop).Path
+        $other=$null;$owned=$null;$ownedChild=$null;$control=$null;$job=$null
+        try {
+            $other=Start-Process -FilePath $hostExe -ArgumentList '-NoProfile -NonInteractive -Command "Start-Sleep -Seconds 60"' -PassThru -NoNewWindow
+            $job=New-Object BurnCloudPilot.DurabilityJob
+            $argsText='-NoProfile -NonInteractive -Command "$child=Start-Process -FilePath (Get-Process -Id $PID).Path -ArgumentList ''-NoProfile -NonInteractive -Command Start-Sleep -Seconds 60'' -PassThru; Write-Output (''owned-child:''+$child.Id); Start-Sleep -Seconds 60"'
+            $owned=$job.StartOwned($hostExe,$argsText,$ownedRoot,(Join-Path $ownedRoot 'stdout.log'),(Join-Path $ownedRoot 'stderr.log'))
+            $deadline=[Diagnostics.Stopwatch]::StartNew()
+            do {
+                $stream=[IO.File]::Open((Join-Path $ownedRoot 'stdout.log'),[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::ReadWrite)
+                $reader=New-Object IO.StreamReader($stream)
+                try { $line=$reader.ReadToEnd() } finally { $reader.Dispose();$stream.Dispose() }
+                if ($line -match 'owned-child:([1-9][0-9]{0,9})') {
+                    $ownedChild=Get-Process -Id ([int]$Matches[1]) -ErrorAction Stop
+                    break
+                }
+                Start-Sleep -Milliseconds 100
+            } while ($deadline.ElapsedMilliseconds -lt 10000)
+            Require ($null -ne $ownedChild -and $job.ActiveProcesses -ge 2 -and $job.Contains($owned) -and $job.Contains($ownedChild) -and -not $job.Contains($other)) 'Private job did not contain exact root/child only'
+            Require (-not $other.HasExited -and -not $owned.HasExited) 'Synthetic containment root/sentinel exited prematurely'
+            Expect-Failure {$job.StartOwned($hostExe,'-NoProfile',$ownedRoot,(Join-Path $ownedRoot 'extra-out.log'),(Join-Path $ownedRoot 'extra-err.log'))} 'Job already has a root process'
+            $control=[BurnCloudPilot.ThermalGuardControl]::new($job,50,350)
+            Require ($control.Guard.WaitReady(1500)) 'Synthetic job watchdog not ready'
+            $control.FailRead=$true
+            Require ($control.Guard.Token.WaitHandle.WaitOne(2500)) 'Synthetic owned-job watchdog did not cancel'
+            Require ($control.Guard.Snapshot().termination_succeeded -and $job.TerminateAndWait(5000) -and $owned.WaitForExit(5000) -and $ownedChild.WaitForExit(5000) -and $job.ActiveProcesses -eq 0 -and -not $other.HasExited) 'Owned job termination did not stop root/child or touched unrelated sentinel';$passes++
+        } finally {
+            if ($null -ne $control) {$control.Dispose()}
+            if ($null -ne $job) {$job.Dispose()}
+            if ($null -ne $owned) {$owned.Dispose()}
+            if ($null -ne $ownedChild) {$ownedChild.Dispose()}
+            if ($null -ne $other) {if (-not $other.HasExited) {$other.Kill();$null=$other.WaitForExit(5000)};$other.Dispose()}
+        }
+        $closeRoot=Join-Path $root 'job-close';[IO.Directory]::CreateDirectory($closeRoot)|Out-Null
+        $job=New-Object BurnCloudPilot.DurabilityJob;$owned=$null
+        try {
+            $owned=$job.StartOwned($hostExe,'-NoProfile -NonInteractive -Command "Start-Sleep -Seconds 60"',$closeRoot,(Join-Path $closeRoot 'stdout.log'),(Join-Path $closeRoot 'stderr.log'))
+            Require ($job.Contains($owned)) 'Close-on-handle test membership failed'
+        } finally {$job.Dispose()}
+        try {Require ($null -ne $owned -and $owned.WaitForExit(5000)) 'Closing only the private job handle did not stop owned process';$passes++}
+        finally {if ($null -ne $owned) {$owned.Dispose()}}
+    }
     # Exact synthetic Worker terminal/owner evidence; no GPU or network.
     $alias='cuda-pilot-chat:latest'
     $usage='{"prompt_tokens":11,"completion_tokens":3,"total_tokens":14,"prompt_tokens_details":{"cached_tokens":0,"audio_tokens":0},"completion_tokens_details":{"reasoning_tokens":0,"audio_tokens":0,"accepted_prediction_tokens":0,"rejected_prediction_tokens":0}}'
@@ -431,6 +553,9 @@ try {
     Require ($visible.result -eq 'fail' -and $visible.separate_thinking_present) 'Separate thinking incorrectly passed'
     Require (($visible | ConvertTo-Json -Compress) -notmatch 'sensitive synthetic thought') 'Separate reasoning leaked'
     $passes++
+    $thermalParameter=@($ast.ParamBlock.Parameters | Where-Object {$_.Name.VariablePath.UserPath -eq 'ThermalLimitC'})
+    Require ($thermalParameter.Count -eq 1 -and $null -eq $thermalParameter[0].DefaultValue -and $thermalParameter[0].Extent.Text -match 'ValidateRange\(60,80\)' -and
+        $ast.Extent.Text -match 'DurabilityEvidence -and -not \$PSBoundParameters.ContainsKey\(''ThermalLimitC''\)') 'Explicit owner thermal threshold guard missing';$passes++
     $thermal=Parse-DurabilityThermal '0, 71, 122.18' 83
     Require ($thermal.temperature_c -eq 71 -and $thermal.power_w -eq 122.18) 'Physical sensor parser mismatch';$passes++
     Require ($null -eq (Parse-DurabilityThermal '0, 75, N/A' 83).power_w) 'Unsupported power must not be invented';$passes++
@@ -441,16 +566,100 @@ try {
     $checkpointRoot=Join-Path $root 'durability-control'
     [IO.Directory]::CreateDirectory($checkpointRoot)|Out-Null
     $id=[ordered]@{source_sha=('a'*40);binary_sha256=('b'*64);chat_sha256=('c'*64);embedding_sha256=('d'*64);engine_sha256=('e'*64)}
-    $snapshot=[ordered]@{elapsed_seconds=60.1;cycles=10;output_tokens=640;embedding_tokens=33;gpu_samples=5;temperature_c=70;temperature_peak_c=72;thermal_sample_elapsed_seconds=58.0;maximum_thermal_gap_seconds=15.2;power_w=110.5;power_peak_w=115.2;device_peak_mib=4000;chat_min_dedicated_bytes=3000000000L;embed_min_dedicated_bytes=200000000L;untrusted='must not leak'}
+    $snapshot=[ordered]@{elapsed_seconds=60.1;cycles=10;chat_input_tokens=250;output_tokens=640;embedding_tokens=30;gpu_samples=5;temperature_c=70;temperature_peak_c=70;thermal_sample_elapsed_seconds=59.6;maximum_thermal_gap_seconds=12.0;power_w=110.5;power_peak_w=110.5;device_peak_mib=4000;chat_min_dedicated_bytes=3000000000L;embed_min_dedicated_bytes=200000000L;untrusted='must not leak'}
+    function Synthetic-RequestRows([int]$Start,[double]$End) {
+        for ($j=1;$j -le 10;$j++) {
+            $ms=$End*1000.0-(10-$j)*6000.0
+            $g=$null
+            if ($j % 2 -eq 0) {
+                $g=[ordered]@{observed_ms=$ms-500;temperature_c=70;power_w=110.5;chat_dedicated_bytes=3000000000L;embed_dedicated_bytes=200000000L;device_used_mib=4000}
+            }
+            [ordered]@{cycle=($Start+$j);chat_end_ms=($ms-2000);chat_wall_ms=1000;chat_input_tokens=25;chat_output_tokens=64;
+                chat_eval_ns=640000000L;embed_end_ms=($ms-1000);embed_wall_ms=12;embed_input_tokens=3;cycle_end_ms=$ms;chat_gpu_layers=37;embed_gpu_layers=7;owned_engine_processes=2;non_thinking_observed=$true;gpu=$g}
+        }
+    }
+    $snapshot.observations=@(Synthetic-RequestRows 0 60.1)
     $a=Write-DurabilityCheckpoint $checkpointRoot 1 ('0'*64) $snapshot $id
-    $snapshot.elapsed_seconds=120.2;$snapshot.cycles=20;$snapshot.thermal_sample_elapsed_seconds=118.0
+    $snapshot.elapsed_seconds=120.2;$snapshot.cycles=20;$snapshot.chat_input_tokens=500;$snapshot.output_tokens=1280;$snapshot.embedding_tokens=60;$snapshot.gpu_samples=10;$snapshot.thermal_sample_elapsed_seconds=119.7;$snapshot.maximum_thermal_gap_seconds=12.1
+    $snapshot.observations=@(Synthetic-RequestRows 10 120.2)
     $b=Write-DurabilityCheckpoint $checkpointRoot 2 $a $snapshot $id
     $one=Join-Path $checkpointRoot 'checkpoint-0001.json';$two=Join-Path $checkpointRoot 'checkpoint-0002.json'
     $r=[IO.File]::ReadAllText($two)|ConvertFrom-Json
     Require ($r.previous_sha256 -ceq $a -and $a -ceq (Get-FileHash $one -Algorithm SHA256).Hash.ToLowerInvariant() -and $b -ceq (Get-FileHash $two -Algorithm SHA256).Hash.ToLowerInvariant() -and $r.scope -match 'incomplete' -and -not $r.PSObject.Properties['untrusted']) 'Incomplete checkpoint chain or whitelist mismatch';$passes++
+    Require ($r.schema -eq 2 -and @($r.observations).Count -eq 10 -and $r.observations[0].cycle -eq 11 -and $r.observations[9].cycle -eq 20 -and
+        $r.observations[9].gpu.chat_dedicated_bytes -eq 3000000000L -and $null -eq $r.observations[0].gpu -and $r.observations[3].chat_output_tokens -eq 64) 'Per-request and physical sample observations missing';$passes++
     Expect-Failure {Write-DurabilityCheckpoint $checkpointRoot 2 $a $snapshot $id} 'exist'
+    if ($CrossCheckWithPython) {
+        $auditScript=Join-Path $PSScriptRoot 'verify-native-gpu-durability.py'
+        $fixtureAudit='import pathlib,runpy,sys; m=runpy.run_path(sys.argv[1]); a=m["ObservationAudit"]({"observed_ms":0,"temperature_c":60,"power_w":100.0},83); [a.checkpoint(m["obj"](pathlib.Path(p).read_bytes())) for p in sys.argv[2:]]; assert (a.cycles,a.samples,a.output,a.embedding)==(20,10,1280,60)'
+        $fixtureAudit | & python - $auditScript $one $two
+        Require ($LASTEXITCODE -eq 0) 'Independent Python rejected exact PowerShell per-request observations';$passes++
+    }
+    $saved=$snapshot.observations
+    $snapshot.observations=@()
+    Expect-Failure {Write-DurabilityCheckpoint $checkpointRoot 3 $b $snapshot $id} 'Invalid durability per-cycle batch'
+    $snapshot.observations=$saved;$snapshot.observations[0]['content']='synthetic private text'
+    Expect-Failure {Write-DurabilityCheckpoint $checkpointRoot 3 $b $snapshot $id} 'Invalid durability per-cycle schema'
+    $snapshot.observations[0].Remove('content')
+    $snapshot.observations[-1].cycle=21
+    Expect-Failure {Write-DurabilityCheckpoint $checkpointRoot 3 $b $snapshot $id} 'Durability batch does not match checkpoint terminal'
+    $snapshot.observations[-1].cycle=20
+    $snapshot.observations[1].gpu['address']='synthetic address'
+    Expect-Failure {Write-DurabilityCheckpoint $checkpointRoot 3 $b $snapshot $id} 'Invalid durability GPU observation'
+    $snapshot.observations[1].gpu.Remove('address')
+    $snapshot.observations[1].chat_gpu_layers=36
+    Expect-Failure {Write-DurabilityCheckpoint $checkpointRoot 3 $b $snapshot $id} 'Invalid durability request observation'
+    $snapshot.observations[1].chat_gpu_layers=37
+    $initial=[ordered]@{index=0;name='synthetic 3060';driver='621.24';compute_capability='8.6';total_mib=12288;used_mib=978}
+    $measured=[ordered]@{index=0;name='synthetic 3060';driver='621.24';compute_capability='8.6';total_mib=12288;used_mib=1000}
+    Check-DurabilityDevice $initial $measured -RequireRestored;$passes++
+    $measured.used_mib=1200
+    Expect-Failure {Check-DurabilityDevice $initial $measured -RequireRestored} 'original device baseline'
+    $measured.driver='different'
+    Expect-Failure {Check-DurabilityDevice $initial $measured} 'identity changed'
     $snapshot.gpu_samples=0
     Expect-Failure {Write-DurabilityCheckpoint $checkpointRoot 3 $b $snapshot $id} 'Invalid incomplete durability observation'
+    # Exercise the real full-day producer loop in a deliberately short,
+    # synthetic isolated fixture; do not execute the pilot entrypoint.
+    & {
+        $DurabilityEvidence=$true;$ThermalLimitC=80
+        $script:work=Join-Path $root 'durability-loop-control'
+        [IO.Directory]::CreateDirectory($script:work)|Out-Null
+        $script:chatPin='c'*64;$script:embedPin='d'*64
+        $device=[ordered]@{index=0;name='synthetic 3060';driver='621.24';compute_capability='8.6';total_mib=12288;used_mib=1000}
+        $script:report=[ordered]@{source_sha=('a'*40);binary_sha256=('b'*64);engine=@{executable_sha256=('e'*64)};
+            chat=@{process_id=1;gpu_layers=37};embedding=@{process_id=2;gpu_layers=7};device_before=$device}
+        function Json-Api($Path,$Body=$null,[int]$DeadlineMilliseconds=0) {
+            Require ($DeadlineMilliseconds -gt 0 -and $DeadlineMilliseconds -le 10000) 'Synthetic durability request lacks live thermal bounded deadline'
+            if ($Path -eq '/api/generate') { Require ($Body.think -is [bool] -and -not $Body.think) 'Hard thinking disabled in durability workload'; Start-Sleep -Milliseconds 25; return [pscustomobject]@{done=$true;response='synthetic';eval_count=5;eval_duration=50000000;prompt_eval_count=11} }
+            if ($Path -eq '/api/embed') { Start-Sleep -Milliseconds 25; $v=New-Object 'double[]' 384; $v[0]=1.0; return [pscustomobject]@{embeddings=@($v,$v);prompt_eval_count=7} }
+            if ($Path -eq '/api/ps') { return [pscustomobject]@{models=@(
+                [pscustomobject]@{name='test-chat:latest';digest=$script:chatPin;engine_gpu_layers=37;engine_total_layers=37},
+                [pscustomobject]@{name='test-embed:latest';digest=$script:embedPin;engine_gpu_layers=7;engine_total_layers=7})} }
+            throw 'Unexpected synthetic durability API path'
+        }
+        function Children { 1;2 }
+        function GpuMemory($ProcessId) { return @{dedicated_bytes=if($ProcessId -eq 1){3000000000L}else{200000000L}} }
+        function Device { return $device }
+        function Read-DurabilityThermal($Limit) { return @{temperature_c=70;power_w=100.5} }
+        Run-GpuEndurance 'test-chat' 'test-embed' 1
+        $e=$script:report.endurance
+        $chunks=@(Get-ChildItem -LiteralPath (Join-Path $script:work 'durability-checkpoints') -Filter 'checkpoint-*.json' | Sort-Object Name)
+        $rows=@(foreach($chunk in $chunks) { ([IO.File]::ReadAllText($chunk.FullName)|ConvertFrom-Json).observations })
+        Require ($e.result -eq 'pass' -and $rows.Count -eq $e.completed_cycles -and $e.completed_cycles -gt 0 -and
+            $rows[0].cycle -eq 1 -and $rows[-1].cycle -eq $e.completed_cycles -and $e.output_tokens -eq 5*$rows.Count -and
+            $e.embedding_tokens -eq 7*$rows.Count -and $e.chat_input_tokens -eq 11*$rows.Count -and $e.initial_thermal.temperature_c -eq 70 -and
+            $rows[-1].chat_gpu_layers -eq 37 -and $rows[-1].embed_gpu_layers -eq 7) 'Synthetic actual durability loop evidence mismatch'
+        if ($CrossCheckWithPython) {
+            $auditScript=Join-Path $PSScriptRoot 'verify-native-gpu-durability.py'
+            $partial=Join-Path $script:work 'incomplete-synthetic.json'
+            [IO.File]::WriteAllText($partial,($e|ConvertTo-Json -Depth 6), (New-Object Text.UTF8Encoding($false)))
+            $fixtureAudit='import pathlib,runpy,sys; m=runpy.run_path(sys.argv[1]); e=m["obj"](pathlib.Path(sys.argv[2]).read_bytes()); a=m["ObservationAudit"](e["initial_thermal"],80); [a.checkpoint(m["obj"](p.read_bytes())) for p in sorted(pathlib.Path(sys.argv[3]).glob("checkpoint-*.json"))]; a.final(e); assert a.cycles==e["completed_cycles"]'
+            $fixtureAudit | & python - $auditScript $partial (Join-Path $script:work 'durability-checkpoints')
+            Require ($LASTEXITCODE -eq 0) 'Independent Python rejected actual synthetic producer loop'
+        }
+    }
+    $passes++
     # Exercise diagnostic-only subprocess/ACL/redirect paths with the local
     # PowerShell executable, which rejects the official llama-server flags.
     # This checks actual process logging and cleanup, not a GPU or upstream.
