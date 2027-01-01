@@ -75,15 +75,25 @@ impl DeploymentCode {
         if let Some(problem) = error.downcast_ref::<DeploymentProblem>() {
             return problem.code;
         }
-        if error.chain().any(|cause| {
-            cause
-                .downcast_ref::<std::io::Error>()
-                .is_some_and(|io| io.kind() == std::io::ErrorKind::StorageFull)
-        }) {
+        if storage_exhausted(error) {
             return Self::Storage;
         }
         fallback
     }
+}
+
+// Caller quotas can be exhausted after a successful free-space snapshot.
+// Keep the typed OS error, never classify storage from a raw error string or
+// mislabel an unrelated permission denial as a capacity problem.
+fn storage_exhausted(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause.downcast_ref::<std::io::Error>().is_some_and(|io| {
+            matches!(
+                io.kind(),
+                std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded
+            )
+        })
+    })
 }
 
 #[derive(Debug)]
@@ -148,10 +158,7 @@ impl ModelTransferFailure {
         // Classify only typed observed causes. A declined request could be
         // expired, revoked or otherwise refused; do not invent a reason.
         let code = error.downcast_ref::<DeploymentProblem>().map(|p| p.code);
-        let (code, next_step) = if error.chain().any(|e| {
-            e.downcast_ref::<std::io::Error>()
-                .is_some_and(|e| e.kind() == std::io::ErrorKind::StorageFull)
-        }) || code == Some(DeploymentCode::Storage)
+        let (code, next_step) = if storage_exhausted(error) || code == Some(DeploymentCode::Storage)
         {
             (
                 "insufficient-storage",
@@ -572,6 +579,42 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn storage_quota_failure_is_typed_not_guessed_from_text() {
+        let id = "f".repeat(64);
+        let error = anyhow::Error::new(std::io::Error::new(
+            std::io::ErrorKind::QuotaExceeded,
+            "private-volume-name",
+        ))
+        .context("private path");
+        assert_eq!(
+            DeploymentCode::observed(&error, DeploymentCode::NoSource),
+            DeploymentCode::Storage
+        );
+        let value = serde_json::to_value(
+            ModelTransferFailure::observed(&id, ModelReceiveStage::Transfer, &error, false)
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(value["code"], "insufficient-storage");
+        assert_eq!(value["next_step"], "check-caller-storage-and-retain-cache");
+        assert!(!value.to_string().contains("private"));
+        let unrelated = anyhow::Error::new(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "quota exceeded",
+        ));
+        assert_eq!(
+            DeploymentCode::observed(&unrelated, DeploymentCode::NoSource),
+            DeploymentCode::NoSource
+        );
+        let value = serde_json::to_value(
+            ModelTransferFailure::observed(&id, ModelReceiveStage::Transfer, &unrelated, false)
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(value["code"], "acquisition-failed");
     }
 
     #[test]
