@@ -746,8 +746,78 @@ impl BrowserInstall {
     }
 }
 
-/// Status is limited to public counters, never raw source identities, tokens,
-/// paths, arbitrary messages or error strings.
+/// Only the typed numeric projection of the local verified-piece window.
+/// Never copy raw health objects: they may later acquire source identifiers.
+/// Inconsistent or missing observations are unknown, rather than zero.
+fn public_archive_health(value: &serde_json::Value) -> Option<serde_json::Value> {
+    let h = value.get("verified_route_health")?;
+    let elapsed = h.get("observed_elapsed_ms")?.as_u64()?;
+    let window = h.get("recent_window_ms")?.as_u64()?;
+    let bytes = h.get("peer_bytes")?.as_u64()?;
+    let recent = h.get("recent_peer_bytes")?.as_u64()?;
+    let overall = h.get("overall_bps")?.as_u64()?;
+    let rate = h.get("recent_bps")?.as_u64()?;
+    let gap = h.get("current_gap_ms")?.as_u64()?;
+    let max = h.get("max_gap_ms")?.as_u64()?;
+    let time = |name: &str| -> Option<Option<u64>> {
+        let v = h.get(name)?;
+        if v.is_null() {
+            Some(None)
+        } else {
+            v.as_u64().map(Some)
+        }
+    };
+    let first = time("first_verified_ms")?;
+    let last = time("last_verified_ms")?;
+    let routes = h.get("recent_sampled_route_bytes")?;
+    let direct = routes.get("direct")?.as_u64()?;
+    let relay = routes.get("relay")?.as_u64()?;
+    let unknown = routes.get("unknown")?.as_u64()?;
+    let completed = value.get("completed")?.as_u64()?;
+    let total = value.get("total")?.as_u64()?;
+    let origin = value.get("origin_bytes")?.as_u64()?;
+    let reused = value.get("reused_bytes")?.as_u64()?;
+    let bps = |n: u64, ms: u64| -> Option<u64> {
+        if ms == 0 {
+            return (n == 0).then_some(0);
+        }
+        ((n as u128) * 1000 / (ms as u128)).try_into().ok()
+    };
+    if origin != 0
+        || completed > total
+        || bytes.checked_add(reused)? != completed
+        || bytes != value.get("peer_bytes")?.as_u64()?
+        || elapsed < value.get("elapsed_ms")?.as_u64()?
+        || window != elapsed.min(120_000)
+        || recent > bytes
+        || direct.checked_add(relay)?.checked_add(unknown)? != recent
+        || overall != bps(bytes, elapsed)?
+        || rate != bps(recent, window)?
+        || gap > max
+        || max > elapsed
+    {
+        return None;
+    }
+    let valid_time = match (first, last) {
+        (None, None) => bytes == 0 && gap == elapsed && max == elapsed,
+        (Some(first), Some(last)) => {
+            bytes > 0 && first <= last && last <= elapsed && gap == elapsed - last && max >= first
+        }
+        _ => false,
+    };
+    if !valid_time {
+        return None;
+    }
+    Some(
+        json!({"observed_elapsed_ms":elapsed,"recent_window_ms":window,"peer_bytes":bytes,
+        "recent_peer_bytes":recent,"overall_bps":overall,"recent_bps":rate,
+        "first_verified_ms":first,"last_verified_ms":last,"current_gap_ms":gap,"max_gap_ms":max,
+        "recent_sampled_route_bytes":{"direct":direct,"relay":relay,"unknown":unknown}}),
+    )
+}
+
+/// Status is limited to public counters and fixed stages, never raw source
+/// identities, tokens, paths, arbitrary messages or error strings.
 pub(crate) fn public_transfer(value: &serde_json::Value) -> serde_json::Value {
     let mut routes = [0u64; 3];
     if let Some(sources) = value["sources"].as_array() {
@@ -758,7 +828,32 @@ pub(crate) fn public_transfer(value: &serde_json::Value) -> serde_json::Value {
             }
         }
     }
+    let status = value["status"].as_str().filter(|s| {
+        matches!(
+            *s,
+            "finding peers"
+                | "verified piece table"
+                | "downloading verified pieces"
+                | "retrying interrupted peer stream serially"
+                | "retrying piece on another source"
+                | "switching stalled serial peer to verified alternate"
+                | "verifying sha256 digest"
+                | "using verified local weight"
+                | "success"
+                | "interrupted"
+        )
+    });
+    let elapsed = value["elapsed_ms"].as_u64();
+    let handoffs = value["serial_source_handoffs"].as_u64().filter(|n| *n <= 8);
+    let last_handoff = value["last_serial_handoff_ms"].as_u64();
+    let handoff_observation = match (handoffs, last_handoff, elapsed) {
+        (Some(0), None, Some(_)) => Some(0),
+        (Some(n), Some(t), Some(elapsed)) if n > 0 && t <= elapsed => Some(n),
+        _ => None,
+    };
     json!({
+        "status":status,"elapsed_ms":elapsed,"verified_route_health":public_archive_health(value),
+        "serial_source_handoffs":handoff_observation,
         "total":value["total"].as_u64().unwrap_or(0),
         "completed":value["completed"].as_u64().unwrap_or(0),
         "peer_bytes":value["peer_bytes"].as_u64().unwrap_or(0),

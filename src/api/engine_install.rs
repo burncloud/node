@@ -681,4 +681,34 @@ mod tests {
         assert_eq!(safe["sampled_route_bytes"]["direct"], 10);
         assert!(!safe.to_string().contains("private"));
     }
+    #[test]
+    fn archive_progress_exposes_only_consistent_verified_stall_and_handoff_counters() {
+        let mut raw = json!({"total":40,"completed":14,"peer_bytes":10,"origin_bytes":0,"reused_bytes":4,
+            "elapsed_ms":60000,"speed_bps":0,"peers":1,"status":"downloading verified pieces",
+            "serial_source_handoffs":1,"last_serial_handoff_ms":30000,
+            "sources":[{"node_id":"private-node","sampled_route_bytes":{"direct":10}}],
+            "verified_route_health":{"observed_elapsed_ms":60000,"recent_window_ms":60000,
+                "peer_bytes":10,"recent_peer_bytes":10,"overall_bps":0,"recent_bps":0,
+                "first_verified_ms":1000,"last_verified_ms":1000,"current_gap_ms":59000,"max_gap_ms":59000,
+                "recent_sampled_route_bytes":{"direct":10,"relay":0,"unknown":0,"address":"private-route"},
+                "private":"private-ticket"}});
+        let valid = public_transfer(&raw);
+        assert_eq!(valid["status"], "downloading verified pieces");
+        assert_eq!(valid["serial_source_handoffs"], 1);
+        assert_eq!(valid["verified_route_health"]["current_gap_ms"], 59000);
+        assert!(!valid.to_string().contains("private"));
+        raw["verified_route_health"]["recent_bps"] = json!(1);
+        assert!(public_transfer(&raw)["verified_route_health"].is_null());
+        raw["verified_route_health"]["recent_bps"] = json!(0);
+        raw["verified_route_health"]["recent_sampled_route_bytes"]["direct"] = json!(11);
+        assert!(public_transfer(&raw)["verified_route_health"].is_null());
+        raw["verified_route_health"]["recent_sampled_route_bytes"]["direct"] = json!(10);
+        raw["origin_bytes"] = json!(1);
+        assert!(public_transfer(&raw)["verified_route_health"].is_null());
+        raw["origin_bytes"] = json!(0);
+        raw["last_serial_handoff_ms"] = json!(60001);
+        assert!(public_transfer(&raw)["serial_source_handoffs"].is_null());
+        raw["status"] = json!("private-src");
+        assert!(public_transfer(&raw)["status"].is_null());
+    }
 }

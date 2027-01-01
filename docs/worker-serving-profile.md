@@ -95,3 +95,35 @@ was 15 (Q4_K_M). The separate public tokenizer reference matched the
 11,422,654-byte independent SHA and its 26 added-token strings. This is a
 bounded engineering metadata inspection, not a new full model download,
 a customer-side origin transfer, or full rescan of that remote weight.
+
+
+### CUDA shared-intake temperature boundary (D20/T09)
+
+A full-GPU-required Worker using the verified CUDA13 backend must observe
+exactly one native NVIDIA device at index 0. The built-in new-shared-intake
+limit is 80°C; an owner may explicitly lower it with a canonical integer
+`BURNCLOUD_WORKER_CUDA_THERMAL_LIMIT_C` (50–80). This does not adjust a driver
+setting, voltage, fan, clock or power limit. CPU and other backend policies
+are unchanged; they do not claim this CUDA telemetry protection.
+
+A fresh bounded read-only `nvidia-smi` temperature observation is required
+before the shared warm-up and again before readiness. During an open shared
+epoch a process-local monitor checks every five seconds, with a maximum
+three-second probe and a fifteen-second freshness bound checked before
+accepting any new shared request. A missing, malformed, stale or at/above
+limit observation revokes that epoch even without incoming Router traffic;
+the same admission lock refuses subsequent old-epoch reservations. Cooling
+does not reopen intake. A new explicit owner activation with verified
+warm-up and fresh safe readings is required. Late samples cannot clear a
+latched fault or revoke a newer epoch. The owner-local consent screen shows
+only the fixed telemetry state, threshold and last temperature, not a
+GPU identifier, path, credential or raw command output.
+
+**Scope:** this closes new shared admission. Already admitted work may
+finish and ordinary local work is not stopped; this is not an emergency
+device shutdown, driver protection, a guarantee against overheating, or
+proof of 24-hour physical GPU durability. Physical thermal guard acceptance
+requires the separately authorized exact-candidate test and safe owner
+threshold; never deliberately overheat the GPU. Synthetic tests use the
+actual admission gate with injected temperature observations, not modified
+driver settings or a physical GPU.

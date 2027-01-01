@@ -87,9 +87,14 @@ the bitmap or increase verified bytes; the complete alternate piece
 must hash against the same table. The alternate is preferred serially
 until it fails, at most one strategic switch per piece and at most eight
 per acquisition. Existing actual transport retry budgets still apply.
-No change for unpinned/hybrid/engine transfers, a receiver rate cap,
-multiple configured streams, or a single reachable source; no origin,
-new rendezvous or unauthorized relay is introduced.
+The same bounded, single-stream alternate applies to an isolated receive-only
+official archive fetch (or approved fixed file) with independently pinned
+catalog identity and a live verified table from each distinct source. Its
+archive progress now emits elapsed observations while stalling. It does not
+mint a model task ID, register a model, activate an engine or bypass final
+full-file verification. No change for unpinned/hybrid transfers, a receiver
+rate cap, multiple configured streams, or a single reachable source; no
+origin, new rendezvous or unauthorized relay is introduced.
 
 The new `serial_source_handoffs` and `last_serial_handoff_ms` report
 observed scheduling decisions, not corroborated remote failures.
@@ -109,4 +114,18 @@ recomputed 120s rolling windows after 300s, >=524288 B/s both overall
 and recent, <=60s progress gap, exact SHA, one stream and zero origin.
 It is an explicit long engineering profile rather than an additional
 300s in every ordinary build; the shorter real loopback switch is
-required in native CPU CI. Field D13/D15/D16 remain open.
+required in native CPU CI. The separately pinned 31,226,193-byte original
+official Windows Vulkan archive is also tested through the actual archive
+receiver CLI, with two independent authenticated loopback sources: the first
+serves 4 MiB then PENDING, the alternate provides the same pinned table,
+only one piece stream is active, the export must match the whole SHA and
+exact bytes, and zero origin or persisted source capability is accepted.
+The native Windows test reuses the already fetched official fixture and
+runs when the scheduler or its test changes (and on frozen release runs).
+The engine installation panel now uses the same verified recent-rate and
+stall warning as the model transfer view. Its public receipt projects only
+consistent numeric observations and fixed stages; no raw source identity,
+path or bearer capability. It distinguishes a verified alternate switching
+decision from current goodput and never claims an engine was launched.
+The controlled file transfer is not an engine activation or a GPU test.
+Field D13/D15/D16 remain open.

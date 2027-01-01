@@ -1091,6 +1091,7 @@ async fn local_resource_task(store: &Store, c: &Content) -> Result<String> {
 struct LockedTransfer<'a> {
     _guard: &'a std::fs::File,
     resource_task_id: Option<&'a str>,
+    independently_pinned_receive: bool,
     stage: Option<&'a mut ModelReceiveStage>,
 }
 impl LockedTransfer<'_> {
@@ -1169,6 +1170,7 @@ impl Network {
                 LockedTransfer {
                     _guard: &lock,
                     resource_task_id: resource_task_id.as_deref(),
+                    independently_pinned_receive: pin.is_some(),
                     stage: Some(&mut stage),
                 },
             )
@@ -1220,6 +1222,10 @@ impl Network {
     ) -> Result<()> {
         let list = tickets(links)?;
         ensure!(
+            self.service.0.isolated_engine && self.service.0.receive_only,
+            "official archive reception requires its separate receive-only cache"
+        );
+        ensure!(
             !list.is_empty()
                 && list.iter().all(|t| t.content.layout.is_legacy()
                     && t.content.digest == expected_digest
@@ -1234,7 +1240,24 @@ impl Network {
             digest: expected_digest.to_owned(),
             ..Model::default()
         };
-        self.run(store, &label, list, None, tx).await
+        // Separate receipt stays archive-only; the pinned scheduler may
+        // report a verified-byte stall and switch to an already authorized
+        // alternate without inventing a model task ID or relaxing its hash.
+        let lock = store.transfer_lock(expected_digest)?;
+        self.run_with_lock(
+            store,
+            &label,
+            list,
+            None,
+            tx,
+            LockedTransfer {
+                _guard: &lock,
+                resource_task_id: None,
+                independently_pinned_receive: true,
+                stage: None,
+            },
+        )
+        .await
     }
 
     /// Explicit tickets must refer to the registry content. Stored contacts
@@ -1329,6 +1352,7 @@ impl Network {
             LockedTransfer {
                 _guard: &lock,
                 resource_task_id: None,
+                independently_pinned_receive: false,
                 stage: None,
             },
         )
@@ -1567,7 +1591,7 @@ impl Network {
                 index: &index,
                 tx,
                 phases: &phases,
-                report_stall: transfer.resource_task_id.is_some(),
+                report_stall: transfer.independently_pinned_receive,
             };
             transfer.enter(ModelReceiveStage::Transfer);
             job.run(&mut partial, &mut p, seeds, discovery, deadline)
