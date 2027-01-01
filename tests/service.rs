@@ -1445,7 +1445,7 @@ async fn explicit_desktop_windows_manual_fallback_keeps_loopback_ui_alive() -> R
     // Windows without launching a real Explorer/browser from a CI account.
     // Only the child sees the deliberately nonstandard SystemRoot.
     for explicit in [false, true] {
-        let root = tempfile::tempdir()?;
+        let root = tempfile::Builder::new().prefix("奔云 Desktop ").tempdir()?;
         let mut cmd = Command::new(EXE);
         for key in std::env::vars_os().map(|(name, _)| name) {
             let var = key.to_string_lossy().to_ascii_lowercase();
