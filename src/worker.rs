@@ -1,6 +1,6 @@
 //! Opt-in authenticated same-host Router worker. No remote administration.
 //! A new process never restores shared consent from local intake defaults.
-use crate::admission::{Admission, MAX_OWNER_LEASE_SECONDS};
+use crate::admission::{Admission, MAX_OWNER_LEASE_SECONDS, SharedAvailability};
 use crate::worker_recovery::{Cache, Lookup, Refusal};
 use crate::{
     api::{self, App},
@@ -1321,12 +1321,12 @@ fn readiness_binding(
 }
 
 async fn models(State(worker): State<Worker>) -> Json<Value> {
-    // Do potentially asynchronous capacity observation first. Then obtain
-    // the active binding; recheck the same epoch after projecting the live
-    // profile so a concurrent revoke/rewarm cannot publish an unbound model.
-    let capacity = worker.trace_capacity().await;
+    // Obtain the active binding, then sample attempt capacity. Recheck the
+    // profile, thermal guard and same owner epoch after the last await so a
+    // concurrent revoke/rewarm cannot publish an unbound identity.
     let active = worker.current().await.ok();
-    let ready_active = active.and_then(|a| {
+    let capacity = worker.trace_capacity().await;
+    let live_active = active.and_then(|a| {
         if !capacity.is_none_or(TraceCapacity::available) {
             return None;
         }
@@ -1350,19 +1350,37 @@ async fn models(State(worker): State<Worker>) -> Json<Value> {
                 binding["serving_profile_sha256"].as_str() != Some(expected.as_str())
             })
             || worker.check_thermal(a.epoch).is_err()
-            || !worker.0.engine.admission().shared_available(a.epoch)
         {
             return None;
         }
-        Some((a, binding))
+        let availability = worker.0.engine.admission().shared_availability(a.epoch);
+        if availability == SharedAvailability::Closed {
+            return None;
+        }
+        Some((a, binding, availability))
     });
+    // Queue saturation is not a loss of the verified local identity. This
+    // separate authenticated observation never admits a job or authorizes
+    // a Router heartbeat; a trusted verifier must independently bind an
+    // existing actual GPU receipt and decide its own heartbeat policy.
+    let liveness = live_active.as_ref().map(|(_, binding, availability)| {
+        json!({"schema":1,"state":if *availability == SharedAvailability::Dispatchable {
+            "dispatchable"
+        } else {
+            "queue_saturated"
+        },"binding":binding})
+    });
+    // Preserve the existing ready=false / null readiness / empty data
+    // contract whenever the Worker cannot presently accept another job.
+    let ready_active = live_active
+        .filter(|(_, _, availability)| *availability == SharedAvailability::Dispatchable);
     let ready = ready_active.is_some();
-    let binding = ready_active.as_ref().map(|(_, binding)| binding.clone());
+    let binding = ready_active.as_ref().map(|(_, binding, _)| binding.clone());
     let (schema, data) = match &worker.0.config.mode {
-        Mode::Chat => (1, ready_active.map_or_else(|| json!([]), |(a, _)| json!([{
+        Mode::Chat => (1, ready_active.map_or_else(|| json!([]), |(a, _, _)| json!([{
             "id":a.model.name,"object":"model","burncloud_model_sha256":a.model.digest
         }]))),
-        Mode::Embedding { dimensions, profile } => (2, ready_active.map_or_else(|| json!([]), |(a, _)| json!([{
+        Mode::Embedding { dimensions, profile } => (2, ready_active.map_or_else(|| json!([]), |(a, _, _)| json!([{
             "id":a.model.name,"object":"model","burncloud_model_sha256":a.model.digest,
             "burncloud_modality":"embedding","burncloud_embedding_dimensions":dimensions,
             "burncloud_serving_profile_sha256":profile
@@ -1371,7 +1389,7 @@ async fn models(State(worker): State<Worker>) -> Json<Value> {
     let mut result = json!({"object":"list","ready":ready,"burncloud_readiness_schema":schema,
         "burncloud_model_pin_required":worker.0.config.require_model_pin,"burncloud_gpu_required":worker.0.config.require_full_gpu,
         "burncloud_verified_serving_profile_sha256":binding.as_ref().and_then(|v|v["serving_profile_sha256"].as_str()),
-        "burncloud_readiness_observation":binding,"data":data});
+        "burncloud_readiness_observation":binding,"burncloud_liveness_observation":liveness,"data":data});
     if let Some(capacity) = capacity {
         result["burncloud_chat_attempt_capacity"] = json!(capacity);
     }

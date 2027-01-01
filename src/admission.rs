@@ -22,6 +22,15 @@ pub(crate) struct SharedLeaseObservation {
     remaining_ms: Option<u64>,
 }
 
+/// One lock classifies owner authorization and transient queue pressure.
+/// The observation is advisory; real reservations still enforce both.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SharedAvailability {
+    Closed,
+    QueueSaturated,
+    Dispatchable,
+}
+
 #[derive(Clone)]
 pub struct Admission(Arc<Mutex<State>>);
 
@@ -279,9 +288,20 @@ impl Admission {
         state.accepting_new_work && state.accepting_shared_work && state.shared_epoch == epoch
     }
 
-    pub fn shared_available(&self, epoch: u64) -> bool {
+    pub(crate) fn shared_availability(&self, epoch: u64) -> SharedAvailability {
         let state = self.lock();
-        Self::open(&state, epoch) && state.queued < state.queue_capacity
+        if !Self::open(&state, epoch) {
+            SharedAvailability::Closed
+        } else if state.queued >= state.queue_capacity {
+            SharedAvailability::QueueSaturated
+        } else {
+            SharedAvailability::Dispatchable
+        }
+    }
+
+    #[cfg(test)]
+    pub fn shared_available(&self, epoch: u64) -> bool {
+        self.shared_availability(epoch) == SharedAvailability::Dispatchable
     }
 
     /// Check owner consent and freshness, separately from capacity. Requests
@@ -680,11 +700,48 @@ mod tests {
     }
 
     #[test]
+    fn saturated_identity_is_withheld_after_expiry_without_canceling_admitted_work() {
+        let gate = Admission::new(1);
+        let epoch = gate
+            .begin_guarded_shared_activation(0, Some(60))
+            .unwrap()
+            .unwrap();
+        assert!(gate.finish_shared_activation(epoch));
+        let mut held = {
+            let mut state = gate.lock();
+            gate.require_shared(&mut state, epoch).unwrap();
+            let t = gate.reserve(&mut state).unwrap();
+            state.accepted += 1;
+            t
+        };
+        assert_eq!(
+            gate.shared_availability(epoch),
+            SharedAvailability::QueueSaturated
+        );
+        {
+            let mut state = gate.lock();
+            state.shared_lease.as_mut().unwrap().deadline = Instant::now();
+        }
+        assert_eq!(gate.shared_availability(epoch), SharedAvailability::Closed);
+        assert_eq!(gate.snapshot().shared_lease_observation().state, "expired");
+        assert_eq!(gate.snapshot().queued, 1);
+        assert!(!gate.shared_open(epoch));
+        held.start();
+        held.finish(true);
+        assert_eq!(gate.snapshot().completed, 1);
+        assert_eq!(gate.shared_availability(epoch), SharedAvailability::Closed);
+    }
+
+    #[test]
     fn shared_readiness_requires_queue_capacity_and_consent_together() {
         let gate = Admission::new(1);
         let epoch = gate.begin_shared_activation().unwrap();
         assert!(gate.finish_shared_activation(epoch));
         assert!(gate.shared_available(epoch));
+        assert_eq!(
+            gate.shared_availability(epoch),
+            SharedAvailability::Dispatchable
+        );
         let mut ticket = {
             let mut state = gate.lock();
             gate.require_shared(&mut state, epoch).unwrap();
@@ -694,6 +751,14 @@ mod tests {
         };
         assert!(!gate.shared_available(epoch));
         assert!(gate.shared_open(epoch));
+        assert_eq!(
+            gate.shared_availability(epoch),
+            SharedAvailability::QueueSaturated
+        );
+        assert_eq!(
+            gate.shared_availability(epoch.wrapping_add(1)),
+            SharedAvailability::Closed
+        );
         {
             let mut state = gate.lock();
             assert!(Admission::require_shared_capacity(&mut state).is_err());
@@ -703,10 +768,15 @@ mod tests {
         }
         ticket.start();
         assert!(gate.shared_available(epoch));
+        assert_eq!(
+            gate.shared_availability(epoch),
+            SharedAvailability::Dispatchable
+        );
         assert!(Admission::require_shared_capacity(&mut gate.lock()).is_ok());
         gate.revoke_shared();
         assert!(!gate.shared_available(epoch));
         assert!(!gate.shared_open(epoch));
+        assert_eq!(gate.shared_availability(epoch), SharedAvailability::Closed);
         ticket.finish(true);
     }
 }

@@ -113,10 +113,13 @@ def ready(worker,key,expected):
                 and observation['serving_profile_sha256']==r['burncloud_verified_serving_profile_sha256']
                 and observation['gpu_required'] is False and observation['full_gpu_offload_observed'] is False,
                 'embedding CPU readiness observation is incomplete or wrong')
+        require(r.get('burncloud_liveness_observation')=={'schema':1,'state':'dispatchable','binding':observation},
+                'embedding liveness does not match ready binding')
     else:
         require(r['data']==[] and 'burncloud_readiness_observation' in r
                 and r['burncloud_readiness_observation'] is None
-                and r.get('burncloud_verified_serving_profile_sha256') is None,
+                and r.get('burncloud_verified_serving_profile_sha256') is None
+                and 'burncloud_liveness_observation' in r and r['burncloud_liveness_observation'] is None,
                 'closed Worker advertised model, profile or heartbeat observation')
 
 

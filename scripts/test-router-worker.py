@@ -155,12 +155,15 @@ def ready(worker, key, expected=True):
                 and observed["serving_profile_sha256"]==data["burncloud_verified_serving_profile_sha256"]
                 and observed["gpu_required"] is False and observed["full_gpu_offload_observed"] is False,
                 "CPU heartbeat observation does not bind the current verified resident epoch")
+        require(data.get("burncloud_liveness_observation")=={"schema":1,"state":"dispatchable","binding":observed},
+                "dispatchable liveness identity differs from readiness")
         # A local heartbeat observation is not independent GPU or Router proof.
     else:
         require(data.get("data") == [] and "burncloud_readiness_observation" in data
                 and data["burncloud_readiness_observation"] is None
-                and data.get("burncloud_verified_serving_profile_sha256") is None,
-                "unready Worker advertised a model, profile or heartbeat binding")
+                and data.get("burncloud_verified_serving_profile_sha256") is None
+                and "burncloud_liveness_observation" in data and data["burncloud_liveness_observation"] is None,
+                "closed/exhausted Worker advertised a model, profile or heartbeat identity")
     return data
 
 
@@ -495,6 +498,7 @@ def queue_drain_probe(server, worker, key, report):
         before = summary(initial)
         require(before["queue_capacity"]==2, "unexpected owner queue capacity")
         usage_before = shared_usage(server)
+        initial_binding=ready(worker,key)["burncloud_readiness_observation"]
         record = {"prompt_repeats":repeats,"before":before,"observed_overlap":False,
                   "overload_http_status":None,"pause_snapshot":None}
         attempts.append(record)
@@ -523,6 +527,20 @@ def queue_drain_probe(server, worker, key, report):
                     record["overlap_snapshot"] = summary(state)
                     require(state["state"]["accepted"]==before["accepted"]+3,
                             "unexpected admission count during full queue")
+                    status,listing=send(worker,"/v1/models",key=key)
+                    require(status==200,"authenticated overload listing failed")
+                    if listing.get("ready") is True:
+                        # The previously observed full queue drained before
+                        # this independent observation. Do not call it a live
+                        # saturation sample or pause a completed workload.
+                        break
+                    require(listing.get("ready") is False and listing.get("data")==[]
+                            and listing.get("burncloud_readiness_observation") is None
+                            and listing.get("burncloud_verified_serving_profile_sha256") is None
+                            and listing.get("burncloud_liveness_observation")=={"schema":1,"state":"queue_saturated","binding":initial_binding},
+                            "actual saturated listing was not a non-dispatchable same-epoch live identity")
+                    record["saturated_liveness_observed"]=True
+                    saturated_at=time.monotonic()
                     status, data = send(worker,PATH,payload(),key=key)
                     record["overload_http_status"] = status
                     if status == 200:
@@ -533,6 +551,25 @@ def queue_drain_probe(server, worker, key, report):
                     require(status==429 and data.get("error",{}).get("code")=="worker_queue_full"
                             and "usage" not in data, "full shared queue did not return explicit HTTP 429")
                     overload_count = 1
+                    # Natural queue drainage restores dispatchability under
+                    # the same consent, before exercising the independent
+                    # owner pause with the remaining admitted work.
+                    until=time.monotonic()+30
+                    while time.monotonic()<until:
+                        code,listing=send(worker,"/v1/models",key=key)
+                        require(code==200,"authenticated local drain observation failed")
+                        if listing.get("ready") is True:
+                            require(listing.get("burncloud_readiness_observation")==initial_binding
+                                    and listing.get("burncloud_liveness_observation")=={"schema":1,"state":"dispatchable","binding":initial_binding},
+                                    "ordinary queue drain changed the verified process/consent/profile binding")
+                            record["same_epoch_dispatchable_after_drain"]=True
+                            record["saturated_to_dispatchable_ms"]=round((time.monotonic()-saturated_at)*1000)
+                            break
+                        require(listing.get("data")==[] and listing.get("burncloud_readiness_observation") is None
+                                and listing.get("burncloud_liveness_observation")=={"schema":1,"state":"queue_saturated","binding":initial_binding},
+                                "healthy verified queue lost its exact binding before natural drain")
+                        time.sleep(.1)
+                    require(record.get("same_epoch_dispatchable_after_drain") is True,"bounded local queue did not drain")
                     closed = server.checked("/api/admission",{"accepting_new_work":False})
                     record["pause_snapshot"] = summary(closed)
                     require(closed["state"]["accepting_new_work"] is False,
@@ -569,6 +606,9 @@ def queue_drain_probe(server, worker, key, report):
             require(finished["drained"], "paused queue did not drain")
             require(paused["accepted"]==before["accepted"]+3, "unexpected count at owner pause")
             if paused["active"]+paused["queued"]>0:
+                require(record.get("saturated_liveness_observed") is True and record.get("same_epoch_dispatchable_after_drain") is True,
+                        "full queue proof missing authenticated liveness and same-consent drain")
+                record["closed_liveness_absent_after_pause"]=True
                 record["result"] = "actual-full-queue-429-and-inflight-pause-observed"
                 return tokens
             # All completed before owner POST. Restore only explicitly.

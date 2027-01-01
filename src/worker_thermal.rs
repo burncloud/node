@@ -217,8 +217,8 @@ mod tests {
     }
     #[test]
     fn observed_thermal_failure_closes_new_shared_admission_without_auto_reopen() {
-        use crate::admission::Admission;
-        let gate = Admission::new(2);
+        use crate::admission::{Admission, SharedAvailability};
+        let gate = Admission::new(1);
         let g = Guard::new(80);
         let t = Instant::now();
         let old = gate.begin_shared_activation().unwrap();
@@ -231,10 +231,15 @@ mod tests {
             gate.require_shared(&mut s, old).unwrap();
             gate.reserve(&mut s).unwrap()
         };
-        held.start();
+        assert_eq!(
+            gate.shared_availability(old),
+            SharedAvailability::QueueSaturated
+        );
         assert!(!g.record(old, Some(80), t));
         assert!(!g.enforce(&gate, old, t));
         assert!(!gate.shared_open(old));
+        assert_eq!(gate.shared_availability(old), SharedAvailability::Closed);
+        held.start();
         {
             let mut s = gate.lock();
             assert!(gate.require_shared(&mut s, old).is_err());
