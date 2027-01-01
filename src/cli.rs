@@ -72,6 +72,11 @@ enum Command {
     SeedControl(crate::p2p::resident::SeedControl),
     /// Install, verify, preload and run a real smoke inference with a pinned starter
     QuickDeploy(deploy::QuickDeploy),
+    #[cfg(feature = "inference")]
+    #[command(
+        about = "Receive the fixed deployment under independently provisioned device authority"
+    )]
+    ReceiveAuthorized,
     /// Run or verify an explicitly authorized local, non-monetary sharing pilot
     #[command(subcommand)]
     Pilot(crate::pilot::PilotCommand),
@@ -315,6 +320,10 @@ pub async fn run() -> Result<()> {
         return args.run().await;
     }
     #[cfg(feature = "inference")]
+    if let Command::ReceiveAuthorized = command {
+        return crate::p2p::receive_authorized().await;
+    }
+    #[cfg(feature = "inference")]
     if let Command::Engine(args) = command {
         return args.run().await;
     }
@@ -450,6 +459,7 @@ async fn dispatch(client: &Client, command: Command) -> Result<()> {
     match command {
         #[cfg(feature = "inference")]
         Command::Infer(_)
+        | Command::ReceiveAuthorized
         | Command::Engine(_)
         | Command::Artifact(_)
         | Command::SeedOnce(_)

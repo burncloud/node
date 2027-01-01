@@ -1,14 +1,22 @@
-//! Node-local receive authorization lifecycle. No production adapter: only an
-//! authenticated resource-service adapter may supply a VerifiedGrant. A
+//! Node-local receive authorization lifecycle. Only an authenticated
+//! resource-service adapter may supply a VerifiedGrant. A
 //! ticket is a transport capability, not evidence of account authorization.
 //! Keep this confidential state process-local; never serialize or format it.
-use super::{Content, MAX_PEERS, Ticket, group_pinned_links, raw};
+#[cfg(test)]
+use super::{Content, Ticket};
+use super::{MAX_PEERS, group_pinned_links, raw};
 use anyhow::{Result, ensure};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeSet,
     time::{Duration, Instant},
 };
+
+#[cfg(not(test))]
+#[path = "lease/wire.rs"]
+pub(super) mod wire;
+#[cfg(all(test, feature = "inference"))]
+pub(super) use tests::wire;
 
 const MAX_LEASE: Duration = Duration::from_secs(7200);
 const MAX_GENERATIONS: usize = 32;
@@ -168,6 +176,11 @@ pub(super) struct AuthorizedStage<T> {
 }
 
 impl<T> AuthorizedStage<T> {
+    #[cfg(feature = "inference")]
+    pub(super) fn prepared(&self) -> &T {
+        &self.value
+    }
+
     /// The final local commit must be synchronous and short. Hold the
     /// status read guard through publication so a locally observed terminal
     /// event cannot be overwritten or race a completed check. The real
@@ -221,6 +234,7 @@ impl Session {
         })
     }
 
+    #[cfg(test)]
     pub(super) fn binding(&self) -> &Binding {
         &self.binding
     }
@@ -305,6 +319,7 @@ impl Session {
         self.accept(now, grant)
     }
 
+    #[cfg(test)]
     pub(super) fn observe(&mut self, notice: &VerifiedStatus) {
         let matches = notice.binding == self.binding
             && self
@@ -359,6 +374,7 @@ impl Session {
     /// only reaching the authenticated expiry may request a natural-expiry
     /// status and a newer grant. The caller owns this whole future so local
     /// cancellation drops both provider and transfer work.
+    #[cfg(test)]
     pub(super) async fn acquire<T, F>(
         self,
         provider: &mut impl Provider,
@@ -560,7 +576,7 @@ mod tests {
     #[cfg(feature = "inference")]
     mod loopback;
     #[path = "../wire.rs"]
-    mod wire;
+    pub(in crate::p2p) mod wire;
 
     use super::*;
     use crate::p2p::piece_layout::PieceLayout;

@@ -1,6 +1,4 @@
-//! Authenticated D12 HTTPS adapter exercised by the private lease test entry
-//! point. Real enrollment, local consent UI and publication orchestration
-//! must supply the approved context before enabling a production caller.
+//! Authenticated D12 HTTPS transport; only approved, owner-local enrollment provides trust.
 use super::*;
 use crate::p2p::lease::{
     AssignmentScope, Issued, Provider, ProviderStatus, Resource, StatusPublisher, VerifiedGrant,
@@ -11,8 +9,21 @@ use reqwest::{Certificate, Client, StatusCode, header, redirect};
 use std::sync::Arc;
 use tokio::{sync::Mutex, task::JoinHandle};
 
+#[cfg(feature = "inference")]
+#[path = "https/runtime.rs"]
+pub(in crate::p2p) mod runtime;
+#[cfg(all(test, target_os = "linux"))]
 #[path = "https/tests.rs"]
 mod tests;
+
+#[derive(Debug)]
+struct TransportLost;
+impl std::fmt::Display for TransportLost {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("authority transport interrupted")
+    }
+}
+impl std::error::Error for TransportLost {}
 
 const REQUEST_LIMIT: Duration = Duration::from_secs(15);
 const POLL_INTERVAL: Duration = Duration::from_millis(250);
@@ -105,29 +116,25 @@ impl Https {
                 .header("x-burncloud-device-signature", signature)
                 .body(request.body.clone());
             ensure!(Instant::now() < deadline, "authority deadline elapsed");
-            let mut response = post
-                .send()
-                .await
-                .map_err(|_| anyhow::anyhow!("authority transport failed"))?;
+            let mut response = post.send().await.map_err(|_| TransportLost)?;
             ensure!(
-                response.status() == StatusCode::OK
-                    && exact_header(
-                        &response,
-                        header::CONTENT_TYPE,
-                        "application/json; charset=utf-8"
-                    )
-                    && exact_header(&response, header::CACHE_CONTROL, "no-store")
+                response.status() == StatusCode::OK,
+                "authority HTTP status {}",
+                response.status().as_u16()
+            );
+            ensure!(
+                exact_header(
+                    &response,
+                    header::CONTENT_TYPE,
+                    "application/json; charset=utf-8"
+                ) && exact_header(&response, header::CACHE_CONTROL, "no-store")
                     && response
                         .content_length()
                         .is_none_or(|n| n <= MAX_REPLY as u64),
                 "authority response refused"
             );
             let mut bytes = Vec::new();
-            while let Some(chunk) = response
-                .chunk()
-                .await
-                .map_err(|_| anyhow::anyhow!("authority response interrupted"))?
-            {
+            while let Some(chunk) = response.chunk().await.map_err(|_| TransportLost)? {
                 ensure!(
                     chunk.len() <= MAX_REPLY - bytes.len(),
                     "authority response too large"
@@ -137,7 +144,7 @@ impl Https {
             Ok((request, bytes))
         })
         .await
-        .map_err(|_| anyhow::anyhow!("authority request deadline elapsed"))?
+        .map_err(|_| TransportLost)?
     }
 }
 fn exact_header(r: &reqwest::Response, name: header::HeaderName, value: &str) -> bool {

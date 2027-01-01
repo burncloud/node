@@ -2,8 +2,12 @@
 //! A ticket pins both the final SHA-256 and the fixed-size piece hash table.
 //! Model settings and conversations are never part of the peer protocol.
 mod download;
-#[cfg(test)]
+#[cfg(any(test, feature = "inference"))]
 mod lease;
+#[cfg(feature = "inference")]
+pub(crate) async fn receive_authorized() -> Result<()> {
+    lease::wire::https::runtime::run().await
+}
 mod piece_layout;
 use piece_layout::PieceLayout;
 #[cfg(feature = "inference")]
@@ -550,6 +554,11 @@ fn receiver_relay_only(
 }
 
 impl Network {
+    #[cfg(feature = "inference")]
+    pub(crate) fn new_authorized_receiver(root: PathBuf) -> Result<Self> {
+        Self::with_mode(root, "receive-direct".into(), false)
+    }
+
     pub fn new(root: PathBuf) -> Result<Self> {
         let mode = match crate::config::var("BURNCLOUD_P2P") {
             Ok(mode) => mode,
