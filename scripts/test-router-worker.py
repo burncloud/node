@@ -171,6 +171,7 @@ def owner_guard(server):
     status = server.checked("/api/worker/consent")
     guard = status["owner_activation_guard"]
     require(status.get("owner_activation_in_progress") is False
+            and type(status.get("local_deployment_jobs")) is int and status["local_deployment_jobs"] == 0
             and set(guard) == {"schema", "instance_id", "revision", "model_sha256"}
             and guard["schema"] == 1
             and re.fullmatch(r"[0-9a-f]{32}", guard["instance_id"])
@@ -945,6 +946,11 @@ def main():
                 ready(worker,key,False)
                 server.stop()
                 server.env["BURNCLOUD_WORKER_SHA256"]="sha256:"+CHAT_SHA
+                if native_windows:
+                    # Ordinary Windows default is model P2P off, but a separate
+                    # owner-confirmed official engine install route is eligible.
+                    # No source registration, transfer or public peer is made.
+                    server.env.pop("BURNCLOUD_P2P",None)
                 server.start()
                 worker=locate_worker(server)
                 ready(worker,key,False)
@@ -955,6 +961,30 @@ def main():
                 if native_windows:
                     server.checked("/api/worker/consent",{"accepting_shared_work":True})
                     ready(worker,key)
+                    peer_before=server.checked("/api/p2p")
+                    require(peer_before["enabled"] is False, "ordinary Windows model P2P not closed")
+                    prior=server.checked("/api/engine/install")
+                    engine_request={"backend":"cpu","generation":1,"owner_confirmed":True,
+                                    "owner_intent_guard":prior["owner_intent_guard"]}
+                    before_install=server.checked("/api/admission")
+                    before_usage=shared_usage(server)
+                    code,denied=send(server.base,"/api/engine/install",engine_request,headers={"Origin":server.base})
+                    expected={"job_id":denied.get("job_id"),"stage":"preflight","code":"shared-intake-active",
+                              "next_step":"pause-shared-intake-before-deployment"}
+                    require(code==409 and denied.get("phase")=="failed" and denied.get("failure")==expected,
+                            "native active shared Worker allowed engine install or lost diagnostic")
+                    code,replay=send(server.base,"/api/engine/install",engine_request,headers={"Origin":server.base})
+                    require(code==200 and replay.get("existing_job") is True and replay.get("job_id")==denied.get("job_id"),
+                            "native engine denial replay created a new job")
+                    require(server.checked("/api/diagnostics")["engine_install_failure"]==expected,
+                            "native engine denial missing redacted diagnostic")
+                    after=server.checked("/api/p2p")
+                    require(all(after[k]==peer_before[k] for k in ("node_id","uploaded","downloaded","shares"))
+                            and server.checked("/api/admission")==before_install and shared_usage(server)==before_usage
+                            and server.checked("/api/worker/consent")["accepting_shared_work"] is True,
+                            "native denied engine install changed peer bytes, usage or intake")
+                    report["native_shared_engine_install"]={"http":409,"replay_http":200,
+                        "diagnostic":expected,"zero_new_payload_or_admission":True,"shared_intake_preserved":True}
                     windows_worker_hold_probe(server,worker,key,report)
                 else:
                     verified_resident_activation_probe(server, worker, key, args.embed, report)
