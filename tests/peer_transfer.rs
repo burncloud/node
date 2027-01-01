@@ -474,6 +474,7 @@ enum SeedFault {
     ColdProbe,
     SlowCapacityProbe,
     PendingAfterFirst,
+    PendingAllPieces,
     DelayedTable,
     DelayedTablePaced,
     DeniedTable,
@@ -601,8 +602,11 @@ async fn native_seed_fault_counted(
                                                 // first piece and enter PENDING on the next.
                                                 sleep(Duration::from_secs(3)).await;
                                             }
-                                            if request.len()==68 && matches!(fault, SeedFault::PendingAfterFirst) &&
-                                                request[64..]!=[0,0,0,0] {
+                                            if request.len()==68 && (matches!(fault, SeedFault::PendingAllPieces) ||
+                                                (matches!(fault, SeedFault::PendingAfterFirst) && request[64..]!=[0,0,0,0])) {
+                                                if matches!(fault, SeedFault::PendingAllPieces) {
+                                                    first_piece_attempts.fetch_add(1, Ordering::Relaxed);
+                                                }
                                                 // A legitimate protocol heartbeat says that the
                                                 // sender is waiting; it is not verified progress.
                                                 // Keep the stream pending until the receiver cancels.
@@ -1021,6 +1025,123 @@ async fn serial_pinned_fetch_switches_stalled_peer_without_expanding_streams() -
     assert_no_test_capability(root.path(), &second, &cap2)?;
     first_sessions.abort_all();
     second_sessions.abort_all();
+    Ok(())
+}
+
+#[tokio::test]
+async fn pinned_tail_uses_table_verified_alternate_before_any_payload_from_it() -> Result<()> {
+    for (mib, reused, pinned) in [(1u8, 0, true), (65, 64 * MIB, true), (1, 0, false)] {
+        let data = weights(mib);
+        let hash = digest(&data);
+        let primary_requests = Arc::new(AtomicU64::new(0));
+        let primary_bytes = Arc::new(AtomicU64::new(0));
+        let alternate_bytes = Arc::new(AtomicU64::new(0));
+        let (_primary, first, cap1, mut first_sessions) = native_seed_fault_counted(
+            data.clone(),
+            None,
+            SeedFault::PendingAllPieces,
+            primary_requests.clone(),
+            Some(primary_bytes.clone()),
+        )
+        .await?;
+        let (_alternate, second, cap2, mut second_sessions) = native_seed_fault_counted(
+            data.clone(),
+            None,
+            SeedFault::DelayedTable,
+            Arc::new(AtomicU64::new(0)),
+            Some(alternate_bytes.clone()),
+        )
+        .await?;
+        let root = tempdir()?;
+        let receiver = Daemon::with_layout_and_parallelism(
+            root.path(),
+            None,
+            None,
+            None,
+            Some("receive-direct"),
+            None,
+            (None, 2),
+        )
+        .await?;
+        if reused > 0 {
+            let file = receiver.blob(&hash);
+            std::fs::create_dir_all(file.parent().context("blob dir")?)?;
+            let mut saved = vec![0; data.len()];
+            saved[..reused].copy_from_slice(&data[..reused]);
+            std::fs::write(file.with_extension("swarm.part"), &saved)?;
+            let mut map = vec![1; reused / (4 * MIB)];
+            map.push(0);
+            std::fs::write(file.with_extension("swarm.map"), map)?;
+        }
+        let start = Instant::now();
+        let mut request =
+            json!({"model":"table-verified-tail","tickets":[first,second],"stream":false});
+        if pinned {
+            request["expected_digest"] = json!(hash);
+            request["expected_bytes"] = json!(data.len());
+        }
+        let attempt = timeout(
+            Duration::from_secs(if pinned { 45 } else { 15 }),
+            receiver.post("p2p/fetch", request),
+        )
+        .await;
+        if !pinned {
+            assert!(attempt.is_err(), "unpinned transfer unexpectedly hedged");
+            assert_eq!(primary_requests.load(Ordering::Relaxed), 1);
+            assert_eq!(alternate_bytes.load(Ordering::Relaxed), 0);
+            assert!(!receiver.blob(&hash).exists());
+            receiver.kill().await?;
+            assert_no_test_capability(root.path(), &first, &cap1)?;
+            assert_no_test_capability(root.path(), &second, &cap2)?;
+            first_sessions.abort_all();
+            second_sessions.abort_all();
+            continue;
+        }
+        let result = attempt??;
+        assert_eq!(result["status"], "success");
+        assert_eq!(result["independent_pin_verified"], true);
+        let status = receiver.status().await?;
+        let last = &status["last"];
+        assert_eq!(status["parallelism"], 2);
+        assert_eq!(last["phases"]["verified_table_sources"], 2);
+        assert_eq!(last["hedges"], 1);
+        assert_eq!(last["retries"], 0);
+        assert_eq!(last["serial_source_handoffs"], 0);
+        assert_eq!(last["peers"], 1);
+        assert_eq!(last["peer_bytes"], data.len() - reused);
+        assert_eq!(last["origin_bytes"], 0);
+        assert_eq!(last["reused_bytes"], reused);
+        assert_eq!(last["completed"], data.len());
+        assert_eq!(
+            last["phases"]["peer_payload_observation"]["peak_piece_requests"],
+            2
+        );
+        assert_eq!(
+            last["phases"]["peer_payload_observation"]["active_piece_requests"],
+            0
+        );
+        assert_eq!(primary_requests.load(Ordering::Relaxed), 1);
+        assert_eq!(primary_bytes.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            alternate_bytes.load(Ordering::Relaxed),
+            (data.len() - reused) as u64
+        );
+        receiver.verify("table-verified-tail", &hash).await?;
+        assert_eq!(
+            tokio::fs::read(receiver.blob(&hash)).await?.as_slice(),
+            data.as_ref()
+        );
+        eprintln!(
+            "controlled pinned tail: reused {reused} bytes, {} alternate bytes, zero origin, peak streams 2, elapsed {:.2}s",
+            data.len() - reused,
+            start.elapsed().as_secs_f64()
+        );
+        receiver.kill().await?;
+        assert_no_test_capability(root.path(), &first, &cap1)?;
+        assert_no_test_capability(root.path(), &second, &cap2)?;
+        first_sessions.abort_all();
+        second_sessions.abort_all();
+    }
     Ok(())
 }
 
