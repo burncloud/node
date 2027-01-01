@@ -1544,7 +1544,7 @@ function validFixedCudaColdSpace(v,choice) {
   if(!v||v.schema!==1||v.profile!=='qwen3-4b'||v.backend!=='cuda13'||
       !['cold-combined-capacity-observed','cold-combined-insufficient'].includes(v.status)||
       v.space_is_snapshot!==true||v.cache_credit_bytes!==0||
-      !['canonical-local-drive-prefix','filesystem-device-id'].includes(v.grouping_basis)||
+      !['local-volume-serial','filesystem-device-id'].includes(v.grouping_basis)||
       !Number.isSafeInteger(v.payload_bytes)||v.payload_bytes!==choice.archive_bytes+starterPins['qwen3-4b'].bytes||
       !Number.isSafeInteger(v.cold_total_required_bytes)||!Array.isArray(v.legs)||v.legs.length!==3)return false;
   const roles=['engine-cache','engine-install','model-cache'],sums=[0,0,0];

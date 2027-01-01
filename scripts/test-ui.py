@@ -170,7 +170,7 @@ def test(args, base, runtime, capture_dir=None):
                 const total=req.reduce((a,n)=>a+n,0),choice={backend:'cuda13',archive_bytes:archive};
                 const v={schema:1,profile:'qwen3-4b',backend:'cuda13',payload_bytes:archive+model,
                     status:'cold-combined-insufficient',cold_total_required_bytes:total,space_is_snapshot:true,
-                    cache_credit_bytes:0,grouping_basis:'canonical-local-drive-prefix',
+                    cache_credit_bytes:0,grouping_basis:'local-volume-serial',
                     legs:['engine-cache','engine-install','model-cache'].map((role,i)=>(
                         {role,group:0,required_bytes:req[i],available_bytes:total-1,group_required_bytes:total}))};
                 const view=el('div','');

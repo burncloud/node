@@ -46,11 +46,11 @@ For the exact available local CUDA catalog, the hardware/model panel now
 combines the fixed official engine pair and Qwen3-4B model. It shows the
 actual pinned payload total and separate conservative archive scratch,
 engine expansion and model-cache budgets, including metadata allowances.
-Locations observed on a common filesystem device (Unix) or canonical DOS
-drive prefix (Windows) must satisfy the **sum** of the group at every
+Locations observed on a common filesystem device (Unix) or local directory-handle
+volume serial (Windows) must satisfy the **sum** of the group at every
 caller-available-space observation. Three individually feasible allocations
-do not imply that their same-volume sum fits. Different drive prefixes
-are not proof of independent physical storage. No paths or credentials
+do not imply that their same-volume sum fits. Equal serials are grouped conservatively even if they collide; different
+logical volumes are not proof of independent physical storage. No paths or credentials
 are exposed, no directories are created by the plan, and no logical
 checkpoint sizes or existing unverified bytes are credited.
 

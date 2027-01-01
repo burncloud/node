@@ -592,7 +592,7 @@ try {
     if ($CrossCheckWithPython) {
         $auditScript=Join-Path $PSScriptRoot 'verify-native-gpu-durability.py'
         $fixtureAudit='import pathlib,runpy,sys; m=runpy.run_path(sys.argv[1]); a=m["ObservationAudit"]({"observed_ms":0,"temperature_c":60,"power_w":100.0},83); [a.checkpoint(m["obj"](pathlib.Path(p).read_bytes())) for p in sys.argv[2:]]; assert (a.cycles,a.samples,a.output,a.embedding)==(20,10,1280,60)'
-        & python -c $fixtureAudit $auditScript $one $two
+        $fixtureAudit | & python - $auditScript $one $two
         Require ($LASTEXITCODE -eq 0) 'Independent Python rejected exact PowerShell per-request observations';$passes++
     }
     $saved=$snapshot.observations
@@ -655,7 +655,7 @@ try {
             $partial=Join-Path $script:work 'incomplete-synthetic.json'
             [IO.File]::WriteAllText($partial,($e|ConvertTo-Json -Depth 6), (New-Object Text.UTF8Encoding($false)))
             $fixtureAudit='import pathlib,runpy,sys; m=runpy.run_path(sys.argv[1]); e=m["obj"](pathlib.Path(sys.argv[2]).read_bytes()); a=m["ObservationAudit"](e["initial_thermal"],80); [a.checkpoint(m["obj"](p.read_bytes())) for p in sorted(pathlib.Path(sys.argv[3]).glob("checkpoint-*.json"))]; a.final(e); assert a.cycles==e["completed_cycles"]'
-            & python -c $fixtureAudit $auditScript $partial (Join-Path $script:work 'durability-checkpoints')
+            $fixtureAudit | & python - $auditScript $partial (Join-Path $script:work 'durability-checkpoints')
             Require ($LASTEXITCODE -eq 0) 'Independent Python rejected actual synthetic producer loop'
         }
     }

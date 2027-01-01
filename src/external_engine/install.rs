@@ -676,7 +676,7 @@ fn observe_combined_cold_space(
     plan["backend"] = json!("cuda13");
     plan["payload_bytes"] = json!(payload);
     plan["grouping_basis"] = json!(if cfg!(windows) {
-        "canonical-local-drive-prefix"
+        "local-volume-serial"
     } else {
         "filesystem-device-id"
     });

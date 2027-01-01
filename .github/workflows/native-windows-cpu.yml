@@ -392,6 +392,10 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'native leased source workspace capacity controls failed' }
           cargo test --locked --release external_engine::install::peer::tests::cold_archive_capacity_is_checked_by_actual_filesystem_without_allocation -- --exact
           if ($LASTEXITCODE -ne 0) { throw 'native cold archive capacity controls failed' }
+          cargo test --locked --release --bin burncloud combined_cold_budget_checks_all_three_resources_in_same_capacity_group -- --test-threads=1
+          if ($LASTEXITCODE -ne 0) { throw 'native aggregate capacity arithmetic failed' }
+          cargo test --locked --release --bin burncloud external_engine::install::tests::combined_fixed_cuda_cold_probe_is_read_only_for_three_destinations -- --exact
+          if ($LASTEXITCODE -ne 0) { throw 'native fixed CUDA and model capacity observation failed' }
           cargo test --locked --release p2p::once::workspace_tests::follow_on_seed_endpoint_requires_literal_plain_loopback -- --exact
           if ($LASTEXITCODE -ne 0) { throw 'native leased model endpoint policy controls failed' }
           cargo test --locked --release external_engine::install::peer::tests::engine_ticket_file_requires_protected_owner_access -- --exact
