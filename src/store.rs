@@ -22,6 +22,7 @@ use tokio::{
 };
 use tokio_util::io::ReaderStream;
 
+pub(crate) mod cache_file;
 pub(crate) mod capacity;
 mod direct;
 mod download;
@@ -200,12 +201,7 @@ impl Store {
 
     pub(crate) fn transfer_lock(&self, digest: &str) -> Result<std::fs::File> {
         let path = self.path(digest)?.with_extension("transfer.lock");
-        let fd = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(path)?;
+        let fd = cache_file::open_write(&path)?;
         match fd.try_lock() {
             Ok(()) => {}
             Err(std::fs::TryLockError::WouldBlock) => {

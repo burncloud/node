@@ -66,6 +66,7 @@ struct Config {
     require_model_pin: bool,
     require_full_gpu: bool,
     serving_profile_sha256: Option<String>,
+    attempt_limit: usize,
 }
 
 fn config_value(name: &str) -> Result<Option<String>> {
@@ -200,6 +201,7 @@ impl Config {
         let require_model_pin = config_value("BURNCLOUD_WORKER_REQUIRE_MODEL_PIN")?;
         let require_full_gpu = config_value("BURNCLOUD_WORKER_REQUIRE_FULL_GPU")?;
         let serving_profile = config_value("BURNCLOUD_WORKER_SERVING_PROFILE_SHA256")?;
+        let attempt_limit = config_value("BURNCLOUD_WORKER_ATTEMPT_LIMIT")?;
         if port.is_none()
             && model.is_none()
             && digest.is_none()
@@ -212,6 +214,7 @@ impl Config {
             && require_model_pin.is_none()
             && require_full_gpu.is_none()
             && serving_profile.is_none()
+            && attempt_limit.is_none()
         {
             return Ok(None);
         }
@@ -255,6 +258,7 @@ impl Config {
             }
             _ => bail!("unsupported Worker mode"),
         };
+        let attempt_limit = attempt_limit_policy(attempt_limit.as_deref(), &mode)?;
         let require_model_pin = model_pin_policy(&mode, require_model_pin.as_deref())?;
         let require_full_gpu = gpu_policy(require_full_gpu.as_deref(), require_model_pin)?;
         let serving_profile_sha256 = serving_profile_policy(serving_profile, require_model_pin)?;
@@ -317,6 +321,7 @@ impl Config {
             require_model_pin,
             require_full_gpu,
             serving_profile_sha256,
+            attempt_limit,
         }))
     }
 }
@@ -397,6 +402,39 @@ impl Drop for PendingActivation {
 const CLIENT_TRACE_HEADER: &str = "x-client-request-id";
 const MAX_PROCESS_TRACES: usize = 131_072;
 
+fn attempt_limit_policy(value: Option<&str>, mode: &Mode) -> Result<usize> {
+    let Some(raw) = value else {
+        return Ok(MAX_PROCESS_TRACES);
+    };
+    // The owner can only lower the bound for an intentionally shorter
+    // process lifetime or a controlled test, never expand memory exposure.
+    ensure!(
+        matches!(mode, Mode::Chat),
+        "attempt limit requires chat Worker"
+    );
+    let limit: usize = raw.parse().context("invalid Worker attempt limit")?;
+    ensure!(
+        (1..=MAX_PROCESS_TRACES).contains(&limit) && raw == limit.to_string(),
+        "invalid Worker attempt limit"
+    );
+    Ok(limit)
+}
+
+#[derive(Clone, Copy, Debug, serde::Serialize, PartialEq, Eq)]
+struct TraceCapacity {
+    schema: u8,
+    limit: usize,
+    consumed: usize,
+    remaining: usize,
+    retire_at_remaining: usize,
+    state: &'static str,
+}
+impl TraceCapacity {
+    fn available(self) -> bool {
+        self.remaining > 0
+    }
+}
+
 struct ClientTrace {
     bytes: [u8; 16],
     header: header::HeaderValue,
@@ -445,6 +483,25 @@ enum TraceRefusal {
 }
 
 impl ProcessTraces {
+    fn capacity(&self, limit: usize) -> TraceCapacity {
+        let consumed = self.seen.len();
+        let remaining = limit.saturating_sub(consumed);
+        let retire_at_remaining = (limit / 10).clamp(1, 8192);
+        TraceCapacity {
+            schema: 1,
+            limit,
+            consumed,
+            remaining,
+            retire_at_remaining,
+            state: if remaining == 0 {
+                "exhausted"
+            } else if remaining <= retire_at_remaining {
+                "retire-recommended"
+            } else {
+                "available"
+            },
+        }
+    }
     fn reserve(&mut self, id: [u8; 16], limit: usize) -> std::result::Result<(), TraceRefusal> {
         // No eviction/reuse during the same process, even when the owner
         // closes and reopens consent. A fresh process is NOT proof of
@@ -459,6 +516,14 @@ impl ProcessTraces {
         self.seen.insert(id);
         Ok(())
     }
+}
+
+fn attempt_capacity_refused() -> Response {
+    trace_refused(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "worker_attempt_capacity",
+        "process-local attempt tracking capacity exhausted; drain and reconcile before an authorized fresh Worker",
+    )
 }
 
 fn trace_refused(status: StatusCode, code: &'static str, message: &'static str) -> Response {
@@ -657,6 +722,19 @@ impl Worker {
         ensure!(gate.shared_open(a.epoch), "Worker no longer ready");
         Ok(a)
     }
+    async fn trace_capacity(&self) -> Option<TraceCapacity> {
+        if !matches!(&self.0.config.mode, Mode::Chat) {
+            return None;
+        }
+        Some(
+            self.0
+                .chat_traces
+                .lock()
+                .await
+                .capacity(self.0.config.attempt_limit),
+        )
+    }
+
     async fn activate(
         &self,
         expected_revision: Option<u64>,
@@ -670,6 +748,12 @@ impl Worker {
         self.verify_key()
             .await
             .context(ActivationStage("credential"))?;
+        ensure!(
+            self.trace_capacity()
+                .await
+                .is_none_or(TraceCapacity::available),
+            ActivationStage("attempt_capacity")
+        );
         let gate = self.0.engine.admission();
         let epoch = match expected_revision {
             Some(revision) => gate
@@ -923,7 +1007,9 @@ impl Worker {
         let serving_profile = active
             .as_ref()
             .and_then(|a| self.0.engine.verified_serving_profile(&a.model, a.epoch));
+        let capacity = self.trace_capacity().await;
         let ready = active.is_some_and(|a| a.epoch == admission.shared_revision())
+            && capacity.is_none_or(TraceCapacity::available)
             && admission.accepting_new_work
             && admission.accepting_shared_work
             && admission.queued < admission.queue_capacity;
@@ -945,6 +1031,7 @@ impl Worker {
                "verified_serving_profile":serving_profile,
                "expected_serving_profile_sha256":self.0.config.serving_profile_sha256,
                "shared_usage_observation":self.0.engine.shared_usage_observation(),
+               "chat_attempt_capacity":capacity,
                "scope":"authenticated loopback Worker only; closed on restart or local owner pause"});
         match &self.0.config.mode {
             Mode::Chat => status["modality"] = json!("chat"),
@@ -998,6 +1085,9 @@ impl Worker {
                     .map_or("unknown", |stage| stage.0);
                 if stage == "owner_guard_stale" {
                     return owner_guard_conflict();
+                }
+                if stage == "attempt_capacity" {
+                    return attempt_capacity_refused();
                 }
                 eprintln!("worker_activation_failed stage={stage}");
                 return unavailable();
@@ -1085,11 +1175,12 @@ fn verified_vector(v: &Value, dimensions: u64) -> bool {
 }
 
 async fn models(State(worker): State<Worker>) -> Json<Value> {
-    let active = worker
-        .current()
-        .await
-        .ok()
-        .filter(|a| worker.0.engine.admission().shared_available(a.epoch));
+    let active = worker.current().await.ok();
+    let capacity = worker.trace_capacity().await;
+    let active = active.filter(|a| {
+        worker.0.engine.admission().shared_available(a.epoch)
+            && capacity.is_none_or(TraceCapacity::available)
+    });
     let ready = active.is_some();
     let profile = active
         .as_ref()
@@ -1104,11 +1195,13 @@ async fn models(State(worker): State<Worker>) -> Json<Value> {
             "burncloud_serving_profile_sha256":profile
         }]))),
     };
-    Json(
-        json!({"object":"list","ready":ready,"burncloud_readiness_schema":schema,
+    let mut result = json!({"object":"list","ready":ready,"burncloud_readiness_schema":schema,
         "burncloud_model_pin_required":worker.0.config.require_model_pin,"burncloud_gpu_required":worker.0.config.require_full_gpu,
-        "burncloud_verified_serving_profile_sha256":profile.as_ref().and_then(|v|v["profile_sha256"].as_str()),"data":data}),
-    )
+        "burncloud_verified_serving_profile_sha256":profile.as_ref().and_then(|v|v["profile_sha256"].as_str()),"data":data});
+    if let Some(capacity) = capacity {
+        result["burncloud_chat_attempt_capacity"] = json!(capacity);
+    }
+    Json(result)
 }
 fn checked_request(mut b: Value, model: &str, cap: u64) -> Result<Value> {
     let obj = b.as_object().context("expected JSON object")?;
@@ -1294,7 +1387,7 @@ async fn chat(State(worker): State<Worker>, headers: HeaderMap, raw: Bytes) -> R
             .chat_traces
             .lock()
             .await
-            .reserve(trace.bytes, MAX_PROCESS_TRACES)
+            .reserve(trace.bytes, worker.0.config.attempt_limit)
         {
             Ok(()) => Some((trace.header, model_header, profile_header, instance, epoch)),
             Err(TraceRefusal::Duplicate) => {
@@ -1304,15 +1397,19 @@ async fn chat(State(worker): State<Worker>, headers: HeaderMap, raw: Bytes) -> R
                     "client attempt already observed in this Worker process; do not repeat",
                 );
             }
-            Err(TraceRefusal::Capacity) => {
-                return trace_refused(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "worker_attempt_capacity",
-                    "process-local attempt tracking capacity exhausted; Worker refuses new correlated work",
-                );
-            }
+            Err(TraceRefusal::Capacity) => return attempt_capacity_refused(),
         }
     } else {
+        // Legacy authenticated, uncorrelated requests are still compatible
+        // before exhaustion. Once this process reaches its bound, do not
+        // offer an uncorrelated way to continue taking new shared work.
+        if worker
+            .trace_capacity()
+            .await
+            .is_some_and(|c| !c.available())
+        {
+            return attempt_capacity_refused();
+        }
         None
     };
     let app = App {
@@ -1754,6 +1851,41 @@ mod trace_tests {
         h.insert(CLIENT_TRACE_HEADER, valid.parse().unwrap());
         h.append(CLIENT_TRACE_HEADER, valid.parse().unwrap());
         assert!(client_trace(&h).is_err());
+    }
+
+    #[test]
+    fn capacity_reports_retirement_without_evicting_attempt_history() {
+        let mut book = ProcessTraces::default();
+        assert_eq!(book.capacity(2).state, "available");
+        assert_eq!(book.capacity(2).remaining, 2);
+        assert_eq!(book.reserve([1; 16], 2), Ok(()));
+        assert_eq!(book.capacity(2).state, "retire-recommended");
+        assert_eq!(book.capacity(2).retire_at_remaining, 1);
+        assert_eq!(book.reserve([1; 16], 2), Err(TraceRefusal::Duplicate));
+        assert_eq!(book.reserve([2; 16], 2), Ok(()));
+        assert_eq!(book.capacity(2).state, "exhausted");
+        assert!(!book.capacity(2).available());
+        assert_eq!(book.reserve([3; 16], 2), Err(TraceRefusal::Capacity));
+        assert_eq!(book.capacity(2).consumed, 2);
+        assert_eq!(book.reserve([1; 16], 2), Err(TraceRefusal::Duplicate));
+        assert_eq!(
+            attempt_limit_policy(None, &Mode::Chat).unwrap(),
+            MAX_PROCESS_TRACES
+        );
+        assert_eq!(attempt_limit_policy(Some("2"), &Mode::Chat).unwrap(), 2);
+        for raw in ["0", "02", "+2", "131073", "bad"] {
+            assert!(attempt_limit_policy(Some(raw), &Mode::Chat).is_err());
+        }
+        assert!(
+            attempt_limit_policy(
+                Some("2"),
+                &Mode::Embedding {
+                    dimensions: 384,
+                    profile: String::new()
+                }
+            )
+            .is_err()
+        );
     }
 
     #[test]

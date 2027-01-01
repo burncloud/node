@@ -579,6 +579,11 @@ mod tests {
                 "check-caller-storage-and-retain-cache",
             ),
             (
+                DeploymentCode::CacheUnsafe,
+                "cache-entry-refused",
+                "check-local-cache-path-and-retain-files",
+            ),
+            (
                 DeploymentCode::SourceChanged,
                 "source-changed",
                 "check-current-owner-authorization",

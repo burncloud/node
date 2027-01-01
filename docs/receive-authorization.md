@@ -89,3 +89,40 @@ issuer, signing keys, authenticated status channel, endpoint, consent
 UI integration or service-side deduplication. The local UI intent guard
 described in [local engine intent](local-engine-intent.md) is deliberately
 not a substitute for the trust/assignment authorization contract.
+
+## Resource object version and contiguous checkpoint projection
+
+The public Next Checkpoint semantic contract requires a *verified prefix*
+of the same remote object version. The Node's test-only receive provider
+boundary now includes independently approved opaque source version values
+for every ordered resource, and requires the authenticated initial or
+renewed grant to echo the exact resource set including those versions.
+Changing a source version while retaining the same bytes/digest,
+reordering the independently pinned resource set or omitting a member
+ends the intent before any source use. The capability's transport
+generation is not the object version.
+
+The controlled cache projection rechecks the pinned table, then rehashes
+actual marked data from the first piece until the first missing or corrupt
+piece, under the digest lock. A sparse verified aggregate (for example,
+the first 4 MiB and a 31-byte tail with a missing middle piece) is not a
+prefix of 4 MiB + 31 bytes. A changed version or table is refused; a stale
+positive bit cannot extend the prefix. The projection returns the prefix
+SHA and precise length without publishing, rewriting or authorizing any
+cache entry. It is an internal proof for the future authenticated adapter,
+not a deployed interface; production must supply the actual agreed source
+version and artifact/part binding. No local test value is a real provider
+identity and no cache data is exported or sent.
+
+## Renewal status continuity boundary
+
+The old authenticated status channel must remain observable during an automatic
+refresh, even after local expiry cancelled the owned transfer. A natural-expiry
+notice cannot erase a subsequent revocation or unknown status; loss of the old
+watch is a terminal refusal. If the provider publishes a terminal notice while
+its fresh response is becoming ready, the Node checks the old watch again before
+using any new capabilities. A refused initial status is checked before invoking
+the acquisition entry point. The provider must retain and authenticate the
+previous status through this handoff, and the real authority must perform an
+atomic revocation/expiry check at issuance. The local race controls do not prove
+a real service transaction or authorization channel.

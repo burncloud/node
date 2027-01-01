@@ -855,6 +855,16 @@ function selectedSharedLease() {
   const value=$('sharedLeaseSeconds').value;
   return ['900','1800','3600','14400','86400'].includes(value)?Number(value):null;
 }
+function validChatAttemptCapacity(v) {
+  if(v===null||typeof v!=='object'||Array.isArray(v)||
+     Object.keys(v).length!==6||v.schema!==1||
+     !['limit','consumed','remaining','retire_at_remaining'].every(k=>Number.isSafeInteger(v[k])&&v[k]>=0)||
+     v.limit<1||v.limit>131072||v.consumed>v.limit||v.remaining!==v.limit-v.consumed||
+     v.retire_at_remaining!==Math.min(8192,Math.max(1,Math.floor(v.limit/10))))return null;
+  const state=v.remaining===0?'exhausted':v.remaining<=v.retire_at_remaining?'retire-recommended':'available';
+  if(v.state!==state)return null;
+  return {state,remaining:v.remaining,limit:v.limit};
+}
 function validSharedConsent(report) {
   if(report?.scope!=='authenticated loopback Worker only; closed on restart or local owner pause'||
      typeof report.accepting_shared_work!=='boolean'||typeof report.ready!=='boolean'||
@@ -863,6 +873,9 @@ function validSharedConsent(report) {
      !/^(?:[a-z0-9][a-z0-9._-]{0,127}\/)?[a-z0-9][a-z0-9._-]{0,127}:[a-z0-9][a-z0-9._-]{0,127}$/.test(report.model)||
      report.model.startsWith('library/')||report.model.startsWith('registry.ollama.ai/')||
      !['chat','embedding'].includes(report.modality))return null;
+  const capacity=report.modality==='chat'?validChatAttemptCapacity(report.chat_attempt_capacity):null;
+  if((report.modality==='chat'&&(!capacity||(capacity.state==='exhausted'&&report.ready)))||
+     (report.modality==='embedding'&&report.chat_attempt_capacity!==null))return null;
   let profile=null;
   if(report.modality==='embedding'){
     if(!report.model_pin_required)return null;
@@ -877,19 +890,20 @@ function validSharedConsent(report) {
   if(!lease)return null;
   if(busy) {
     if(g!==null)return null;
-    return {accepting:report.accepting_shared_work,ready:report.ready,busy,model:report.model,modality:report.modality,profile,lease,pinRequired:report.model_pin_required,guard:null};
+    return {accepting:report.accepting_shared_work,ready:report.ready,busy,model:report.model,modality:report.modality,profile,capacity,lease,pinRequired:report.model_pin_required,guard:null};
   }
   if(!g||typeof g!=='object'||Object.keys(g).length!==4||g.schema!==1||
      typeof g.instance_id!=='string'||!/^[0-9a-f]{32}$/.test(g.instance_id)||
      typeof g.model_sha256!=='string'||!/^sha256:[0-9a-f]{64}$/.test(g.model_sha256)||
      typeof g.revision!=='string'||!/^(0|[1-9][0-9]{0,19})$/.test(g.revision)||
      (g.revision.length===20&&g.revision>'18446744073709551615'))return null;
-  return {accepting:report.accepting_shared_work,ready:report.ready,busy,model:report.model,modality:report.modality,profile,lease,pinRequired:report.model_pin_required,
+  return {accepting:report.accepting_shared_work,ready:report.ready,busy,model:report.model,modality:report.modality,profile,capacity,lease,pinRequired:report.model_pin_required,
     guard:{schema:1,instance_id:g.instance_id,revision:g.revision,model_sha256:g.model_sha256}};
 }
 function mayChooseSharedLease() {
   const s=sharedConsentSnapshot;
   return !!(s?.guard&&!s.accepting&&!s.busy&&!sharedConsentAction&&!sharedUsageReader&&
+    s.capacity?.state!=='exhausted'&&
     !ownerBusy&&ownerSnapshot?.state?.accepting_new_work===true&&$('manager').open);
 }
 function mayEnableShared() {
@@ -916,6 +930,7 @@ function renderSharedConsent() {
     ' · '+(s.modality==='chat'?t('对话|Chat'):t('向量|Embedding'))+
     (s.guard?' · '+s.guard.model_sha256:'')+
     ' · '+(s.pinRequired?t('请求必须附权重摘要|Request weight pin required'):t('兼容旧接口：请求摘要可省略|Legacy mode: request pin optional'))+
+    (s.capacity?' · '+t('剩余进程请求记录|Remaining process attempt slots')+' '+s.capacity.remaining+'/'+s.capacity.limit:'')+
     (s.profile?' · '+t('维数|Dimensions')+' '+s.profile.dims+' · '+t('输入上限|Input cap')+' '+s.profile.cap+
       ' · '+t('服务配置摘要|Serving profile')+' '+s.profile.digest+
       ' · '+t('恢复读取|Recovery')+' '+(s.profile.recovery?t('开启|On'):t('关闭|Off')):'')):'';
@@ -923,6 +938,8 @@ function renderSharedConsent() {
     active?.kind==='pause'?t('正在关闭共享接单…|Closing shared intake…'):
     sharedConsentState==='conflict'?t('接单状态已变化；请读取当前状态并重新确认。|Intake changed; read the current state and confirm again.'):
     sharedConsentState==='unknown'?t('操作结果未确认；请读取状态或关闭共享接单。|Action outcome unconfirmed; read state or close shared intake.'):
+    s?.capacity?.state==='exhausted'?t('请求记录容量已耗尽；已接任务可完成。核对旧请求结果后才可授权新进程。|Attempt capacity exhausted; admitted jobs may finish. Reconcile old attempts before authorizing a fresh process.'):
+    s?.capacity?.state==='retire-recommended'?t('请求记录容量接近上限；建议停止派单，核对旧请求后再授权新进程。|Attempt capacity nearing its limit; plan drain and reconciliation before authorizing a fresh process.'):
     sharedConsentState==='paused'?t('已确认共享接单关闭；已接任务可能仍在运行。|Shared intake confirmed closed; admitted work may still run.'):
     sharedConsentState==='enabled'?t('本机认证共享接单已确认就绪。|Authenticated local shared intake confirmed ready.'):
     s?.busy?t('后台正在验证模型；可关闭共享接单。|Model verification is in progress; shared intake can be closed.'):
@@ -1300,6 +1317,7 @@ const deploymentActions=Object.freeze({
  'source-refused':['check-current-owner-authorization','有来源明确拒绝当前请求；核对当前机主授权。|A source refused the request; check current owner authorization.'],
  'source-changed':['check-current-owner-authorization','来源已变更；刷新并核对当前机主授权。|Source changed; refresh and verify current owner authorization.'],
  'integrity-rejected':['verify-pinned-resource-and-retain-cache','数据未通过完整性校验；核对固定资源并保留已校验缓存。|Integrity rejected; check the pinned resource and retain verified cache.'],
+ 'cache-entry-refused':['check-local-cache-path-and-retain-files','缓存路径不安全；请保留文件并核对本机缓存目录，不会自动修复链接。|Unsafe cache entry; retain files and inspect local cache paths. No automatic link repair.'],
  'insufficient-storage':['check-caller-storage-and-retain-cache','当前用户可用空间不足；检查存储并保留已校验缓存。|Insufficient caller storage; check space and retain verified cache.'],
  'local-setup-refused':['check-local-engine-setup','本机引擎配置拒绝请求；核对本机配置。|Local engine setup refused; check local settings.'],
  'cuda-device-unverified':['check-compatible-cuda-driver-and-device','未观察到满足保守条件的 CUDA 设备/驱动；检查驱动和设备可见性，不会下载大包或切换 CPU。|Compatible CUDA device/driver not observed; check driver and device visibility. No large download or CPU fallback.'],
@@ -1825,6 +1843,7 @@ const supportOptionalNumber=v=>v===null||supportNumber(v);
 const supportBool=v=>typeof v==='boolean';
 const modelFailureNext={
  'insufficient-storage':'check-caller-storage-and-retain-cache',
+ 'cache-entry-refused':'check-local-cache-path-and-retain-files',
  'source-unreachable':'check-approved-source-online',
  'source-refused':'check-current-owner-authorization',
  'integrity-rejected':'verify-pinned-resource-and-retain-cache',

@@ -8,7 +8,7 @@ use super::{
 };
 use crate::{
     diagnostics::ModelReceiveStage,
-    store::{Origin, hash_file},
+    store::{Origin, cache_file, hash_file},
     transport::{Peer, PeerPieceBodyDeadline, RecoverablePeerStream},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -90,17 +90,10 @@ impl Partial {
     async fn open(path: PathBuf, c: &Content) -> Result<Self> {
         let part = path.with_extension("swarm.part");
         let map_path = path.with_extension(c.sidecar_extension("map"));
-        let open = |p: &PathBuf| -> Result<File> {
-            let fd = std::fs::OpenOptions::new()
-                .create(true)
-                .truncate(false)
-                .read(true)
-                .write(true)
-                .open(p)?;
-            Ok(File::from_std(fd))
-        };
-        let data = open(&part)?;
-        let map = open(&map_path)?;
+        cache_file::verify_existing(&part)?;
+        cache_file::verify_existing(&map_path)?;
+        let data = File::from_std(cache_file::open_write(&part)?);
+        let map = File::from_std(cache_file::open_write(&map_path)?);
         let old_len = data.metadata().await?.len();
         if old_len != c.size {
             ensure!(
@@ -117,10 +110,11 @@ impl Partial {
             .count(c.size)
             .context("invalid legacy geometry")? as usize;
         let legacy_bits = if !c.layout.is_legacy() && old_len == c.size {
-            match File::open(path.with_extension("swarm.map")).await {
-                Ok(file) => {
+            match cache_file::open_read(&path.with_extension("swarm.map"))? {
+                Some(file) => {
                     let mut bits = Vec::new();
-                    file.take(legacy_count as u64 + 1)
+                    File::from_std(file)
+                        .take(legacy_count as u64 + 1)
                         .read_to_end(&mut bits)
                         .await?;
                     if bits.len() == legacy_count {
@@ -129,8 +123,7 @@ impl Partial {
                         Vec::new()
                     }
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-                Err(e) => return Err(e.into()),
+                None => Vec::new(),
             }
         } else {
             Vec::new()
@@ -160,9 +153,8 @@ impl Partial {
         // A previous registry-only pull may have left a contiguous prefix.
         // Borrow complete pieces only, and authenticate each against the
         // pinned index. Leave the original intact until final verification.
-        let mut prefix = File::open(self.final_path.with_extension("partial"))
-            .await
-            .ok();
+        let mut prefix =
+            cache_file::open_read(&self.final_path.with_extension("partial"))?.map(File::from_std);
         let prefix_len = match &prefix {
             Some(f) => f.metadata().await?.len().min(c.size),
             None => 0,
@@ -175,9 +167,9 @@ impl Partial {
                 self.data.read_exact(&mut buf[..n]).await?;
                 if valid(index, i as u32, &buf[..n]) {
                     if bit != 1 {
-                        self.map.seek(SeekFrom::Start(i as u64)).await?;
-                        self.map.write_all(&[1]).await?;
-                        self.map.flush().await?;
+                        // A migrated marker is also a new persistent checkpoint.
+                        self.data.sync_data().await?;
+                        self.mark_persisted(i as u32).await?;
                     }
                     p.reused += n as u64;
                     if i % 16 == 0 {
@@ -212,10 +204,20 @@ impl Partial {
             .await?;
         self.data.write_all(data).await?;
         self.data.flush().await?;
+        // A Tokio flush only finishes pending writes; allocation or I/O
+        // errors may still be reported at sync. Never credit a newly verified
+        // piece before the filesystem acknowledges its data and checkpoint.
+        self.data.sync_data().await?;
+        self.mark_persisted(i).await
+    }
+
+    async fn mark_persisted(&mut self, i: u32) -> Result<()> {
         self.map.seek(SeekFrom::Start(i.into())).await?;
         self.map.write_all(&[1]).await?;
-        // A restart rehashes every marked piece, including after a power loss.
         self.map.flush().await?;
+        self.map.sync_data().await?;
+        // A restart still rehashes every marked piece. A file sync is not
+        // a guarantee about a device's power-loss behavior or directory entry.
         Ok(())
     }
     async fn commit(
@@ -284,9 +286,10 @@ async fn verify_gguf_payload(path: &std::path::Path) -> Result<()> {
 }
 
 async fn cached(path: &std::path::Path, c: &Content) -> Result<bool> {
-    let Ok(mut file) = File::open(path).await else {
+    let Some(file) = cache_file::open_read(path)? else {
         return Ok(false);
     };
+    let mut file = File::from_std(file);
     if file.metadata().await?.len() != c.size
         || format!("sha256:{:x}", hash_file(&mut file).await?.finalize()) != c.digest
     {
@@ -1043,36 +1046,8 @@ async fn local_resource_task(store: &Store, c: &Content) -> Result<String> {
             let path = path.clone();
             tokio::task::spawn_blocking(move || -> Result<String> {
                 use std::io::Read;
-                #[cfg(unix)]
-                let file = {
-                    use std::os::unix::fs::MetadataExt;
-                    let f = std::fs::File::from(rustix::fs::open(
-                        &path,
-                        rustix::fs::OFlags::RDONLY
-                            | rustix::fs::OFlags::NOFOLLOW
-                            | rustix::fs::OFlags::NONBLOCK,
-                        rustix::fs::Mode::empty(),
-                    )?);
-                    let m = f.metadata()?;
-                    ensure!(
-                        m.nlink() == 1 && m.uid() == rustix::process::geteuid().as_raw(),
-                        "invalid local resource task record ownership"
-                    );
-                    f
-                };
-                #[cfg(windows)]
-                let file = {
-                    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
-                    let f = std::fs::OpenOptions::new()
-                        .read(true)
-                        .custom_flags(0x00200000)
-                        .open(&path)?;
-                    ensure!(
-                        f.metadata()?.file_attributes() & 0x400 == 0,
-                        "invalid local resource task record reparse point"
-                    );
-                    f
-                };
+                let file = cache_file::open_read(&path)?
+                    .context("local resource task record disappeared")?;
                 let m = file.metadata()?;
                 ensure!(
                     m.is_file() && m.len() == 32,
@@ -1316,10 +1291,14 @@ impl Network {
             Err(e)
                 if e.downcast_ref::<crate::store::WeightTransferInProgress>()
                     .is_some()
-                    || crate::diagnostics::DeploymentCode::observed(
-                        &e,
-                        crate::diagnostics::DeploymentCode::NoSource,
-                    ) == crate::diagnostics::DeploymentCode::Storage =>
+                    || matches!(
+                        crate::diagnostics::DeploymentCode::observed(
+                            &e,
+                            crate::diagnostics::DeploymentCode::NoSource,
+                        ),
+                        crate::diagnostics::DeploymentCode::Storage
+                            | crate::diagnostics::DeploymentCode::CacheUnsafe
+                    ) =>
             {
                 Err(e)
             }
@@ -1380,6 +1359,17 @@ impl Network {
             .stats
             .begin(&m.name, &c.digest, c.size, transfer.resource_task_id);
         let job = async {
+            cache_file::verify_existing(&path)?;
+            for ext in [
+                "partial",
+                "swarm.part",
+                "swarm.map",
+                "swarm.hashes",
+                &c.sidecar_extension("map"),
+                &c.sidecar_extension("hashes"),
+            ] {
+                cache_file::verify_existing(&path.with_extension(ext))?;
+            }
             // The registry has already authenticated the model digest. A
             // verified cache hit does not need a UDP socket or a live peer.
             // Direct fetch still requires a live, non-revoked capability.
@@ -1521,8 +1511,9 @@ impl Network {
                 Some(index) => index,
                 None if origin.is_some() && fs::try_exists(&saved).await? => {
                     let mut index = Vec::new();
-                    File::open(&saved)
-                        .await?
+                    let file =
+                        cache_file::open_read(&saved)?.context("saved piece table disappeared")?;
+                    File::from_std(file)
                         .take(32 * c.pieces() as u64 + 1)
                         .read_to_end(&mut index)
                         .await?;
@@ -1664,6 +1655,68 @@ mod tests {
         partial.data.sync_all().await?;
         assert_eq!(fs::read(&partial.part).await?, data);
         assert_eq!(fs::read(&old).await?, b"previous model must survive");
+        Ok(())
+    }
+
+    #[cfg(all(target_os = "linux", feature = "inference"))]
+    #[tokio::test]
+    async fn kernel_enospc_in_checkpoint_does_not_credit_unmarked_payload() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let receiver = root.path().join("receiver");
+        fs::create_dir_all(receiver.join("blobs")).await?;
+        let store = Store::new_engine_cache(receiver, false, true)?;
+        let old = root.path().join("old-model");
+        fs::write(&old, b"unchanged").await?;
+        let data = [vec![23u8; PIECE as usize], vec![47u8; 128]].concat();
+        let table = data
+            .chunks(PIECE as usize)
+            .flat_map(|piece| Sha256::digest(piece).to_vec())
+            .collect::<Vec<_>>();
+        let c = Content {
+            digest: format!("sha256:{:x}", Sha256::digest(&data)),
+            size: data.len() as u64,
+            index: format!("sha256:{:x}", Sha256::digest(&table)),
+            layout: PieceLayout::Legacy4MiB,
+        };
+        let destination = store.path(&c.digest)?;
+        let _lock = store.transfer_lock(&c.digest)?;
+        let mut partial = Partial::open(destination.clone(), &c).await?;
+        partial.write(0, &data[..PIECE as usize]).await?;
+        assert_eq!(fs::read(&partial.map_path).await?, [1, 0]);
+        // Inject actual kernel ENOSPC on the bitmap write, after the new
+        // payload itself syncs, without filling any disk or touching user data.
+        let full = File::from_std(
+            std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open("/dev/full")?,
+        );
+        let original = std::mem::replace(&mut partial.map, full);
+        let error = partial.write(1, &data[PIECE as usize..]).await.unwrap_err();
+        assert_eq!(
+            crate::diagnostics::DeploymentCode::observed(
+                &error,
+                crate::diagnostics::DeploymentCode::NoSource
+            ),
+            crate::diagnostics::DeploymentCode::Storage
+        );
+        let full = std::mem::replace(&mut partial.map, original);
+        drop(full.into_std().await);
+        assert_eq!(fs::read(&partial.map_path).await?, [1, 0]);
+        assert_eq!(fs::read(&partial.part).await?, data);
+        assert!(!destination.exists());
+        drop(partial);
+        let mut partial = Partial::open(destination.clone(), &c).await?;
+        let stats = crate::p2p::stats::Stats::default();
+        let mut p = stats.begin("storage-error-fixture", &c.digest, c.size, None);
+        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        let remaining = partial.resume(&c, &table, &mut p, &tx).await?;
+        assert_eq!(remaining, VecDeque::from([1]));
+        assert_eq!(p.reused, PIECE);
+        partial.write(1, &data[PIECE as usize..]).await?;
+        partial.commit(&store, &c, false, false).await?;
+        assert_eq!(fs::read(&destination).await?, data);
+        assert_eq!(fs::read(&old).await?, b"unchanged");
         Ok(())
     }
 

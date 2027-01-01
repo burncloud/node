@@ -79,6 +79,7 @@ impl TestSource {
                 digest: c.digest.clone(),
                 bytes: c.size,
                 legacy_only: i < 2,
+                source_version: format!("fixture-resource-v1-{i}"),
             })
             .collect()
     }
@@ -158,6 +159,7 @@ impl TestSource {
             previous,
             expires,
             receive_only: true,
+            resources: resources.to_vec(),
             links,
         })
     }
@@ -193,7 +195,7 @@ impl TestSource {
 
 struct TestProvider {
     source: Arc<TestSource>,
-    status: Option<StatusPublisher>,
+    status: Vec<StatusPublisher>,
     refreshes: usize,
 }
 
@@ -205,7 +207,7 @@ impl Provider for TestProvider {
             generation: 1,
             status: ProviderStatus::Active,
         });
-        self.status = Some(tx);
+        self.status.push(tx);
         Ok(Issued { grant, notices })
     }
     async fn refresh(
@@ -230,7 +232,7 @@ impl Provider for TestProvider {
             generation: 2,
             status: ProviderStatus::Active,
         });
-        self.status = Some(tx);
+        self.status.push(tx);
         Ok((expired, Issued { grant, notices }))
     }
 }
@@ -244,7 +246,7 @@ async fn three_resources_reuse_verified_cache_after_natural_lease_expiry() -> Re
     let store = Arc::new(Store::new_engine_cache(receiver_root.clone(), false, true)?);
     let mut provider = TestProvider {
         source: source.clone(),
-        status: None,
+        status: vec![],
         refreshes: 0,
     };
     let count = Arc::new(AtomicUsize::new(0));
@@ -334,5 +336,138 @@ async fn three_resources_reuse_verified_cache_after_natural_lease_expiry() -> Re
     assert_eq!(provider.refreshes, 1);
     assert!(!receiver_root.join("p2p/state.json").exists());
     assert!(!receiver_root.join("manifests").exists());
+    Ok(())
+}
+
+// Test-only contract projection until the real authenticated resource
+// authority / Checkpoint adapter is available. This reads the actual cache
+// under the existing digest lock. It does not create a public API or
+// substitute a raw P2P aggregate for next::inference::Checkpoint.
+struct PrefixCheckpoint {
+    source_version: String,
+    verified_bytes: u64,
+    prefix: String,
+}
+
+async fn verified_prefix(
+    partial: &mut Partial,
+    content: &Content,
+    table: &[u8],
+    trusted: &Resource,
+    requested_version: &str,
+) -> Result<PrefixCheckpoint> {
+    ensure!(
+        trusted.digest == content.digest
+            && trusted.bytes == content.size
+            && trusted.source_version == requested_version
+            && (!trusted.legacy_only || content.layout.is_legacy()),
+        "checkpoint object version or pin mismatch"
+    );
+    content.check_index(table)?;
+    ensure!(
+        partial.layout == content.layout,
+        "checkpoint geometry mismatch"
+    );
+    let mut bits = vec![0; content.pieces()];
+    partial.map.seek(SeekFrom::Start(0)).await?;
+    partial.map.read_exact(&mut bits).await?;
+    let mut hash = Sha256::new();
+    let mut verified_bytes = 0u64;
+    let mut buf = vec![0; content.layout.piece_bytes() as usize];
+    for (i, marked) in bits.into_iter().enumerate() {
+        if marked != 1 {
+            break;
+        }
+        let (offset, len) = content.span(i as u32)?;
+        partial.data.seek(SeekFrom::Start(offset)).await?;
+        partial.data.read_exact(&mut buf[..len]).await?;
+        if !valid(table, i as u32, &buf[..len]) {
+            break;
+        }
+        hash.update(&buf[..len]);
+        verified_bytes += len as u64;
+    }
+    Ok(PrefixCheckpoint {
+        source_version: trusted.source_version.clone(),
+        verified_bytes,
+        prefix: format!("sha256:{:x}", hash.finalize()),
+    })
+}
+
+#[tokio::test]
+async fn next_checkpoint_prefix_is_not_sparse_verified_aggregate_or_a_new_version() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let source = TestSource::new(root.path().join("fixture-source")).await?;
+    let receiver = root.path().join("fixture-receiver");
+    fs::create_dir_all(receiver.join("blobs")).await?;
+    let store = Store::new_engine_cache(receiver, false, true)?;
+    let c = &source.contents[0];
+    let table = &source.tables[0];
+    let original = &source.payloads[0];
+    let trusted = &source.resources()[0];
+    let path = store.path(&c.digest)?;
+    let _lock = store.transfer_lock(&c.digest)?;
+    let mut partial = Partial::open(path.clone(), c).await?;
+    partial.write(0, &original[..PIECE as usize]).await?;
+    partial.write(2, &original[(2 * PIECE) as usize..]).await?;
+    let before = fs::read(&partial.part).await?;
+    let map_before = fs::read(&partial.map_path).await?;
+    let p = verified_prefix(&mut partial, c, table, trusted, &trusted.source_version).await?;
+    assert_eq!(p.source_version, trusted.source_version);
+    assert_eq!(p.verified_bytes, PIECE);
+    assert_eq!(p.prefix, hash(&original[..PIECE as usize]));
+    assert!(
+        verified_prefix(
+            &mut partial,
+            c,
+            table,
+            trusted,
+            "changed-source-object-version"
+        )
+        .await
+        .is_err()
+    );
+    let mut corrupt_table = table.clone();
+    corrupt_table[0] ^= 1;
+    assert!(
+        verified_prefix(
+            &mut partial,
+            c,
+            &corrupt_table,
+            trusted,
+            &trusted.source_version
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(fs::read(&partial.part).await?, before);
+    assert_eq!(fs::read(&partial.map_path).await?, map_before);
+    drop(partial);
+    let mut reopened = Partial::open(path.clone(), c).await?;
+    let stats = Stats::default();
+    let mut progress = stats.begin("synthetic-checkpoint", &c.digest, c.size, None);
+    let (tx, _rx) = tokio::sync::mpsc::channel(32);
+    assert_eq!(
+        reopened.resume(c, table, &mut progress, &tx).await?,
+        VecDeque::from([1])
+    );
+    assert_eq!(progress.reused, PIECE + 31);
+    let p = verified_prefix(&mut reopened, c, table, trusted, &trusted.source_version).await?;
+    assert_eq!(p.verified_bytes, PIECE);
+    // A stale positive map bit is not evidence: verify actual data again.
+    reopened.data.seek(SeekFrom::Start(0)).await?;
+    reopened.data.write_all(&[0xff]).await?;
+    reopened.data.flush().await?;
+    let p = verified_prefix(&mut reopened, c, table, trusted, &trusted.source_version).await?;
+    assert_eq!(p.verified_bytes, 0);
+    assert_eq!(p.prefix, hash(&[]));
+    reopened.write(0, &original[..PIECE as usize]).await?;
+    reopened
+        .write(1, &original[PIECE as usize..(2 * PIECE) as usize])
+        .await?;
+    let p = verified_prefix(&mut reopened, c, table, trusted, &trusted.source_version).await?;
+    assert_eq!(p.verified_bytes, c.size);
+    assert_eq!(p.prefix, c.digest);
+    assert!(!path.exists(), "projection cannot publish a resource");
     Ok(())
 }
