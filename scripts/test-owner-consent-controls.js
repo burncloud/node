@@ -167,3 +167,42 @@ function good(f){const x=report();f(x);assert.ok(validSharedConsent(x));passed++
 
 `;
 new Function('assert', before + controls + after)(require('node:assert/strict'));
+
+// Use the exact shipped HTTP error decoder and localized starter recovery
+// mapper. An unrecognized code or raw detail must not become a user hint.
+const apiStart=html.indexOf('async function api('),apiEnd=html.indexOf('async function stream(',apiStart);
+const mapStart=html.indexOf('function starterAcquisitionError('),mapEnd=html.indexOf('async function starterPeerFetch(',mapStart);
+if(apiStart<0||apiEnd<=apiStart||mapStart<0||mapEnd<=mapStart)throw new Error('starter recovery boundary unavailable');
+const recoveryTest=String.raw`
+let result,language='en';
+const t=s=>s.split('|')[language==='en'?1:0];
+const fetch=async()=>({status:result.status,ok:false,text:async()=>JSON.stringify(result.body)});
+(async()=>{
+ let cases=0;
+ const observe=async(status,body,expected,forbidden)=>{
+  result={status,body};
+  let error;
+  try{await api('p2p/fetch',{},'POST')}catch(e){error=e}
+  assert.ok(error instanceof Error);
+  assert.equal(error.httpStatus,status);
+  const hint=starterAcquisitionError(error);
+  assert.ok(hint.includes(expected));
+  if(forbidden)assert.ok(!hint.includes(forbidden));
+  cases++;
+ };
+ const known='shared_activation_or_intake_active', secret='private source canary';
+ await observe(409,{error:secret,code:known},'Pause sharing and wait for closure',secret);
+ language='zh';
+ await observe(409,{error:secret,code:known},'请先暂停共享并等待关闭',secret);
+ language='en';
+ await observe(400,{error:secret,code:known},'Authorized P2P download not confirmed',secret);
+ await observe(409,{error:secret,code:known+'-extra'},'Authorized P2P download not confirmed',secret);
+ await observe(409,{error:secret,code:{private:secret}},'Authorized P2P download not confirmed',secret);
+ await observe(409,{error:secret},'Authorized P2P download not confirmed',secret);
+ await observe(507,{error:'insufficient model cache storage; retain verified pieces and free space before retrying'},'Insufficient model cache storage');
+ await observe(409,{error:'another transfer is active for this weight; observe its progress before retrying'},'already has an active download');
+ await observe(400,{error:'peer ticket does not match independent GGUF pin'},'does not match pinned starter');
+ console.log('PASS',cases,'exact typed bilingual starter recovery controls (synthetic HTTP)');
+})().catch(e=>{console.error(e);process.exitCode=1});
+`;
+new Function('assert',html.slice(apiStart,apiEnd)+html.slice(mapStart,mapEnd)+recoveryTest)(require('node:assert/strict'));

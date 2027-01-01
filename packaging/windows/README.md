@@ -61,7 +61,10 @@ its own. The native wrapper performs actual verification in the same
 invocation; signer/SDK/tool versions are operator-controlled.
 
 The release template uses a fixed per-user `BurnCloud-Node\versions\<version>`
-slot, version-specific HKCU and Start menu entries. It refuses existing
+slot, version-specific HKCU and Start menu entries. The version-specific
+shortcut explicitly invokes `serve --open-ui`; it launches the default browser
+only after a successful local server startup. The installer itself never starts
+a service or browser. It refuses existing
 slots, arbitrary `/D` paths and non-ordinary checked roots, does not launch
 Node or alter firewall/drivers, and deletes only its named package files
 on explicit uninstall. There is no automatic update/rollback service or

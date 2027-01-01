@@ -140,7 +140,7 @@ Section "Install BurnCloud Node"
   WriteUninstaller "$INSTDIR\Uninstall.exe"
   IfErrors failed
   ; Only the current user's version-specific Start menu shortcut and uninstall entry.
-  CreateShortCut "$SMPROGRAMS\${SHORTCUT}" "$INSTDIR\burncloud.exe" "serve"
+  CreateShortCut "$SMPROGRAMS\${SHORTCUT}" "$INSTDIR\burncloud.exe" "serve --open-ui"
   IfErrors failed
   WriteRegStr HKCU "${REGKEY}" "DisplayName" "${DISPLAY}"
   WriteRegStr HKCU "${REGKEY}" "DisplayVersion" "${RELEASE_VERSION}"

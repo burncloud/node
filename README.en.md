@@ -52,6 +52,8 @@ export BURNCLOUD_REGISTRY=off BURNCLOUD_P2P=off
 ./burncloud serve
 ```
 
+For an explicit desktop start, run `burncloud serve --open-ui`. It opens the actual bound local UI only after startup, and keeps the Node service running if the OS cannot open a browser. Plain `burncloud serve` never opens a browser. Keep the Node window open; use Ctrl+C to stop it.
+
 If the default port is already occupied, choose a different unused loopback
 port and use the same value in both terminals and the browser. Do not stop
 someone else's service.

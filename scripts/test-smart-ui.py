@@ -60,7 +60,7 @@ def main():
                                            args=['--disable-dev-shm-usage'])
                 try:
                     ctx=browser.new_context(viewport={'width':1280,'height':800},locale='en-US',color_scheme='light')
-                    errors=[]; external=[]; pulls=[]; fetches=[]; inference_calls=[]; confirmations=[]; dismiss_next=[False]
+                    errors=[]; external=[]; pulls=[]; fetches=[]; inference_calls=[]; confirmations=[]; dismiss_next=[False]; race_on_fetch=[False]
                     def route(r):
                         if not r.request.url.startswith(server.base+'/'):
                             external.append(True);r.abort();return
@@ -70,12 +70,24 @@ def main():
                             body=r.request.post_data_json
                             # Record only nonsecret request fields. The owned test ticket is never logged.
                             fetches.append({k:body.get(k) for k in ('starter_profile','model','expected_digest','expected_bytes','replace','stream')})
+                            if race_on_fetch[0]:
+                                race_on_fetch[0]=False
+                                # Another explicit owner action happens after
+                                # the browser's read-only confirmation but
+                                # before the actual starter request reaches Node.
+                                owner=server.checked('/api/worker/consent')
+                                opened=server.checked('/api/worker/consent',{'accepting_shared_work':True,
+                                    'expected_owner_guard':owner['owner_activation_guard'],'lease_seconds':60})
+                                assert opened['accepting_shared_work'] and opened['ready']
                         if r.request.method=='POST' and r.request.url in (server.base+'/api/generate',server.base+'/api/embed'):
                             inference_calls.append(True)
                         r.continue_()
                     ctx.route('**/*',route)
                     page=ctx.new_page()
                     page.on('pageerror',lambda _:errors.append(True))
+                    fetch_statuses=[]
+                    page.on('response',lambda response: fetch_statuses.append(response.status)
+                            if response.url==server.base+'/api/p2p/fetch' else None)
                     def confirm_dialog(dialog):
                         confirmations.append(dialog.message)
                         if dismiss_next[0]:
@@ -185,6 +197,30 @@ def main():
                     expect(page.locator('#smartPeerTickets')).to_have_value('')
                     assert server.checked('/api/p2p')['node_id']=='' and not pulls, 'wrong pin dialed or pulled'
                     assert len(fetches)==1 and fetches[0]['model']=='burncloud-smollm2:135m'
+                    # Real stale-preflight conflict: another explicit owner
+                    # action wins before the browser POST; the UI must explain
+                    # how to recover without retry, inference or peer payload.
+                    server.install('burncloud-smollm2:135m',args.chat,base['CHAT_SHA'])
+                    before_race=server.checked('/api/p2p')
+                    before_race_fetches=len(fetches)
+                    before_race_inference=len(inference_calls)
+                    race_on_fetch[0]=True
+                    page.locator('#smartPeerTickets').fill(ticket)
+                    page.locator('[data-starter="embedding-small"]').click()
+                    expect(page.locator('#smartStatus')).to_contain_text('Pause sharing and wait for closure',timeout=90000)
+                    expect(page.locator('#smartPeerTickets')).to_have_value('')
+                    assert not race_on_fetch[0] and len(fetches)==before_race_fetches+1
+                    assert fetch_statuses[-1]==409
+                    assert len(inference_calls)==before_race_inference and not pulls
+                    after_race=server.checked('/api/p2p')
+                    assert all(after_race[k]==before_race[k] for k in ('node_id','uploaded','downloaded','shares'))
+                    assert server.checked('/api/worker/consent')['accepting_shared_work']
+                    assert not any(m['name']=='burncloud-minilm:latest' for m in server.checked('/api/tags')['models'])
+                    paused=server.checked('/api/worker/consent',{'accepting_shared_work':False})
+                    assert not paused['accepting_shared_work'] and paused['local_deployment_jobs']==0
+                    page.locator('#smartRefresh').click()
+                    expect(page.locator('#smartRefresh')).to_be_enabled(timeout=15000)
+                    expect(page.locator('[data-starter="embedding-small"]')).to_be_enabled(timeout=15000)
                     # Exact cold P2P -> independent verify -> actual 384-dimension smoke.
                     old_owner=server.checked('/api/worker/consent')
                     assert not old_owner['accepting_shared_work'] and old_owner['local_deployment_jobs']==0
@@ -226,12 +262,11 @@ def main():
                     size=args.embed.stat().st_size
                     assert final['status']=='success' and final['model']=='burncloud-minilm:latest'
                     assert final['peer_bytes']==size and final['origin_bytes']==final['reused_bytes']==0
-                    assert len(fetches)==2 and fetches[1]=={'starter_profile':'embedding-small','model':'burncloud-minilm:latest',
+                    assert len(fetches)==3 and fetches[2]=={'starter_profile':'embedding-small','model':'burncloud-minilm:latest',
                         'expected_digest':'sha256:'+base['EMBED_SHA'],'expected_bytes':size,'replace':False,'stream':True}
                     server.verify('burncloud-minilm:latest',base['EMBED_SHA'])
                     # Explicit actual owner activation after transfer, then
                     # refuse a fresh starter request without changing data.
-                    server.install('burncloud-smollm2:135m',args.chat,base['CHAT_SHA'])
                     fresh=server.checked('/api/worker/consent')
                     opened=server.checked('/api/worker/consent',{'accepting_shared_work':True,
                         'expected_owner_guard':fresh['owner_activation_guard'],'lease_seconds':60})
@@ -265,7 +300,7 @@ def main():
                                    for m in server.checked('/api/ps')['models'])
                         server.verify(model,digest)
                         print(kind+' actual UI smart-deploy PASS',flush=True)
-                    assert len(fetches)==2 and not errors and not external and not pulls,'unexpected browser error, extra transfer, registry pull or external request'
+                    assert len(fetches)==3 and not errors and not external and not pulls,'unexpected browser error, extra transfer, registry pull or external request'
                     assert page.locator('#smartPeerTickets').input_value()==''
                     with tempfile.TemporaryDirectory(dir=args.evidence_dir.parent,prefix='.smart-ui-') as tmp:
                         out=Path(tmp)/'evidence';out.mkdir()
@@ -283,7 +318,8 @@ def main():
                                 'preflight_full_pin_visible_desktop_and_mobile':True,
                                 'browser_version':browser.version,'viewport':page.viewport_size,
                                 'checks':['read-only exact local deployment plan including size, cache, disk, notice, commercial-price boundary and sharing status','owner cancellation with actual available source before any fetch, inference or upload','wrong alias refused, not loaded or overwritten','missing source refused before endpoint or pull','wrong independent model pin refused before dial','cold exact peer-only embedding followed by real smoke, grant revoked','pinned text and embedding local reuse','no external browser request or registry pull'],
-                                'starter_shared_exclusion':{'active_transfer_observed':True,'fresh_activation_during_transfer_http':denied,
+                                'starter_shared_exclusion':{'stale_preflight_browser_conflict_http':409,'stale_preflight_browser_conflict_actionable_no_retry_or_payload':True,
+                                    'active_transfer_observed':True,'fresh_activation_during_transfer_http':denied,
                                     'no_new_admission_during_refusal':True,'old_guard_http':stale,'explicit_after_transfer_ready':True,
                                     'starter_during_active_share_http':status,'zero_new_payload_during_refusal':True,'shared_intake_closed_after_pause':True},
                                 'peer_acquisition':{'verified_bytes':size,'origin_bytes':0,'reused_bytes':0,'source_revoked':True,'exact_sha256':base['EMBED_SHA']},

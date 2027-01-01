@@ -60,6 +60,8 @@ Windows 在 PowerShell 将 `BURNCLOUD_LLAMA_ENGINE_DIR` 设为已验证的绝对
 BURNCLOUD_REGISTRY=off BURNCLOUD_P2P=off ./burncloud serve
 ```
 
+桌面启动：`burncloud serve --open-ui` 在本机服务成功启动后打开默认浏览器，只访问实际绑定的回环 UI。若无法自动打开，可访问终端显示的地址；服务仍运行。普通 `burncloud serve` 不会打开浏览器。保持 Node 窗口开启，Ctrl+C 停止服务。
+
 在第二个终端执行以下命令。也可以在 [网页](http://127.0.0.1:11434/ui) 选择「导入本地 GGUF」，勾选「导入后预加载」。
 
 ```sh
