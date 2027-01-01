@@ -53,6 +53,28 @@ production authorization service. No production API, provider URL, real
 ticket, credential, engine/model download, cross-network route or actual GPU
 is asserted by these tests.
 
+An additional inference-build regression exercises the production archive
+and pinned-model download entry points over actual loopback QUIC, rather
+than manually calling the partial-file writer. It uses two small synthetic
+archive byte objects and a structurally valid synthetic GGUF, with their
+independently computed SHA-256 pins, no public origin or relay. A test-owned
+sender timer removes the complete first generation from the serving grant
+table at the authenticated monotonic deadline. After expiry the receiver
+obtains a fresh same-binding generation, checks old table and piece requests
+are explicitly refused before and after reissue, rechecks both verified
+archive caches, and resumes a real model checkpoint with one deliberately
+damaged marked piece. The model receipt must preserve its local task ID,
+credit only independently rehashed bytes, account for the remaining peer
+bytes exactly, and commit the independently known SHA-256 without enabling
+sharing. A separate active-revocation case must refuse the old capability
+and never refresh or publish a model manifest. These controlled tests use a
+synthetic in-process provider and separate temporary files; the sender is
+bound only to loopback. They exercise the actual transport and local cache
+entry points on inference builds, with no real issuer, production wire,
+customer authorization, real official package, cross-network or GPU proof.
+They are nested under `p2p::lease::tests` so the existing native Windows
+lease regression selection includes them without adding a workflow.
+
 D06/D12 remains open until the real service contract is connected and a
 frozen clean client automatically obtains all three independently pinned
 resources under an authenticated account, proves expiry/refresh with verified
