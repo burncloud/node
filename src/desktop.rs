@@ -78,28 +78,33 @@ fn browser_program() -> Result<PathBuf> {
 /// A browser launch failure never shuts it down. No browser is opened by
 /// plain `serve`, installation, or an occupied/failed server startup.
 pub(crate) fn open_bound_ui(address: SocketAddr) {
-    let launch = local_ui(address).and_then(|url| {
-        let program = browser_program()?;
-        Ok((program, url))
-    });
-    let Ok((program, url)) = launch else {
-        eprintln!("Browser not opened. Open the local UI address shown above.");
-        return;
-    };
     tokio::spawn(async move {
-        let child = tokio::process::Command::new(program)
-            .arg(url)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn();
-        if let Ok(mut child) = child
-            && child.wait().await.is_ok_and(|exit| exit.success())
-        {
-            return;
+        if launch_bound_ui(address, browser_program).await.is_err() {
+            eprintln!("Browser not opened. Open the local UI address shown above.");
         }
-        eprintln!("Browser not opened. Open the local UI address shown above.");
     });
+}
+
+/// The resolver is fixed at the production call site. Separating it keeps
+/// tests from corrupting process-wide OS system variables to model a missing
+/// helper. There is no CLI, environment or network override for the program.
+async fn launch_bound_ui(
+    address: SocketAddr,
+    resolve: impl FnOnce() -> Result<PathBuf>,
+) -> Result<()> {
+    let url = local_ui(address)?;
+    let program = resolve()?;
+    let mut child = tokio::process::Command::new(program)
+        .arg(url)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    ensure!(
+        child.wait().await?.success(),
+        "default browser helper failed"
+    );
+    Ok(())
 }
 
 #[cfg(test)]
@@ -123,6 +128,44 @@ mod tests {
             assert!(local_ui(candidate.parse()?).is_err());
         }
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn actual_helper_refusal_or_spawn_failure_keeps_bound_http_listener() -> Result<()> {
+        // A real isolated loopback HTTP listener, not a production Node or
+        // a browser. Use the same launch routine and a test-only resolver
+        // rather than altering SystemRoot (which Windows itself may need).
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let url = local_ui(address)?;
+        let app =
+            axum::Router::new().route("/ui", axum::routing::get(|| async { "local UI fixture" }));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let result: Result<()> = async {
+            let root = tempfile::tempdir()?;
+            #[cfg(windows)]
+            let resolve_refused = || windows_program(&root.path().join("nonstandard-system"));
+            #[cfg(not(windows))]
+            let resolve_refused =
+                || -> Result<PathBuf> { anyhow::bail!("default browser helper unavailable") };
+            assert!(launch_bound_ui(address, resolve_refused).await.is_err());
+            let missing = root.path().join("missing-browser-helper.exe");
+            assert!(launch_bound_ui(address, || Ok(missing)).await.is_err());
+            let response = reqwest::Client::builder()
+                .no_proxy()
+                .build()?
+                .get(&url)
+                .timeout(std::time::Duration::from_secs(5))
+                .send()
+                .await?;
+            assert_eq!(response.status(), reqwest::StatusCode::OK);
+            assert_eq!(response.text().await?, "local UI fixture");
+            Ok(())
+        }
+        .await;
+        server.abort();
+        let _ = server.await;
+        result
     }
 
     #[cfg(windows)]
