@@ -13,8 +13,9 @@ private prompt or arbitrary error strings.
 Actual phase labels cover preflight, peer discovery, cache opening,
 piece acquisition, whole-file verification, model registration and
 terminal receipt. Fixed diagnosis/next-action codes distinguish
-unreachable source, declined source (do not claim a specific expiry or
-revocation without an authenticated authority), integrity refusal,
+unreachable source, recovery attempts exhausted after a peer stream failure,
+declined source (do not claim a specific expiry or revocation without an
+authenticated authority), integrity refusal,
 insufficient storage, request interruption, registration/receipt
 failure, and other acquisition failure. A dropped subscriber is not
 proof that nothing was committed: refresh local status before retrying.
@@ -23,8 +24,12 @@ the same resource task clears its stale failure; unrelated successful
 downloads do not clear another failure. Resource identifiers are local
 non-secret correlation hashes, not account or deployment grants.
 
-The browser accepts only those exact keys and fixed mappings and
-refuses unexpected/raw data before allowing copy. Default CLI diagnosis
+Known model receive failures carry fixed, typed outcomes in both the initial
+HTTP refusal and terminal NDJSON frame. The browser preserves that code,
+uses bilingual messages instead of raw source details, and asks users to
+refresh current authorization before resuming; it does not promise old
+tickets remain valid. The support-report browser accepts only those exact
+keys and fixed mappings and refuses unexpected/raw data before allowing copy. Default CLI diagnosis
 still never imports arbitrary server job JSON; the explicit local
 browser report is the export route for model/engine job failures.
 Controlled native peer tests check an actual declined piece table

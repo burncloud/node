@@ -610,6 +610,9 @@ try {
     $snapshot.observations[1].chat_gpu_layers=36
     Expect-Failure {Write-DurabilityCheckpoint $checkpointRoot 3 $b $snapshot $id} 'Invalid durability request observation'
     $snapshot.observations[1].chat_gpu_layers=37
+    $snapshot.observations[1].chat_eval_ns=1003000000L
+    Expect-Failure {Write-DurabilityCheckpoint $checkpointRoot 3 $b $snapshot $id} 'Invalid durability request observation'
+    $snapshot.observations[1].chat_eval_ns=640000000L
     $initial=[ordered]@{index=0;name='synthetic 3060';driver='621.24';compute_capability='8.6';total_mib=12288;used_mib=978}
     $measured=[ordered]@{index=0;name='synthetic 3060';driver='621.24';compute_capability='8.6';total_mib=12288;used_mib=1000}
     Check-DurabilityDevice $initial $measured -RequireRestored;$passes++
@@ -629,10 +632,14 @@ try {
         $device=[ordered]@{index=0;name='synthetic 3060';driver='621.24';compute_capability='8.6';total_mib=12288;used_mib=1000}
         $script:report=[ordered]@{source_sha=('a'*40);binary_sha256=('b'*64);engine=@{executable_sha256=('e'*64)};
             chat=@{process_id=1;gpu_layers=37};embedding=@{process_id=2;gpu_layers=7};device_before=$device}
+        $script:syntheticDecodeDuration=5000000L;$script:syntheticVectorCalls=0
         function Json-Api($Path,$Body=$null,[int]$DeadlineMilliseconds=0) {
             Require ($DeadlineMilliseconds -gt 0 -and $DeadlineMilliseconds -le 10000) 'Synthetic durability request lacks live thermal bounded deadline'
-            if ($Path -eq '/api/generate') { Require ($Body.think -is [bool] -and -not $Body.think) 'Hard thinking disabled in durability workload'; Start-Sleep -Milliseconds 25; return [pscustomobject]@{done=$true;response='synthetic';eval_count=5;eval_duration=50000000;prompt_eval_count=11} }
-            if ($Path -eq '/api/embed') { Start-Sleep -Milliseconds 25; $v=New-Object 'double[]' 384; $v[0]=1.0; return [pscustomobject]@{embeddings=@($v,$v);prompt_eval_count=7} }
+            # The earlier diagnostic fixtures deliberately shadow Start-Sleep
+            # with a no-op. The measured timing producer must not inherit it:
+            # use an actual short .NET delay in this synthetic request only.
+            if ($Path -eq '/api/generate') { Require ($Body.think -is [bool] -and -not $Body.think) 'Hard thinking disabled in durability workload'; [Threading.Thread]::Sleep(30); return [pscustomobject]@{done=$true;response='synthetic';eval_count=5;eval_duration=$script:syntheticDecodeDuration;prompt_eval_count=11} }
+            if ($Path -eq '/api/embed') { $script:syntheticVectorCalls++; [Threading.Thread]::Sleep(30); $v=New-Object 'double[]' 384; $v[0]=1.0; return [pscustomobject]@{embeddings=@($v,$v);prompt_eval_count=7} }
             if ($Path -eq '/api/ps') { return [pscustomobject]@{models=@(
                 [pscustomobject]@{name='test-chat:latest';digest=$script:chatPin;engine_gpu_layers=37;engine_total_layers=37},
                 [pscustomobject]@{name='test-embed:latest';digest=$script:embedPin;engine_gpu_layers=7;engine_total_layers=7})} }
@@ -658,6 +665,14 @@ try {
             $fixtureAudit | & python - $auditScript $partial (Join-Path $script:work 'durability-checkpoints')
             Require ($LASTEXITCODE -eq 0) 'Independent Python rejected actual synthetic producer loop'
         }
+        # A timing-inconsistent engine terminal is rejected immediately,
+        # before the next request or a durability checkpoint is credited.
+        $script:work=Join-Path $root 'durability-bad-decode-control'
+        [IO.Directory]::CreateDirectory($script:work)|Out-Null
+        $script:syntheticDecodeDuration=60000000000L;$script:syntheticVectorCalls=0
+        Expect-Failure {Run-GpuEndurance 'test-chat' 'test-embed' 1} 'decode duration exceeds measured request wall time'
+        Require ($script:syntheticVectorCalls -eq 0 -and @(Get-ChildItem -LiteralPath (Join-Path $script:work 'durability-checkpoints') -Filter 'checkpoint-*.json').Count -eq 0) 'Impossible decode timing credited later work or checkpoint'
+        $passes++
     }
     $passes++
     # Exercise diagnostic-only subprocess/ACL/redirect paths with the local

@@ -87,7 +87,10 @@ wall/monotonic time, running totals and previous SHA-256; files are
 exclusive create, not overwritten. The independent verifier recomputes
 request totals, latency P95, decode throughput, temperature and power
 peaks, minimum dedicated memory, device-memory peak and GPU sample
-cadence from the ordered numeric records. Merely editing an aggregate
+cadence from the ordered numeric records. Decode duration must fit within
+that same independently measured HTTP request wall time, with a bounded
+2 ms clock/rounding tolerance; this is checked during the run and in the
+independent audit. Merely editing an aggregate
 and recalculating the chain tip cannot satisfy the semantic checks.
 Schema-1 aggregates alone are not accepted for this frozen D20 audit.
 The final report must prove the entire 86,400s, full GPU placement,

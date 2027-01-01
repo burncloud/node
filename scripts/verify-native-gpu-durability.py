@@ -113,6 +113,11 @@ class ObservationAudit:
         for k, maximum in (("chat_input_tokens",1024), ("chat_output_tokens",64),
                            ("embed_input_tokens",4096),("chat_eval_ns",60_000_000_000)):
             need(positive_int(row[k]) and row[k]<=maximum, "invalid per-request token counter")
+        # The engine's decode time is contained in this same request's
+        # independently measured HTTP wall time, not in another cycle.
+        # Allow only the existing 2ms monotonic/rounding tolerance.
+        need(row["chat_eval_ns"]/1_000_000 <= row["chat_wall_ms"]+2,
+             "engine decode duration exceeds measured request wall time")
         need(row["chat_gpu_layers"] == 37 and row["embed_gpu_layers"] == 7 and row["owned_engine_processes"] == 2 and row["non_thinking_observed"] is True,
              "request pair GPU placement or owned process continuity differs")
         self.cycles += 1
@@ -370,6 +375,25 @@ def self_test():
         invalid_last(lambda q:q["observations"].pop(0))
         invalid_last(lambda q:q["observations"][1].update(cycle=q["observations"][0]["cycle"]))
         invalid_last(lambda q:q["observations"][-1].update(chat_output_tokens=63))
+        # Rehash a semantically impossible final row AND reconcile the
+        # self-declared throughput: a recomputed chain must still fail
+        # because the decode timing cannot fit in its own request.
+        old_rate=r["endurance"]["chat_decode_tokens_per_second"]
+        r["endurance"]["chat_decode_tokens_per_second"]=(r["endurance"]["output_tokens"]*1e9/
+            (14400*640000000-640000000+1003000000))
+        invalid_last(lambda q:q["observations"][-1].update(chat_eval_ns=1003000000))
+        r["endurance"]["chat_decode_tokens_per_second"]=old_rate
+        # Also test the explicitly bounded clock tolerance directly.
+        row=obj(original)["observations"][-1]
+        def audit_walls(ns):
+            test=ObservationAudit({"observed_ms":0,"temperature_c":60,"power_w":None},80)
+            example={**row,"cycle":1,"chat_end_ms":2000,"embed_end_ms":3000,
+                     "cycle_end_ms":4000,"chat_eval_ns":ns,"gpu":None}
+            test.add(example)
+        audit_walls(1002000000)
+        try:audit_walls(1002000001)
+        except ValueError:pass
+        else:raise AssertionError("impossible per-request decode timing accepted")
         invalid_last(lambda q:q["observations"][-1].update(chat_gpu_layers=36))
         invalid_last(lambda q:q["observations"][-1].update(non_thinking_observed=False))
         invalid_last(lambda q:q["observations"][-1]["gpu"].update(temperature_c=83))
@@ -393,7 +417,7 @@ def self_test():
         watch["max_gap_ms"]=10000;watch["last_sample_age_ms"]=30001;report.write_text(json.dumps(r));reject()
         watch["last_sample_age_ms"]=0;watch["limit_c"]=79;report.write_text(json.dumps(r));reject()
         watch["limit_c"]=80;watch["reason"]="sensor-unavailable";report.write_text(json.dumps(r));reject()
-        print("29 synthetic offline durability audit controls passed; no GPU")
+        print("32 synthetic offline durability audit controls passed; no GPU")
 
 
 if __name__=="__main__":

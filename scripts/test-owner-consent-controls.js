@@ -206,3 +206,36 @@ const fetch=async()=>({status:result.status,ok:false,text:async()=>JSON.stringif
 })().catch(e=>{console.error(e);process.exitCode=1});
 `;
 new Function('assert',html.slice(apiStart,apiEnd)+html.slice(mapStart,mapEnd)+recoveryTest)(require('node:assert/strict'));
+
+
+// Exact bilingual peer failure mapper: no raw private details for either
+// typed or unknown failure codes. HTTP/NDJSON framing is covered by the
+// native isolated source and Chromium route tests.
+{
+  const assert=require('node:assert/strict');
+  const from=html.indexOf('function peerFetchError(');
+  const to=html.indexOf('// The Node exposes a conservative recent window',from);
+  assert(from>=0&&to>from);
+  let lang='en';
+  const t=value=>value.split('|')[lang==='en'?1:0];
+  const map=new Function('t',html.slice(from,to)+';return peerFetchError')(t);
+  let count=0;
+  for(const [code,en,zh] of [
+    ['source-refused','A source refused','来源已拒绝'],
+    ['source-unreachable','No authorized source','未找到可访问'],
+    ['source-exhausted','All available source recovery attempts','所有可用来源的恢复尝试已耗尽'],
+    ['integrity-rejected','Integrity verification failed','数据完整性校验失败'],
+    ['cache-entry-refused','Unsafe local cache entry','本机缓存路径不安全'],
+    ['insufficient-storage','Insufficient model cache storage','模型缓存磁盘空间不足'],
+    ['unknown-code','Download not confirmed','下载未确认完成']
+  ]) {
+    for(const language of ['en','zh']){
+      lang=language;
+      const msg=map({message:'private-synthetic-address',errorCode:code},'direct');
+      assert(msg.includes(lang==='en'?en:zh));
+      assert(!msg.includes('private-synthetic'));
+      count++;
+    }
+  }
+  console.log('PASS',count,'typed bilingual peer failure redaction controls');
+}

@@ -42,7 +42,7 @@ def run(browser_path):
                     route.fulfill(content_type='application/x-ndjson',
                                   body=json.dumps(outcome.get('frame', {'error': outcome['message']})) + '\n')
                 else:
-                    route.fulfill(status=outcome['http'], json={'error': outcome['message']})
+                    route.fulfill(status=outcome['http'], json=outcome.get('frame', {'error': outcome['message']}))
             else:
                 if request.method != 'GET':
                     post_requests.append({'unexpected': True})
@@ -54,11 +54,13 @@ def run(browser_path):
         page.goto(BASE + '/ui')
         page.locator('#statusText').wait_for(state='visible')
 
-        def attempt(mode, english, error=ERROR, status=400):
+        def attempt(mode, english, error=ERROR, status=400, frame=None):
             state.pop('relay', None)
             if mode is not None:
                 state['relay'] = mode
             outcome.update(message=error, http=status)
+            outcome.pop('frame', None)
+            if frame is not None: outcome['frame']=frame
             if (page.locator('html').get_attribute('lang') == 'en') != english:
                 page.locator('#lang').click()
             page.locator('#peerMenu').click()
@@ -253,6 +255,26 @@ def run(browser_path):
         unrelated = attempt(False, True, error='model digest mismatch')
         assert unrelated == 'model digest mismatch'
         assert len(post_requests) == 5 and not errors and not external
+        private = 'synthetic-private-path-and-address'
+        for code, english_text, chinese_text in [
+            ('source-refused','A source refused this request','来源已拒绝当前取件'),
+            ('source-unreachable','No authorized source was reachable','未找到可访问的已授权来源'),
+            ('source-exhausted','All available source recovery attempts are exhausted','所有可用来源的恢复尝试已耗尽'),
+            ('integrity-rejected','Integrity verification failed','数据完整性校验失败'),
+            ('cache-entry-refused','Unsafe local cache entry','本机缓存路径不安全'),
+            ('insufficient-storage','Insufficient model cache storage','模型缓存磁盘空间不足'),
+            ('unknown-code','Download not confirmed','下载未确认完成'),
+        ]:
+            for english, expected in [(True,english_text),(False,chinese_text)]:
+                for status in [400,200]:
+                    message=attempt(False,english,status=status,frame={'error':private,'code':code})
+                    assert expected in message and private not in message, (code,english,status,message)
+                    if code=='source-refused':
+                        assert 'expired' not in message and '过期' not in message
+        assert len(post_requests)==33 and not errors and not external
+        # Return to English for independent completion checks.
+        if page.locator('html').get_attribute('lang') != 'en':
+            page.locator('#lang').click()
 
         # A success-looking NDJSON frame with missing or mismatched proof must
         # never be labeled as independently verified by the browser.
@@ -289,12 +311,12 @@ def run(browser_path):
             page.locator('#peerManager .close').click()
             expect(page.locator('#peerExpectedSha')).to_have_value('')
             expect(page.locator('#peerExpectedBytes')).to_have_value('')
-        assert len(post_requests) == 9 and not errors and not external
+        assert len(post_requests) == 37 and not errors and not external
         storage=page.evaluate('JSON.stringify(localStorage)')
         assert TICKET not in storage and pin not in storage
         context.close()
         browser.close()
-    print('PASS 41 controlled browser UI cases; relay policy, recent verified health, estimates, phases, raw observations, errors and independent proof, no real network or transfer')
+    print('PASS 69 controlled browser UI cases; relay policy, recent verified health, estimates, phases, raw observations, errors and independent proof, no real network or transfer')
 
 
 if __name__ == '__main__':

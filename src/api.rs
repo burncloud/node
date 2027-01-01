@@ -644,6 +644,59 @@ fn model_transfer_storage_failure(path: &str, error: &anyhow::Error) -> bool {
         ) == crate::diagnostics::DeploymentCode::Storage
 }
 
+// Both initial HTTP errors and terminal NDJSON errors carry the same
+// observed classification and fixed detail. Never infer grant expiry from
+// a declined or unanswered connection. Preserve the legacy discovery text
+// for existing CLI callers while avoiding raw connection/path details.
+fn peer_receive_failure(path: &str, error: &anyhow::Error) -> Option<Value> {
+    use crate::diagnostics::DeploymentCode;
+    if path != "/api/p2p/fetch" {
+        return None;
+    }
+    let (code, message) = match DeploymentCode::typed(error)? {
+        DeploymentCode::NoSource => (
+            "source-unreachable",
+            "no reachable peer provided the pinned piece table",
+        ),
+        DeploymentCode::SourcesExhausted => {
+            ("source-exhausted", "no healthy source for remaining pieces")
+        }
+        DeploymentCode::SourceRefused => ("source-refused", "authorized source refused transfer"),
+        DeploymentCode::Integrity => ("integrity-rejected", "pinned resource integrity rejected"),
+        DeploymentCode::CacheUnsafe => ("cache-entry-refused", "unsafe local cache entry"),
+        DeploymentCode::Storage => ("insufficient-storage", MODEL_STORAGE_MESSAGE),
+        #[allow(unreachable_patterns)]
+        _ => return None,
+    };
+    Some(json!({"error":message,"code":code}))
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn peer_receive_errors_are_redacted_and_typed() -> Result<()> {
+    use crate::diagnostics::DeploymentCode::*;
+    for (cause, code) in [
+        (NoSource, "source-unreachable"),
+        (SourcesExhausted, "source-exhausted"),
+        (SourceRefused, "source-refused"),
+        (Integrity, "integrity-rejected"),
+        (CacheUnsafe, "cache-entry-refused"),
+        (Storage, "insufficient-storage"),
+    ] {
+        let err = cause.error("private-synthetic-source /private/path");
+        let frame = peer_receive_failure("/api/p2p/fetch", &err).context("typed frame")?;
+        assert_eq!(frame["code"], code);
+        assert!(!frame.to_string().contains("private"));
+        assert!(peer_receive_failure("/api/generate", &err).is_none());
+        let response = failure("/api/p2p/fetch", err);
+        let body: Value =
+            serde_json::from_slice(&axum::body::to_bytes(response.into_body(), 4096).await?)?;
+        assert_eq!(body, frame);
+    }
+    assert!(peer_receive_failure("/api/p2p/fetch", &anyhow::anyhow!("unknown")).is_none());
+    Ok(())
+}
+
 #[cfg(test)]
 #[tokio::test]
 async fn model_storage_refusal_is_typed_and_does_not_expose_local_error() -> Result<()> {
@@ -701,6 +754,9 @@ pub(crate) fn failure(path: &str, e: anyhow::Error) -> Response {
             Json(json!({"error":{"message":"shared Worker inference queue is full; request not admitted",
                 "type":"rate_limit_error","param":null,"code":"worker_queue_full"}})),
         ).into_response();
+    }
+    if let Some(body) = peer_receive_failure(path, &e) {
+        return (StatusCode::BAD_REQUEST, Json(body)).into_response();
     }
     #[cfg(feature = "inference")]
     let draining = e.downcast_ref::<crate::admission::Draining>().is_some()
@@ -1220,6 +1276,8 @@ async fn transfer(
         if let Err(e)=task.await.context("transfer interrupted").and_then(|r|r){
             let v=if model_transfer_storage_failure(&transfer_path,&e) {
                 json!({"error":MODEL_STORAGE_MESSAGE,"code":"insufficient-storage"})
+            } else if let Some(frame) = peer_receive_failure(&transfer_path, &e) {
+                frame
             } else {
                 json!({"error":format!("{e:#}")})
             };
