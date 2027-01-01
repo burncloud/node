@@ -540,12 +540,19 @@ jobs:
           curl -fLsS --retry 1 --retry-max-time 300 --max-time 300 'https://huggingface.co/Qwen/Qwen3-4B-GGUF/resolve/bc640142c66e1fdd12af0bd68f40445458f3869b/Qwen3-4B-Q4_K_M.gguf' -o "$model"
           [[ $(stat -c '%s' "$model") == 2497280256 ]]
           printf '%s  %s\n' 7485fe6f11af29433bc51cab58009521f205840f5b4ae3a32fa7f92e8534fdf5 "$model" | sha256sum -c -
+          # Independent reference, exact historical official pins. Test-only;
+          # no package installed or included in the candidate runtime.
+          curl -fLsS --max-time 120 'https://huggingface.co/Qwen/Qwen3-4B/resolve/1cfa9a7208912126459214e8b04321603b3df60c/tokenizer.json' -o "$root/tokenizer.json"
+          printf '%s  %s\n' aeb13307a71acd8fe81861d94ad54ab689df773318809eed3cbe794b4492dae4 "$root/tokenizer.json" | sha256sum -c -
+          curl -fLsS --max-time 120 'https://files.pythonhosted.org/packages/d0/c6/dc3a0db5a6766416c32c034286d7c2d406da1f498e4de04ab1b8959edd00/tokenizers-0.22.1-cp39-abi3-manylinux_2_17_x86_64.manylinux2014_x86_64.whl' -o "$root/reference.whl"
+          printf '%s  %s\n' e2ef6063d7a84994129732b47e7915e8710f27f99f3a3260b8a38fc7ccd083f4 "$root/reference.whl" | sha256sum -c -
+          python3 -m zipfile -e "$root/reference.whl" "$root/ref-wheel"
           sudo unshare --net -- bash -c '
             set -euo pipefail
             ip link set lo up
             [[ $(ip -o link show | wc -l) == 1 ]]
-            runuser -u "$1" -- env BURNCLOUD_TEST_OFFICIAL_BUNDLE="$2" RUNNER_TEMP="$3" python3 "$4" --binary "$5" --manifest "$6" --source-sha "$7" --model "$8" --report "$9"
-          ' _ "$(id -un)" "$BURNCLOUD_TEST_OFFICIAL_BUNDLE" "$RUNNER_TEMP" "$PWD/scripts/test-qwen3-product-answer.py" "$PWD/target/release/burncloud" "$PWD/dist/release-candidate.json" "$(git rev-parse HEAD)" "$model" "$RUNNER_TEMP/qwen3-product-answer-evidence.json"
+            runuser -u "$1" -- env BURNCLOUD_TEST_OFFICIAL_BUNDLE="$2" RUNNER_TEMP="$3" BURNCLOUD_TEST_QWEN_TOKENIZER="${10}" PYTHONPATH="${11}" python3 "$4" --binary "$5" --manifest "$6" --source-sha "$7" --model "$8" --report "$9"
+          ' _ "$(id -un)" "$BURNCLOUD_TEST_OFFICIAL_BUNDLE" "$RUNNER_TEMP" "$PWD/scripts/test-qwen3-product-answer.py" "$PWD/target/release/burncloud" "$PWD/dist/release-candidate.json" "$(git rev-parse HEAD)" "$model" "$RUNNER_TEMP/qwen3-product-answer-evidence.json" "$root/tokenizer.json" "$root/ref-wheel"
           echo 'proved=true' >> "$GITHUB_OUTPUT"
       - name: Publish actual Qwen3-4B CPU product-answer evidence
         if: matrix.group == 'resilience' && steps.qwen3_product.outputs.proved == 'true'
