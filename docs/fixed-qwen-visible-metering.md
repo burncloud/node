@@ -100,3 +100,25 @@ attempt/profile/instance/epoch headers, independently validate actual
 visible counts and receipt, and handle its public response contract;
 these Node component tests do not establish formal Router or billing
 acceptance, physical GPU, production deployment, or commercial permission.
+
+
+## Independently recount each actual CPU response
+
+The #250 actual CI first synthetic math case reached a successful semantic
+JSON response, but the historical raw-string fixture comparison failed before
+the new Router-compatible case. The old historical input/output vectors remain
+immutable, and their exact token IDs are verified against the independently
+pinned official tokenizer and pinned Python wheel before any live vector
+acceptance. A valid answer's whitespace or segmentation may vary across
+separate real CPU executions. Re-encode each actual raw response and the exact
+live conversation history using the closed non-thinking reference prompt,
+without normalization or dropping bytes. Compare these exact counts to
+the actual Node usage, keep sampled work separate, and retain the actual
+synthetic JSON and assembled SSE answers and whether their raw text/counts
+match. Both must satisfy the same locked semantic answer, zero thinking,
+output bounds and independent exact tokenizer counts; differing raw strings
+are never represented as equal. Historical reference IDs remain a prerequisite.
+These are test-only independently hashed reference assets; the Rust runtime
+has no new dependency, and the test runs inside the existing isolated
+network namespace after fixture preparation. No actual Router, billing or
+GPU inference is claimed from CPU results.
