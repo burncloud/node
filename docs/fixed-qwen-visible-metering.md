@@ -18,7 +18,7 @@ six input counts matched. Its one length-limited output re-encoded to the
 same single token. In the arithmetic sample `{"answer": 56}` (including
 the space) is seven visible tokens, not six, while the old sampled count is
 eight. Reproducible reference receipt and vectors are in
-`tests/fixtures/qwen3-node-243-*`. The independently verified tokenizer is
+`scripts/fixtures/qwen3-node-243-*`. The independently verified tokenizer is
 a test reference only and does not enter the Node runtime. See the draft
 [Router #184](https://github.com/burncloud/router/pull/184) output contract.
 The actual independent Router helper has not been run on these local

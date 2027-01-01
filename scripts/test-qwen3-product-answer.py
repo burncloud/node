@@ -229,8 +229,8 @@ def shared_corpus(server, key, name):
             "sha256:aeb13307a71acd8fe81861d94ad54ab689df773318809eed3cbe794b4492dae4"
             and profile["shared_output_token_accounting"]=="fixed-qwen-visible-text-v1",
             "actual fixed GGUF template/profile identity differs")
-    fixture=Path(__file__).resolve().parent.parent/"tests/fixtures/qwen3-node-243-visible-reference.json"
-    receipt=Path(__file__).resolve().parent.parent/"tests/fixtures/qwen3-node-243-reference-receipt.json"
+    fixture=Path(__file__).resolve().parent.parent/"scripts/fixtures/qwen3-node-243-visible-reference.json"
+    receipt=Path(__file__).resolve().parent.parent/"scripts/fixtures/qwen3-node-243-reference-receipt.json"
     frozen=json.loads(receipt.read_bytes())
     require(sha(receipt)=="d54828093d68190d54b6ab850d965049459ca149ff084fcdd8bc1696433ae21f"
             and sha(fixture)=="f4afd715481032c5930f7afffe2c5ec37e0d226b7b604b767e78c269aca18664"
