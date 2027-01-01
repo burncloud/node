@@ -289,6 +289,19 @@ struct Run {
     system: Option<String>,
 }
 
+#[cfg(feature = "inference")]
+async fn local_engine_command(command: Command) -> Result<Option<Command>> {
+    if matches!(command, Command::ReceiveAuthorized) {
+        Box::pin(crate::p2p::receive_authorized()).await?;
+        return Ok(None);
+    }
+    if let Command::Engine(args) = command {
+        args.run().await?;
+        return Ok(None);
+    }
+    Ok(Some(command))
+}
+
 pub async fn run() -> Result<()> {
     let Some(command) = Cli::parse().command else {
         Cli::command().print_help()?;
@@ -320,13 +333,9 @@ pub async fn run() -> Result<()> {
         return args.run().await;
     }
     #[cfg(feature = "inference")]
-    if let Command::ReceiveAuthorized = command {
-        return crate::p2p::receive_authorized().await;
-    }
-    #[cfg(feature = "inference")]
-    if let Command::Engine(args) = command {
-        return args.run().await;
-    }
+    let Some(command) = Box::pin(local_engine_command(command)).await? else {
+        return Ok(());
+    };
     #[cfg(feature = "inference")]
     if let Command::Artifact(args) = command {
         return args.run().await;
@@ -459,13 +468,12 @@ async fn dispatch(client: &Client, command: Command) -> Result<()> {
     match command {
         #[cfg(feature = "inference")]
         Command::Infer(_)
-        | Command::ReceiveAuthorized
         | Command::Engine(_)
         | Command::Artifact(_)
         | Command::SeedOnce(_)
-        | Command::ModelBundleVerify(_) => {
-            unreachable!()
-        }
+        | Command::ModelBundleVerify(_) => unreachable!(),
+        #[cfg(feature = "inference")]
+        Command::ReceiveAuthorized => anyhow::bail!("authorized receive is local-only"),
         #[cfg(all(target_os = "linux", feature = "inference"))]
         Command::SeedResident(_) | Command::SeedControl(_) => unreachable!(),
         #[cfg(all(windows, feature = "inference"))]

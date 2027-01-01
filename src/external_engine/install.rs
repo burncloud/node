@@ -217,14 +217,11 @@ impl AuthorizedCudaStage {
     pub(crate) fn reverify(&self) -> Result<()> {
         let backend = Backend::Cuda13;
         let record = Selection::current(backend)?.record;
-        match &self.bundle {
-            Some(bundle) => {
-                VerifiedBundle::verify(&bundle.stage, record, backend)?;
-            }
-            None => {
-                let home = std::env::home_dir().context("owner home unavailable")?;
-                VerifiedBundle::verify(&default_directory(&home, backend), record, backend)?;
-            }
+        if let Some(bundle) = &self.bundle {
+            VerifiedBundle::verify(&bundle.stage, record, backend)?;
+        } else {
+            let home = std::env::home_dir().context("owner home unavailable")?;
+            VerifiedBundle::verify(&default_directory(&home, backend), record, backend)?;
         }
         Ok(())
     }

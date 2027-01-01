@@ -1,5 +1,5 @@
 //! Node-local receive authorization lifecycle. Only an authenticated
-//! resource-service adapter may supply a VerifiedGrant. A
+//! resource-service adapter may supply a `VerifiedGrant`. A
 //! ticket is a transport capability, not evidence of account authorization.
 //! Keep this confidential state process-local; never serialize or format it.
 #[cfg(test)]
@@ -104,7 +104,7 @@ pub(super) fn status_channel(initial: VerifiedStatus) -> (StatusPublisher, Lease
     (StatusPublisher(tx), LeaseNotices(rx))
 }
 impl StatusPublisher {
-    pub(super) fn publish(&self, notice: VerifiedStatus) -> bool {
+    pub(super) fn publish(&self, notice: &VerifiedStatus) -> bool {
         self.0.send_if_modified(|current| {
             if matches!(
                 current.status,
@@ -284,14 +284,13 @@ impl Session {
                     .collect::<Result<Vec<_>>>()
             })
             .collect::<Result<Vec<_>>>()?;
-        Ok((
-            Active {
-                generation: grant.generation,
-                expires: grant.expires,
-                groups,
-            },
-            fresh,
-        ))
+        let active = Active {
+            generation: grant.generation,
+            expires: grant.expires,
+            groups,
+        };
+        drop(grant);
+        Ok((active, fresh))
     }
 
     fn accept(&mut self, now: Instant, grant: VerifiedGrant) -> Result<()> {
@@ -339,7 +338,7 @@ impl Session {
     pub(super) fn renew(
         &mut self,
         now: Instant,
-        notice: VerifiedStatus,
+        notice: &VerifiedStatus,
         grant: VerifiedGrant,
     ) -> Result<()> {
         let valid = matches!(notice.status, ProviderStatus::NaturallyExpired)
@@ -425,7 +424,7 @@ impl Session {
                     let (prior, next) = self
                         .refresh_window(provider, generation, &mut notices, PROVIDER_WAIT)
                         .await?;
-                    self.renew(Instant::now(), prior, next.grant)?;
+                    self.renew(Instant::now(), &prior, next.grant)?;
                     notices = next.notices;
                 }
             }
@@ -529,7 +528,7 @@ impl Session {
                         ProviderStatus::NaturallyExpired if Instant::now() >= expires => {
                             return Ok(Window::Expired);
                         }
-                        _ => {
+                        ProviderStatus::NaturallyExpired | ProviderStatus::Revoked | ProviderStatus::Unknown => {
                             self.stop();
                             anyhow::bail!("authorization ended");
                         }
@@ -548,18 +547,16 @@ impl Session {
                         ProviderStatus::Active if Instant::now() < expires => {}
                         ProviderStatus::Active | ProviderStatus::NaturallyExpired
                             if Instant::now() >= expires => return Ok(Window::Expired),
-                        _ => {
+                        ProviderStatus::Active | ProviderStatus::NaturallyExpired | ProviderStatus::Revoked | ProviderStatus::Unknown => {
                             self.stop();
                             anyhow::bail!("authorization ended");
                         }
                     }
-                    match result {
-                        Ok(value) => return Ok(Window::Completed(value)),
-                        Err(_) => {
-                            self.stop();
-                            anyhow::bail!("authorized transfer failed");
-                        }
+                    if let Ok(value) = result {
+                        return Ok(Window::Completed(value));
                     }
+                    self.stop();
+                    anyhow::bail!("authorized transfer failed");
                 }
             }
         }
@@ -689,7 +686,7 @@ mod tests {
         assert!(s.current(expiry).is_err());
         let next = grant(&s, expiry, 2, Some(1))?;
         let expired = status(&s, 1, ProviderStatus::NaturallyExpired);
-        s.renew(expiry, expired, next)?;
+        s.renew(expiry, &expired, next)?;
         assert_eq!(s.current(expiry)?.0, 2);
         Ok(())
     }
@@ -706,7 +703,7 @@ mod tests {
             assert!(s.current(now).is_err());
             let next = grant(&s, expiry, 2, Some(1))?;
             let expired = status(&s, 1, ProviderStatus::NaturallyExpired);
-            assert!(s.renew(expiry, expired, next).is_err());
+            assert!(s.renew(expiry, &expired, next).is_err());
             assert!(s.current(expiry).is_err());
         }
         Ok(())
@@ -781,7 +778,7 @@ mod tests {
                 17 => next.binding.challenge = [9; 32],
                 _ => {}
             }
-            assert!(s.renew(when, expired, next).is_err());
+            assert!(s.renew(when, &expired, next).is_err());
             assert!(s.current(when).is_err());
         }
         Ok(())
@@ -833,7 +830,7 @@ mod tests {
         assert!(s.current(when).is_err());
         let renewed = grant(&s, when, 2, Some(1))?;
         let verified_status = status(&s, 1, ProviderStatus::NaturallyExpired);
-        s.renew(when, verified_status, renewed)?;
+        s.renew(when, &verified_status, renewed)?;
         let (_sender, mut receiver) = status_channel(status(&s, 2, ProviderStatus::Active));
         assert!(matches!(
             s.transfer_window(&mut receiver, async { Ok(42) }).await?,
@@ -856,7 +853,7 @@ mod tests {
                 async move {
                     tokio::task::yield_now().await;
                     if revoke {
-                        let _ = sender.publish(revocation);
+                        let _ = sender.publish(&revocation);
                     }
                     // Channel close also fails closed.
                 }
@@ -905,17 +902,17 @@ mod tests {
                 self.senders.clear();
             } else if self.revoke_during_refresh {
                 let previous_sender = self.senders.last().unwrap();
-                assert!(previous_sender.publish(VerifiedStatus {
+                assert!(previous_sender.publish(&VerifiedStatus {
                     binding: binding.clone(),
                     generation: previous,
                     status: ProviderStatus::NaturallyExpired,
                 }));
-                assert!(previous_sender.publish(VerifiedStatus {
+                assert!(previous_sender.publish(&VerifiedStatus {
                     binding: binding.clone(),
                     generation: previous,
                     status: ProviderStatus::Revoked,
                 }));
-                assert!(!previous_sender.publish(VerifiedStatus {
+                assert!(!previous_sender.publish(&VerifiedStatus {
                     binding: binding.clone(),
                     generation: previous,
                     status: ProviderStatus::Active,
@@ -1042,8 +1039,8 @@ mod tests {
         let g = grant(&s, now, 1, None)?;
         s.start(now, g)?;
         let (sender, mut receiver) = status_channel(status(&s, 1, ProviderStatus::Active));
-        assert!(sender.publish(status(&s, 1, ProviderStatus::Revoked)));
-        assert!(!sender.publish(status(&s, 1, ProviderStatus::Active)));
+        assert!(sender.publish(&status(&s, 1, ProviderStatus::Revoked)));
+        assert!(!sender.publish(&status(&s, 1, ProviderStatus::Active)));
         assert!(
             s.transfer_window(&mut receiver, async { Ok(()) })
                 .await
@@ -1266,7 +1263,7 @@ mod tests {
                         generation: if mode == "revoke" { 1 } else { 2 },
                         status: ProviderStatus::Revoked,
                     };
-                    assert!(provider.sender.as_ref().unwrap().publish(notice));
+                    assert!(provider.sender.as_ref().unwrap().publish(&notice));
                 }
                 "lost-status" => {
                     provider.sender.take();

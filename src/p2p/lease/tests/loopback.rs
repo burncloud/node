@@ -243,7 +243,7 @@ impl Fixture {
                         *self.first_task.lock().unwrap() = Some(task.to_owned());
                         if let Some((publisher, binding)) = revoke {
                             self.revoke();
-                            assert!(publisher.publish(VerifiedStatus {
+                            assert!(publisher.publish(&VerifiedStatus {
                                 binding, generation: 1, status: ProviderStatus::Revoked,
                             }));
                         }
@@ -352,7 +352,7 @@ impl LoopbackProvider {
         self.expiry = Some(tokio::spawn(async move {
             sleep_until(Instant::from_std(expires)).await;
             expiry_fixture.revoke();
-            expiry_publisher.publish(VerifiedStatus {
+            expiry_publisher.publish(&VerifiedStatus {
                 binding: expiry_binding,
                 generation,
                 status: ProviderStatus::NaturallyExpired,

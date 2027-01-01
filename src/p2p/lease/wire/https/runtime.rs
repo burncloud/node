@@ -44,7 +44,7 @@ fn canonical<const N: usize>(value: &str) -> Result<[u8; N]> {
     Ok(bytes)
 }
 fn decode_enrollment(
-    record: Enrollment,
+    record: &Enrollment,
     issuer: Issuer,
     ca: Certificate,
     key: iroh::SecretKey,
@@ -98,7 +98,9 @@ fn private_file(root: &Path, leaf: &str) -> Result<File> {
         let name = match component {
             Component::RootDir => continue,
             Component::Normal(name) => name,
-            _ => anyhow::bail!("invalid enrollment path"),
+            Component::Prefix(_) | Component::CurDir | Component::ParentDir => {
+                anyhow::bail!("invalid enrollment path")
+            }
         };
         dir = File::from(openat(&dir, name, flags, Mode::empty())?);
         let m = dir.metadata()?;
@@ -109,7 +111,7 @@ fn private_file(root: &Path, leaf: &str) -> Result<File> {
     }
     let m = dir.metadata()?;
     ensure!(
-        m.uid() == owner && m.mode() & 0o077 == 0,
+        m.uid() == owner && m.mode().trailing_zeros() >= 6,
         "enrollment directory not owner-private"
     );
     let f = File::from(openat(
@@ -120,7 +122,7 @@ fn private_file(root: &Path, leaf: &str) -> Result<File> {
     )?);
     let m = f.metadata()?;
     ensure!(
-        m.is_file() && m.nlink() == 1 && m.uid() == owner && m.mode() & 0o077 == 0,
+        m.is_file() && m.nlink() == 1 && m.uid() == owner && m.mode().trailing_zeros() >= 6,
         "enrollment file not owner-private"
     );
     Ok(f)
@@ -159,7 +161,7 @@ fn enrollment(root: &Path) -> Result<Trust> {
     ensure!(key != [0; 32], "invalid device key");
     let secret = iroh::SecretKey::from_bytes(&key);
     key.fill(0);
-    decode_enrollment(record, issuer, ca, secret)
+    decode_enrollment(&record, issuer, ca, secret)
 }
 
 fn confirm(word: &str, message: &str) -> Result<()> {
@@ -278,7 +280,7 @@ async fn verify_bytes(path: &Path, resource: &WireResource, content: &Content) -
     let mut whole = Sha256::new();
     let mut table = Vec::new();
     for i in 0..content.pieces() {
-        let (_, size) = content.span(i as u32)?;
+        let (_, size) = content.span(u32::try_from(i)?)?;
         let mut bytes = vec![0; size];
         file.read_exact(&mut bytes).await?;
         whole.update(&bytes);
@@ -378,7 +380,7 @@ async fn stage(store: &Store, groups: Vec<Vec<String>>) -> Result<Staged> {
             }
         }
     };
-    let model = tokio::select! { r=receive=>r?, _=drain=>anyhow::bail!("model progress closed") };
+    let model = tokio::select! { r=receive=>r?, ()=drain=>anyhow::bail!("model progress closed") };
     let (c, cr) = verify_part(
         &store.path(&resources[2].digest)?,
         &resources[2],
@@ -445,9 +447,8 @@ pub(in crate::p2p) async fn run() -> Result<()> {
         .collect();
     let session = Session::new(trust.scope.clone(), resources)?;
     let mut provider = HttpsProvider::new(trust, Some(ReceiveApproval))?;
-    let received = session
-        .acquire_prepared(&mut provider, |groups| stage(&store, groups))
-        .await;
+    let received =
+        Box::pin(session.acquire_prepared(&mut provider, |groups| stage(&store, groups))).await;
     let result = async {
         let prepared = received?;
         confirm(
