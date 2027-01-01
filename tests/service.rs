@@ -1270,3 +1270,170 @@ async fn starter_preview_distinguishes_public_relay_refusal_without_dial() -> Re
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn explicit_desktop_open_never_runs_for_invalid_or_occupied_listener() -> Result<()> {
+    let occupied = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let occupied_url = format!("http://{}", occupied.local_addr()?);
+    let root = tempfile::tempdir()?;
+    for host in [
+        "http://192.0.2.1:11434",
+        "http://127.0.0.1:11434/?x=1",
+        "http://127.0.0.1:11434/#other",
+        occupied_url.as_str(),
+    ] {
+        let models = root.path().join("uncreated-models");
+        let mut cmd = Command::new(EXE);
+        for key in std::env::vars_os().map(|(name, _)| name) {
+            let var = key.to_string_lossy().to_ascii_lowercase();
+            if var.starts_with("burncloud_") || var.starts_with("olama_") {
+                cmd.env_remove(key);
+            }
+        }
+        let output = tokio::time::timeout(
+            Duration::from_secs(15),
+            cmd.args(["serve", "--open-ui"])
+                .env("BURNCLOUD_HOST", host)
+                .env("BURNCLOUD_MODELS", &models)
+                .env("BURNCLOUD_P2P", "off")
+                .env("BURNCLOUD_REGISTRY", "off")
+                .env("BURNCLOUD_LLAMA_ENGINE_DIR", "off")
+                .stdin(Stdio::null())
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await??;
+        ensure!(
+            !output.status.success(),
+            "invalid or occupied listener accepted"
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        ensure!(
+            !stderr.contains("Keep this Node window open")
+                && !stderr.contains("Browser not opened")
+                && !models.exists(),
+            "desktop launch progressed before successful local startup"
+        );
+    }
+    let output = Command::new(EXE)
+        .args(["serve", "--help"])
+        .stdin(Stdio::null())
+        .output()
+        .await?;
+    ensure!(
+        output.status.success() && String::from_utf8_lossy(&output.stdout).contains("--open-ui"),
+        "explicit desktop flag unavailable"
+    );
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn explicit_desktop_invokes_only_bound_ui_or_keeps_service_on_missing_helper() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir()?;
+    let marker = root.path().join("opened-url");
+    let browser = root.path().join("synthetic-browser");
+    // This is the user's selected browser fixture for the actual OS helper.
+    // It does not open a real desktop application, visit a remote URL or
+    // accept more than a single argument.
+    std::fs::write(
+        &browser,
+        "#!/bin/sh\n[ \"$#\" -eq 1 ] || exit 2\nprintf '%s\\n' \"$1\" > \"$BC_TEST_BROWSER_MARKER\"\n",
+    )?;
+    std::fs::set_permissions(&browser, std::fs::Permissions::from_mode(0o700))?;
+    let mut cmd = Command::new(EXE);
+    for key in std::env::vars_os().map(|(name, _)| name) {
+        let var = key.to_string_lossy().to_ascii_lowercase();
+        if var.starts_with("burncloud_") || var.starts_with("olama_") {
+            cmd.env_remove(key);
+        }
+    }
+    for variable in [
+        "DISPLAY",
+        "WAYLAND_DISPLAY",
+        "DBUS_SESSION_BUS_ADDRESS",
+        "XDG_CURRENT_DESKTOP",
+        "DESKTOP_SESSION",
+        "KDE_FULL_SESSION",
+        "GNOME_DESKTOP_SESSION_ID",
+        "XDG_RUNTIME_DIR",
+        "XDG_SESSION_TYPE",
+    ] {
+        cmd.env_remove(variable);
+    }
+    let mut child = cmd
+        .args(["serve", "--open-ui"])
+        .env("HOME", root.path())
+        .env("XDG_CONFIG_HOME", root.path().join("config"))
+        .env("XDG_DATA_HOME", root.path().join("data"))
+        .env("BROWSER", &browser)
+        .env("BC_TEST_BROWSER_MARKER", &marker)
+        .env("BURNCLOUD_HOST", "127.0.0.1:0")
+        .env("BURNCLOUD_MODELS", root.path().join("models"))
+        .env("BURNCLOUD_REGISTRY", "off")
+        .env("BURNCLOUD_P2P", "off")
+        .env("BURNCLOUD_LLAMA_ENGINE_DIR", "off")
+        .stdin(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()?;
+    let mut lines = BufReader::new(child.stderr.take().context("desktop stderr")?).lines();
+    let url = tokio::time::timeout(Duration::from_secs(12), async {
+        while let Some(line) = lines.next_line().await? {
+            if let Some((_, url)) = line.split_once(" · ") {
+                return Ok::<String, anyhow::Error>(url.to_owned());
+            }
+        }
+        anyhow::bail!("desktop server exited before listening")
+    })
+    .await??;
+    ensure!(
+        url.starts_with("http://127.0.0.1:") && url.ends_with("/ui"),
+        "non-loopback or unexpected desktop URL"
+    );
+    if std::path::Path::new("/usr/bin/xdg-open").is_file() {
+        let opened = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Ok(value) = tokio::fs::read_to_string(&marker).await
+                    && !value.is_empty()
+                {
+                    return value;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await?;
+        ensure!(
+            opened.trim_end() == url,
+            "OS browser helper received a different URL"
+        );
+    } else {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(line) = lines.next_line().await? {
+                if line.contains("Browser not opened.") {
+                    return Ok::<(), anyhow::Error>(());
+                }
+            }
+            anyhow::bail!("missing browser helper did not report manual fallback")
+        })
+        .await??;
+    }
+    let response = Client::builder()
+        .no_proxy()
+        .build()?
+        .get(&url)
+        .timeout(Duration::from_secs(5))
+        .send()
+        .await?;
+    ensure!(
+        response.status().is_success(),
+        "desktop service stopped before local UI loaded"
+    );
+    ensure!(
+        response.text().await?.contains("BurnCloud Node"),
+        "unexpected UI response"
+    );
+    child.kill().await?;
+    Ok(())
+}

@@ -197,3 +197,17 @@ $pins = @{
 `three-exact-signatures-pass`（实际检查三件），不记录本机路径或密钥。
 版本、源提交与 CI run 是外部声明身份，须另外核对原始构建制品；
 收据本身不证明安装先后、正式发行授权、自动更新、GPU 或生产验收。
+
+### Explicit local desktop launch
+
+The signed Windows Setup template's version-specific Start menu shortcut calls
+`burncloud serve --open-ui`. This starts the ordinary local Node, locks the
+store, constructs the service, and then opens only the actual bound loopback
+address in the default desktop browser. It neither opens a URL supplied by a
+website nor starts a service as part of installation. Plain `serve`, service
+configuration and the combined engine-install command keep the existing
+non-interactive behavior. Failure to open a browser leaves the local service
+running and prints a manual UI address; an invalid or occupied listener does
+not open any browser. Keep the Node window open and use Ctrl+C to stop it.
+No extra runtime dependency is added. Actual signed Setup / standard-user
+Windows browser-launch acceptance is still required.

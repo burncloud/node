@@ -9,6 +9,7 @@ mod compat;
 mod config;
 #[cfg(feature = "inference")]
 mod cpu;
+mod desktop;
 mod diagnostics;
 #[cfg(feature = "inference")]
 mod direct;
@@ -60,10 +61,11 @@ fn base_url() -> String {
     host
 }
 
-async fn serve() -> Result<()> {
-    serve_with_engine(
+async fn serve(open_ui: bool) -> Result<()> {
+    serve_local(
         #[cfg(feature = "inference")]
         None,
+        open_ui,
     )
     .await
 }
@@ -71,8 +73,14 @@ async fn serve() -> Result<()> {
 // A combined engine-install-and-serve command passes an exact verified
 // selection directly. Never mutate the process environment or start a
 // second daemon to communicate the selected package.
-async fn serve_with_engine(
+#[cfg(feature = "inference")]
+async fn serve_with_engine(selected: Option<external_engine::VerifiedBundle>) -> Result<()> {
+    serve_local(selected, false).await
+}
+
+async fn serve_local(
     #[cfg(feature = "inference")] selected: Option<external_engine::VerifiedBundle>,
+    open_ui: bool,
 ) -> Result<()> {
     #[cfg(not(feature = "inference"))]
     ensure!(
@@ -93,7 +101,9 @@ async fn serve_with_engine(
         url.scheme() == "http"
             && url.path() == "/"
             && url.username().is_empty()
-            && url.password().is_none(),
+            && url.password().is_none()
+            && url.query().is_none()
+            && url.fragment().is_none(),
         "serve expects a local HTTP address"
     );
     let host = url.host_str().context("BURNCLOUD_HOST requires a host")?;
@@ -145,11 +155,16 @@ async fn serve_with_engine(
         #[cfg(feature = "inference")]
         worker.as_ref().map(|(_, w)| w.clone()),
     );
+    let bound = listener.local_addr()?;
     eprintln!(
         "BurnCloud Node {} · http://{}/ui",
         env!("CARGO_PKG_VERSION"),
-        listener.local_addr()?
+        bound
     );
+    if open_ui {
+        eprintln!("Keep this Node window open; Ctrl+C stops the local service.");
+        desktop::open_bound_ui(bound);
+    }
     #[cfg(feature = "inference")]
     if let Some((worker_listener, worker)) = worker {
         eprintln!(

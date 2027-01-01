@@ -100,6 +100,7 @@ jobs:
           cargo clippy --locked --no-default-features --all-targets -- -D warnings
           if ($LASTEXITCODE -ne 0) { throw 'light clippy failed' }
           cargo test --locked --no-default-features hardware::tests -- --test-threads=1
+          cargo test --locked --no-default-features desktop::tests -- --test-threads=1
           if ($LASTEXITCODE -ne 0) { throw 'hardware tests failed' }
           cargo test --locked --no-default-features transport::tests::receiver_endpoint_dials_but_rejects_incoming_and_uses_fresh_identity -- --test-threads=1
           if ($LASTEXITCODE -ne 0) { throw 'native receiver endpoint contract failed' }

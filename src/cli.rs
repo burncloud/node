@@ -28,7 +28,11 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     /// Start the HTTP server
-    Serve,
+    Serve {
+        /// Explicitly open the default browser after the local server starts
+        #[arg(long)]
+        open_ui: bool,
+    },
     /// Check this executable’s inference CPU requirements without opening a model or server
     CheckCpu,
     /// Explicitly provision a new private Windows Worker credential (never prints the key)
@@ -404,8 +408,8 @@ pub async fn run() -> Result<()> {
     if let Command::Pilot(args) = command {
         return args.execute().await;
     }
-    if matches!(command, Command::Serve) {
-        return crate::serve().await;
+    if let Command::Serve { open_ui } = command {
+        return crate::serve(open_ui).await;
     }
     let client = Client::builder()
         .connect_timeout(Duration::from_secs(10))
@@ -456,7 +460,7 @@ async fn dispatch(client: &Client, command: Command) -> Result<()> {
         Command::SeedResident(_) | Command::SeedControl(_) => unreachable!(),
         #[cfg(all(windows, feature = "inference"))]
         Command::WorkerKeyInit { .. } => unreachable!(),
-        Command::Serve
+        Command::Serve { .. }
         | Command::ModelMirrorProbe { .. }
         | Command::ModelMirrorRangeProbe { .. }
         | Command::CheckCpu
