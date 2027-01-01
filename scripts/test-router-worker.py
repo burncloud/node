@@ -105,7 +105,7 @@ def duplicate_auth(worker,key):
         conn.close()
 
 
-def duplicate_model_pin(worker,key):
+def duplicate_pin(worker,key,name="X-BurnCloud-Model-SHA256",value="sha256:"+CHAT_SHA):
     host,port=worker.removeprefix("http://").split(":")
     conn=http.client.HTTPConnection(host,int(port),timeout=10)
     body=json.dumps(payload()).encode()
@@ -114,8 +114,10 @@ def duplicate_model_pin(worker,key):
         conn.putheader("Authorization","Bearer "+key)
         conn.putheader("Content-Type","application/json")
         conn.putheader("Content-Length",str(len(body)))
-        conn.putheader("X-BurnCloud-Model-SHA256","sha256:"+CHAT_SHA)
-        conn.putheader("X-BurnCloud-Model-SHA256","sha256:"+CHAT_SHA)
+        if name.lower()!="x-burncloud-model-sha256":
+            conn.putheader("X-BurnCloud-Model-SHA256","sha256:"+CHAT_SHA)
+        conn.putheader(name,value)
+        conn.putheader(name,value)
         conn.endheaders(body)
         response=conn.getresponse()
         body=json.loads(response.read())
@@ -1039,7 +1041,7 @@ def main():
                 status,err=send(worker,PATH,payload(),key=key,headers={"X-BurnCloud-Model-SHA256":"sha256:"+CHAT_SHA.upper()})
                 require(status == 400 and err.get("error",{}).get("code") == "worker_artifact_pin_invalid",
                         "noncanonical artifact pin accepted or incorrectly classified")
-                status,err=duplicate_model_pin(worker,key)
+                status,err=duplicate_pin(worker,key)
                 require(status == 400 and err.get("error",{}).get("code") == "worker_artifact_pin_invalid",
                         "duplicate artifact pin accepted or incorrectly classified")
                 require(server.checked("/api/admission")["state"]["accepted"] == before,
@@ -1055,8 +1057,34 @@ def main():
                         "malformed local attempt trace admitted")
                 require(server.checked("/api/admission")==before_trace and shared_usage(server)==usage_before,
                         "invalid attempt trace changed admission or usage")
+                profile_header="x-burncloud-serving-profile-sha256"
+                instance_header="x-burncloud-worker-instance"
+                epoch_header="x-burncloud-worker-consent-epoch"
+                bound_headers={profile_header:observed_before_json["serving_profile_sha256"],
+                    instance_header:observed_before_json["instance_id"],
+                    epoch_header:observed_before_json["consent_epoch"]}
+                capacity_before=ready(worker,key)["burncloud_chat_attempt_capacity"]
+                for bad,expected_status,expected_code in (
+                    ({**bound_headers,profile_header:"sha256:"+"0"*64},409,"worker_serving_profile_pin_mismatch"),
+                    ({**bound_headers,profile_header:"sha256:"+"A"*64},400,"worker_serving_profile_pin_invalid"),
+                    ({**bound_headers,instance_header:"0"*32},409,"worker_readiness_binding_mismatch"),
+                    ({**bound_headers,epoch_header:str(int(bound_headers[epoch_header])+1)},409,"worker_readiness_binding_mismatch"),
+                    ({**bound_headers,epoch_header:"01"},400,"worker_readiness_binding_invalid"),
+                    ({instance_header:bound_headers[instance_header]},400,"worker_readiness_binding_invalid"),
+                    ({epoch_header:bound_headers[epoch_header]},400,"worker_readiness_binding_invalid"),
+                ):
+                    status,err=send(worker,PATH,payload(),key=key,
+                        headers={**pin,**bad,"x-client-request-id":trace_json})
+                    require(status==expected_status and err.get("error",{}).get("code")==expected_code,
+                        "wrong or malformed explicit chat readiness binding admitted")
+                status,err=duplicate_pin(worker,key,profile_header,bound_headers[profile_header])
+                require(status==400 and err.get("error",{}).get("code")=="worker_serving_profile_pin_invalid",
+                    "duplicate serving profile pin admitted")
+                require(server.checked("/api/admission")==before_trace and shared_usage(server)==usage_before
+                    and ready(worker,key)["burncloud_chat_attempt_capacity"]==capacity_before,
+                    "rejected readiness binding changed admission, usage or trace capacity")
                 first_status,first_body,trace_binding=send(worker,PATH,{**payload(),"service_tier":"default"},key=key,
-                    headers={**pin,"x-client-request-id":trace_json},correlation=True)
+                    headers={**pin,**bound_headers,"x-client-request-id":trace_json},correlation=True)
                 first=(first_status,first_body)
                 require(trace_binding["x-client-request-id"]==trace_json and
                     trace_binding["x-burncloud-model-sha256"]=="sha256:"+CHAT_SHA and
@@ -1085,7 +1113,8 @@ def main():
                         "attempt replay changed admission or usage")
                 report["router_trace_observation"]={"scope":"same-host synthetic Router trace; not actual external identity, region, GPU, billing or durable replay prevention",
                     "valid_json_head_bound_to_resident_profile":True,"malformed_trace_refused":True,
-                    "duplicate_trace_refused_without_new_admission_or_usage":True}
+                    "duplicate_trace_refused_without_new_admission_or_usage":True,
+                    "explicit_readiness_binding_refusals_without_admission_usage_or_trace":True}
                 record=technical["profile"]
                 report["verified_local_serving_profile"]={"profile_sha256":technical["profile_sha256"],
                     "model_pin_verified":record["weight_sha256"]=="sha256:"+CHAT_SHA,
@@ -1179,7 +1208,11 @@ def main():
                 sse["stream_options"]={"include_usage":True}
                 usage_before=shared_usage(server)
                 observed_before_sse=ready(worker,key)["burncloud_readiness_observation"]
-                status,raw,sse_binding=send(worker,PATH,sse,key=key,stream=True,headers={**pin,"x-client-request-id":trace_sse},correlation=True)
+                sse_bound_headers={profile_header:observed_before_sse["serving_profile_sha256"],
+                    instance_header:observed_before_sse["instance_id"],
+                    epoch_header:observed_before_sse["consent_epoch"]}
+                status,raw,sse_binding=send(worker,PATH,sse,key=key,stream=True,
+                    headers={**pin,**sse_bound_headers,"x-client-request-id":trace_sse},correlation=True)
                 require(status==200 and "data: [DONE]" in raw,"invalid real SSE")
                 current_profile=server.checked("/api/worker/consent")["verified_serving_profile"]["profile_sha256"]
                 require(sse_binding["x-client-request-id"]==trace_sse and
@@ -1219,6 +1252,18 @@ def main():
                         and server.checked("/api/admission")==before_replay and shared_usage(server)==usage_before_replay,
                         "fresh owner consent silently re-enabled an old process trace")
                 report["router_trace_observation"]["old_trace_refused_after_new_owner_consent"]=True
+                fresh_binding=ready(worker,key)["burncloud_readiness_observation"]
+                require(fresh_binding["consent_epoch"]!=sse_bound_headers[epoch_header],
+                    "fresh owner activation retained the old consent epoch")
+                capacity_before=ready(worker,key)["burncloud_chat_attempt_capacity"]
+                status,err=send(worker,PATH,payload(),key=key,headers={**pin,**sse_bound_headers,
+                    "x-client-request-id":"12345678-1234-4abc-8abc-123456789abe"})
+                require(status==409 and err.get("error",{}).get("code")=="worker_readiness_binding_mismatch"
+                    and server.checked("/api/admission")==before_replay
+                    and shared_usage(server)==usage_before_replay
+                    and ready(worker,key)["burncloud_chat_attempt_capacity"]==capacity_before,
+                    "stale consent binding with a new trace admitted after owner reactivation")
+                report["router_trace_observation"]["stale_consent_binding_refused_before_admission"]=True
                 report["owner_activation_guard"] = {
                     "scope": "same-host owner freshness only; not a credential or attestation",
                     "stale_after_local_pause_and_resume_refused": True,
