@@ -195,3 +195,27 @@ reconcile its own ledger. Proven input/context refusal remains 400; admission ov
 remains 429. Local-only inference retains its diagnostic behavior. Actual
 controlled CPU fault injection validates this boundary, not production GPU,
 remote Router failover or billing.
+
+### Shared embedding request parity
+
+The embedding endpoint continues to require its independently configured
+embedding serving-profile pin and exact weight pin. These are distinct
+from the verified technical profile in the readiness observation. An
+embedding POST may also bind the same authenticated readiness instance and
+consent epoch using the paired canonical headers documented for chat. If
+supplied, stale, malformed or duplicate values are refused before trace
+reservation, recovery reservation or inference. Ambiguous JSON object
+members are refused for both modalities before admission.
+
+A canonical optional `x-client-request-id` now uses the same bounded,
+process-local, never-evicting attempt set for either modality. It is distinct
+from the explicit embedding recovery attempt ID. The configured bound may
+only be lowered; at exhaustion readiness is withdrawn and even uncorrelated
+new requests are refused. Responses to successful original traced embedding
+POSTs echo the configured model/profile and actual instance/epoch. A fetched
+retained response is still fetch-only, with its original bytes unchanged;
+it does not claim a new/current admission binding or add usage. The attempt
+set is lost on restart and a rejection never proves an earlier outcome was
+not executed. This is not durable exactly-once, external Router integration
+or billing evidence. Existing requests without these optional headers
+remain compatible before the explicit process bound is exhausted.
