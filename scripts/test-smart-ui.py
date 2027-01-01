@@ -279,6 +279,16 @@ def main():
                     after_conflict=server.checked('/api/p2p')
                     assert all(after_conflict[k]==before_conflict[k] for k in ('node_id','uploaded','downloaded','shares'))
                     assert server.checked('/api/worker/consent')['accepting_shared_work']
+                    # A warm cached starter's actual preload/smoke also
+                    # cannot run behind an already-consented shared Worker.
+                    # Ordinary local inference is still a separate path.
+                    before_smoke=server.checked('/api/admission')['state']['accepted']
+                    smoke_status,smoke_blocked=server.request('/api/generate',{'model':'burncloud-smollm2:135m',
+                        'starter_profile':'chat-small','expected_digest':'sha256:'+base['CHAT_SHA'],
+                        'stream':False,'prompt':'','keep_alive':'5m','options':{'num_gpu':0,'num_ctx':2048}})
+                    assert smoke_status==409 and smoke_blocked['code']=='shared_activation_or_intake_active'
+                    assert server.checked('/api/admission')['state']['accepted']==before_smoke
+                    assert server.checked('/api/worker/consent')['accepting_shared_work']
                     paused=server.checked('/api/worker/consent',{'accepting_shared_work':False})
                     assert not paused['accepting_shared_work'] and paused['local_deployment_jobs']==0
                     source.checked('/api/p2p/unshare',{'model':'owned-starter'})
@@ -321,7 +331,8 @@ def main():
                                 'starter_shared_exclusion':{'stale_preflight_browser_conflict_http':409,'stale_preflight_browser_conflict_actionable_no_retry_or_payload':True,
                                     'active_transfer_observed':True,'fresh_activation_during_transfer_http':denied,
                                     'no_new_admission_during_refusal':True,'old_guard_http':stale,'explicit_after_transfer_ready':True,
-                                    'starter_during_active_share_http':status,'zero_new_payload_during_refusal':True,'shared_intake_closed_after_pause':True},
+                                    'starter_during_active_share_http':status,'warm_starter_preload_during_active_share_http':smoke_status,
+                                    'warm_starter_preload_refused_without_admission':True,'zero_new_payload_during_refusal':True,'shared_intake_closed_after_pause':True},
                                 'peer_acquisition':{'verified_bytes':size,'origin_bytes':0,'reused_bytes':0,'source_revoked':True,'exact_sha256':base['EMBED_SHA']},
                                 'scope':'actual same-host direct P2P and Chromium CPU smart deployment; no WAN, physical GPU or production' }
                         (out/'smart-ui-evidence.json').write_text(json.dumps(report,indent=2)+'\n')

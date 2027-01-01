@@ -1,6 +1,6 @@
 //! One bounded Rust worker owns explicitly authenticated external llama-server processes.
 use crate::{
-    admission::{Admission, Ticket},
+    admission::{Admission, LocalDeploymentJob, Ticket},
     diagnostics::EngineStartFailure,
     external_engine::{ExternalProcess, VerifiedBundle},
     options::{Options, keep_alive},
@@ -136,6 +136,9 @@ struct Job {
     tx: Sender<Event>,
     start: Instant,
     ticket: Option<Ticket>,
+    // The actual inference job owns this guard through queue, preload,
+    // smoke and terminal cleanup, even if its HTTP client disconnects.
+    _local_deployment: Option<LocalDeploymentJob>,
     shared: Option<SharedJob>,
     verified_hold: Option<Arc<std::fs::File>>,
 }
@@ -791,6 +794,18 @@ impl Engine {
             unload || options.num_gpu <= 0 || self.gpu_offload_supported,
             "GPU offload is unavailable; use num_gpu=0 or automatic num_gpu=-1"
         );
+        // Only explicitly marked, validated local starter jobs participate
+        // in the deployment interlock. Ordinary local inference is unchanged.
+        // The marker may never be used to turn shared work into local work.
+        let local_deployment = if !body["starter_profile"].is_null() {
+            ensure!(
+                shared.is_none() && !unload,
+                "starter deployment must be local inference"
+            );
+            Some(self.admission.begin_local_deployment()?)
+        } else {
+            None
+        };
         let (tx, rx) = channel(32);
         let mut state = self.admission.lock();
         // An explicit local unload is owner maintenance. Revoke shared
@@ -823,6 +838,7 @@ impl Engine {
             tx,
             start: Instant::now(),
             ticket,
+            _local_deployment: local_deployment,
             shared,
             verified_hold,
         };
@@ -842,6 +858,10 @@ impl Engine {
                 if let Some(ticket) = &mut job.ticket {
                     ticket.reject_queue(&mut state);
                 }
+                // A rejected job also owns the deployment guard. Release
+                // the queue lock before dropping it (Drop re-enters Admission).
+                drop(state);
+                drop(job);
                 if full && shared.is_some_and(|s| s.ready) {
                     return Err(crate::admission::SharedQueueFull.into());
                 }

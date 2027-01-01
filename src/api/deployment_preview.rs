@@ -179,9 +179,91 @@ pub(super) async fn authorize_fetch(app: &App, body: &Value) -> Result<()> {
     }
 }
 
+/// Explicit local starter preload/smoke requests may take the same
+/// deployment interlock as the actual P2P acquisition. A generic inference
+/// request does not acquire this guard. Never accept a marker for a different
+/// model, OpenAI-compatible/shared route, or an unpinned requested backend.
+#[cfg(feature = "inference")]
+pub(super) fn authorize_starter_inference(
+    model: &crate::store::Model,
+    path: &str,
+    body: &Value,
+    backend: &Value,
+) -> Result<()> {
+    if body["starter_profile"].is_null() {
+        return Ok(());
+    }
+    let profile = body["starter_profile"]
+        .as_str()
+        .and_then(crate::hardware::profile)
+        .context("unknown pinned starter profile")?;
+    ensure!(
+        model.name == profile.model
+            && model.digest == profile.digest()
+            && model.size == profile.bytes
+            && body["expected_digest"] == profile.digest()
+            && body["stream"] == false,
+        "starter inference differs from the exact catalog pin"
+    );
+    ensure!(
+        match path {
+            "/api/generate" => profile.purpose == "chat" || body["prompt"] == "",
+            "/api/embed" => profile.purpose == "embedding",
+            _ => false,
+        },
+        "starter inference requires its pinned local purpose"
+    );
+    if profile.gpu_required {
+        ensure!(
+            backend["backend"] == "cuda13"
+                && body["options"]["num_gpu"] == 10000
+                && body["think"] == false,
+            "fixed starter requires the pinned CUDA full-layer request without thinking"
+        );
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "inference")]
+    #[test]
+    fn starter_inference_marker_cannot_change_pin_purpose_or_cuda_policy() -> Result<()> {
+        let profile = crate::hardware::profile("qwen3-4b").unwrap();
+        let mut m = crate::store::Model {
+            name: profile.model.to_owned(),
+            digest: profile.digest(),
+            size: profile.bytes,
+            ..Default::default()
+        };
+        let b = json!({"starter_profile":profile.id,"expected_digest":profile.digest(),
+             "stream":false,"prompt":"7 times 8","options":{"num_gpu":10000},"think":false});
+        let cuda = json!({"backend":"cuda13"});
+        assert!(authorize_starter_inference(&m, "/api/generate", &b, &cuda).is_ok());
+        assert!(authorize_starter_inference(&m, "/api/embed", &b, &cuda).is_err());
+        assert!(authorize_starter_inference(&m, "/v1/chat/completions", &b, &cuda).is_err());
+        for (key, value) in [
+            ("expected_digest", json!("sha256:wrong")),
+            ("stream", json!(true)),
+            ("think", json!(true)),
+            ("options", json!({"num_gpu":0})),
+            ("starter_profile", json!("other")),
+        ] {
+            let mut invalid = b.clone();
+            invalid[key] = value;
+            assert!(authorize_starter_inference(&m, "/api/generate", &invalid, &cuda).is_err());
+        }
+        assert!(
+            authorize_starter_inference(&m, "/api/generate", &b, &json!({"backend":"cpu"}))
+                .is_err()
+        );
+        m.size -= 1;
+        assert!(authorize_starter_inference(&m, "/api/generate", &b, &cuda).is_err());
+        assert!(authorize_starter_inference(&m, "/api/generate", &json!({}), &cuda).is_ok());
+        Ok(())
+    }
 
     #[test]
     fn receiver_policy_does_not_treat_seeding_or_public_relay_as_receive_only() {

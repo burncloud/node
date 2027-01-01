@@ -841,6 +841,10 @@ def main():
                     server.install(WINDOWS_MAINTENANCE_ALIAS,args.maintenance_embed,BASE["EMBED_SHA"])
                     server.checked("/api/copy", {"source":ALIAS,"destination":WINDOWS_BACKUP_ALIAS})
                     server.verify(WINDOWS_BACKUP_ALIAS,CHAT_SHA)
+                    # Reuse the exact installed weight for a pinned starter
+                    # alias. No second model download or extra warmup.
+                    server.checked("/api/copy",{"source":ALIAS,"destination":"burncloud-smollm2:135m"})
+                    server.verify("burncloud-smollm2:135m",CHAT_SHA)
                 local_catalog=server.checked("/v1/models")
                 require("ready" not in local_catalog and "burncloud_readiness_schema" not in local_catalog,
                         "ordinary catalog changed")
@@ -985,6 +989,25 @@ def main():
                             "native denied engine install changed peer bytes, usage or intake")
                     report["native_shared_engine_install"]={"http":409,"replay_http":200,
                         "diagnostic":expected,"zero_new_payload_or_admission":True,"shared_intake_preserved":True}
+                    # Actual native warm starter preload must be refused
+                    # before another admission/usage or rebind of the shared
+                    # resident; ordinary local use is separately exercised.
+                    before_starter=server.checked("/api/admission")
+                    before_starter_usage=shared_usage(server)
+                    prior_ready=ready(worker,key)
+                    status,blocked=server.request("/api/generate",{"model":"burncloud-smollm2:135m",
+                        "starter_profile":"chat-small","expected_digest":"sha256:"+CHAT_SHA,
+                        "stream":False,"prompt":"","keep_alive":"5m","options":{"num_gpu":0,"num_ctx":2048}})
+                    after_ready=ready(worker,key)
+                    require(status==409 and blocked.get("code")=="shared_activation_or_intake_active"
+                            and server.checked("/api/admission")==before_starter
+                            and shared_usage(server)==before_starter_usage
+                            and after_ready["burncloud_readiness_observation"]==prior_ready["burncloud_readiness_observation"]
+                            and after_ready["burncloud_liveness_observation"]==prior_ready["burncloud_liveness_observation"]
+                            and server.checked("/api/worker/consent")["accepting_shared_work"] is True,
+                            "native marked starter preload disturbed active shared Worker")
+                    report["native_warm_starter_preload"]={"http":409,"no_admission_or_usage":True,
+                        "same_shared_readiness":True,"exact_alias_reused":True}
                     windows_worker_hold_probe(server,worker,key,report)
                 else:
                     verified_resident_activation_probe(server, worker, key, args.embed, report)
