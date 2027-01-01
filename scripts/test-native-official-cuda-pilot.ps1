@@ -797,7 +797,10 @@ function Write-DurabilityCheckpoint([string]$Root,[int]$Number,[string]$PriorSha
         Require ($entry.Count -eq 15 -and @($entry.Keys | Where-Object {$_ -cnotin @('cycle','chat_end_ms','chat_wall_ms','chat_input_tokens','chat_output_tokens','chat_eval_ns','embed_end_ms','embed_wall_ms','embed_input_tokens','cycle_end_ms','chat_gpu_layers','embed_gpu_layers','owned_engine_processes','non_thinking_observed','gpu')}).Count -eq 0) 'Invalid durability per-cycle schema'
         Require ($entry.cycle -gt 0 -and $entry.chat_input_tokens -gt 0 -and $entry.chat_output_tokens -gt 0 -and $entry.chat_output_tokens -le 64 -and
             $entry.chat_eval_ns -gt 0 -and $entry.embed_input_tokens -gt 0 -and
-            $entry.chat_end_ms -gt 0 -and $entry.chat_wall_ms -gt 0 -and $entry.embed_end_ms -gt $entry.chat_end_ms -and
+            $entry.chat_end_ms -gt 0 -and $entry.chat_wall_ms -gt 0 -and -not [double]::IsInfinity([double]$entry.chat_wall_ms) -and
+            -not [double]::IsNaN([double]$entry.chat_wall_ms) -and
+            ([double]$entry.chat_eval_ns/1000000.0) -le ([double]$entry.chat_wall_ms+2.0) -and
+            $entry.embed_end_ms -gt $entry.chat_end_ms -and
             $entry.embed_wall_ms -gt 0 -and $entry.cycle_end_ms -ge $entry.embed_end_ms -and
             $entry.chat_gpu_layers -eq 37 -and $entry.embed_gpu_layers -eq 7 -and $entry.owned_engine_processes -eq 2 -and $entry.non_thinking_observed -is [bool] -and $entry.non_thinking_observed) 'Invalid durability request observation'
         if ($null -ne $entry.gpu) {
@@ -879,6 +882,9 @@ function Run-GpuEndurance([string]$ChatAlias,[string]$EmbedAlias,[int]$Seconds) 
         $last=$clock.Elapsed.TotalSeconds
         $chatEnd=[Math]::Round($last*1000,3)
         $chatWall=[Math]::Round($t.Elapsed.TotalMilliseconds,3)
+        if ($DurabilityEvidence) {
+            Require (([double]$chatResult.eval_duration/1000000.0) -le ($chatWall+2.0)) 'Durability engine decode duration exceeds measured request wall time'
+        }
         $t.Restart()
         $budget=if ($DurabilityEvidence) { Get-DurabilityRequestBudget $clock.Elapsed.TotalSeconds $thermalAt } else {0}
         $vectorResult=Json-Api '/api/embed' @{model=$EmbedAlias;input=@("Local GPU endurance sequence $cycle","Fixed vector test $cycle");truncate=$false;keep_alive='5m';options=@{num_gpu=-1;num_ctx=1024}} -DeadlineMilliseconds $budget
