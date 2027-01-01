@@ -161,6 +161,34 @@ def test(args, base, runtime, capture_dir=None):
             page.locator('#smartRefresh').click()
             expect(page.locator('[data-engine-backend="cpu"]')).to_contain_text('Current verified external engine')
             passed('invalid engine plan fails closed and actual local plan recovers')
+            # The complete cold budget is an advisory for all three files;
+            # this synthetic plan proves the browser recomputes shared-volume
+            # sums and cannot show sufficient from disjoint standalone checks.
+            count = page.evaluate('''() => {
+                const archive=657188129,model=starterPins['qwen3-4b'].bytes;
+                const req=[2*archive+100,500,model+16*1024*1024+33*Math.ceil(model/(1024*1024))];
+                const total=req.reduce((a,n)=>a+n,0),choice={backend:'cuda13',archive_bytes:archive};
+                const v={schema:1,profile:'qwen3-4b',backend:'cuda13',payload_bytes:archive+model,
+                    status:'cold-combined-insufficient',cold_total_required_bytes:total,space_is_snapshot:true,
+                    cache_credit_bytes:0,grouping_basis:'canonical-local-drive-prefix',
+                    legs:['engine-cache','engine-install','model-cache'].map((role,i)=>(
+                        {role,group:0,required_bytes:req[i],available_bytes:total-1,group_required_bytes:total}))};
+                const view=el('div','');
+                showFixedCudaColdSpace({choices:[choice],fixed_cuda_cold_space:v},view);
+                if(view.firstElementChild.dataset.fixedCudaColdSpace!=='cold-combined-insufficient'||
+                    !view.textContent.includes('Insufficient space for complete cold deployment'))throw Error('combined shortage not shown');
+                let n=1;
+                for(const leg of v.legs)leg.available_bytes=total;
+                v.status='cold-combined-capacity-observed';view.replaceChildren();
+                showFixedCudaColdSpace({choices:[choice],fixed_cuda_cold_space:v},view);
+                if(view.firstElementChild.dataset.fixedCudaColdSpace!=='cold-combined-capacity-observed')throw Error('combined capacity not shown');n++;
+                v.legs[1].group_required_bytes-=1;view.replaceChildren();
+                showFixedCudaColdSpace({choices:[choice],fixed_cuda_cold_space:v},view);
+                if(view.firstElementChild.dataset.fixedCudaColdSpace!=='unavailable')throw Error('inconsistent group sum accepted');n++;
+                return n;
+            }''')
+            assert count==3 and api(base, '/api/engine/install')['phase']=='idle'
+            passed('combined fixed three-resource cold budget shared-volume shortage and invalid plan; no transfer')
             # Exercise explicit browser registration without real private
             # tickets, source mutation or network: this isolated test service
             # has P2P disabled. Plan presentation is synthetic, API denial real.

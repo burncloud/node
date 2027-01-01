@@ -39,3 +39,28 @@ GPU, WAN, commercial deployment, browser-to-installed-device authentication
 or D06 automatic authority proof. An authenticated account/device/intent,
 service-side policy and explicit price/consent contract remain external
 integration prerequisites (D04/D05/D12).
+
+## Read-only complete cold CUDA deployment capacity (D03/D04)
+
+For the exact available local CUDA catalog, the hardware/model panel now
+combines the fixed official engine pair and Qwen3-4B model. It shows the
+actual pinned payload total and separate conservative archive scratch,
+engine expansion and model-cache budgets, including metadata allowances.
+Locations observed on a common filesystem device (Unix) or canonical DOS
+drive prefix (Windows) must satisfy the **sum** of the group at every
+caller-available-space observation. Three individually feasible allocations
+do not imply that their same-volume sum fits. Different drive prefixes
+are not proof of independent physical storage. No paths or credentials
+are exposed, no directories are created by the plan, and no logical
+checkpoint sizes or existing unverified bytes are credited.
+
+The combined view is a worst-case **cold** planning snapshot, not a
+reservation or an authorization. Explicit standalone engine installation
+keeps its independent preflight; an existing or sparse resume is not
+required to allocate another full cold cache solely to resume. Each actual
+phase must recheck capacity and verify its pinned resource. The existing
+separate source and engine-startup controls remain unchanged. A future
+automatic authenticated combined deployment must re-evaluate this plan
+and stop before cold acquisition if insufficient. The advisory view and
+synthetic three-location controls are not evidence of commercial D06 or a
+one-click signed Windows first launch.

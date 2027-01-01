@@ -1540,6 +1540,51 @@ async function chooseStartupBackend(backend,status) {
     document.querySelectorAll('[data-engine-startup]').forEach(b=>b.disabled=false);
   }
 }
+function validFixedCudaColdSpace(v,choice) {
+  if(!v||v.schema!==1||v.profile!=='qwen3-4b'||v.backend!=='cuda13'||
+      !['cold-combined-capacity-observed','cold-combined-insufficient'].includes(v.status)||
+      v.space_is_snapshot!==true||v.cache_credit_bytes!==0||
+      !['canonical-local-drive-prefix','filesystem-device-id'].includes(v.grouping_basis)||
+      !Number.isSafeInteger(v.payload_bytes)||v.payload_bytes!==choice.archive_bytes+starterPins['qwen3-4b'].bytes||
+      !Number.isSafeInteger(v.cold_total_required_bytes)||!Array.isArray(v.legs)||v.legs.length!==3)return false;
+  const roles=['engine-cache','engine-install','model-cache'],sums=[0,0,0];
+  for(const [i,leg] of v.legs.entries()){
+    if(!supportKeys(leg,['role','group','required_bytes','available_bytes','group_required_bytes'])||
+       leg.role!==roles[i]||!Number.isInteger(leg.group)||leg.group<0||leg.group>i||
+       v.legs[leg.group]?.group!==leg.group||
+       ![leg.required_bytes,leg.available_bytes,leg.group_required_bytes].every(n=>Number.isSafeInteger(n)&&n>=0)||
+       leg.required_bytes<=0)return false;
+    sums[leg.group]+=leg.required_bytes;
+  }
+  const total=sums.reduce((a,n)=>a+n,0),model=starterPins['qwen3-4b'].bytes;
+  if(!Number.isSafeInteger(total)||total!==v.cold_total_required_bytes||
+     v.legs[0].required_bytes<2*choice.archive_bytes||
+     v.legs[2].required_bytes!==model+16*1024*1024+33*Math.ceil(model/(1024*1024))||
+     !v.legs.every(l=>l.group_required_bytes===sums[l.group]))return false;
+  const enough=v.legs.every(l=>l.available_bytes>=sums[l.group]);
+  return enough===(v.status==='cold-combined-capacity-observed');
+}
+function showFixedCudaColdSpace(plan,rows) {
+  const choice=plan.choices.find(c=>c.backend==='cuda13');
+  if(!choice)return;
+  const v=plan.fixed_cuda_cold_space;
+  const row=el('div','engineRow');row.dataset.fixedCudaColdSpace='unavailable';
+  row.append(el('strong','',t('固定 4B 完整冷部署容量|Fixed 4B complete cold deployment capacity')));
+  if(!validFixedCudaColdSpace(v,choice)){
+    row.append(el('div','muted',t('完整冷部署容量无法核对；仅是预检，独立引擎安装另行评估。|Complete cold deployment capacity unavailable; independent engine installation is evaluated separately.')));
+    rows.append(row);return;
+  }
+  row.dataset.fixedCudaColdSpace=v.status;
+  row.append(el('div','muted',t('官方双包与固定模型下载总量|Official pair and pinned model total')+' '+size(v.payload_bytes)));
+  row.append(el('div','details',t('保守完整冷缓存、解压与模型预算|Conservative complete cold cache, extraction and model budget')+' '+size(v.cold_total_required_bytes)));
+  const labels={'engine-cache':t('引擎下载临时缓存|Engine archive scratch'),'engine-install':t('引擎解压|Engine expansion'),'model-cache':t('固定模型缓存|Pinned model cache')};
+  for(const leg of v.legs)row.append(el('div','muted details',labels[leg.role]+' · '+t('预算|Required')+' '+size(leg.required_bytes)+' · '+t('同组总预算|Capacity group total')+' '+size(leg.group_required_bytes)+' · '+t('调用者可用|Caller available')+' '+size(leg.available_bytes)));
+  row.append(el('div',v.status==='cold-combined-insufficient'?'warn':'muted',v.status==='cold-combined-insufficient'?
+    t('完整冷部署空间不足。|Insufficient space for complete cold deployment.'):
+    t('完整冷部署容量快照通过，非预留。|Complete cold deployment capacity snapshot passes, not reserved.')));
+  row.append(el('div','muted details',t('不抵扣现有缓存；实际各阶段仍复核。独立引擎安装另行评估，不授予来源或启动权限。|No existing cache credit; every actual phase rechecks. Independent engine installation is evaluated separately; no source or launch authority.')));
+  rows.append(row);
+}
 function showEnginePlan(plan) {
   const state=$('enginePlanState'),rows=$('enginePlanRows');
   rows.replaceChildren();
@@ -1580,6 +1625,7 @@ function showEnginePlan(plan) {
     const status=el('div','muted');reset.onclick=()=>chooseStartupBackend('default',status);
     rows.append(info,reset,status);
   }
+  showFixedCudaColdSpace(plan,rows);
   for(const choice of plan.choices) {
     const row=el('div','engineRow');row.dataset.engineBackend=choice.backend;
     const isCurrent=choice.backend===plan.running_backend;

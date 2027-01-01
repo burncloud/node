@@ -361,9 +361,18 @@ pub fn router(
                         Some(gpu_offload_supported), Some(inference_available)
                     ).await;
                     #[cfg(feature = "inference")]
-                    let plan = crate::external_engine::install::ui_plan(
+                    let mut plan = crate::external_engine::install::ui_plan(
                         &report.hardware, running_backend.as_deref(), allow_persistent_sources
                     ).unwrap_or_else(|_| json!({"schema":1,"status":"unavailable"}));
+                    #[cfg(feature = "inference")]
+                    if plan["choices"].as_array().is_some_and(|choices|
+                        choices.iter().any(|choice| choice["backend"] == "cuda13"))
+                    {
+                        plan["fixed_cuda_cold_space"] = crate::hardware::profile("qwen3-4b")
+                            .and_then(|p| app.store.path(&p.digest()).ok())
+                            .and_then(|path| crate::external_engine::install::fixed_cuda_cold_space(path.parent()?).ok())
+                            .unwrap_or_else(|| json!({"schema":1,"status":"unavailable"}));
+                    }
                     #[cfg(not(feature = "inference"))]
                     let plan = json!({"schema":1,"status":"peer_only"});
                     report.official_engine_plan = Some(plan);
