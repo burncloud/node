@@ -455,6 +455,9 @@ try {
     Require ($visible.result -eq 'fail' -and $visible.separate_thinking_present) 'Separate thinking incorrectly passed'
     Require (($visible | ConvertTo-Json -Compress) -notmatch 'sensitive synthetic thought') 'Separate reasoning leaked'
     $passes++
+    $thermalParameter=@($ast.ParamBlock.Parameters | Where-Object {$_.Name.VariablePath.UserPath -eq 'ThermalLimitC'})
+    Require ($thermalParameter.Count -eq 1 -and $null -eq $thermalParameter[0].DefaultValue -and $thermalParameter[0].Extent.Text -match 'ValidateRange\(60,80\)' -and
+        $ast.Extent.Text -match 'DurabilityEvidence -and -not \$PSBoundParameters.ContainsKey\(''ThermalLimitC''\)') 'Explicit owner thermal threshold guard missing';$passes++
     $thermal=Parse-DurabilityThermal '0, 71, 122.18' 83
     Require ($thermal.temperature_c -eq 71 -and $thermal.power_w -eq 122.18) 'Physical sensor parser mismatch';$passes++
     Require ($null -eq (Parse-DurabilityThermal '0, 75, N/A' 83).power_w) 'Unsupported power must not be invented';$passes++
@@ -521,7 +524,7 @@ try {
     # Exercise the real full-day producer loop in a deliberately short,
     # synthetic isolated fixture; do not execute the pilot entrypoint.
     & {
-        $DurabilityEvidence=$true;$ThermalLimitC=83
+        $DurabilityEvidence=$true;$ThermalLimitC=80
         $script:work=Join-Path $root 'durability-loop-control'
         [IO.Directory]::CreateDirectory($script:work)|Out-Null
         $script:chatPin='c'*64;$script:embedPin='d'*64
@@ -553,7 +556,7 @@ try {
             $auditScript=Join-Path $PSScriptRoot 'verify-native-gpu-durability.py'
             $partial=Join-Path $script:work 'incomplete-synthetic.json'
             [IO.File]::WriteAllText($partial,($e|ConvertTo-Json -Depth 6), (New-Object Text.UTF8Encoding($false)))
-            $fixtureAudit='import pathlib,runpy,sys; m=runpy.run_path(sys.argv[1]); e=m["obj"](pathlib.Path(sys.argv[2]).read_bytes()); a=m["ObservationAudit"](e["initial_thermal"],83); [a.checkpoint(m["obj"](p.read_bytes())) for p in sorted(pathlib.Path(sys.argv[3]).glob("checkpoint-*.json"))]; a.final(e); assert a.cycles==e["completed_cycles"]'
+            $fixtureAudit='import pathlib,runpy,sys; m=runpy.run_path(sys.argv[1]); e=m["obj"](pathlib.Path(sys.argv[2]).read_bytes()); a=m["ObservationAudit"](e["initial_thermal"],80); [a.checkpoint(m["obj"](p.read_bytes())) for p in sorted(pathlib.Path(sys.argv[3]).glob("checkpoint-*.json"))]; a.final(e); assert a.cycles==e["completed_cycles"]'
             & python -c $fixtureAudit $auditScript $partial (Join-Path $script:work 'durability-checkpoints')
             Require ($LASTEXITCODE -eq 0) 'Independent Python rejected actual synthetic producer loop'
         }

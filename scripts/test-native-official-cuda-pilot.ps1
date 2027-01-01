@@ -19,7 +19,7 @@ param(
     [ValidateSet('smollm2-135m','qwen3-4b-q4km')][string]$ChatProfile='smollm2-135m',
     [ValidateRange(0,86400)][int]$EnduranceSeconds=0,
     [switch]$DurabilityEvidence,
-    [ValidateRange(60,85)][int]$ThermalLimitC=83,
+    [ValidateRange(60,80)][int]$ThermalLimitC,
     [ValidateRange(50,80)][int]$SharedThermalLimitC
 )
 Set-StrictMode -Version Latest
@@ -33,6 +33,7 @@ if (($DurabilityEvidence -or $EnduranceSeconds -eq 86400) -and
     (-not $DurabilityEvidence -or $EnduranceSeconds -ne 86400 -or $Backend -ne 'cuda13' -or $ChatProfile -ne 'qwen3-4b-q4km')) {
     throw '24-hour durability requires explicit DurabilityEvidence, cuda13, and Qwen3-4B'
 }
+if ($DurabilityEvidence -and -not $PSBoundParameters.ContainsKey('ThermalLimitC')) { throw '24-hour durability requires explicit owner-selected ThermalLimitC (60-80)' }
 if (-not $DurabilityEvidence -and $PSBoundParameters.ContainsKey('ThermalLimitC')) { throw 'ThermalLimitC requires explicit DurabilityEvidence' }
 if ($StartupDiagnosticOnly -and $EnduranceSeconds -gt 0) { throw 'Startup diagnostic is not endurance' }
 if ($ProductAnswerOnly -and ($StartupDiagnosticOnly -or $EnduranceSeconds -gt 0 -or $ChatProfile -ne 'qwen3-4b-q4km')) { throw 'ProductAnswerOnly requires Qwen3-4B and excludes startup diagnostics/endurance' }

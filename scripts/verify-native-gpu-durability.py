@@ -216,7 +216,7 @@ def verify(report_path, root, expected):
          finite(e["wall_seconds"]) and abs(e["wall_seconds"]-e["elapsed_seconds"]) <= 2.5,
          "24-hour uninterrupted timing not proven")
     count=e["checkpoints"];limit=e["thermal_limit_c"]
-    need(type(count) is int and math.ceil(DAY/75)<=count<=2000 and type(limit) is int and 60<=limit<=85,
+    need(type(count) is int and math.ceil(DAY/75)<=count<=2000 and type(limit) is int and 60<=limit<=80,
          "invalid coverage or thermal guard")
     preflight=r["durability_thermal_preflight"]
     need(type(preflight["temperature_c"]) is int and 0<=preflight["temperature_c"]<limit,
@@ -316,7 +316,7 @@ def self_test():
             "non_thinking_observed":True,"hard_thinking_control":True,"gpu_residency_proven":True,
             "thinking_marker_visible":False,"separate_thinking_present":False},
            "endurance":{"result":"pass","durability_evidence_requested":True,"requested_seconds":DAY,"elapsed_seconds":DAY,"wall_seconds":DAY,
-            "unload_proven":True,"unload_pending":False,"device_baseline_restored":True,"checkpoints":1440,"thermal_limit_c":83,"start_utc":start.isoformat(),
+            "unload_proven":True,"unload_pending":False,"device_baseline_restored":True,"checkpoints":1440,"thermal_limit_c":80,"start_utc":start.isoformat(),
             "checkpoint_chain_sha256":chain,"initial_thermal":{"observed_ms":0,"temperature_c":60,"power_w":10.0},"chat_latency_p95_ms":1000,"embedding_latency_p95_ms":12,"chat_decode_tokens_per_second":100,"completed_cycles":row["cycles"],"chat_requests":row["cycles"],"embedding_requests":row["cycles"],
             "embedding_vectors":2*row["cycles"],**{k:row[k] for k in ("chat_input_tokens","output_tokens","embedding_tokens","gpu_samples","temperature_peak_c","maximum_thermal_gap_seconds","power_peak_w","device_peak_mib","chat_min_dedicated_bytes","embed_min_dedicated_bytes")}}}
         report=p/"gpu-pilot-report.json";report.write_text(json.dumps(r))
@@ -333,7 +333,7 @@ def self_test():
         r["endurance"]["checkpoint_chain_sha256"]=chain;r["product_answer"]["raw_json_correct"]=False;report.write_text(json.dumps(r));reject()
         r["product_answer"]["raw_json_correct"]=True;r["endurance"]["unload_proven"]=False;report.write_text(json.dumps(r));reject()
         r["endurance"]["unload_proven"]=True;r["endurance"]["thermal_limit_c"]=72;report.write_text(json.dumps(r));reject()
-        r["endurance"]["thermal_limit_c"]=83;report.write_text(json.dumps(r))
+        r["endurance"]["thermal_limit_c"]=80;report.write_text(json.dumps(r))
         try:verify(report,root,{**expected,"report_sha256":digest(regular(report)),"source_sha":"d"*40})
         except ValueError:pass
         else:raise AssertionError("wrong external source pin accepted")

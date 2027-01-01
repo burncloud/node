@@ -19,11 +19,10 @@ paths and hashes, with these explicit additional arguments:
     -Chat $ExistingPinnedQwen3_4B -Embed $ExistingPinnedEmbedding `
     -EngineDirectory $ExistingVerifiedOfficialCuda13 -WorkParent $NewIsolatedParent `
     -ExpectedGpuName 'NVIDIA GeForce RTX 3060' -Backend cuda13 -ChatProfile qwen3-4b-q4km `
-    -EnduranceSeconds 86400 -DurabilityEvidence -ThermalLimitC 83
+    -EnduranceSeconds 86400 -DurabilityEvidence -ThermalLimitC $OwnerApprovedThermalLimitC
 ```
 
-The 83°C default is a conservative **test guard**, not a manufacturer's
-safety rating or a guarantee. The owner can explicitly lower it (60–85°C).
+The device owner must explicitly select the **test guard** within 60–80°C; there is no implicit default. This is not a manufacturer's safety rating or a guarantee.
 The old 900-second test path is unchanged. The full-day mode refuses
 missing/unparseable temperature. The isolated local generation, embedding and
 residency HTTP operations have a per-call deadline of at most 10 seconds,
