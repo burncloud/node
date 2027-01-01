@@ -1958,7 +1958,7 @@ async function deployStarter(pin) {
     if(starterCompute(fresh)!==layers)throw new Error(t('资源已变化，部署停止|Resources changed; deployment stopped'));
     const fixed=fixedGpuStarter(p);
     const options={num_gpu:layers,num_ctx:2048,temperature:0,seed:0,num_predict:fixed?64:16};
-    const base={model:p.model,expected_digest:v.digest,keep_alive:'5m',options,...(fixed?{think:false}:{})};
+    const base={model:p.model,starter_profile:p.id,expected_digest:v.digest,stream:false,keep_alive:'5m',options,...(fixed?{think:false}:{})};
     smartText(t('已校验权重，正在加载并试运行…|Weights verified; loading and running a smoke test…'));
     const loaded=await (await api('generate',{...base,prompt:'',stream:false},undefined,signal)).json();
     if(loaded.model!==p.model||loaded.done!==true||loaded.done_reason!=='load')
@@ -1992,7 +1992,8 @@ async function deployStarter(pin) {
     smartText(resultMessage,'ready');
     if(!$('manager').open)toast(resultMessage);
   }catch(e){
-    resultMessage=e.name==='AbortError'?t('已取消，未确认就绪|Cancelled; not confirmed ready'):e.message;
+    resultMessage=e.name==='AbortError'?t('已取消，未确认就绪|Cancelled; not confirmed ready'):
+      e.httpStatus===409&&e.errorCode==='shared_activation_or_intake_active'?starterAcquisitionError(e):e.message;
     smartText(resultMessage,'warn');
     if(!$('manager').open)toast(resultMessage);
   }finally{

@@ -1016,6 +1016,12 @@ async fn dispatch(app: App, path: &str, b: Value) -> Result<Response> {
                 {
                     return Ok(crate::verification::changed());
                 }
+                deployment_preview::authorize_starter_inference(
+                    &m,
+                    path,
+                    &b,
+                    &app.engine.descriptor(),
+                )?;
                 protocol::infer(app, m, path, b, &name).await
             }
             #[cfg(not(feature = "inference"))]
