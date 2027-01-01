@@ -197,7 +197,11 @@ def main():
                         if observed['local_deployment_jobs']>0:
                             active=observed
                             break
-                        time.sleep(.1)
+                        # The actual fetch is intercepted by ctx.route. A blocking
+                        # Python sleep does not dispatch the synchronous Playwright
+                        # callbacks, so it can starve the request we are measuring.
+                        # Keep dispatching browser events between independent API reads.
+                        page.wait_for_timeout(100)
                     assert active and not active['accepting_shared_work'], 'no actual local starter transfer observed'
                     assert active['owner_activation_guard']['revision']!=old_owner['owner_activation_guard']['revision']
                     admitted_before=server.checked('/api/admission')['state']['accepted']
@@ -287,7 +291,12 @@ def main():
                         (out/'smart-ui-evidence.json').write_text(json.dumps(report,indent=2)+'\n')
                         out.rename(args.evidence_dir)
                 except Exception as e:
-                    raise RuntimeError('smart UI acceptance failed: '+type(e).__name__) from None
+                    # Emit only the failing static source line, not exception
+                    # text, browser request data, DOM contents or test tickets.
+                    import traceback
+                    frames = traceback.extract_tb(e.__traceback__)
+                    lines = [str(f.lineno) for f in frames if Path(f.filename).resolve() == Path(__file__).resolve()]
+                    raise RuntimeError('smart UI acceptance failed: '+type(e).__name__+' at test line '+(','.join(lines) or 'unknown')) from None
                 finally:
                     browser.close()
         finally:
