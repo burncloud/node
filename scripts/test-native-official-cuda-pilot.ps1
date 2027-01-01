@@ -155,12 +155,16 @@ function Format-NodeApiFailure([int]$Status,[string]$Path,[string]$Json) {
 function Json-Api([string]$Path, [object]$Body=$null, [ValidateRange(0,30000)][int]$DeadlineMilliseconds=0) {
     Require ($script:base -match '^http://127\.0\.0\.1:[1-9][0-9]{0,4}$') 'Invalid own loopback service address'
     Require ($Path -match '^/api/[a-z]+$' -or ((Get-Variable SharedWorkerOnly -Scope Script -ErrorAction SilentlyContinue) -and $script:SharedWorkerOnly -and $Path -ceq '/api/worker/consent')) 'Unexpected pilot API path'
-    $content=$null; $response=$null;$cancellation=$null
+    $content=$null; $response=$null;$cancellation=$null;$guard=$null
     try {
-        if ($DeadlineMilliseconds -gt 0) {
+        $guardVariable=Get-Variable -Name durabilityWatchdog -Scope Script -ErrorAction SilentlyContinue
+        $guard=if ($null -ne $guardVariable) {$guardVariable.Value} else {$null}
+        if ($null -ne $guard) {
+            $cancellation=[Threading.CancellationTokenSource]::CreateLinkedTokenSource($guard.Token,[Threading.CancellationToken]::None)
+        } elseif ($DeadlineMilliseconds -gt 0) {
             $cancellation=New-Object Threading.CancellationTokenSource
-            $cancellation.CancelAfter($DeadlineMilliseconds)
         }
+        if ($DeadlineMilliseconds -gt 0) { $cancellation.CancelAfter($DeadlineMilliseconds) }
         if ($null -eq $Body) {
             if ($null -ne $cancellation) { $response=$script:http.GetAsync($script:base+$Path,$cancellation.Token).GetAwaiter().GetResult() }
             else { $response=$script:http.GetAsync($script:base+$Path).GetAwaiter().GetResult() }
@@ -178,6 +182,7 @@ function Json-Api([string]$Path, [object]$Body=$null, [ValidateRange(0,30000)][i
         Require ($json.Length -le 2000000) 'Unexpected local Node response size'
         $json | ConvertFrom-Json
     } catch {
+        if ($null -ne $guard -and $guard.Token.IsCancellationRequested) { throw 'Independent durability watchdog stopped the owned workload' }
         if ($null -ne $cancellation -and $cancellation.IsCancellationRequested) {
             throw 'Durability local API observation exceeded its bounded request deadline'
         }
@@ -232,7 +237,15 @@ function Children {
         $unknown=@($observed | Where-Object {$_.classification -in @('unknown','nvidia-hardware-probe')})
         if ($unknown.Count -eq 0) {
             foreach ($entry in $observed) {
-                if ($entry.classification -eq 'verified-engine-path') { [int]$entry.process_id }
+                if ($entry.classification -eq 'verified-engine-path') {
+                    $jobVariable=Get-Variable -Name durabilityJob -Scope Script -ErrorAction SilentlyContinue
+                    if ($null -ne $jobVariable -and $null -ne $jobVariable.Value) {
+                        $observedProcess=Get-Process -Id ([int]$entry.process_id) -ErrorAction Stop
+                        try { Require ($jobVariable.Value.Contains($observedProcess)) 'Verified engine is outside the owned durability job' }
+                        finally { $observedProcess.Dispose() }
+                    }
+                    [int]$entry.process_id
+                }
             }
             return
         }
@@ -401,6 +414,323 @@ function Check-DurabilityDevice([object]$Initial,[object]$Measured,[switch]$Requ
 # Keep at least 5 seconds of the existing 30-second thermal-observation
 # ceiling for the next hardware query; never wait the generic 180-second
 # HttpClient default inside the full-day loop.
+# Compiled only for this opt-in physical test and its synthetic controls;
+# it is not part of the Rust runtime or ordinary 900-second pilot.
+function Initialize-DurabilityGuard {
+    if (-not ('BurnCloudPilot.DurabilityJob' -as [type])) {
+        Add-Type -Language CSharp -TypeDefinition @'
+using System;
+using System.ComponentModel;
+using System.Diagnostics;
+using System.Globalization;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
+using Microsoft.Win32.SafeHandles;
+
+namespace BurnCloudPilot {
+    // Test-harness containment only. No named or existing job is ever opened.
+    public sealed class DurabilityJob : IDisposable {
+        const uint KillOnClose = 0x2000;
+        const uint Suspended = 0x4, ExtendedStartup = 0x80000, NoWindow = 0x08000000;
+        const uint UseStdHandles = 0x100;
+        readonly object gate = new object();
+        SafeFileHandle job;
+        bool rootAttempted;
+        [StructLayout(LayoutKind.Sequential)] struct BasicLimit {
+            public long PerProcessTime, PerJobTime;
+            public uint Flags;
+            public UIntPtr MinWorkingSet, MaxWorkingSet;
+            public uint ActiveLimit;
+            public UIntPtr Affinity;
+            public uint Priority, SchedulingClass;
+        }
+        [StructLayout(LayoutKind.Sequential)] struct IoCounts {
+            public ulong ReadOps, WriteOps, OtherOps, ReadBytes, WriteBytes, OtherBytes;
+        }
+        [StructLayout(LayoutKind.Sequential)] struct ExtendedLimit {
+            public BasicLimit Basic;
+            public IoCounts Io;
+            public UIntPtr ProcessMemory, JobMemory, PeakProcess, PeakJob;
+        }
+        [StructLayout(LayoutKind.Sequential)] struct Accounting {
+            public long UserTime, KernelTime, PeriodUser, PeriodKernel;
+            public uint PageFaults, TotalProcesses, ActiveProcesses, TerminatedProcesses;
+        }
+        [StructLayout(LayoutKind.Sequential)] struct SecurityAttributes {
+            public int Length;
+            public IntPtr Descriptor;
+            [MarshalAs(UnmanagedType.Bool)] public bool Inherit;
+        }
+        [StructLayout(LayoutKind.Sequential, CharSet=CharSet.Unicode)] struct Startup {
+            public uint Size;
+            public IntPtr Reserved, Desktop, Title;
+            public uint X,Y,XSize,YSize,XChars,YChars,Fill,Flags;
+            public ushort Show, Reserved2;
+            public IntPtr Reserved3, Input, Output, Error;
+        }
+        [StructLayout(LayoutKind.Sequential)] struct StartupEx {
+            public Startup Info;
+            public IntPtr Attributes;
+        }
+        [StructLayout(LayoutKind.Sequential)] struct ProcessInfo {
+            public IntPtr Process, Thread;
+            public uint ProcessId, ThreadId;
+        }
+        [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)] static extern SafeFileHandle CreateJobObjectW(IntPtr attr, string name);
+        [DllImport("kernel32.dll", SetLastError=true)] static extern bool SetInformationJobObject(SafeFileHandle handle, int kind, ref ExtendedLimit value, uint length);
+        [DllImport("kernel32.dll", SetLastError=true)] static extern bool QueryInformationJobObject(SafeFileHandle handle,int kind,out Accounting value,uint length,IntPtr returned);
+        [DllImport("kernel32.dll", SetLastError=true)] static extern bool AssignProcessToJobObject(SafeFileHandle job, IntPtr process);
+        [DllImport("kernel32.dll", SetLastError=true)] static extern bool IsProcessInJob(IntPtr process, SafeFileHandle job, out bool result);
+        [DllImport("kernel32.dll", SetLastError=true)] static extern bool TerminateJobObject(SafeFileHandle job,uint exitCode);
+        [DllImport("kernel32.dll", SetLastError=true)] static extern bool TerminateProcess(IntPtr process,uint exitCode);
+        [DllImport("kernel32.dll", SetLastError=true)] static extern uint WaitForSingleObject(IntPtr handle,uint milliseconds);
+        [DllImport("kernel32.dll", SetLastError=true)] static extern uint ResumeThread(IntPtr thread);
+        [DllImport("kernel32.dll", SetLastError=true)] static extern bool CloseHandle(IntPtr handle);
+        [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)] static extern SafeFileHandle CreateFileW(string name,uint access,uint share,ref SecurityAttributes attributes,uint creation,uint flags,IntPtr template);
+        [DllImport("kernel32.dll", SetLastError=true)] static extern bool InitializeProcThreadAttributeList(IntPtr list,int count,int flags,ref IntPtr size);
+        [DllImport("kernel32.dll", SetLastError=true)] static extern bool UpdateProcThreadAttribute(IntPtr list,uint flags,IntPtr attribute,IntPtr value,IntPtr size,IntPtr previous,IntPtr returned);
+        [DllImport("kernel32.dll")] static extern void DeleteProcThreadAttributeList(IntPtr list);
+        [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)] static extern bool CreateProcessW(string application,StringBuilder command,IntPtr processAttributes,IntPtr threadAttributes,bool inherit,uint flags,IntPtr environment,string workingDirectory,ref StartupEx startup,out ProcessInfo process);
+        static void Check(bool ok, string operation) {
+            if (!ok) throw new Win32Exception(Marshal.GetLastWin32Error(), operation);
+        }
+        public DurabilityJob() {
+            if (Environment.OSVersion.Platform != PlatformID.Win32NT) throw new PlatformNotSupportedException("Native Windows job required");
+            job=CreateJobObjectW(IntPtr.Zero,null);
+            if(job==null || job.IsInvalid) throw new Win32Exception(Marshal.GetLastWin32Error(),"Create private job");
+            ExtendedLimit limit=new ExtendedLimit();
+            limit.Basic.Flags=KillOnClose;
+            try { Check(SetInformationJobObject(job,9,ref limit,(uint)Marshal.SizeOf(typeof(ExtendedLimit))),"Set owned job kill-on-close"); }
+            catch { job.Dispose(); throw; }
+        }
+        void CheckOpen() { if(job==null || job.IsClosed) throw new ObjectDisposedException("DurabilityJob"); }
+        public bool Contains(Process process) {
+            lock(gate) { CheckOpen(); bool member; Check(IsProcessInJob(process.Handle,job,out member),"Check owned job membership"); return member; }
+        }
+        uint Active() {
+            lock(gate) { CheckOpen(); Accounting a; Check(QueryInformationJobObject(job,1,out a,(uint)Marshal.SizeOf(typeof(Accounting)),IntPtr.Zero),"Count owned job processes"); return a.ActiveProcesses; }
+        }
+        public uint ActiveProcesses { get { return Active(); } }
+        // New suspended process; no user task, Node or model runs until assignment succeeds.
+        // Restrict inherited handles to the three specific stdio handles, no broad inheritable handles.
+        public Process StartOwned(string executable,string arguments,string work,string stdout,string stderr) {
+            lock(gate) {
+                CheckOpen();
+                if(rootAttempted || Active()!=0) throw new InvalidOperationException("Job already has a root process or attempt");
+                rootAttempted=true;
+                executable=Path.GetFullPath(executable);
+                work=Path.GetFullPath(work);
+                stdout=Path.GetFullPath(stdout); stderr=Path.GetFullPath(stderr);
+                if(executable.IndexOf('"')>=0 || !File.Exists(executable) || !Directory.Exists(work) ||
+                   !String.Equals(Path.GetDirectoryName(stdout),work,StringComparison.OrdinalIgnoreCase) ||
+                   !String.Equals(Path.GetDirectoryName(stderr),work,StringComparison.OrdinalIgnoreCase) ||
+                   String.Equals(stdout,stderr,StringComparison.OrdinalIgnoreCase)) throw new ArgumentException("Invalid owned process or log path");
+                SecurityAttributes sa=new SecurityAttributes(); sa.Length=Marshal.SizeOf(typeof(SecurityAttributes));sa.Inherit=true;
+                using(SafeFileHandle input=CreateFileW("NUL",0x80000000,3,ref sa,3,0,IntPtr.Zero))
+                using(SafeFileHandle output=CreateFileW(stdout,0x40000000,1,ref sa,1,0x80,IntPtr.Zero))
+                using(SafeFileHandle error=CreateFileW(stderr,0x40000000,1,ref sa,1,0x80,IntPtr.Zero)) {
+                    if(input.IsInvalid || output.IsInvalid || error.IsInvalid) throw new IOException("Unable to open fresh owned stdio");
+                    IntPtr size=IntPtr.Zero, list=IntPtr.Zero, handles=IntPtr.Zero;
+                    bool initialized=false, resumed=false; ProcessInfo pi=new ProcessInfo(); Process result=null;
+                    try {
+                        InitializeProcThreadAttributeList(IntPtr.Zero,1,0,ref size);
+                        if(size.ToInt64()<=0 || size.ToInt64()>65536) throw new InvalidOperationException("Invalid handle list size");
+                        list=Marshal.AllocHGlobal(size);
+                        Check(InitializeProcThreadAttributeList(list,1,0,ref size),"Initialize restricted handle list");initialized=true;
+                        handles=Marshal.AllocHGlobal(IntPtr.Size*3);
+                        Marshal.WriteIntPtr(handles,0,input.DangerousGetHandle());
+                        Marshal.WriteIntPtr(handles,IntPtr.Size,output.DangerousGetHandle());
+                        Marshal.WriteIntPtr(handles,IntPtr.Size*2,error.DangerousGetHandle());
+                        Check(UpdateProcThreadAttribute(list,0,new IntPtr(0x00020002),handles,new IntPtr(IntPtr.Size*3),IntPtr.Zero,IntPtr.Zero),"Restrict inherited stdio");
+                        StartupEx startup=new StartupEx();
+                        startup.Info.Size=(uint)Marshal.SizeOf(typeof(StartupEx));startup.Info.Flags=UseStdHandles;
+                        startup.Info.Input=input.DangerousGetHandle();startup.Info.Output=output.DangerousGetHandle();startup.Info.Error=error.DangerousGetHandle();startup.Attributes=list;
+                        StringBuilder cmd=new StringBuilder("\""+executable+"\" "+arguments);
+                        Check(CreateProcessW(executable,cmd,IntPtr.Zero,IntPtr.Zero,true,Suspended|ExtendedStartup|NoWindow,IntPtr.Zero,work,ref startup,out pi),"Create suspended owned root");
+                        Check(AssignProcessToJobObject(job,pi.Process),"Assign suspended root to private job");
+                        result=Process.GetProcessById(checked((int)pi.ProcessId));
+                        if(!Contains(result)) throw new InvalidOperationException("Owned root membership unproven");
+                        if(ResumeThread(pi.Thread)==UInt32.MaxValue) throw new Win32Exception(Marshal.GetLastWin32Error(),"Resume owned root");
+                        resumed=true;
+                        return result;
+                    } finally {
+                        bool cleanupUnproven=false;
+                        if(!resumed && pi.Process!=IntPtr.Zero) {
+                            // The exact still-suspended handle, never a PID, even on assignment failure.
+                            TerminateProcess(pi.Process,1);
+                            cleanupUnproven=WaitForSingleObject(pi.Process,5000)!=0;
+                        }
+                        if(pi.Thread!=IntPtr.Zero) CloseHandle(pi.Thread);
+                        if(pi.Process!=IntPtr.Zero) CloseHandle(pi.Process);
+                        if(!resumed && result!=null) result.Dispose();
+                        if(initialized) DeleteProcThreadAttributeList(list);
+                        if(list!=IntPtr.Zero) Marshal.FreeHGlobal(list);
+                        if(handles!=IntPtr.Zero) Marshal.FreeHGlobal(handles);
+                        if(cleanupUnproven) throw new IOException("Suspended owned-root cleanup unproven; workload was not started");
+                    }
+                }
+            }
+        }
+        // Sole termination scope is this anonymous job, never any discovered PID.
+        public bool Terminate() { lock(gate) { CheckOpen(); return Active()==0 || TerminateJobObject(job,1); } }
+        public bool TerminateAndWait(int milliseconds) {
+            if(milliseconds<1 || milliseconds>10000) throw new ArgumentOutOfRangeException("milliseconds");
+            if(!Terminate()) return false;
+            Stopwatch watch=Stopwatch.StartNew();
+            do { if(Active()==0) return true; Thread.Sleep(50); } while(watch.ElapsedMilliseconds<milliseconds);
+            return Active()==0;
+        }
+        public void Dispose() { lock(gate) { if(job!=null) { job.Dispose(); job=null; } } }
+    }
+    public sealed class ThermalGuardReport {
+        public long samples, elapsed_ms, max_gap_ms, last_sample_age_ms;
+        public int peak_c, limit_c;
+        public bool ready, stopped, tripped, termination_succeeded;
+        public string reason;
+    }
+    // Managed worker thread, no PowerShell callback/runspace or synchronous HTTP dependency.
+    public sealed class ThermalGuard : IDisposable {
+        readonly object gate=new object();
+        readonly Func<int> read;
+        readonly Func<bool> ownerStop;
+        readonly Func<bool> terminate;
+        readonly int limit, interval, maxGap;
+        readonly CancellationTokenSource cancellation=new CancellationTokenSource();
+        readonly ManualResetEvent stop=new ManualResetEvent(false);
+        readonly ManualResetEvent first=new ManualResetEvent(false);
+        readonly Stopwatch time=Stopwatch.StartNew();
+        readonly Thread thread;
+        readonly Timer staleTimer;
+        long samples,last,maxGapSeen;
+        int peak;
+        bool ready,stopped,tripped,terminationSucceeded;
+        string reason="none";
+        public ThermalGuard(Func<int> read,Func<bool> ownerStop,Func<bool> terminate,int limit,int interval,int maxGap) {
+            if(read==null || ownerStop==null || terminate==null || limit<60 || limit>80 || interval<20 || maxGap<interval) throw new ArgumentException("Invalid thermal guard");
+            this.read=read;this.ownerStop=ownerStop;this.terminate=terminate;this.limit=limit;this.interval=interval;this.maxGap=maxGap;
+            thread=new Thread(Run);thread.IsBackground=true;
+            // Separate timer can stop the job if a sensor call itself stalls.
+            int tick=Math.Max(10, Math.Min(1000,maxGap/4));
+            staleTimer=new Timer(CheckStale,null,tick,tick);thread.Start();
+        }
+        public CancellationToken Token { get { return cancellation.Token; } }
+        public bool WaitReady(int timeoutMs) { if(!first.WaitOne(timeoutMs)) return false;lock(gate) {return ready&&!tripped;} }
+        void CheckStale(object unused) {
+            try {
+                if(stop.WaitOne(0)) return;
+                bool stale;
+                lock(gate) {stale=time.ElapsedMilliseconds-last>maxGap;}
+                if(stale && !stop.WaitOne(0)) Trip("sensor-gap");
+            } catch (ObjectDisposedException) { }
+        }
+        void Trip(string why) {
+            lock(gate) { if(tripped) return;tripped=true;reason=why;}
+            bool done=false;
+            try { done=terminate(); } catch {}
+            lock(gate) { terminationSucceeded=done;}
+            try { cancellation.Cancel(); } catch {}
+            first.Set();stop.Set();
+        }
+        void Run() {
+            try {
+                while(!stop.WaitOne(0)) {
+                    if(ownerStop()) {Trip("owner-stop");break;}
+                    int value;
+                    try {value=read();} catch {Trip("sensor-unavailable");break;}
+                    long now=time.ElapsedMilliseconds;
+                    lock(gate) {
+                        long gap=now-last; maxGapSeen=Math.Max(maxGapSeen,gap); last=now; samples++;peak=Math.Max(peak,value);
+                        if(value>=0 && value<limit && gap<=maxGap) ready=true;
+                    }
+                    if(value<0 || value>120) {Trip("sensor-invalid");break;}
+                    if(value>=limit) {Trip("thermal-limit");break;}
+                    if(maxGapSeen>maxGap) {Trip("sensor-gap");break;}
+                    first.Set();
+                    long next=now+interval;
+                    while(time.ElapsedMilliseconds<next && !stop.WaitOne(100)) {
+                        if(ownerStop()) {Trip("owner-stop");break;}
+                    }
+                }
+            } catch { Trip("monitor-error"); }
+            finally { lock(gate) {stopped=true;} first.Set(); }
+        }
+        public ThermalGuardReport Snapshot() {
+            lock(gate) {return new ThermalGuardReport{samples=samples,elapsed_ms=time.ElapsedMilliseconds,max_gap_ms=maxGapSeen,last_sample_age_ms=time.ElapsedMilliseconds-last,peak_c=peak,limit_c=limit,ready=ready,stopped=stopped,tripped=tripped,termination_succeeded=terminationSucceeded,reason=reason};}
+        }
+        readonly object finishGate=new object();
+        bool timerDisposed,timerDrained;
+        public bool Finish(int timeoutMs) {
+            lock(finishGate) {
+                stop.Set();
+                if(!timerDisposed) {
+                    timerDisposed=true;
+                    using(ManualResetEvent drained=new ManualResetEvent(false)) {
+                        timerDrained=staleTimer.Dispose(drained) && drained.WaitOne(3000);
+                    }
+                }
+                return thread.Join(timeoutMs)&&timerDrained;
+            }
+        }
+        // Read only the exact preselected local NVIDIA tool. No clocks, fan,
+        // power or driver modification. A missing/ambiguous reading refuses.
+        public static int ReadNvidiaTemperature(string executable) {
+            using(Process p=new Process()) {
+                p.StartInfo=new ProcessStartInfo(executable,"--query-gpu=index,temperature.gpu --format=csv,noheader,nounits");
+                p.StartInfo.UseShellExecute=false;p.StartInfo.CreateNoWindow=true;
+                p.StartInfo.RedirectStandardOutput=true;p.StartInfo.RedirectStandardError=true;
+                if(!p.Start()) throw new IOException("No thermal sensor process");
+                Task<string> output=p.StandardOutput.ReadToEndAsync(), error=p.StandardError.ReadToEndAsync();
+                if(!p.WaitForExit(5000)) {try{p.Kill();p.WaitForExit(1000);}catch{} throw new TimeoutException("Thermal sensor timeout");}
+                if(!Task.WaitAll(new Task[]{output,error},1000) || p.ExitCode!=0 || output.Result.Length>4096 || error.Result.Length>4096) throw new IOException("Thermal observation unavailable");
+                string[] rows=output.Result.Trim().Split(new char[]{'\r','\n'},StringSplitOptions.RemoveEmptyEntries);
+                int temp;
+                if(rows.Length!=1) throw new IOException("Ambiguous thermal observation");
+                string[] cols=rows[0].Split(',');
+                if(cols.Length!=2 || cols[0].Trim()!="0" || !Int32.TryParse(cols[1].Trim(),NumberStyles.None,CultureInfo.InvariantCulture,out temp) || temp<0 || temp>120) throw new IOException("Invalid thermal observation");
+                return temp;
+            }
+        }
+        public static bool HasStopMarker(string stopPath) {
+            // Treat a directory, file or reparse entry as stop; an inaccessible
+            // parent is a monitor failure, never interpreted as approval.
+            if(!Path.IsPathRooted(stopPath)||Path.GetFileName(stopPath)!="stop-durability.request"||
+                !Directory.Exists(Path.GetDirectoryName(stopPath))) throw new IOException("Private stop marker directory unavailable");
+            try { File.GetAttributes(stopPath); return true; }
+            catch(FileNotFoundException) { return false; }
+        }
+        public static ThermalGuard StartNvidia(string executable,string stopPath,DurabilityJob job,int limit) {
+            if(!Path.IsPathRooted(executable)||!File.Exists(executable)||job==null||HasStopMarker(stopPath)) throw new ArgumentException("Invalid private monitor inputs or owner stop");
+            return new ThermalGuard(delegate{return ReadNvidiaTemperature(executable);},delegate{return HasStopMarker(stopPath);},delegate{return job.Terminate();},limit,10000,30000);
+        }
+        public void Dispose() {
+            if(Finish(7000)) {first.Dispose();stop.Dispose();cancellation.Dispose();}
+        }
+    }
+    // Synthetic controls use the same managed worker and cancellation logic,
+    // never the NVIDIA executable. The physical entry point cannot select this.
+    public sealed class ThermalGuardControl : IDisposable {
+        public volatile int Temperature=70;
+        public volatile bool FailRead,OwnerStop;
+        public volatile int DelayMs;
+        int stops;
+        readonly DurabilityJob job;
+        public readonly ThermalGuard Guard;
+        public ThermalGuardControl(DurabilityJob job,int interval,int maxGap) {
+            this.job=job;
+            Guard=new ThermalGuard(Read,delegate{return OwnerStop;},Terminate,80,interval,maxGap);
+        }
+        int Read() {int delay=DelayMs;if(delay>0) Thread.Sleep(delay);if(FailRead) throw new IOException("Synthetic sensor failure");return Temperature;}
+        bool Terminate() {Interlocked.Increment(ref stops);return job==null || job.Terminate();}
+        public int Stops {get {return Interlocked.CompareExchange(ref stops,0,0);}}
+        public void Dispose() {Guard.Dispose();}
+    }
+}
+'@
+    }
+}
 function Get-DurabilityRequestBudget([double]$Elapsed,[double]$ThermalAt) {
     Require (-not [double]::IsNaN($Elapsed) -and -not [double]::IsInfinity($Elapsed) -and
         -not [double]::IsNaN($ThermalAt) -and -not [double]::IsInfinity($ThermalAt) -and
@@ -980,6 +1310,8 @@ $workerFixtureKey=$null;$workerKeyDir=$null;$workerBase=''
 $stage='engine-package'
 $node=$null
 $http=$null
+$script:durabilityJob=$null
+$script:durabilityWatchdog=$null
 $changed=@{}
 try {
     if (-not (Test-Path -LiteralPath $engine)) {
@@ -1063,7 +1395,23 @@ try {
     }
     $stdout=Join-Path $work 'node-stdout.log'
     $stderr=Join-Path $work 'node-stderr.log'
-    $node=Start-Process -FilePath $exe -ArgumentList 'serve' -WorkingDirectory $work -NoNewWindow -RedirectStandardOutput $stdout -RedirectStandardError $stderr -PassThru
+    if ($DurabilityEvidence) {
+        $stage='durability-containment'
+        Initialize-DurabilityGuard
+        $script:durabilityJob=New-Object BurnCloudPilot.DurabilityJob
+        $node=$script:durabilityJob.StartOwned($exe,'serve',$work,$stdout,$stderr)
+        Require ($script:durabilityJob.Contains($node)) 'Owned Node job membership not proven'
+        $report.durability_owned_job_started=$true
+        $stopPath=Join-Path $work 'stop-durability.request'
+        Require (-not (Test-Path -LiteralPath $stopPath)) 'Existing owner stop marker refuses workload'
+        $stage='durability-independent-watchdog'
+        $script:durabilityWatchdog=[BurnCloudPilot.ThermalGuard]::StartNvidia($smi,$stopPath,$script:durabilityJob,$ThermalLimitC)
+        Require ($script:durabilityWatchdog.WaitReady(8000)) 'Independent thermal monitor did not establish a safe initial observation'
+        Require (-not $script:durabilityWatchdog.Token.IsCancellationRequested) 'Independent thermal monitor already stopped workload'
+        $stage='isolated-service'
+    } else {
+        $node=Start-Process -FilePath $exe -ArgumentList 'serve' -WorkingDirectory $work -NoNewWindow -RedirectStandardOutput $stdout -RedirectStandardError $stderr -PassThru
+    }
     $deadline=[DateTime]::UtcNow.AddSeconds(45)
     $base=''
     while ([DateTime]::UtcNow -lt $deadline) {
@@ -1209,8 +1557,46 @@ try {
         [Console]::Error.WriteLine("Shared GPU pilot failed at ${stage}: "+$report.failure_type)
     } else { [Console]::Error.WriteLine("GPU pilot failed at ${stage}: "+$_.Exception.Message) }
 } finally {
-    if ($null -ne $http) { $http.Dispose() }
-    if ($null -ne $node -and -not $node.HasExited) {
+    if ($null -ne $http) {
+        try { $http.Dispose() } catch { $report.result='fail';$report.failure_stage='http-cleanup' }
+    }
+    if ($DurabilityEvidence) {
+        if ($report.result -ne 'pass' -and $null -ne $script:durabilityJob) {
+            # Failure stops the owned job before waiting for observer shutdown.
+            try { $null=$script:durabilityJob.Terminate() } catch { }
+        }
+        # Stop the observer, preserve only numeric/fixed-label evidence, then
+        # terminate the exact private job even if the Node API or child failed.
+        if ($null -ne $script:durabilityWatchdog) {
+            try {
+                $finished=$script:durabilityWatchdog.Finish(8000)
+                $watch=$script:durabilityWatchdog.Snapshot()
+                $report.durability_independent_watchdog=[ordered]@{samples=$watch.samples;elapsed_ms=$watch.elapsed_ms;
+                    max_gap_ms=$watch.max_gap_ms;last_sample_age_ms=$watch.last_sample_age_ms;
+                    peak_c=$watch.peak_c;limit_c=$watch.limit_c;ready=$watch.ready;stopped=$watch.stopped;
+                    tripped=$watch.tripped;reason=$watch.reason;termination_succeeded=$watch.termination_succeeded}
+                if (-not $finished -or -not $watch.ready -or $watch.tripped -or $watch.last_sample_age_ms -gt 30000 -or
+                    ($report.result -eq 'pass' -and ($watch.elapsed_ms -lt 86400000 -or $watch.samples -lt 2880 -or
+                     $watch.max_gap_ms -gt 30000 -or $watch.peak_c -ge $ThermalLimitC))) {
+                    $report.result='fail';$report.failure_stage='durability-independent-watchdog'
+                }
+            } catch { $report.result='fail';$report.failure_stage='durability-independent-watchdog' }
+            finally {
+                try { $script:durabilityWatchdog.Dispose() } catch { $report.result='fail';$report.failure_stage='durability-independent-watchdog' }
+                $script:durabilityWatchdog=$null
+            }
+        }
+        if ($null -ne $script:durabilityJob) {
+            try {
+                $report.durability_owned_job_empty=$script:durabilityJob.TerminateAndWait(10000)
+                Require ($report.durability_owned_job_empty) 'Owned durability job cleanup not proven'
+            } catch { $report.result='fail';$report.failure_stage='owned-process-cleanup' }
+            finally {
+                try { $script:durabilityJob.Dispose() } catch { $report.result='fail';$report.failure_stage='owned-process-cleanup' }
+                $script:durabilityJob=$null
+            }
+        }
+    } elseif ($null -ne $node -and -not $node.HasExited) {
         try { $node.Kill(); Require ($node.WaitForExit(10000)) 'Owned Node cleanup timed out'  } catch { $report.result='fail'; $report.failure_stage='owned-process-cleanup' }
     }
     if ($SharedWorkerOnly -and $null -ne $workerKeyDir -and (Test-Path -LiteralPath $workerKeyDir)) {

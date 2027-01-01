@@ -29,9 +29,32 @@ residency HTTP operations have a per-call deadline of at most 10 seconds,
 additionally bounded by the current thermal-observation age (reserve 5 seconds
 of the 30-second ceiling). The generic 180-second HTTP default is not used
 during the full-day workload; cancellation fails the run and enters the
-existing owned cleanup. This limits HTTP waits, not an OS, hardware-driver
-or device hang, and is not a hardware thermal interlock.
-It polls actual local NVIDIA temperature
+existing owned cleanup. This limits HTTP waits. During the full-day test only, a private anonymous
+Windows Job Object is created with kill-on-close. The exact Node root starts
+suspended with only its three redirected stdio handles inherited, is assigned
+to the job, and is resumed only after membership succeeds. Verified engine
+children must also be proven members. Failure to create/assign the job refuses
+the workload; no PID-based kill or unrelated process control occurs. Closing the
+private handle and termination affect only this owned test job. Normal cleanup
+must independently observe zero active job processes.
+
+A separate managed monitor samples the same preselected local NVIDIA
+temperature tool without waiting for HTTP or inference, with a five-second
+sensor-process deadline, nominal ten-second sample cadence, and an independent
+staleness timer (30 seconds). It cancels the linked local API and terminates the
+private job on unsafe temperature, telemetry failure, stale observation or an
+explicit owner stop marker named `stop-durability.request` within the new test
+work directory. The marker is not removed by the test. The device owner can
+create it at any time; no signal or process name is used as authority. The
+monitor must establish a safe reading before model work and remain active
+until unload. The final report retains fixed reason labels and numeric coverage
+and requires healthy full-day monitoring plus empty job; raw sensor strings,
+paths and process identities are not exported in this monitor section. This
+does not guarantee recovery from an OS, hardware-driver or device hang and is
+not a hardware thermal interlock. Native Windows synthetic containment and
+monitor controls must pass before any physical run.
+
+The request loop also polls actual local NVIDIA temperature
 and optional board power; a temperature at/above the guard, a missed
 thermal observation, engine/process/identity drift, clock/sleep divergence
 or other failed acceptance check stops the owned workload. Do not leave an

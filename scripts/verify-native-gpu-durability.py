@@ -218,6 +218,21 @@ def verify(report_path, root, expected):
     count=e["checkpoints"];limit=e["thermal_limit_c"]
     need(type(count) is int and math.ceil(DAY/75)<=count<=2000 and type(limit) is int and 60<=limit<=80,
          "invalid coverage or thermal guard")
+    # Independent watchdog is additional to the request-loop GPU observations.
+    # Require full-day coverage and proven cleanup of this anonymous owned job;
+    # the final report's independently pinned SHA is not device attestation.
+    need(r["durability_owned_job_started"] is True and r["durability_owned_job_empty"] is True,
+         "owned Windows job containment or final cleanup unproven")
+    watch=r["durability_independent_watchdog"]
+    need(set(watch)=={"samples","elapsed_ms","max_gap_ms","last_sample_age_ms","peak_c","limit_c",
+                      "ready","stopped","tripped","reason","termination_succeeded"} and
+         watch["ready"] is True and watch["stopped"] is True and watch["tripped"] is False and
+         watch["termination_succeeded"] is False and watch["reason"]=="none" and watch["limit_c"]==limit and
+         all(type(watch[k]) is int for k in ("samples","elapsed_ms","max_gap_ms","last_sample_age_ms","peak_c","limit_c")) and
+         watch["samples"]>=math.ceil(DAY/30) and watch["elapsed_ms"]>=e["elapsed_seconds"]*1000-2 and
+         0<watch["max_gap_ms"]<=30000 and 0<=watch["last_sample_age_ms"]<=30000 and 0<=watch["peak_c"]<limit and
+         watch["samples"]*watch["max_gap_ms"]+watch["last_sample_age_ms"]>=watch["elapsed_ms"],
+         "independent watchdog coverage, trip state or owner threshold differs")
     preflight=r["durability_thermal_preflight"]
     need(type(preflight["temperature_c"]) is int and 0<=preflight["temperature_c"]<limit,
          "owner thermal preflight missing")
@@ -279,7 +294,7 @@ def verify(report_path, root, expected):
     return {"result":"pass","scope":"one isolated physical GPU 24-hour receipt only; no concurrent production SLA or WAN",
             "source_sha":binding["source_sha"],"binary_sha256":binding["binary_sha256"],
             "seconds":e["elapsed_seconds"],"checkpoints":count,"maximum_checkpoint_gap_seconds":round(max_gap,3),
-            "cycles":e["completed_cycles"],"independently_recomputed_request_pairs":audit.cycles,"independently_recomputed_gpu_samples":audit.samples,"temperature_peak_c":e["temperature_peak_c"],"maximum_thermal_gap_seconds":e["maximum_thermal_gap_seconds"],
+            "cycles":e["completed_cycles"],"independently_recomputed_request_pairs":audit.cycles,"independently_recomputed_gpu_samples":audit.samples,"watchdog_samples":watch["samples"],"watchdog_max_gap_ms":watch["max_gap_ms"],"owned_job_empty":True,"temperature_peak_c":e["temperature_peak_c"],"maximum_thermal_gap_seconds":e["maximum_thermal_gap_seconds"],
             "power_peak_w":e["power_peak_w"],"checkpoint_chain_sha256":chain,"final_report_sha256":digest(raw_report)}
 
 
@@ -312,7 +327,10 @@ def self_test():
            "source_sha":identity["source_sha"],"binary_sha256":identity["binary_sha256"],"weights":{"chat":CHAT,"embed":EMBED},
            "chat_profile":"qwen3-4b-q4km","engine":{"kind":"official-llama.cpp","tag":"b13799","backend":"cuda13","executable_sha256":identity["engine_sha256"],"bundle_verified":True,"verified_cuda_members":CUDA_MEMBERS},
            "chat":{"gpu_layers":37,"total_layers":37},"embedding":{"gpu_layers":7,"total_layers":7,"dimensions":384},
-           "unload_proven":True,"device_before":{"index":0,"name":"NVIDIA GeForce RTX 3060","driver":"621.24","compute_capability":"8.6","total_mib":12288,"used_mib":978},"device_after":{"index":0,"name":"NVIDIA GeForce RTX 3060","driver":"621.24","compute_capability":"8.6","total_mib":12288,"used_mib":980},"durability_thermal_preflight":{"temperature_c":60,"power_w":10.0},"product_answer":{"result":"pass","raw_json_correct":True,"final_answer_correct":True,
+           "unload_proven":True,"durability_owned_job_started":True,"durability_owned_job_empty":True,
+           "durability_independent_watchdog":{"samples":8642,"elapsed_ms":86420000,"max_gap_ms":10000,
+               "last_sample_age_ms":0,"peak_c":72,"limit_c":80,"ready":True,"stopped":True,"tripped":False,"reason":"none","termination_succeeded":False},
+           "device_before":{"index":0,"name":"NVIDIA GeForce RTX 3060","driver":"621.24","compute_capability":"8.6","total_mib":12288,"used_mib":978},"device_after":{"index":0,"name":"NVIDIA GeForce RTX 3060","driver":"621.24","compute_capability":"8.6","total_mib":12288,"used_mib":980},"durability_thermal_preflight":{"temperature_c":60,"power_w":10.0},"product_answer":{"result":"pass","raw_json_correct":True,"final_answer_correct":True,
             "non_thinking_observed":True,"hard_thinking_control":True,"gpu_residency_proven":True,
             "thinking_marker_visible":False,"separate_thinking_present":False},
            "endurance":{"result":"pass","durability_evidence_requested":True,"requested_seconds":DAY,"elapsed_seconds":DAY,"wall_seconds":DAY,
@@ -365,7 +383,17 @@ def self_test():
         report.write_text(json.dumps(r));reject()
         r["device_after"]["used_mib"]=980;r["engine"]["verified_cuda_members"]=CUDA_MEMBERS[:1]
         report.write_text(json.dumps(r));reject()
-        print("22 synthetic offline durability audit controls passed; no GPU")
+        r["engine"]["verified_cuda_members"]=CUDA_MEMBERS
+        r["durability_owned_job_empty"]=False;report.write_text(json.dumps(r));reject()
+        r["durability_owned_job_empty"]=True
+        watch=r["durability_independent_watchdog"]
+        watch["tripped"]=True;report.write_text(json.dumps(r));reject()
+        watch["tripped"]=False;watch["samples"]=1;report.write_text(json.dumps(r));reject()
+        watch["samples"]=8642;watch["max_gap_ms"]=30001;report.write_text(json.dumps(r));reject()
+        watch["max_gap_ms"]=10000;watch["last_sample_age_ms"]=30001;report.write_text(json.dumps(r));reject()
+        watch["last_sample_age_ms"]=0;watch["limit_c"]=79;report.write_text(json.dumps(r));reject()
+        watch["limit_c"]=80;watch["reason"]="sensor-unavailable";report.write_text(json.dumps(r));reject()
+        print("29 synthetic offline durability audit controls passed; no GPU")
 
 
 if __name__=="__main__":

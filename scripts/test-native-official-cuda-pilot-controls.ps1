@@ -9,7 +9,7 @@ $ast=[Management.Automation.Language.Parser]::ParseFile($pilot,[ref]$tokens,[ref
 if ($errors.Count -ne 0) { throw ($errors | Out-String) }
 # Load only the known top-level functions from our own test script; never run
 # its Windows/physical entry point. Substitute read-only synthetic observations.
-$wanted=@('Require','Exact-File','Device','Format-NodeApiFailure','Json-Api','Canonical-ChildPath','Classify-Child','Children','GpuMemory','Model-Placement','Vulkan-Identity','Probe-CudaStartup','Check-EmbeddingResult','P95','Check-ContinuousWindow','Get-DurabilityRequestBudget','Parse-DurabilityThermal','Write-DurabilityCheckpoint','Check-Resident','Check-DurabilityDevice','Run-GpuEndurance','New-FixedProductRequest','Check-FixedProductAnswer','Shared-Integer','Shared-Counters','Shared-Usage','Shared-ObservedTerminal','Shared-Delta','Shared-Same','Shared-FixedAnswer','Shared-NoReasoning','Shared-JsonTerminal','Shared-SseTerminal','Shared-Request','Shared-Catalog','Shared-Guard','Shared-CheckBinding','Shared-Hash','Shared-CheckHead','Shared-PhysicalChat','Remove-SharedFixture')
+$wanted=@('Require','Exact-File','Device','Format-NodeApiFailure','Json-Api','Canonical-ChildPath','Classify-Child','Children','GpuMemory','Model-Placement','Vulkan-Identity','Probe-CudaStartup','Check-EmbeddingResult','P95','Check-ContinuousWindow','Get-DurabilityRequestBudget','Initialize-DurabilityGuard','Parse-DurabilityThermal','Write-DurabilityCheckpoint','Check-Resident','Check-DurabilityDevice','Run-GpuEndurance','New-FixedProductRequest','Check-FixedProductAnswer','Shared-Integer','Shared-Counters','Shared-Usage','Shared-ObservedTerminal','Shared-Delta','Shared-Same','Shared-FixedAnswer','Shared-NoReasoning','Shared-JsonTerminal','Shared-SseTerminal','Shared-Request','Shared-Catalog','Shared-Guard','Shared-CheckBinding','Shared-Hash','Shared-CheckHead','Shared-PhysicalChat','Remove-SharedFixture')
 $defs=@($ast.EndBlock.Statements | Where-Object {$_ -is [Management.Automation.Language.FunctionDefinitionAst] -and $_.Name -in $wanted})
 if ($defs.Count -ne $wanted.Count) { throw 'Pilot control function missing' }
 . ([ScriptBlock]::Create(($defs | ForEach-Object {$_.Extent.Text}) -join "`n"))
@@ -63,6 +63,104 @@ try {
     } finally { $script:http.Dispose();$listener.Stop();$script:http=$null;$script:base='http://127.0.0.1:12345' }
 
 
+    # Independent managed observer tests; no GPU, no real sensor invocation.
+    Initialize-DurabilityGuard
+    $stopFixture=Join-Path $root 'stop-marker';[IO.Directory]::CreateDirectory($stopFixture)|Out-Null
+    $stopFile=Join-Path $stopFixture 'stop-durability.request'
+    Require (-not [BurnCloudPilot.ThermalGuard]::HasStopMarker($stopFile)) 'Absent exact stop marker must not cancel';$passes++
+    [IO.File]::WriteAllText($stopFile,'')
+    Require ([BurnCloudPilot.ThermalGuard]::HasStopMarker($stopFile)) 'Explicit owner stop marker not observed';$passes++
+    Expect-Failure {[BurnCloudPilot.ThermalGuard]::HasStopMarker((Join-Path $root 'not-an-owner-marker'))} 'stop marker directory unavailable'
+    foreach ($reason in @('thermal-limit','sensor-unavailable','owner-stop','sensor-gap')) {
+        $control=[BurnCloudPilot.ThermalGuardControl]::new($null,50,350)
+        try {
+            Require ($control.Guard.WaitReady(1500)) 'Synthetic independent watchdog not ready'
+            $watch=[Diagnostics.Stopwatch]::StartNew()
+            switch ($reason) {
+                'thermal-limit' {$control.Temperature=80}
+                'sensor-unavailable' {$control.FailRead=$true}
+                'owner-stop' {$control.OwnerStop=$true}
+                'sensor-gap' {$control.DelayMs=1200}
+            }
+            Require ($control.Guard.Token.WaitHandle.WaitOne(2500)) 'Independent watchdog did not cancel'
+            $watch.Stop()
+            $observation=$control.Guard.Snapshot()
+            Require ($observation.tripped -and $observation.reason -ceq $reason -and $observation.termination_succeeded -and $control.Stops -eq 1) 'Independent watchdog trip evidence mismatch'
+            if ($reason -eq 'sensor-gap') {Require ($watch.ElapsedMilliseconds -lt 1100) 'Stale timer waited for blocked sensor call'}
+            Require ($control.Guard.Finish(4000)) 'Synthetic independent monitor did not stop'
+            $passes++
+        } finally {$control.Dispose()}
+    }
+    $control=[BurnCloudPilot.ThermalGuardControl]::new($null,50,350)
+    try {
+        Require ($control.Guard.WaitReady(1500) -and $control.Guard.Finish(4000)) 'Normal observer did not finish'
+        $watch=$control.Guard.Snapshot()
+        Require ($watch.stopped -and -not $watch.tripped -and $watch.reason -ceq 'none' -and $watch.samples -gt 0 -and $control.Stops -eq 0) 'Normal observer incorrectly tripped';$passes++
+    } finally {$control.Dispose()}
+    # Actual loopback HTTP blocked while the independent sensor trips.
+    $listener=[Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback,0);$listener.Start()
+    $handler=New-Object System.Net.Http.HttpClientHandler;$handler.UseProxy=$false
+    $script:http=New-Object System.Net.Http.HttpClient($handler)
+    $script:http.Timeout=[TimeSpan]::FromSeconds(180)
+    $script:base='http://127.0.0.1:'+$listener.LocalEndpoint.Port
+    $control=[BurnCloudPilot.ThermalGuardControl]::new($null,250,1500)
+    $script:durabilityWatchdog=$control.Guard
+    try {
+        Require ($control.Guard.WaitReady(1500)) 'Synthetic linked cancellation monitor not ready'
+        $control.Temperature=81
+        $clock=[Diagnostics.Stopwatch]::StartNew()
+        Expect-Failure {Json-Api '/api/runtime'} 'Independent durability watchdog stopped the owned workload'
+        $clock.Stop()
+        Require ($clock.ElapsedMilliseconds -ge 100 -and $clock.ElapsedMilliseconds -lt 4000 -and $control.Stops -eq 1) 'Independent watchdog did not cancel blocked HTTP';$passes++
+    } finally {
+        $script:durabilityWatchdog=$null;$control.Dispose();$script:http.Dispose();$listener.Stop();$script:http=$null;$script:base='http://127.0.0.1:12345'
+    }
+    # Native-only real containment regression. Both processes are fresh
+    # synthetic sleepers; no real device process is touched or identified.
+    if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) {
+        $ownedRoot=Join-Path $root 'job-containment';[IO.Directory]::CreateDirectory($ownedRoot)|Out-Null
+        $hostExe=(Get-Process -Id $PID -ErrorAction Stop).Path
+        $other=$null;$owned=$null;$ownedChild=$null;$control=$null;$job=$null
+        try {
+            $other=Start-Process -FilePath $hostExe -ArgumentList '-NoProfile -NonInteractive -Command "Start-Sleep -Seconds 60"' -PassThru -NoNewWindow
+            $job=New-Object BurnCloudPilot.DurabilityJob
+            $argsText='-NoProfile -NonInteractive -Command "$child=Start-Process -FilePath (Get-Process -Id $PID).Path -ArgumentList ''-NoProfile -NonInteractive -Command Start-Sleep -Seconds 60'' -PassThru; Write-Output (''owned-child:''+$child.Id); Start-Sleep -Seconds 60"'
+            $owned=$job.StartOwned($hostExe,$argsText,$ownedRoot,(Join-Path $ownedRoot 'stdout.log'),(Join-Path $ownedRoot 'stderr.log'))
+            $deadline=[Diagnostics.Stopwatch]::StartNew()
+            do {
+                $stream=[IO.File]::Open((Join-Path $ownedRoot 'stdout.log'),[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::ReadWrite)
+                $reader=New-Object IO.StreamReader($stream)
+                try { $line=$reader.ReadToEnd() } finally { $reader.Dispose();$stream.Dispose() }
+                if ($line -match 'owned-child:([1-9][0-9]{0,9})') {
+                    $ownedChild=Get-Process -Id ([int]$Matches[1]) -ErrorAction Stop
+                    break
+                }
+                Start-Sleep -Milliseconds 100
+            } while ($deadline.ElapsedMilliseconds -lt 10000)
+            Require ($null -ne $ownedChild -and $job.ActiveProcesses -ge 2 -and $job.Contains($owned) -and $job.Contains($ownedChild) -and -not $job.Contains($other)) 'Private job did not contain exact root/child only'
+            Require (-not $other.HasExited -and -not $owned.HasExited) 'Synthetic containment root/sentinel exited prematurely'
+            Expect-Failure {$job.StartOwned($hostExe,'-NoProfile',$ownedRoot,(Join-Path $ownedRoot 'extra-out.log'),(Join-Path $ownedRoot 'extra-err.log'))} 'Job already has a root process'
+            $control=[BurnCloudPilot.ThermalGuardControl]::new($job,50,350)
+            Require ($control.Guard.WaitReady(1500)) 'Synthetic job watchdog not ready'
+            $control.FailRead=$true
+            Require ($control.Guard.Token.WaitHandle.WaitOne(2500)) 'Synthetic owned-job watchdog did not cancel'
+            Require ($control.Guard.Snapshot().termination_succeeded -and $job.TerminateAndWait(5000) -and $owned.WaitForExit(5000) -and $ownedChild.WaitForExit(5000) -and $job.ActiveProcesses -eq 0 -and -not $other.HasExited) 'Owned job termination did not stop root/child or touched unrelated sentinel';$passes++
+        } finally {
+            if ($null -ne $control) {$control.Dispose()}
+            if ($null -ne $job) {$job.Dispose()}
+            if ($null -ne $owned) {$owned.Dispose()}
+            if ($null -ne $ownedChild) {$ownedChild.Dispose()}
+            if ($null -ne $other) {if (-not $other.HasExited) {$other.Kill();$null=$other.WaitForExit(5000)};$other.Dispose()}
+        }
+        $closeRoot=Join-Path $root 'job-close';[IO.Directory]::CreateDirectory($closeRoot)|Out-Null
+        $job=New-Object BurnCloudPilot.DurabilityJob;$owned=$null
+        try {
+            $owned=$job.StartOwned($hostExe,'-NoProfile -NonInteractive -Command "Start-Sleep -Seconds 60"',$closeRoot,(Join-Path $closeRoot 'stdout.log'),(Join-Path $closeRoot 'stderr.log'))
+            Require ($job.Contains($owned)) 'Close-on-handle test membership failed'
+        } finally {$job.Dispose()}
+        try {Require ($null -ne $owned -and $owned.WaitForExit(5000)) 'Closing only the private job handle did not stop owned process';$passes++}
+        finally {if ($null -ne $owned) {$owned.Dispose()}}
+    }
     # Exact synthetic Worker terminal/owner evidence; no GPU or network.
     $alias='cuda-pilot-chat:latest'
     $usage='{"prompt_tokens":11,"completion_tokens":3,"total_tokens":14,"prompt_tokens_details":{"cached_tokens":0,"audio_tokens":0},"completion_tokens_details":{"reasoning_tokens":0,"audio_tokens":0,"accepted_prediction_tokens":0,"rejected_prediction_tokens":0}}'
