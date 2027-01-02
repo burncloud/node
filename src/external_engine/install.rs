@@ -213,20 +213,99 @@ pub(crate) struct AuthorizedCudaStage {
     bundle: Option<PreparedEngineBundle>,
     selection: peer::PreparedStartupSelection,
 }
-impl AuthorizedCudaStage {
-    pub(crate) fn reverify(&self) -> Result<()> {
-        let backend = Backend::Cuda13;
-        let record = Selection::current(backend)?.record;
-        match &self.bundle {
-            Some(bundle) => {
-                VerifiedBundle::verify(&bundle.stage, record, backend)?;
-            }
-            None => {
-                let home = std::env::home_dir().context("owner home unavailable")?;
-                VerifiedBundle::verify(&default_directory(&home, backend), record, backend)?;
-            }
+pub(crate) struct AuthorizedEngineHold {
+    root: PathBuf,
+    #[cfg(windows)]
+    members: Vec<crate::store::worker_hold::PrivateReadHold>,
+}
+
+impl AuthorizedEngineHold {
+    fn open(root: &Path, record: BundleRecord, backend: Backend) -> Result<Self> {
+        #[cfg(windows)]
+        let members = record
+            .entries
+            .iter()
+            .map(|entry| crate::store::worker_hold::PrivateReadHold::open(&root.join(&entry.path)))
+            .collect::<Result<Vec<_>>>()?;
+        let verified = VerifiedBundle::verify(root, record, backend)?;
+        Ok(Self {
+            root: verified.root,
+            #[cfg(windows)]
+            members,
+        })
+    }
+
+    pub(crate) fn verify(&self) -> Result<()> {
+        let metadata = fs::symlink_metadata(&self.root)?;
+        ensure!(
+            metadata.is_dir() && !metadata.file_type().is_symlink(),
+            "verified bundle root changed"
+        );
+        #[cfg(windows)]
+        for member in &self.members {
+            member.verify()?;
         }
         Ok(())
+    }
+    #[cfg(windows)]
+    fn rename_bundle(
+        self,
+        bundle: PreparedEngineBundle,
+        record: BundleRecord,
+        backend: Backend,
+        directory: &crate::store::worker_hold::PublicationDirectory,
+    ) -> Result<Self> {
+        self.verify()?;
+        directory.verify()?;
+        ensure!(
+            bundle
+                .destination
+                .parent()
+                .context("missing engine destination parent")?
+                .canonicalize()?
+                == directory.path()
+                && bundle
+                    .stage
+                    .parent()
+                    .and_then(Path::parent)
+                    .context("missing engine staging ancestor")?
+                    .canonicalize()?
+                    == directory.path(),
+            "engine publication directory differs from protected storage"
+        );
+        let identities = self
+            .members
+            .iter()
+            .map(crate::store::worker_hold::PrivateReadHold::identity)
+            .collect::<Vec<_>>();
+        let destination = bundle.destination.clone();
+        drop(self);
+        directory.verify()?;
+        bundle.publish()?;
+        directory.verify()?;
+        let installed = Self::open(&destination, record, backend)?;
+        ensure!(
+            installed
+                .members
+                .iter()
+                .map(crate::store::worker_hold::PrivateReadHold::identity)
+                .eq(identities),
+            "installed bundle identity changed during publication"
+        );
+        Ok(installed)
+    }
+}
+
+impl AuthorizedCudaStage {
+    pub(crate) fn reverify(&self) -> Result<AuthorizedEngineHold> {
+        let backend = Backend::Cuda13;
+        let record = Selection::current(backend)?.record;
+        if let Some(bundle) = &self.bundle {
+            AuthorizedEngineHold::open(&bundle.stage, record, backend)
+        } else {
+            let home = std::env::home_dir().context("owner home unavailable")?;
+            AuthorizedEngineHold::open(&default_directory(&home, backend), record, backend)
+        }
     }
 
     pub(crate) fn preflight(&self) -> Result<()> {
@@ -240,25 +319,99 @@ impl AuthorizedCudaStage {
         self.selection.preflight()
     }
 
-    pub(crate) fn publish(self) -> Result<()> {
+    pub(crate) fn publish(
+        self,
+        hold: AuthorizedEngineHold,
+        deadline: Instant,
+        storage: &AuthorizedEngineStorage,
+    ) -> Result<AuthorizedEngineHold> {
+        #[cfg(not(windows))]
+        let _ = storage;
         self.preflight()?;
-        if let Some(bundle) = self.bundle {
-            bundle.publish()?;
+        hold.verify()?;
+        #[cfg(windows)]
+        storage.version.verify()?;
+        ensure!(
+            Instant::now() < deadline,
+            "activation expired before engine publication"
+        );
+        let hold = if let Some(bundle) = self.bundle {
+            #[cfg(windows)]
+            {
+                let backend = Backend::Cuda13;
+                let record = Selection::current(backend)?.record;
+                hold.rename_bundle(bundle, record, backend, &storage.version)?
+            }
+            #[cfg(not(windows))]
+            {
+                bundle.publish()?;
+                hold
+            }
+        } else {
+            hold
+        };
+        hold.verify()?;
+        #[cfg(windows)]
+        {
+            storage.version.verify()?;
+            ensure!(
+                hold.root
+                    .parent()
+                    .context("missing installed engine parent")?
+                    .canonicalize()?
+                    == storage.version.path(),
+                "installed engine differs from protected storage"
+            );
         }
+        ensure!(
+            Instant::now() < deadline,
+            "activation expired before engine selection"
+        );
         self.selection.publish()?;
-        Ok(())
+        Ok(hold)
     }
 }
-pub(crate) async fn authorized_cuda_preflight(model_parent: &Path) -> Result<()> {
+
+pub(crate) struct AuthorizedEngineStorage {
+    #[cfg(windows)]
+    _root: cigar_windows_ipc::PrivateStorageDirectory,
+    #[cfg(windows)]
+    version: crate::store::worker_hold::PublicationDirectory,
+}
+
+pub(crate) async fn authorized_cuda_preflight(
+    model_parent: &Path,
+) -> Result<AuthorizedEngineStorage> {
     ensure!(
         cfg!(all(windows, target_arch = "x86_64")) && startup_preference_allowed(),
         "authorized fixed CUDA deployment unavailable"
     );
+    #[cfg(windows)]
+    let (root, version) = {
+        use cigar_windows_ipc::PrivateStorageDirectory;
+        let home = std::env::home_dir().context("owner home unavailable")?;
+        let engine = home.join(".burncloud").join("engines");
+        let root = PrivateStorageDirectory::open(&engine, !engine.try_exists()?)?;
+        let parent = root.path().join("b13799");
+        let version =
+            crate::store::worker_hold::PublicationDirectory::open(&parent, !parent.try_exists()?)?;
+        ensure!(
+            !model_parent.starts_with(version.path()) && !version.path().starts_with(model_parent),
+            "authorized model and engine roots must not overlap"
+        );
+        (root, version)
+    };
     ensure!(
         fixed_cuda_cold_space(model_parent)?["status"] == "cold-combined-capacity-observed",
         "insufficient conservative cold deployment capacity"
     );
-    require_fresh_cuda_device(Backend::Cuda13).await
+    require_fresh_cuda_device(Backend::Cuda13).await?;
+    Ok(AuthorizedEngineStorage {
+        #[cfg(windows)]
+        _root: root,
+        #[cfg(windows)]
+        version,
+    })
 }
 
 pub(crate) async fn stage_authorized_cuda(links: Vec<String>) -> Result<AuthorizedCudaStage> {
@@ -374,6 +527,63 @@ pub(crate) fn prepare_fixture_engine_bundle(
     };
     let prepared = prepare_install(selection, Backend::Cpu, &root.join("engine"), root)?;
     Ok(move || prepared.publish())
+}
+
+#[cfg(all(test, windows))]
+pub(crate) fn prove_protected_bundle_rename(root: &Path) -> Result<()> {
+    use cigar_windows_ipc::PrivateStorageDirectory;
+    let parent = PrivateStorageDirectory::open(root, true)?;
+    let version = crate::store::worker_hold::PublicationDirectory::open(
+        &parent.path().join("version"),
+        true,
+    )?;
+    assert!(fs::rename(version.path(), version.path().with_extension("renamed")).is_err());
+    let temporary = tempfile::tempdir_in(version.path())?;
+    let stage = temporary.path().join("bundle");
+    let private = PrivateStorageDirectory::open(&stage, true)?;
+    let bytes = b"synthetic non-executable engine payload";
+    let name = "fixture-server.exe";
+    fs::write(private.path().join(name), bytes)?;
+    drop(private);
+    let record = BundleRecord {
+        executable: name.into(),
+        entries: vec![Entry {
+            path: name.into(),
+            bytes: Some(u64::try_from(bytes.len())?),
+            sha256: Some(hex::encode(Sha256::digest(bytes))),
+            symlink: None,
+        }],
+    };
+    let bundle = PreparedEngineBundle {
+        _temporary: temporary,
+        stage,
+        destination: version.path().join("installed"),
+    };
+    let hold = AuthorizedEngineHold::open(&bundle.stage, record.clone(), Backend::Cuda13)?;
+    assert!(
+        OpenOptions::new()
+            .write(true)
+            .open(bundle.stage.join(name))
+            .is_err()
+    );
+    let destination = bundle.destination.clone();
+    assert!(!destination.exists());
+    let installed = hold.rename_bundle(bundle, record, Backend::Cuda13, &version)?;
+    installed.verify()?;
+    assert_eq!(fs::read(destination.join(name))?, bytes);
+    assert!(
+        OpenOptions::new()
+            .write(true)
+            .open(destination.join(name))
+            .is_err()
+    );
+    drop(installed);
+    drop(
+        OpenOptions::new()
+            .write(true)
+            .open(destination.join(name))?,
+    );
+    Ok(())
 }
 
 #[cfg(test)]

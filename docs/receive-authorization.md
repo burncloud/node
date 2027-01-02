@@ -269,6 +269,27 @@ independent privileged writer can still interrupt partial engine publication;
 no existing manifest or installed bundle is overwritten. A subsequent ordinary
 engine start independently verifies the installed bundle again.
 
+On native Windows the authorized receiver additionally requires protected
+owner-only local NTFS model storage and its `blobs` and `manifests` directories,
+and protected engine destination ancestors. Fresh final directories are
+created with the existing owner-private policy; pre-existing broad ACLs,
+reparse points and shared or removable storage are refused without repairing,
+moving or deleting them. An independently provisioned private model path may
+be supplied through the existing storage configuration; ordinary Node mode
+and legacy caches are unchanged. Before the activation request the exact
+three files are independently rehashed from deny-write/delete handles with
+pinned private parents, and the official engine members are held/verified
+through the decision. Holds survive publication; for the fresh bundle rename,
+the protected engine parent remains pinned, then installed members are held,
+identified and verified before its startup marker. The model manifest and
+engine rename destination directories use write-compatible handles that
+still deny delete/rename sharing. Their exact private ACL and held identity
+are checked before and after child rename operations, with the restrictive
+ancestor and resource file handles still held. This protects against
+ordinary unrelated local accounts, not the current owner or administrators.
+A filesystem failure after installing a verified bundle still does not imply
+a successful model or startup activation.
+
 The output contains only the three verified resource digests, table hashes,
 lengths, peer/reused/origin counters, generation, activation receipt digest
 and reported source-revocation outcome, with no ticket, key, endpoint,
