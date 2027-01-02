@@ -1,5 +1,6 @@
 //! Read-only, root-scoped group index. This layer protects the fixed alias
 //! and retained bytes but never activates a group-backed model.
+use super::existing_lock::{ExistingGenerationLock, ExistingLockIdentity};
 use super::{
     GROUP_HEADER, GROUP_MARKER, GroupRecord, MAX_MARKER_BYTES, Record, committed_generations,
     hex_digest, marker_bytes, open_private_file, open_startup_directory, read_record,
@@ -82,6 +83,40 @@ struct JournalObservation {
     root_identity: String,
     journal: Option<(String, (u64, Option<u64>))>,
     witnesses: refusal_witness::WitnessIndex,
+}
+
+/// A prepared ordinary response binds its exact owner evidence to each poll.
+pub(crate) struct OrdinaryForwardEpoch {
+    journal: GroupJournal,
+    observation: JournalObservation,
+    lock_identity: ExistingLockIdentity,
+    raw_association: bool,
+}
+impl OrdinaryForwardEpoch {
+    pub(crate) fn authorize<T>(&self, submit: impl FnOnce() -> T) -> Result<T> {
+        let journal = &self.journal;
+        let guard = journal.open_forward_directory()?;
+        let lock = ExistingGenerationLock::open(&guard)?;
+        ensure!(
+            lock.identity() == self.lock_identity && journal.scan_once()? == self.observation,
+            "ordinary forwarding owner generation changed"
+        );
+        self.observation
+            .require_ordinary_forward(self.raw_association)?;
+        lock.verify(&guard)?;
+        Ok(submit())
+    }
+}
+impl JournalObservation {
+    fn require_ordinary_forward(&self, raw_association: bool) -> Result<()> {
+        let disposition = self.generations.disposition;
+        ensure!(
+            disposition.alias == AliasState::Ordinary
+                && (!raw_association || !disposition.retain_fixed_weight),
+            "ordinary forwarding owner generation protected"
+        );
+        Ok(())
+    }
 }
 
 /// A typed, root-bound read observation, never permission to run a group.
@@ -177,6 +212,36 @@ impl GroupJournal {
             "owner home identity changed"
         );
         Ok(())
+    }
+
+    fn open_forward_directory(&self) -> Result<super::StartupDirectory> {
+        self.verify_home()?;
+        let choices = self
+            .0
+            .choices
+            .as_ref()
+            .context("owner startup journal unavailable")?;
+        open_startup_directory(choices, false)
+    }
+    pub(crate) fn ordinary_forward_epoch(
+        &self,
+        raw_association: bool,
+    ) -> Result<OrdinaryForwardEpoch> {
+        let guard = self.open_forward_directory()?;
+        let lock = ExistingGenerationLock::open(&guard)?;
+        let observation = self.scan_once()?;
+        observation.require_ordinary_forward(raw_association)?;
+        ensure!(
+            self.scan_once()? == observation,
+            "ordinary forwarding observation changed"
+        );
+        lock.verify(&guard)?;
+        Ok(OrdinaryForwardEpoch {
+            journal: self.clone(),
+            observation,
+            lock_identity: lock.identity(),
+            raw_association,
+        })
     }
 
     pub(crate) fn inspect(&self) -> Disposition {
@@ -646,6 +711,68 @@ mod tests {
         assert!(ja.startup_choice()?.observation.generations.group.is_none());
         assert!(ja.startup_choice()?.ordinary_label().is_err());
         assert!(jb.startup_choice()?.ordinary_label().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn ordinary_forward_epoch_near_generation_limit_and_owner_lock_release() -> Result<()> {
+        use std::{cell::Cell, time::Instant};
+        let (_temp, choices, a, _b) = journal_fixture()?;
+        let journal = GroupJournal::fixture(&choices, &a);
+        assert!(journal.ordinary_forward_epoch(false).is_err());
+        assert!(!choices.exists());
+        let guard = super::super::private_dir(&choices)?;
+        let start = Instant::now();
+        let lock = super::super::GenerationLock::open(&guard)?;
+        let cpu = selection_bytes("cpu");
+        let vulkan = selection_bytes("vulkan");
+        for expected in 1..=1022 {
+            let bytes = if expected % 2 == 0 { &cpu } else { &vulkan };
+            let generation = lock.reserve(&guard, bytes)?;
+            assert_eq!(generation, expected);
+            lock.publish(&guard, generation, bytes)?;
+        }
+        drop(lock);
+        let prepared_ms = start.elapsed().as_millis();
+        let called = Cell::new(false);
+        for highest in 1022..=1024 {
+            let before = Instant::now();
+            let epoch = journal.ordinary_forward_epoch(false)?;
+            let snapshot_ms = before.elapsed().as_millis();
+            let before = Instant::now();
+            let poll_result = epoch.authorize(|| {
+                called.set(true);
+                // Test the real existing lock while a synchronous observer
+                // is admitted, then release it even for a Pending result.
+                assert!(super::super::GenerationLock::open(&guard).is_err());
+                std::task::Poll::<()>::Pending
+            })?;
+            assert!(poll_result.is_pending() && called.get());
+            let poll_ms = before.elapsed().as_millis();
+            let lock = super::super::GenerationLock::open(&guard)?;
+            if highest < 1024 {
+                let bytes = if highest % 2 == 0 { &vulkan } else { &cpu };
+                let generation = lock.reserve(&guard, bytes)?;
+                assert_eq!(generation, highest + 1);
+                lock.publish(&guard, generation, bytes)?;
+            } else {
+                assert!(lock.reserve(&guard, &cpu).is_err());
+            }
+            drop(lock);
+            called.set(false);
+            if highest < 1024 {
+                assert!(epoch.authorize(|| called.set(true)).is_err());
+                assert!(!called.get());
+            } else {
+                epoch.authorize(|| called.set(true))?;
+                assert!(called.get());
+            }
+            eprintln!(
+                "ordinary owner at generation {highest}: fixture_ms={prepared_ms} snapshot_ms={snapshot_ms} synchronous_poll_ms={poll_ms}"
+            );
+        }
+        assert_eq!(fs::read(selection_path(&choices, 1, "record"))?, vulkan);
+        assert_eq!(fs::read(selection_path(&choices, 1024, "record"))?, cpu);
         Ok(())
     }
 

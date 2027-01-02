@@ -1,7 +1,7 @@
 //! Authenticated QUIC between model peers. A ticket carries the expected public
 //! key and a random per-share capability. Neither registry nor API credentials
 //! are sent on this protocol. Each stream transfers exactly one object.
-use crate::p2p::{Service, UploadSession};
+use crate::p2p::{ForwardAuthorization, PreparedResponse, Service, UploadPiece, UploadSession};
 use anyhow::{Context, Result, bail, ensure};
 use iroh::{
     Endpoint, EndpointAddr, NetReportConfig, RelayMap, RelayMode, RelayUrl, SecretKey,
@@ -15,10 +15,12 @@ use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
+    future::{Future, poll_fn},
     io::{ErrorKind, Write},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     path::Path,
     sync::{Arc, Mutex as StdMutex, OnceLock, Weak},
+    task::Poll,
     time::Duration,
 };
 use tempfile::NamedTempFile;
@@ -1185,12 +1187,176 @@ fn decode(request: &[u8]) -> Result<(&str, Option<u32>)> {
     Ok((cap, piece))
 }
 
+/// One cancellation-safe QUIC write under short authorization; Pending means
+/// the transport did not accept any more bytes in that poll.
+async fn guarded_write<E: std::error::Error + Send + Sync + 'static>(
+    guard: &ForwardAuthorization,
+    write: impl Future<Output = std::result::Result<usize, E>>,
+    mut accepted: impl FnMut(usize) -> Result<()>,
+    #[cfg(test)] mut pending_gate: Option<&mut QueuePause>,
+) -> Result<Option<usize>> {
+    tokio::pin!(write);
+    poll_fn(|cx| {
+        #[cfg(test)]
+        if let Some(gate) = pending_gate.as_deref_mut()
+            && gate.waiting(cx)
+        {
+            return Poll::Pending;
+        }
+        let result = guard.authorize(|| match write.as_mut().poll(cx) {
+            Poll::Ready(Ok(n)) => Poll::Ready(accepted(n).map(|()| Some(n))),
+            Poll::Ready(Err(error)) => Poll::Ready(Err(error.into())),
+            Poll::Pending => Poll::Pending,
+        });
+        match result {
+            Ok(poll) => {
+                #[cfg(test)]
+                if poll.is_pending()
+                    && let Some(gate) = pending_gate.as_deref_mut()
+                {
+                    gate.reached(cx);
+                }
+                poll
+            }
+            Err(_) => Poll::Ready(Ok(None)),
+        }
+    })
+    .await
+}
+
+#[cfg(test)]
+struct QueuePause {
+    reached: Option<tokio::sync::oneshot::Sender<()>>,
+    resume: tokio::sync::oneshot::Receiver<()>,
+    paused: bool,
+}
+#[cfg(test)]
+impl QueuePause {
+    fn reached(&mut self, cx: &mut std::task::Context<'_>) {
+        if let Some(tx) = self.reached.take() {
+            self.paused = true;
+            let _ = tx.send(());
+            if !self.waiting(cx) {
+                cx.waker().wake_by_ref();
+            }
+        }
+    }
+    fn waiting(&mut self, cx: &mut std::task::Context<'_>) -> bool {
+        if self.paused {
+            if std::pin::Pin::new(&mut self.resume).poll(cx).is_pending() {
+                return true;
+            }
+            self.paused = false;
+        }
+        false
+    }
+    async fn pause(&mut self) {
+        if let Some(tx) = self.reached.take() {
+            let _ = tx.send(());
+        }
+        let _ = (&mut self.resume).await;
+    }
+}
+#[cfg(test)]
+#[derive(Default)]
+struct QueueHooks {
+    before_ready: Option<QueuePause>,
+    after_ready: Option<QueuePause>,
+    pending: Option<QueuePause>,
+    before_finish: Option<QueuePause>,
+}
+
+async fn send_prepared_body(
+    response: &mut ResponseStream,
+    data: Vec<u8>,
+    authorization: Option<&ForwardAuthorization>,
+    piece_observation: &mut Option<UploadPiece>,
+    #[cfg(test)] hooks: &mut QueueHooks,
+) -> Result<()> {
+    let mut chunks = &mut [data.into()][..];
+    #[cfg(test)]
+    let mut accepted_total = 0usize;
+    while !chunks.is_empty() {
+        if let Some(guard) = authorization {
+            let write = guarded_write(
+                guard,
+                response.stream.write_many_chunks(&mut chunks),
+                |n| {
+                    guard.accepted(n as u64);
+                    if let Some(piece) = &mut *piece_observation {
+                        piece.accepted(n as u64)?;
+                    }
+                    Ok(())
+                },
+                #[cfg(test)]
+                if accepted_total > 0 {
+                    hooks.pending.as_mut()
+                } else {
+                    None
+                },
+            );
+            let n = timeout(IDLE, write)
+                .await??
+                .context("queued ordinary response authorization revoked")?;
+            ensure!(n > 0, "empty guarded write");
+            #[cfg(test)]
+            {
+                accepted_total += n;
+            }
+        } else {
+            timeout(IDLE, response.stream.write_many_chunks(&mut chunks)).await??;
+        }
+    }
+    #[cfg(test)]
+    if let Some(gate) = hooks.before_finish.as_mut() {
+        gate.pause().await;
+    }
+    if let Some(guard) = authorization {
+        guard.authorize(|| response.finish())??;
+    } else {
+        response.finish()?;
+    }
+    if let Some(piece) = &mut *piece_observation {
+        if authorization.is_some() {
+            piece.complete_guarded()?;
+        } else {
+            piece.submitted()?;
+        }
+    }
+    Ok(())
+}
+
+async fn guarded_ready(
+    response: &mut ResponseStream,
+    guard: &ForwardAuthorization,
+) -> Result<bool> {
+    let ready = timeout(
+        IDLE,
+        guarded_write(
+            guard,
+            response.stream.write(&[READY]),
+            |_| Ok(()),
+            #[cfg(test)]
+            None,
+        ),
+    )
+    .await??;
+    if ready.is_none() {
+        timeout(IDLE, response.stream.write_all(&[DENIED])).await??;
+        response.finish()?;
+        return Ok(false);
+    }
+    ensure!(ready == Some(1), "incomplete guarded READY");
+    Ok(true)
+}
+
 async fn answer(
     service: Service,
     observation: Arc<UploadSession>,
     slots: Arc<Semaphore>,
     send: SendStream,
     mut recv: RecvStream,
+    #[cfg(test)] mut hooks: QueueHooks,
 ) -> Result<()> {
     let mut response = ResponseStream::new(send);
     let request = timeout(Duration::from_secs(5), recv.read_to_end(CAP_LEN + 4)).await??;
@@ -1200,9 +1366,12 @@ async fn answer(
     // or a lost connection immediately cancels it and frees the upload slot.
     let prepare = async {
         let permit = slots.acquire().await?;
-        let data = service.serve(cap, piece).await?;
-        ensure!(data.len() <= response_limit(piece), "oversized object");
-        Ok::<_, anyhow::Error>((permit, data))
+        let prepared = service.prepare_response(cap, piece).await?;
+        ensure!(
+            prepared.data.len() <= response_limit(piece),
+            "oversized object"
+        );
+        Ok::<_, anyhow::Error>((permit, prepared))
     };
     let stopped = response.stream.stopped();
     tokio::pin!(prepare, stopped);
@@ -1216,30 +1385,52 @@ async fn answer(
             }
         }
     };
-    let Ok((_permit, data)) = prepared else {
+    let Ok((
+        _permit,
+        PreparedResponse {
+            data,
+            authorization,
+        },
+    )) = prepared
+    else {
         timeout(IDLE, response.stream.write_all(&[DENIED])).await??;
         response.finish()?;
         return Ok(());
     };
     // Register anonymous observations only after an authorized request has
     // actually produced the authenticated table or piece, not on handshake.
+    #[cfg(test)]
+    if let Some(gate) = hooks.before_ready.as_mut() {
+        gate.pause().await;
+    }
+    let ready_at = tokio::time::Instant::now();
+    if let Some(guard) = &authorization
+        && !guarded_ready(&mut response, guard).await?
+    {
+        return Ok(());
+    }
     let mut piece_observation = if piece.is_some() {
         Some(observation.begin_piece(data.len() as u64))
     } else {
         observation.authorized_table();
         None
     };
-    let ready_at = tokio::time::Instant::now();
-    timeout(IDLE, response.stream.write_all(&[READY])).await??;
-    // Ownership of the object moves to QUIC without copying the whole piece.
-    let mut chunks = &mut [data.into()][..];
-    while !chunks.is_empty() {
-        timeout(IDLE, response.stream.write_many_chunks(&mut chunks)).await??;
+    if authorization.is_none() {
+        timeout(IDLE, response.stream.write_all(&[READY])).await??;
     }
-    response.finish()?;
-    if let Some(piece) = &mut piece_observation {
-        piece.submitted();
+    #[cfg(test)]
+    if let Some(gate) = hooks.after_ready.as_mut() {
+        gate.pause().await;
     }
+    send_prepared_body(
+        &mut response,
+        data,
+        authorization.as_ref(),
+        &mut piece_observation,
+        #[cfg(test)]
+        &mut hooks,
+    )
+    .await?;
     // Keep the upload slot until the receiver acknowledges or cancels.
     // NOQ returns None only after all stream bytes were transport-ACKed;
     // Some(code) is STOP_SENDING. Neither proves application checksum/commit.
@@ -1283,7 +1474,7 @@ async fn serve_connection(conn: Connection, service: Service, slots: Arc<Semapho
             _ = streams.join_next(), if !streams.is_empty() => {}
             incoming = conn.accept_bi(), if streams.len() < PER_CONNECTION => {
                 let Ok((send, recv)) = incoming else { break };
-                let request = answer(service.clone(), observation.clone(), slots.clone(), send, recv);
+                let request = answer(service.clone(), observation.clone(), slots.clone(), send, recv, #[cfg(test)] QueueHooks::default());
                 streams.spawn(timeout(TRANSFER, request));
             }
             _ = tokio::time::sleep(Duration::from_secs(90)), if streams.is_empty() => break,
@@ -1337,6 +1528,8 @@ mod tests {
     }
 
     use super::*;
+    #[cfg(any(feature = "inference", unix))]
+    use sha2::Digest as _;
     #[test]
     fn relay_endpoint_slots_group_only_locally_and_saturate_without_reuse() -> Result<()> {
         let mut slots = RelayEndpointSlots::default();
@@ -1617,6 +1810,376 @@ mod tests {
             observer.sample().context("denial sample")?["reconnect"]["attempts"],
             1
         );
+        Ok(())
+    }
+
+    #[cfg(any(feature = "inference", unix))]
+    async fn queue_connection(window: u32) -> Result<(Endpoint, Endpoint, Connection, Connection)> {
+        let server = Endpoint::builder(presets::Minimal)
+            .alpns(vec![ALPN.to_vec()])
+            .relay_mode(RelayMode::Disabled)
+            .net_report_config(NetReportConfig::minimal())
+            .portmapper_config(PortmapperConfig::Disabled)
+            .clear_ip_transports()
+            .bind_addr((Ipv4Addr::LOCALHOST, 0))?
+            .bind()
+            .await?;
+        let client = Endpoint::builder(presets::Minimal)
+            .relay_mode(RelayMode::Disabled)
+            .net_report_config(NetReportConfig::minimal())
+            .portmapper_config(PortmapperConfig::Disabled)
+            .transport_config(
+                QuicTransportConfig::builder()
+                    .stream_receive_window(window.into())
+                    .build(),
+            )
+            .clear_ip_transports()
+            .bind_addr((Ipv4Addr::LOCALHOST, 0))?
+            .bind()
+            .await?;
+        let target = EndpointAddr::new(server.id()).with_ip_addr(
+            server
+                .bound_sockets()
+                .into_iter()
+                .find(SocketAddr::is_ipv4)
+                .context("server socket")?,
+        );
+        let (outbound, incoming) = tokio::join!(client.connect(target, ALPN), async {
+            let attempt = timeout(HANDSHAKE, server.accept())
+                .await?
+                .context("server acceptance")?;
+            Ok::<_, anyhow::Error>(timeout(HANDSHAKE, attempt).await??)
+        });
+        Ok((server, client, outbound?, incoming?))
+    }
+    #[cfg(any(feature = "inference", unix))]
+    fn queue_pause() -> (
+        QueuePause,
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (tx, reached) = tokio::sync::oneshot::channel();
+        let (release, resume) = tokio::sync::oneshot::channel();
+        (
+            QueuePause {
+                reached: Some(tx),
+                resume,
+                paused: false,
+            },
+            reached,
+            release,
+        )
+    }
+    #[cfg(any(feature = "inference", unix))]
+    async fn queue_request(conn: &Connection, cap: &str, piece: bool) -> Result<RecvStream> {
+        let (mut send, recv) = conn.open_bi().await?;
+        send.write_all(cap.repeat(64).as_bytes()).await?;
+        if piece {
+            send.write_all(&[0; 4]).await?;
+        }
+        send.finish()?;
+        Ok(recv)
+    }
+    #[cfg(any(feature = "inference", unix))]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum RevocationStage {
+        BeforeReady,
+        BeforeTable,
+        AfterReady,
+        Partial,
+        BeforeFin,
+        NewGrant,
+    }
+    #[cfg(any(feature = "inference", unix))]
+    fn queue_hooks(stage: RevocationStage, pause: QueuePause) -> QueueHooks {
+        use RevocationStage::{AfterReady, BeforeFin, BeforeReady, BeforeTable, NewGrant, Partial};
+        match stage {
+            BeforeReady | BeforeTable | NewGrant => QueueHooks {
+                before_ready: Some(pause),
+                ..QueueHooks::default()
+            },
+            AfterReady => QueueHooks {
+                after_ready: Some(pause),
+                ..QueueHooks::default()
+            },
+            Partial => QueueHooks {
+                pending: Some(pause),
+                ..QueueHooks::default()
+            },
+            BeforeFin => QueueHooks {
+                before_finish: Some(pause),
+                ..QueueHooks::default()
+            },
+        }
+    }
+    #[cfg(any(feature = "inference", unix))]
+    async fn queue_follow_up(
+        store: &crate::store::Store,
+        service: Service,
+        observation: Arc<UploadSession>,
+        (outbound, incoming): (&Connection, &Connection),
+        (cap, expected): (&str, &[u8]),
+        (admitted, prior_session): (u64, u64),
+    ) -> Result<()> {
+        let mut ordinary_recv = queue_request(outbound, cap, true).await?;
+        let (send, req) = timeout(IDLE, incoming.accept_bi()).await??;
+        let job = tokio::spawn(answer(
+            service,
+            observation,
+            Arc::new(Semaphore::new(1)),
+            send,
+            req,
+            QueueHooks::default(),
+        ));
+        let body = timeout(IDLE, ordinary_recv.read_to_end(expected.len() + 1)).await??;
+        assert_eq!(body[0], READY);
+        assert_eq!(&body[1..], expected);
+        timeout(IDLE, job).await???;
+        let final_status = store.network.status();
+        assert_eq!(final_status["uploaded"], admitted + expected.len() as u64);
+        let sample = final_status["upload_observation"]["recent_closed"]
+            .as_array()
+            .and_then(|v| v.last())
+            .context("closed upload observation")?;
+        assert_eq!(sample["transport_acked_body_bytes"], expected.len() as u64);
+        assert_eq!(
+            sample["quic_submitted_body_bytes"],
+            prior_session + expected.len() as u64
+        );
+        Ok(())
+    }
+    #[cfg(any(feature = "inference", unix))]
+    async fn queue_assert_admission(
+        stage: RevocationStage,
+        admitted: u64,
+        total: u64,
+        observed: &Value,
+        recv: &mut RecvStream,
+    ) -> Result<()> {
+        use RevocationStage::{BeforeFin, Partial};
+        if stage == Partial {
+            assert!(
+                admitted > 0 && admitted < total,
+                "actual partial body needed: {admitted}"
+            );
+            assert_eq!(
+                observed["upload_observation"]["active"][0]["quic_submitted_body_bytes"],
+                admitted
+            );
+            let mut prefix = [0u8; 4096];
+            timeout(IDLE, recv.read_exact(&mut prefix)).await??;
+            assert!(prefix.iter().all(|&byte| byte == 0x42));
+            assert!(prefix.len() as u64 <= admitted);
+        } else if stage == BeforeFin {
+            assert_eq!(admitted, total);
+        } else {
+            assert_eq!(admitted, 0);
+        }
+        Ok(())
+    }
+    #[cfg(any(feature = "inference", unix))]
+    async fn queue_revoke_case(stage: RevocationStage) -> Result<()> {
+        use RevocationStage::{AfterReady, BeforeFin, BeforeTable, NewGrant, Partial};
+        let temp = tempfile::tempdir()?;
+        let home = temp.path().canonicalize()?;
+        let choices = home.join("engine-startup");
+        let root = home.join("models");
+        let (store, service, guarded, ordinary) =
+            crate::p2p::queue_fixture(&root, &choices).await?;
+        let before = fs::read(root.join("p2p/state.json"))?;
+        let window = if stage == Partial {
+            64 * 1024
+        } else {
+            8 * 1024 * 1024
+        };
+        let (_server, _client, outbound, incoming) = queue_connection(window).await?;
+        let observation = service.upload_session(incoming.clone());
+        let (pause, reached, release) = queue_pause();
+        let hooks = queue_hooks(stage, pause);
+        let mut recv = queue_request(&outbound, "a", stage != BeforeTable).await?;
+        let (send, req) = timeout(IDLE, incoming.accept_bi()).await??;
+        let job = tokio::spawn(answer(
+            service.clone(),
+            observation.clone(),
+            Arc::new(Semaphore::new(1)),
+            send,
+            req,
+            hooks,
+        ));
+        timeout(IDLE, reached).await??;
+        let ready_seen = matches!(stage, AfterReady | Partial | BeforeFin);
+        if ready_seen {
+            let mut ready = [0u8; 1];
+            timeout(IDLE, recv.read_exact(&mut ready)).await??;
+            assert_eq!(ready, [READY]);
+        }
+        let observed = store.network.status();
+        let admitted = observed["uploaded"].as_u64().context("uploaded counter")?;
+        queue_assert_admission(stage, admitted, guarded.len() as u64, &observed, &mut recv).await?;
+        if stage == NewGrant {
+            crate::p2p::queue_regrant_fixture(&service)?;
+        } else {
+            #[cfg(feature = "inference")]
+            crate::external_engine::install::group_fixture(&choices, &root, true)?;
+            #[cfg(not(feature = "inference"))]
+            fs::create_dir(root.join(".deployment-group-refusal"))?;
+        }
+        release
+            .send(())
+            .map_err(|()| anyhow::anyhow!("queue released too early"))?;
+        let result = timeout(IDLE, job).await??;
+        if ready_seen {
+            assert!(result.is_err());
+            assert!(
+                timeout(IDLE, recv.read_to_end(guarded.len()))
+                    .await?
+                    .is_err()
+            );
+        } else {
+            assert!(result.is_ok());
+            let payload = timeout(IDLE, recv.read_to_end(16)).await??;
+            assert_eq!(payload, [DENIED]);
+        }
+        let after = store.network.status();
+        assert_eq!(after["uploaded"], admitted);
+        if ready_seen {
+            let sample = &after["upload_observation"]["active"][0];
+            assert_eq!(sample["quic_submitted_body_bytes"], admitted);
+            assert_eq!(sample["transport_acked_body_bytes"], 0);
+            assert_eq!(sample["transport_acked_pieces"], 0);
+            assert_eq!(sample["interrupted_pieces"], 1);
+        }
+        assert_eq!(fs::read(root.join("p2p/state.json"))?, before);
+        assert_eq!(
+            fs::read(store.path(&format!("sha256:{:x}", sha2::Sha256::digest(&guarded)))?)?,
+            guarded
+        );
+        let (cap, expected) = if stage == NewGrant {
+            ("a", &guarded)
+        } else {
+            ("b", &ordinary)
+        };
+        queue_follow_up(
+            &store,
+            service,
+            observation,
+            (&outbound, &incoming),
+            (cap, expected),
+            (admitted, admitted),
+        )
+        .await?;
+        eprintln!(
+            "guarded real QUEUE stage={stage:?} accepted={admitted} successful_follow_up={}",
+            expected.len()
+        );
+        Ok(())
+    }
+    #[cfg(any(feature = "inference", unix))]
+    #[tokio::test]
+    async fn queue_revoked_before_ready() -> Result<()> {
+        queue_revoke_case(RevocationStage::BeforeReady).await
+    }
+    #[cfg(any(feature = "inference", unix))]
+    #[tokio::test]
+    async fn queue_revoked_before_table() -> Result<()> {
+        queue_revoke_case(RevocationStage::BeforeTable).await
+    }
+    #[cfg(any(feature = "inference", unix))]
+    #[tokio::test]
+    async fn queue_revoked_after_ready_before_payload() -> Result<()> {
+        queue_revoke_case(RevocationStage::AfterReady).await
+    }
+    #[cfg(any(feature = "inference", unix))]
+    #[tokio::test]
+    async fn queue_revoked_at_actual_partial_pending() -> Result<()> {
+        queue_revoke_case(RevocationStage::Partial).await
+    }
+    #[cfg(any(feature = "inference", unix))]
+    #[tokio::test]
+    async fn queue_revoked_before_fin_after_full_local_submission() -> Result<()> {
+        queue_revoke_case(RevocationStage::BeforeFin).await
+    }
+    #[cfg(any(feature = "inference", unix))]
+    #[tokio::test]
+    async fn queue_revoked_by_replacement_grant_same_cap_and_content() -> Result<()> {
+        queue_revoke_case(RevocationStage::NewGrant).await
+    }
+
+    #[cfg(any(feature = "inference", unix))]
+    #[tokio::test]
+    async fn queue_poisoned_observation_stops_actual_response() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let home = temp.path().canonicalize()?;
+        let root = home.join("models");
+        let (store, service, guarded, ordinary) =
+            crate::p2p::queue_fixture(&root, &home.join("engine-startup")).await?;
+        let before = fs::read(root.join("p2p/state.json"))?;
+        let (_server, _client, outbound, incoming) = queue_connection(64 * 1024).await?;
+        let observation = service.upload_session(incoming.clone());
+        let (pause, reached, release) = queue_pause();
+        let mut recv = queue_request(&outbound, "a", true).await?;
+        let (send, req) = timeout(IDLE, incoming.accept_bi()).await??;
+        let job = tokio::spawn(answer(
+            service.clone(),
+            observation.clone(),
+            Arc::new(Semaphore::new(1)),
+            send,
+            req,
+            queue_hooks(RevocationStage::AfterReady, pause),
+        ));
+        timeout(IDLE, reached).await??;
+        let mut ready = [0u8; 1];
+        timeout(IDLE, recv.read_exact(&mut ready)).await??;
+        assert_eq!(ready, [READY]);
+        observation.poison_fixture();
+        release
+            .send(())
+            .map_err(|()| anyhow::anyhow!("queue released too early"))?;
+        let error = timeout(IDLE, job)
+            .await??
+            .expect_err("poisoned observation must fail the response, not panic");
+        assert_eq!(error.to_string(), "upload observations unavailable");
+        assert!(
+            timeout(IDLE, recv.read_to_end(guarded.len()))
+                .await?
+                .is_err()
+        );
+        let current = store.network.status();
+        let admitted = current["uploaded"].as_u64().context("uploaded counter")?;
+        assert!(admitted > 0 && admitted < guarded.len() as u64);
+        assert_eq!(
+            current["upload_observation"]["active"][0]["state"],
+            "unavailable"
+        );
+        assert!(current["upload_observation"]["active"][0]["transport_acked_body_bytes"].is_null());
+        drop(observation);
+        let closed = store.network.status();
+        assert_eq!(closed["uploaded"], admitted);
+        assert!(
+            closed["upload_observation"]["active"]
+                .as_array()
+                .is_some_and(Vec::is_empty)
+        );
+        assert_eq!(
+            closed["upload_observation"]["recent_closed"][0]["state"],
+            "unavailable"
+        );
+        assert_eq!(fs::read(root.join("p2p/state.json"))?, before);
+        assert_eq!(
+            fs::read(store.path(&format!("sha256:{:x}", sha2::Sha256::digest(&guarded)))?)?,
+            guarded
+        );
+        let healthy = service.upload_session(incoming.clone());
+        queue_follow_up(
+            &store,
+            service,
+            healthy,
+            (&outbound, &incoming),
+            ("b", &ordinary),
+            (admitted, 0),
+        )
+        .await?;
+        eprintln!("guarded poisoned actual upload accepted={admitted}, remaining payload refused");
         Ok(())
     }
 

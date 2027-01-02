@@ -16,7 +16,7 @@ pub(crate) mod once;
 pub(crate) mod resident;
 mod stats;
 #[cfg(all(feature = "inference", any(windows, test)))]
-use crate::external_engine::install::GroupJournal;
+use crate::external_engine::install::{GroupJournal, OrdinaryForwardEpoch};
 use crate::{
     store::{Model, Store, normalize},
     transport::Node,
@@ -26,8 +26,8 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-pub(crate) use stats::UploadSession;
 use stats::{Limits, Stats};
+pub(crate) use stats::{UploadPiece, UploadSession};
 use std::{
     collections::{BTreeMap, BTreeSet},
     io::Write,
@@ -461,7 +461,7 @@ impl Shared {
         Ok(())
     }
 
-    fn grant(&self, cap: &str) -> Result<Grant> {
+    fn grant_binding(&self, cap: &str) -> Result<(String, Grant)> {
         let config = self
             .config
             .read()
@@ -472,7 +472,101 @@ impl Shared {
             .find(|(_, grant)| grant.cap == cap)
             .context("share unavailable")?;
         self.require_ordinary_grant(name, grant)?;
-        Ok(grant.clone())
+        Ok((name.clone(), grant.clone()))
+    }
+    #[cfg(test)]
+    fn grant(&self, cap: &str) -> Result<Grant> {
+        Ok(self.grant_binding(cap)?.1)
+    }
+    fn guarded_ordinary(&self, name: &str, grant: &Grant) -> bool {
+        if self.isolated_engine {
+            return false;
+        }
+        #[cfg(feature = "inference")]
+        if self.ephemeral_seed.is_some() {
+            return false;
+        }
+        name == crate::store::FIXED_ALIAS || crate::store::fixed_group_pin(&grant.content.digest)
+    }
+}
+
+pub(crate) struct PreparedResponse {
+    pub(crate) data: Vec<u8>,
+    pub(crate) authorization: Option<ForwardAuthorization>,
+}
+pub(crate) struct ForwardAuthorization {
+    service: Service,
+    name: String,
+    grant: Grant,
+    piece: bool,
+    #[cfg(all(feature = "inference", any(windows, test)))]
+    epoch: Option<OrdinaryForwardEpoch>,
+}
+impl ForwardAuthorization {
+    fn prepare(service: &Service, name: String, grant: Grant, piece: bool) -> Result<Option<Self>> {
+        let shared = &service.0;
+        if !shared.guarded_ordinary(&name, &grant) {
+            return Ok(None);
+        }
+        let config = shared
+            .config
+            .read()
+            .map_err(|_| anyhow::anyhow!("peer share state unavailable"))?;
+        Self::require_binding(&config, &name, &grant)?;
+        shared.require_ordinary_grant(&name, &grant)?;
+        #[cfg(all(feature = "inference", any(windows, test)))]
+        let epoch = shared
+            .group_journal
+            .as_ref()
+            .map(|journal| {
+                journal.ordinary_forward_epoch(crate::store::fixed_group_pin(&grant.content.digest))
+            })
+            .transpose()?;
+        Ok(Some(Self {
+            service: service.clone(),
+            name,
+            grant,
+            piece,
+            #[cfg(all(feature = "inference", any(windows, test)))]
+            epoch,
+        }))
+    }
+    fn require_binding(config: &Config, name: &str, grant: &Grant) -> Result<()> {
+        ensure!(
+            config
+                .shares
+                .get(name)
+                .is_some_and(|current| current.cap == grant.cap
+                    && current.content == grant.content
+                    && Arc::ptr_eq(&current.sent, &grant.sent)),
+            "queued ordinary share authorization changed"
+        );
+        Ok(())
+    }
+    /// Config read then same owner generation lock, only for one local poll.
+    pub(crate) fn authorize<T>(&self, submit: impl FnOnce() -> T) -> Result<T> {
+        let shared = &self.service.0;
+        let config = shared
+            .config
+            .read()
+            .map_err(|_| anyhow::anyhow!("peer share state unavailable"))?;
+        Self::require_binding(&config, &self.name, &self.grant)?;
+        #[cfg(all(feature = "inference", any(windows, test)))]
+        if let Some(epoch) = &self.epoch {
+            return epoch.authorize(submit);
+        }
+        shared.require_ordinary_grant(&self.name, &self.grant)?;
+        Ok(submit())
+    }
+    pub(crate) fn accepted(&self, bytes: u64) {
+        if self.piece {
+            self.grant.sent.fetch_add(bytes, Ordering::Relaxed);
+            self.service
+                .0
+                .stats
+                .uploaded
+                .fetch_add(bytes, Ordering::Relaxed);
+        }
     }
 }
 
@@ -483,13 +577,22 @@ impl Service {
     ) -> Arc<UploadSession> {
         self.0.stats.upload_session(connection)
     }
-    pub async fn serve(&self, cap: &str, piece: Option<u32>) -> Result<Vec<u8>> {
+    pub(crate) async fn prepare_response(
+        &self,
+        cap: &str,
+        piece: Option<u32>,
+    ) -> Result<PreparedResponse> {
         let s = &self.0;
         #[cfg(all(target_os = "linux", feature = "inference"))]
         if let Some(resident) = &s.resident {
-            return resident.serve(cap, piece, &s.up, &s.stats).await;
+            return Ok(PreparedResponse {
+                data: resident.serve(cap, piece, &s.up, &s.stats).await?,
+                authorization: None,
+            });
         }
-        let grant = s.grant(cap)?;
+        let (name, grant) = s.grant_binding(cap)?;
+        let authorization =
+            ForwardAuthorization::prepare(self, name, grant.clone(), piece.is_some())?;
         let c = &grant.content;
         let path = s.blob(c)?;
         let mut file = File::open(path).await?;
@@ -505,8 +608,15 @@ impl Service {
                 .read_to_end(&mut buf)
                 .await?;
             c.check_index(&buf)?;
-            s.grant(cap)?;
-            return Ok(buf);
+            if let Some(guard) = &authorization {
+                guard.authorize(|| ())?;
+            } else {
+                s.grant_binding(cap)?;
+            }
+            return Ok(PreparedResponse {
+                data: buf,
+                authorization,
+            });
         };
         let (offset, n) = c.span(i)?;
         let mut data = vec![0u8; n];
@@ -521,11 +631,99 @@ impl Service {
             "changed weight piece"
         );
         s.up.pace(n as u64).await;
-        s.grant(cap)?; // revoke queued responses too
-        grant.sent.fetch_add(n as u64, Ordering::Relaxed);
-        s.stats.uploaded.fetch_add(n as u64, Ordering::Relaxed);
+        if let Some(guard) = &authorization {
+            guard.authorize(|| ())?;
+        } else {
+            s.grant_binding(cap)?;
+            grant.sent.fetch_add(n as u64, Ordering::Relaxed);
+            s.stats.uploaded.fetch_add(n as u64, Ordering::Relaxed);
+        }
+        Ok(PreparedResponse {
+            data,
+            authorization,
+        })
+    }
+    #[cfg(test)]
+    pub async fn serve(&self, cap: &str, piece: Option<u32>) -> Result<Vec<u8>> {
+        let PreparedResponse {
+            data,
+            authorization,
+        } = self.prepare_response(cap, piece).await?;
+        if let Some(guard) = authorization {
+            guard.authorize(|| guard.accepted(data.len() as u64))?;
+        }
         Ok(data)
     }
+}
+
+#[cfg(all(test, any(feature = "inference", unix)))]
+pub(crate) async fn queue_fixture(
+    root: &Path,
+    choices: &Path,
+) -> Result<(Store, Service, Vec<u8>, Vec<u8>)> {
+    #[cfg(feature = "inference")]
+    crate::external_engine::install::recovered_legacy_fixture(choices)?;
+    #[cfg(not(feature = "inference"))]
+    let _ = choices;
+    let store = Store::new(root.to_owned())?;
+    #[cfg(feature = "inference")]
+    let store = {
+        let mut store = store;
+        store.set_group_fixture(choices)?;
+        store
+    };
+    let service = store.network.service.clone();
+    let guarded = vec![0x42; usize::try_from(PIECE)?];
+    let ordinary = b"independent ordinary weight".to_vec();
+    let mut cfg = Config::default();
+    tokio::fs::create_dir_all(root.join("p2p")).await?;
+    for (name, cap, data) in [
+        (crate::store::FIXED_ALIAS, "a", &guarded),
+        ("ordinary:latest", "b", &ordinary),
+    ] {
+        let table = Sha256::digest(data).to_vec();
+        let content = Content {
+            digest: hash(data),
+            size: data.len() as u64,
+            index: hash(&table),
+            layout: PieceLayout::Legacy4MiB,
+        };
+        tokio::fs::write(store.path(&content.digest)?, data).await?;
+        tokio::fs::write(service.0.index(&content)?, &table).await?;
+        cfg.shares.insert(
+            name.into(),
+            Grant {
+                cap: cap.repeat(64),
+                content,
+                sent: Arc::default(),
+                automatic: false,
+            },
+        );
+    }
+    tokio::fs::write(root.join("p2p/state.json"), serde_json::to_vec(&cfg)?).await?;
+    *service
+        .0
+        .config
+        .write()
+        .map_err(|_| anyhow::anyhow!("fixture config poisoned"))? = cfg;
+    Ok((store, service, guarded, ordinary))
+}
+
+#[cfg(all(test, any(feature = "inference", unix)))]
+pub(crate) fn queue_regrant_fixture(service: &Service) -> Result<()> {
+    let mut config = service
+        .0
+        .config
+        .write()
+        .map_err(|_| anyhow::anyhow!("fixture config poisoned"))?;
+    let name = crate::store::FIXED_ALIAS;
+    let mut grant = config
+        .shares
+        .remove(name)
+        .context("fixture grant missing")?;
+    grant.sent = Arc::default();
+    config.shares.insert(name.into(), grant);
+    Ok(())
 }
 
 fn initial_config(root: &Path, windows_local_only: bool) -> Result<Config> {
