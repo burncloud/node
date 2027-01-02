@@ -29,27 +29,61 @@ mod download;
 #[cfg(all(windows, feature = "inference"))]
 pub(crate) mod worker_hold;
 #[cfg(all(feature = "inference", any(windows, test)))]
-use crate::external_engine::install::{AliasState, FIXED_ALIAS, GroupJournal};
+use crate::external_engine::install::{AliasState, GroupJournal, RootStartupChoice};
+
+pub(crate) const FIXED_ALIAS: &str = "burncloud-qwen3:4b-q4km";
+
+fn fixed_group_pin(digest: &str) -> bool {
+    crate::hardware::profile("qwen3-4b").is_some_and(|p| digest == format!("sha256:{}", p.sha256))
+}
+
+#[cfg(not(all(feature = "inference", any(windows, test))))]
+fn residue_refuses_group(root: &Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(root) else {
+        return true;
+    };
+    if !meta.is_dir() || meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        if meta.file_attributes() & 0x400 != 0 {
+            return true;
+        }
+    }
+    [".deployment-group-refusal", ".deployment-group-manifests"]
+        .iter()
+        .any(|name| !matches!(std::fs::symlink_metadata(root.join(name)), Err(error) if error.kind() == std::io::ErrorKind::NotFound))
+}
+
+/// Recheck restored/queued ordinary grants without editing their saved state.
+pub(crate) fn require_unsupported_share(root: &Path, name: &str, digest: &str) -> Result<()> {
+    digest_hex(digest)?;
+    #[cfg(all(feature = "inference", any(windows, test)))]
+    let _ = (root, name);
+    #[cfg(not(all(feature = "inference", any(windows, test))))]
+    if (name == FIXED_ALIAS || fixed_group_pin(digest)) && residue_refuses_group(root) {
+        return Err(GroupAliasProtected.into());
+    }
+    Ok(())
+}
 
 #[cfg(all(feature = "inference", any(windows, test)))]
 #[derive(Clone)]
 struct GroupAliasGuard {
     journal: GroupJournal,
-    ordinary: PathBuf,
     raw_association: bool,
 }
 
-#[cfg(all(feature = "inference", any(windows, test)))]
 #[derive(Debug)]
 struct GroupAliasProtected;
 
-#[cfg(all(feature = "inference", any(windows, test)))]
 impl std::fmt::Display for GroupAliasProtected {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("authorized deployment model alias is unavailable until group-aware activation or retirement")
     }
 }
-#[cfg(all(feature = "inference", any(windows, test)))]
 impl std::error::Error for GroupAliasProtected {}
 
 #[cfg(all(feature = "inference", any(windows, test)))]
@@ -131,6 +165,8 @@ pub(crate) struct PreparedNewManifest {
     _writes: tokio::sync::OwnedMutexGuard<()>,
     #[cfg(all(feature = "inference", any(windows, test)))]
     group_guard: Option<GroupAliasGuard>,
+    #[cfg(not(all(feature = "inference", any(windows, test))))]
+    residue_root: Option<PathBuf>,
 }
 
 impl PreparedNewManifest {
@@ -138,6 +174,14 @@ impl PreparedNewManifest {
         #[cfg(all(feature = "inference", any(windows, test)))]
         if let Some(guard) = &self.group_guard {
             guard.check()?;
+        }
+        #[cfg(not(all(feature = "inference", any(windows, test))))]
+        if self
+            .residue_root
+            .as_deref()
+            .is_some_and(residue_refuses_group)
+        {
+            return Err(GroupAliasProtected.into());
         }
         match std::fs::symlink_metadata(&self.destination) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -199,6 +243,14 @@ fn digest_hex(value: &str) -> Result<&str> {
 }
 
 impl Store {
+    #[cfg(all(feature = "inference", any(windows, test)))]
+    pub(crate) fn root_startup_choice(&self) -> Result<Option<RootStartupChoice>> {
+        self.group_journal
+            .as_ref()
+            .map(GroupJournal::startup_choice)
+            .transpose()
+    }
+
     #[cfg(feature = "inference")]
     pub(crate) fn model_store_root(&self) -> &Path {
         &self.root
@@ -328,15 +380,32 @@ impl Store {
         }
         self.group_journal.as_ref().map(|journal| GroupAliasGuard {
             journal: journal.clone(),
-            ordinary: self.manifest(FIXED_ALIAS),
             raw_association: false,
         })
     }
 
-    #[cfg(all(feature = "inference", any(windows, test)))]
     async fn require_group_alias_available(&self, name: &str) -> Result<()> {
+        #[cfg(all(feature = "inference", any(windows, test)))]
         if let Some(guard) = self.group_guard(name) {
             tokio::task::spawn_blocking(move || guard.check()).await??;
+        }
+        #[cfg(not(all(feature = "inference", any(windows, test))))]
+        if normalize(name).is_ok_and(|canonical| canonical == FIXED_ALIAS) {
+            let root = self.root.clone();
+            if tokio::task::spawn_blocking(move || residue_refuses_group(&root)).await? {
+                return Err(GroupAliasProtected.into());
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn require_unsupported_pin(&self, digest: &str) -> Result<()> {
+        digest_hex(digest)?;
+        #[cfg(all(feature = "inference", any(windows, test)))]
+        let _ = (self, digest);
+        #[cfg(not(all(feature = "inference", any(windows, test))))]
+        if fixed_group_pin(digest) && residue_refuses_group(&self.root) {
+            return Err(GroupAliasProtected.into());
         }
         Ok(())
     }
@@ -351,7 +420,6 @@ impl Store {
         let mut models: Vec<Model> = vec![];
         while let Some(entry) = entries.next_entry().await? {
             if entry.path().extension().is_some_and(|ext| ext == "json") {
-                #[cfg(all(feature = "inference", any(windows, test)))]
                 if entry.path() == self.manifest(FIXED_ALIAS)
                     && self
                         .require_group_alias_available(FIXED_ALIAS)
@@ -361,7 +429,6 @@ impl Store {
                     continue;
                 }
                 let model: Model = serde_json::from_slice(&fs::read(entry.path()).await?)?;
-                #[cfg(all(feature = "inference", any(windows, test)))]
                 if self
                     .require_group_alias_available(&model.name)
                     .await
@@ -382,7 +449,6 @@ impl Store {
 
     pub(crate) async fn get_ordinary(&self, name: &str) -> Result<Model> {
         let name = normalize(name)?;
-        #[cfg(all(feature = "inference", any(windows, test)))]
         self.require_group_alias_available(&name).await?;
         let bytes = fs::read(self.manifest(&name)).await.map_err(|error| {
             let message = if error.kind() == std::io::ErrorKind::NotFound {
@@ -400,9 +466,7 @@ impl Store {
 
     #[cfg(all(feature = "inference", any(windows, test)))]
     fn group_guard_for_blob(&self, digest: &str) -> Option<GroupAliasGuard> {
-        if crate::hardware::profile("qwen3-4b")
-            .is_some_and(|p| digest == format!("sha256:{}", p.sha256))
-        {
+        if fixed_group_pin(digest) {
             self.group_guard(FIXED_ALIAS).map(|mut guard| {
                 guard.raw_association = true;
                 guard
@@ -412,10 +476,14 @@ impl Store {
         }
     }
 
-    #[cfg(all(feature = "inference", any(windows, test)))]
     pub(crate) async fn require_ordinary_blob_association(&self, digest: &str) -> Result<()> {
+        #[cfg(all(feature = "inference", any(windows, test)))]
         if let Some(guard) = self.group_guard_for_blob(digest) {
             tokio::task::spawn_blocking(move || guard.check()).await??;
+        }
+        #[cfg(not(all(feature = "inference", any(windows, test))))]
+        if fixed_group_pin(digest) {
+            self.require_group_alias_available(FIXED_ALIAS).await?;
         }
         Ok(())
     }
@@ -430,7 +498,6 @@ impl Store {
     }
 
     pub(crate) async fn check_destination(&self, name: &str, replace: bool) -> Result<()> {
-        #[cfg(all(feature = "inference", any(windows, test)))]
         self.require_group_alias_available(name).await?;
         ensure!(
             replace || !fs::try_exists(self.manifest(name)).await?,
@@ -472,12 +539,17 @@ impl Store {
     ) -> Result<PreparedNewManifest> {
         #[cfg(not(all(feature = "inference", any(windows, test))))]
         let _ = raw_blob;
+        self.require_unsupported_pin(&model.digest)?;
         let mut model = self.checked_model(model).await?;
         let writes = self.writes.clone().lock_owned().await;
         self.check_destination(&model.name, false).await?;
         model.size = fs::metadata(self.path(&model.digest)?).await?.len();
         model.modified_at = crate::time_compat::rfc3339_nanos(OffsetDateTime::now_utc());
         let destination = self.manifest(&model.name);
+        self.require_unsupported_pin(&model.digest)?;
+        #[cfg(not(all(feature = "inference", any(windows, test))))]
+        let residue_root = (model.name == FIXED_ALIAS || fixed_group_pin(&model.digest))
+            .then(|| self.root.clone());
         #[cfg(all(feature = "inference", any(windows, test)))]
         let group_guard = if raw_blob {
             self.group_guard_for_blob(&model.digest)
@@ -504,6 +576,8 @@ impl Store {
             _writes: writes,
             #[cfg(all(feature = "inference", any(windows, test)))]
             group_guard,
+            #[cfg(not(all(feature = "inference", any(windows, test))))]
+            residue_root,
         })
     }
 
@@ -525,6 +599,7 @@ impl Store {
                 self.prepare_new_manifest(model).await?.publish()
             };
         }
+        self.require_unsupported_pin(&model.digest)?;
         let model = self.checked_model(model).await?;
         let _guard = self.writes.lock().await;
         self.check_destination(&model.name, replace).await?;
@@ -538,9 +613,10 @@ impl Store {
     async fn commit_with_source(&self, mut model: Model, raw_blob: bool) -> Result<()> {
         #[cfg(not(all(feature = "inference", any(windows, test))))]
         let _ = raw_blob;
+        self.require_group_alias_available(&model.name).await?;
+        self.require_unsupported_pin(&model.digest)?;
         #[cfg(all(feature = "inference", any(windows, test)))]
         {
-            self.require_group_alias_available(&model.name).await?;
             if raw_blob {
                 self.require_ordinary_blob_association(&model.digest)
                     .await?;
@@ -568,6 +644,8 @@ impl Store {
         file.write_all(&serde_json::to_vec(&model)?).await?;
         file.sync_all().await?;
         drop(file);
+        self.require_unsupported_pin(&model.digest)?;
+        self.require_group_alias_available(&model.name).await?;
         #[cfg(all(feature = "inference", any(windows, test)))]
         if raw_blob {
             self.require_ordinary_blob_association(&model.digest)
@@ -601,18 +679,24 @@ impl Store {
         self.prune(&model.digest).await
     }
 
-    #[cfg(all(feature = "inference", any(windows, test)))]
     async fn hidden_ordinary_reference(&self, digest: &str) -> Result<bool> {
-        let Some(guard) = self.group_guard(FIXED_ALIAS) else {
-            return Ok(false);
-        };
+        #[cfg(all(feature = "inference", any(windows, test)))]
+        let guard = self.group_guard(FIXED_ALIAS);
+        #[cfg(not(all(feature = "inference", any(windows, test))))]
+        let root = self.root.clone();
+        let ordinary = self.manifest(FIXED_ALIAS);
         let digest = digest.to_owned();
         tokio::task::spawn_blocking(move || {
             use std::io::Read as _;
-            if guard.check().is_ok() {
+            #[cfg(all(feature = "inference", any(windows, test)))]
+            if guard.is_none_or(|guard| guard.check().is_ok()) {
                 return false;
             }
-            let file = match cache_file::open_read(&guard.ordinary) {
+            #[cfg(not(all(feature = "inference", any(windows, test))))]
+            if !residue_refuses_group(&root) {
+                return false;
+            }
+            let file = match cache_file::open_read(&ordinary) {
                 Ok(None) => return false,
                 Ok(Some(file)) => file,
                 Err(_) => return true,
@@ -639,8 +723,7 @@ impl Store {
 
     async fn prune(&self, digest: &str) -> Result<()> {
         #[cfg(all(feature = "inference", any(windows, test)))]
-        if crate::hardware::profile("qwen3-4b")
-            .is_some_and(|p| digest == format!("sha256:{}", p.sha256))
+        if fixed_group_pin(digest)
             && let Some(journal) = self.group_journal.clone()
             && tokio::task::spawn_blocking(move || journal.inspect())
                 .await?
@@ -648,8 +731,10 @@ impl Store {
         {
             return Ok(());
         }
+        if self.require_unsupported_pin(digest).is_err() {
+            return Ok(());
+        }
         if !self.read_all().await?.iter().any(|m| m.digest == digest) {
-            #[cfg(all(feature = "inference", any(windows, test)))]
             if self.hidden_ordinary_reference(digest).await? {
                 return Ok(());
             }
@@ -686,10 +771,12 @@ impl Store {
 
     /// POST /api/blobs/:digest. Data stays invisible until the digest matches.
     pub async fn upload(&self, expected: &str, body: Body) -> Result<()> {
+        self.require_unsupported_pin(expected)?;
         let path = self.path(expected)?;
         let (tmp, digest) = self.stage(body).await?;
         ensure!(digest == expected, "digest mismatch");
         let _guard = self.writes.lock().await;
+        self.require_unsupported_pin(&digest)?;
         self.require_worker_weight_mutable(&digest)?;
         tmp.persist(path)?;
         Ok(())
@@ -725,6 +812,7 @@ impl Store {
         .context("invalid GGUF model")?;
         let _guard = self.writes.lock().await;
         self.check_destination(&name, false).await?;
+        self.require_unsupported_pin(&digest)?;
         self.require_worker_weight_mutable(&digest)?;
         tmp.persist(self.path(&digest)?)?;
         self.commit(Model {
@@ -1255,7 +1343,7 @@ impl Store {
         let mut extra = vec![];
         let mut remaining = MAX_METADATA as u64;
         for layer in image.layers.into_iter().chain([image.config]) {
-            digest_hex(&layer.digest)?;
+            self.require_unsupported_pin(&layer.digest)?;
             if layer.media_type == MODEL {
                 ensure!(
                     (24..=MAX_BLOB).contains(&layer.size),
@@ -1412,6 +1500,7 @@ impl Store {
         );
         let (repo, tag) = registry.repository(name)?;
         let mut model = self.get_ordinary(name).await?;
+        self.require_unsupported_pin(&model.digest)?;
         let layer = Layer {
             media_type: MODEL.into(),
             digest: model.digest.clone(),
@@ -1571,6 +1660,119 @@ mod tests {
             manifest
         );
         assert_eq!(fs::read(&fixed).await?, manifest);
+        Ok(())
+    }
+
+    #[cfg(not(feature = "inference"))]
+    #[tokio::test]
+    async fn unsupported_build_refuses_group_association_and_preserves_ordinary_data() -> Result<()>
+    {
+        let temp = tempdir()?;
+        let root = temp.path().join("models");
+        let mut store = Store::new(root.clone())?;
+        let payload = test_gguf();
+        let ordinary = digest(&payload);
+        let pin = format!(
+            "sha256:{}",
+            crate::hardware::profile("qwen3-4b").unwrap().sha256
+        );
+        store
+            .import(FIXED_ALIAS, None, Body::from(payload.clone()))
+            .await?;
+        store.copy(FIXED_ALIAS, "ordinary").await?;
+        fs::write(store.path(&pin)?, &payload).await?;
+        store
+            .commit(Model {
+                name: "prior-pin:latest".into(),
+                digest: pin.clone(),
+                ..Model::default()
+            })
+            .await?;
+        let old = fs::read(store.manifest(FIXED_ALIAS)).await?;
+        let staged = store
+            .prepare_new_manifest_with_source(
+                Model {
+                    name: "staged-pin:latest".into(),
+                    digest: pin.clone(),
+                    ..Model::default()
+                },
+                true,
+            )
+            .await?;
+        fs::create_dir(root.join(".deployment-group-refusal")).await?;
+        let denied = |e: anyhow::Error| assert!(e.is::<GroupAliasProtected>(), "{e}");
+        denied(staged.publish().unwrap_err());
+        assert!(!store.manifest("staged-pin:latest").exists());
+        denied(store.get(FIXED_ALIAS).await.unwrap_err());
+        denied(store.remove(FIXED_ALIAS).await.unwrap_err());
+        denied(
+            store
+                .require_ordinary_blob_association(&pin)
+                .await
+                .unwrap_err(),
+        );
+        denied(store.copy("prior-pin", "new-pin").await.unwrap_err());
+        denied(
+            store
+                .put_from_blob(
+                    Model {
+                        name: "raw-pin:latest".into(),
+                        digest: pin.clone(),
+                        ..Model::default()
+                    },
+                    false,
+                )
+                .await
+                .unwrap_err(),
+        );
+        denied(store.upload(&pin, Body::from("invalid")).await.unwrap_err());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}", listener.local_addr()?);
+        store.registry = Some(Registry::new(Some(&url), None)?);
+        let (progress, mut reports) = mpsc::channel(8);
+        denied(
+            store
+                .pull_url("direct-pin", &url, &pin, progress.clone())
+                .await
+                .unwrap_err(),
+        );
+        denied(store.push("prior-pin", progress).await.unwrap_err());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), listener.accept())
+                .await
+                .is_err()
+        );
+        assert!(reports.try_recv().is_err());
+        #[cfg(unix)]
+        denied(store.network.share(&store, "prior-pin").await.unwrap_err());
+        assert_eq!(store.list().await?.len(), 2);
+        assert_eq!(store.get("prior-pin").await?.digest, pin);
+        assert_eq!(store.get("ordinary").await?.digest, ordinary);
+        store.copy("ordinary", "ordinary-copy").await?;
+        store.remove("ordinary-copy").await?;
+        store.remove("ordinary").await?;
+        store.remove("prior-pin").await?;
+        assert_eq!(fs::read(store.path(&pin)?).await?, payload);
+        assert!(store.path(&ordinary)?.exists());
+        assert_eq!(fs::read(store.manifest(FIXED_ALIAS)).await?, old);
+        assert!(!store.manifest("new-pin:latest").exists());
+        assert!(!store.manifest("raw-pin:latest").exists());
+        assert!(residue_refuses_group(&root.join("missing-root")));
+        fs::rename(
+            root.join(".deployment-group-refusal"),
+            root.join("preserved-refusal"),
+        )
+        .await?;
+        fs::write(root.join(".deployment-group-manifests"), b"residual seal").await?;
+        denied(store.get(FIXED_ALIAS).await.unwrap_err());
+        denied(
+            store
+                .require_ordinary_blob_association(&pin)
+                .await
+                .unwrap_err(),
+        );
+        assert!(store.path(&pin)?.exists());
+        assert_eq!(fs::read(store.manifest(FIXED_ALIAS)).await?, old);
         Ok(())
     }
 
@@ -2229,6 +2431,9 @@ mod tests {
         let saved = blobs.clone();
         let image = Arc::new(Mutex::new(Bytes::new()));
         let loaded = image.clone();
+        let malformed_image = image.clone();
+        let payload_requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = payload_requests.clone();
         let router = Router::new()
             .route(
                 "/v2/library/demo/blobs/uploads/",
@@ -2262,6 +2467,7 @@ mod tests {
                 "/v2/library/demo/blobs/{digest}",
                 get(move |Path(key): Path<String>, headers: HeaderMap| {
                     let files = blobs.clone();
+                    counted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     async move {
                         let Some(body) = files.lock().await.get(&key).cloned() else {
                             return StatusCode::NOT_FOUND.into_response();
@@ -2286,6 +2492,16 @@ mod tests {
         let temp = tempdir()?;
         let mut store = Store::new(temp.path().into())?;
         store.registry = Some(Registry::new(Some(&url), None)?);
+        exercise_registry_roundtrip(&store, &malformed_image, &payload_requests).await?;
+        server.abort();
+        Ok(())
+    }
+
+    async fn exercise_registry_roundtrip(
+        store: &Store,
+        malformed_image: &Mutex<axum::body::Bytes>,
+        payload_requests: &std::sync::atomic::AtomicUsize,
+    ) -> Result<()> {
         let bytes = test_gguf();
         let key = digest(&bytes);
         store.upload(&key, Body::from(bytes.clone())).await?;
@@ -2314,7 +2530,26 @@ mod tests {
             }
         }
         assert_eq!(successes, 2);
-        server.abort();
+        let manifest: Value = serde_json::from_slice(&malformed_image.lock().await)?;
+        let before = payload_requests.load(std::sync::atomic::Ordering::Relaxed);
+        for invalid in [
+            format!("md5:{}", "a".repeat(64)),
+            "sha256:short".into(),
+            format!("sha256:{}", "A".repeat(64)),
+            format!("sha256:{}", "g".repeat(64)),
+        ] {
+            let mut broken = manifest.clone();
+            broken["layers"][0]["digest"] = json!(invalid);
+            *malformed_image.lock().await = axum::body::Bytes::from(serde_json::to_vec(&broken)?);
+            let (tx, _rx) = mpsc::channel(32);
+            let error = store.pull("demo", tx).await.unwrap_err();
+            assert!(error.to_string().contains("sha256"), "{error:#}");
+            assert_eq!(
+                payload_requests.load(std::sync::atomic::Ordering::Relaxed),
+                before
+            );
+            assert_eq!(store.get("demo").await?.digest, key);
+        }
         Ok(())
     }
 }

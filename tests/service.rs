@@ -652,45 +652,180 @@ async fn local_starter_preview_is_read_only_and_receive_only_fetch_refuses_befor
     Ok(())
 }
 
+fn synthetic_gguf_fixture(split: &[(&str, u32)]) -> Vec<u8> {
+    fn text(out: &mut Vec<u8>, value: &str) {
+        out.extend((value.len() as u64).to_le_bytes());
+        out.extend(value.as_bytes());
+    }
+    let mut out = b"GGUF".to_vec();
+    out.extend(3u32.to_le_bytes());
+    out.extend(1u64.to_le_bytes());
+    out.extend((1 + split.len() as u64).to_le_bytes());
+    text(&mut out, "general.architecture");
+    out.extend(8u32.to_le_bytes());
+    text(&mut out, "llama");
+    for &(key, value) in split {
+        text(&mut out, key);
+        out.extend(4u32.to_le_bytes());
+        out.extend(value.to_le_bytes());
+    }
+    text(&mut out, "test.weight");
+    out.extend(1u32.to_le_bytes());
+    out.extend(8u64.to_le_bytes());
+    out.extend(0u32.to_le_bytes());
+    out.extend(0u64.to_le_bytes());
+    out.resize(out.len().next_multiple_of(32) + 32, 0);
+    out
+}
+
+fn synthetic_digest(data: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    format!("sha256:{:x}", Sha256::digest(data))
+}
+
+#[cfg(unix)]
+async fn assert_group_refusal(response: reqwest::Response) -> Result<()> {
+    assert_eq!(response.status(), 400);
+    let body: Value = response.json().await?;
+    assert!(
+        body["error"]
+            .as_str()
+            .is_some_and(|s| s.contains("authorized deployment model alias"))
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn production_unsupported_group_residue_refuses_fixed_alias_and_pin_without_forwarding()
+-> Result<()> {
+    let s = Server::start_with_command_mode(None, None, false, Some("direct")).await?;
+    let fixed = "burncloud-qwen3:4b-q4km";
+    let pin = "sha256:7485fe6f11af29433bc51cab58009521f205840f5b4ae3a32fa7f92e8534fdf5";
+    let payload = synthetic_gguf_fixture(&[]);
+    let digest = synthetic_digest(&payload);
+    for model in [fixed, "ordinary"] {
+        s.client
+            .post(format!("{}/api/import", s.url))
+            .query(&[("model", model), ("sha256", digest.as_str())])
+            .body(payload.clone())
+            .send()
+            .await?
+            .error_for_status()?;
+    }
+    let models = s.root.path().join("models");
+    let manifest = |name: &str| {
+        models
+            .join("manifests")
+            .join(format!("{}.json", &synthetic_digest(name.as_bytes())[7..]))
+    };
+    let old = std::fs::read(manifest(fixed))?;
+    // Deliberately synthetic incompatible bytes: a guard must reject before
+    // digest verification or any network operation, not treat this as a model.
+    let blob = models.join("blobs").join(pin.replace(':', "-"));
+    std::fs::write(&blob, &payload)?;
+    let mut prior: Value = serde_json::from_slice(&old)?;
+    prior["name"] = json!("prior-pin:latest");
+    prior["digest"] = json!(pin);
+    std::fs::write(manifest("prior-pin:latest"), serde_json::to_vec(&prior)?)?;
+    std::fs::create_dir(models.join(".deployment-group-refusal"))?;
+    assert_unsupported_group_http_and_cli_denials(&s, fixed, pin).await?;
+    s.cli(&["cp", "ordinary", "ordinary-copy"]).await?;
+    s.cli(&["rm", "ordinary-copy"]).await?;
+    let tags: Value = s
+        .client
+        .get(format!("{}/api/tags", s.url))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(tags["models"].as_array().context("models")?.len(), 2);
+    assert!(
+        !tags["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["name"] == fixed)
+    );
+    for name in ["bad-copy:latest", "raw-pin:latest", "new-pin:latest"] {
+        assert!(!manifest(name).exists());
+    }
+    assert_eq!(std::fs::read(manifest(fixed))?, old);
+    assert_eq!(std::fs::read(&blob)?, payload);
+    let peers: Value = s
+        .client
+        .get(format!("{}/api/p2p", s.url))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(peers["shares"], json!([]));
+    assert_eq!(peers["uploaded"], 0);
+    assert_eq!(peers["downloaded"], 0);
+    Ok(())
+}
+
+#[cfg(unix)]
+async fn assert_unsupported_group_http_and_cli_denials(
+    s: &Server,
+    fixed: &str,
+    pin: &str,
+) -> Result<()> {
+    let post =
+        |path: &str, body: Value| s.client.post(format!("{}{path}", s.url)).json(&body).send();
+    assert_group_refusal(post("/api/show", json!({"model":fixed})).await?).await?;
+    assert_group_refusal(
+        post(
+            "/api/create",
+            json!({"model":"raw-pin","files":{"model.gguf":pin},"stream":false}),
+        )
+        .await?,
+    )
+    .await?;
+    assert_group_refusal(
+        post(
+            "/api/copy",
+            json!({"source":"prior-pin","destination":"new-pin"}),
+        )
+        .await?,
+    )
+    .await?;
+    assert_group_refusal(post("/api/p2p/share", json!({"model":"prior-pin"})).await?).await?;
+    assert_group_refusal(
+        s.client
+            .post(format!("{}/api/blobs/{pin}", s.url))
+            .body("invalid")
+            .send()
+            .await?,
+    )
+    .await?;
+    assert_group_refusal(
+        s.client
+            .delete(format!("{}/api/delete", s.url))
+            .json(&json!({"model":fixed}))
+            .send()
+            .await?,
+    )
+    .await?;
+    assert!(
+        s.cli(&["cp", fixed, "bad-copy"])
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("authorized deployment model alias")
+    );
+    Ok(())
+}
+
 // Native HTTP negative cases for the single-file D09 deployment boundary.
 // All files here are synthetic, never an actual model or a public source.
 #[tokio::test]
 async fn single_gguf_boundary_refuses_shards_indexes_and_html_without_publication() -> Result<()> {
-    use sha2::{Digest, Sha256};
-
-    fn fixture(split: &[(&str, u32)]) -> Vec<u8> {
-        fn text(out: &mut Vec<u8>, value: &str) {
-            out.extend((value.len() as u64).to_le_bytes());
-            out.extend(value.as_bytes());
-        }
-        let mut out = b"GGUF".to_vec();
-        out.extend(3u32.to_le_bytes());
-        out.extend(1u64.to_le_bytes());
-        out.extend((1 + split.len() as u64).to_le_bytes());
-        text(&mut out, "general.architecture");
-        out.extend(8u32.to_le_bytes());
-        text(&mut out, "llama");
-        for &(key, value) in split {
-            text(&mut out, key);
-            out.extend(4u32.to_le_bytes());
-            out.extend(value.to_le_bytes());
-        }
-        text(&mut out, "test.weight");
-        out.extend(1u32.to_le_bytes());
-        out.extend(8u64.to_le_bytes());
-        out.extend(0u32.to_le_bytes());
-        out.extend(0u64.to_le_bytes());
-        out.resize(out.len().next_multiple_of(32) + 32, 0);
-        out
-    }
-
-    fn digest(data: &[u8]) -> String {
-        format!("sha256:{:x}", Sha256::digest(data))
-    }
-
     let s = Server::start_configured(None, None).await?;
-    let original = fixture(&[]);
-    let original_digest = digest(&original);
+    let original = synthetic_gguf_fixture(&[]);
+    let original_digest = synthetic_digest(&original);
     let import = |name: &str, pin: &str, data: Vec<u8>| {
         s.client
             .post(format!("{}/api/import", s.url))
@@ -704,33 +839,37 @@ async fn single_gguf_boundary_refuses_shards_indexes_and_html_without_publicatio
         .json()
         .await?;
     assert_eq!(accepted["digest"], original_digest);
-    let first = fixture(&[("split.count", 2), ("split.no", 0)]);
-    let second = fixture(&[("split.count", 2), ("split.no", 1)]);
+    let first = synthetic_gguf_fixture(&[("split.count", 2), ("split.no", 0)]);
+    let second = synthetic_gguf_fixture(&[("split.count", 2), ("split.no", 1)]);
     let index = serde_json::to_vec(&json!({
         "weight_map": {"test.weight": "model-00001-of-00002.gguf"},
-        "files": [digest(&first), digest(&second)]
+        "files": [synthetic_digest(&first), synthetic_digest(&second)]
     }))?;
     let wrong_index = serde_json::to_vec(&json!({
         "weight_map": {"test.weight": "../model-00003-of-00002.gguf"},
-        "files": [digest(&first), "sha256:wrong"]
+        "files": [synthetic_digest(&first), "sha256:wrong"]
     }))?;
-    let inconsistent = fixture(&[
+    let inconsistent = synthetic_gguf_fixture(&[
         ("split.count", 1),
         ("split.no", 0),
         ("split.tensors.count", 2),
     ]);
     let html = b"<!doctype html><title>download unavailable</title>".to_vec();
     for (name, data, pin) in [
-        ("shard-first", first.clone(), digest(&first)),
-        ("shard-second", second.clone(), digest(&second)),
+        ("shard-first", first.clone(), synthetic_digest(&first)),
+        ("shard-second", second.clone(), synthetic_digest(&second)),
         (
             "inconsistent-shard",
             inconsistent.clone(),
-            digest(&inconsistent),
+            synthetic_digest(&inconsistent),
         ),
-        ("index", index.clone(), digest(&index)),
-        ("wrong-index", wrong_index.clone(), digest(&wrong_index)),
-        ("html", html.clone(), digest(&html)),
+        ("index", index.clone(), synthetic_digest(&index)),
+        (
+            "wrong-index",
+            wrong_index.clone(),
+            synthetic_digest(&wrong_index),
+        ),
+        ("html", html.clone(), synthetic_digest(&html)),
         (
             "wrong-pin",
             original.clone(),
@@ -753,24 +892,40 @@ async fn single_gguf_boundary_refuses_shards_indexes_and_html_without_publicatio
             .await?;
         assert!(share.status().is_client_error(), "{name} became a share");
     }
+    assert_low_level_gguf_boundary(
+        &s,
+        &original_digest,
+        &original,
+        [&first, &second, &index, &wrong_index, &html],
+    )
+    .await
+}
+
+async fn assert_low_level_gguf_boundary(
+    s: &Server,
+    original_digest: &str,
+    original: &[u8],
+    files: [&[u8]; 5],
+) -> Result<()> {
+    let [first, second, index, wrong_index, html] = files;
     // Low-level blob upload exists for compatibility and does not create a
     // model. Even correctly hashed shards/index/HTML cannot activate one.
-    for bytes in [&first, &second, &index, &wrong_index, &html] {
+    for bytes in files {
         s.client
-            .post(format!("{}/api/blobs/{}", s.url, digest(bytes)))
-            .body(bytes.clone())
+            .post(format!("{}/api/blobs/{}", s.url, synthetic_digest(bytes)))
+            .body(bytes.to_vec())
             .send()
             .await?
             .error_for_status()?;
     }
     for files in [
-        json!({"model-00001-of-00002.gguf":digest(&first)}),
-        json!({"model-00001-of-00002.gguf":digest(&first),"model-00002-of-00002.gguf":digest(&second)}),
-        json!({"model-00001-of-00002.gguf":digest(&first),"model-00002-of-00002.gguf":format!("sha256:{}", "0".repeat(64))}),
-        json!({"model.gguf.index.json":digest(&index)}),
-        json!({"model.gguf.index.json":digest(&wrong_index)}),
+        json!({"model-00001-of-00002.gguf":synthetic_digest(first)}),
+        json!({"model-00001-of-00002.gguf":synthetic_digest(first),"model-00002-of-00002.gguf":synthetic_digest(second)}),
+        json!({"model-00001-of-00002.gguf":synthetic_digest(first),"model-00002-of-00002.gguf":format!("sha256:{}", "0".repeat(64))}),
+        json!({"model.gguf.index.json":synthetic_digest(index)}),
+        json!({"model.gguf.index.json":synthetic_digest(wrong_index)}),
         json!({"model.gguf.index.json":original_digest}), // even valid GGUF bytes cannot impersonate an index
-        json!({"model.gguf":digest(&html)}),
+        json!({"model.gguf":synthetic_digest(html)}),
     ] {
         // Failed replacement must also preserve the already checked model.
         let rejected = s

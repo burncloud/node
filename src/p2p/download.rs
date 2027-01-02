@@ -1274,6 +1274,7 @@ impl Network {
             "all tickets must pin the same model and piece table"
         );
         self.service.0.require()?;
+        store.require_unsupported_pin(&c.digest)?;
         let lock = store.transfer_lock(&c.digest)?;
         store.check_destination(&m.name, replace).await?;
         let resource_task_id = if pin.is_some() {

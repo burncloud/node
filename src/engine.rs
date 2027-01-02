@@ -424,6 +424,10 @@ impl Engine {
         Self::with_bundle(VerifiedBundle::configured()?)
     }
 
+    pub(crate) fn new_for_store(store: &crate::store::Store) -> Result<Self> {
+        Self::with_bundle(VerifiedBundle::configured_for_store(Some(store))?)
+    }
+
     pub(crate) fn with_bundle(bundle: Option<VerifiedBundle>) -> Result<Self> {
         let available = bundle.is_some();
         let backend = bundle.as_ref().map(VerifiedBundle::backend_label);

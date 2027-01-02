@@ -17,8 +17,6 @@ use std::{
 mod refusal_witness;
 mod sealed_manifest;
 
-pub(crate) const FIXED_ALIAS: &str = "burncloud-qwen3:4b-q4km";
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum AliasState {
     Ordinary,
@@ -30,15 +28,18 @@ pub(crate) enum AliasState {
 pub(crate) struct Disposition {
     pub(crate) alias: AliasState,
     pub(crate) retain_fixed_weight: bool,
+    unresolved: bool,
 }
 impl Disposition {
     fn empty() -> Self {
         Self {
             alias: AliasState::Ordinary,
             retain_fixed_weight: false,
+            unresolved: false,
         }
     }
     fn uncertain(&mut self) {
+        self.unresolved = true;
         if self.alias != AliasState::Protected {
             self.alias = AliasState::Uncertain;
         }
@@ -53,13 +54,49 @@ impl Disposition {
 type FileObservation = Option<std::result::Result<[u8; 32], ()>>;
 type ChoiceObservation = (FileObservation, FileObservation);
 
+type GroupEvidence = (u64, [u8; 32], String);
+
+#[derive(Eq, PartialEq)]
+struct GenerationObservation {
+    disposition: Disposition,
+    choices: Vec<ChoiceObservation>,
+    legacy: Option<(u64, String)>,
+    group: Option<GroupEvidence>,
+}
+
+impl Default for GenerationObservation {
+    fn default() -> Self {
+        Self {
+            disposition: Disposition::empty(),
+            choices: Vec::new(),
+            legacy: None,
+            group: None,
+        }
+    }
+}
+
 #[derive(Eq, PartialEq)]
 struct JournalObservation {
-    disposition: Disposition,
+    generations: GenerationObservation,
     root_identity: String,
     journal: Option<(String, (u64, Option<u64>))>,
-    choices: Vec<ChoiceObservation>,
     witnesses: refusal_witness::WitnessIndex,
+}
+
+/// A typed, root-bound read observation, never permission to run a group.
+pub(crate) struct RootStartupChoice {
+    observation: JournalObservation,
+}
+
+impl RootStartupChoice {
+    pub(crate) fn ordinary_label(self) -> Result<Option<String>> {
+        ensure!(
+            self.observation.generations.disposition.alias == AliasState::Ordinary
+                && self.observation.generations.group.is_none(),
+            super::GroupReadersUnavailable
+        );
+        Ok(self.observation.generations.legacy.map(|(_, label)| label))
+    }
 }
 
 fn file_observation(raw: Option<&Result<Vec<u8>>>) -> FileObservation {
@@ -142,17 +179,25 @@ impl GroupJournal {
     }
 
     fn scan(&self) -> Result<Disposition> {
-        self.scan_observing(|| Ok(()))
+        Ok(self.scan_observing(|| Ok(()))?.generations.disposition)
     }
 
-    fn scan_observing(&self, before_recheck: impl FnOnce() -> Result<()>) -> Result<Disposition> {
+    fn scan_observing(
+        &self,
+        before_recheck: impl FnOnce() -> Result<()>,
+    ) -> Result<JournalObservation> {
         let observation = self.scan_once()?;
         before_recheck()?;
         ensure!(
             self.scan_once()? == observation,
             "owner journal or model root changed during group inspection"
         );
-        Ok(observation.disposition)
+        Ok(observation)
+    }
+
+    pub(crate) fn startup_choice(&self) -> Result<RootStartupChoice> {
+        let observation = self.scan_observing(|| Ok(()))?;
+        Ok(RootStartupChoice { observation })
     }
 
     fn scan_once(&self) -> Result<JournalObservation> {
@@ -169,10 +214,9 @@ impl GroupJournal {
             .as_ref()
             .context("owner startup journal unavailable")?;
         let mut observation = JournalObservation {
-            disposition: Disposition::empty(),
+            generations: GenerationObservation::default(),
             root_identity: root_id.clone(),
             journal: None,
-            choices: Vec::new(),
             witnesses: refusal_witness::WitnessIndex::default(),
         };
         if !present(choices)? {
@@ -199,7 +243,7 @@ impl GroupJournal {
             refusal_witness::WitnessIndex::read(&self.0.model_root, owner_id, &guard.path)?;
         let bounds = committed_generations(&guard.path, "choice-", "record")?;
         ensure!(bounds.0 <= 1024, "group journal generation bound exceeded");
-        (observation.disposition, observation.choices) = self.scan_generations(
+        observation.generations = self.scan_generations(
             &guard.path,
             bounds.0,
             &observation.root_identity,
@@ -230,16 +274,15 @@ impl GroupJournal {
         highest: u64,
         root_id: &str,
         mut witnesses: refusal_witness::WitnessIndex,
-    ) -> Result<(Disposition, Vec<ChoiceObservation>)> {
-        let mut result = Disposition::empty();
-        let mut observed = Vec::new();
+    ) -> Result<GenerationObservation> {
+        let mut observation = GenerationObservation::default();
         let mut unresolved_legacy = false;
         for generation in 1..=highest {
             let record_path = selection_path(choices, generation, "record");
             let marker_path = selection_path(choices, generation, "commit");
             let record = present(&record_path)?.then(|| read_record(choices, generation));
             let marker = present(&marker_path)?.then(|| read_marker(&marker_path));
-            observed.push((
+            observation.choices.push((
                 file_observation(record.as_ref()),
                 file_observation(marker.as_ref()),
             ));
@@ -261,42 +304,51 @@ impl GroupJournal {
                     Ok(Record::Legacy(_)) => {}
                     Ok(Record::Group(group)) => {
                         if root_id == group.store_identity {
-                            result.retain_fixed_weight = true;
+                            observation.disposition.retain_fixed_weight = true;
                         }
                     }
-                    Err(_) => result.retain_fixed_weight = true,
+                    Err(_) => observation.disposition.retain_fixed_weight = true,
                 },
-                (Some(Err(_)), None) => result.retain_fixed_weight = true,
+                (Some(Err(_)), None) => observation.disposition.retain_fixed_weight = true,
                 (record, Some(marker)) => {
                     let record = record.and_then(Result::ok);
                     let marker = marker.ok();
                     if let (Some(bytes), Some(marker)) = (record.as_deref(), marker.as_deref())
                         && !marker.starts_with(GROUP_MARKER)
-                        && matches!(Record::decode(bytes), Ok(Record::Legacy(_)))
+                        && let Ok(Record::Legacy(label)) = Record::decode(bytes)
                     {
                         unresolved_legacy =
                             !marker_bytes(bytes).is_ok_and(|expected| expected == marker);
-                    } else {
-                        classify_commit(
-                            record.as_deref(),
-                            marker.as_deref(),
-                            Some(root_id),
-                            &self.0.model_root,
-                            bound_marker,
-                            &mut result,
-                        );
+                        if !unresolved_legacy {
+                            observation.legacy = Some((generation, label));
+                        }
+                    } else if classify_commit(
+                        record.as_deref(),
+                        marker.as_deref(),
+                        Some(root_id),
+                        &self.0.model_root,
+                        bound_marker,
+                        &mut observation.disposition,
+                    ) {
+                        let bytes = record.as_deref().context("verified group record missing")?;
+                        observation.group =
+                            Some((generation, Sha256::digest(bytes).into(), root_id.to_owned()));
                     }
                 }
             }
         }
         if unresolved_legacy {
-            result.uncertain();
+            observation.disposition.uncertain();
         }
         if !witnesses.all_matched() {
-            result.alias = AliasState::Uncertain;
-            result.retain_fixed_weight = true;
+            observation.disposition.alias = AliasState::Uncertain;
+            observation.disposition.unresolved = true;
+            observation.disposition.retain_fixed_weight = true;
         }
-        Ok((result, observed))
+        if observation.disposition.unresolved {
+            observation.group = None;
+        }
+        Ok(observation)
     }
 }
 
@@ -341,14 +393,14 @@ fn classify_commit(
     model_root: &Path,
     witnessed: bool,
     result: &mut Disposition,
-) {
+) -> bool {
     let group_record = record.is_some_and(|b| b.starts_with(GROUP_HEADER));
     let group_marker = marker.is_some_and(|b| b.starts_with(GROUP_MARKER));
     let group = record.and_then(decoded_group);
     let marker_id = marker.and_then(marker_root);
     if !group_record && !group_marker {
         result.uncertain();
-        return;
+        return false;
     }
     if let (Some(group), Some(bytes), Some(marker)) = (&group, record, marker)
         && marker_bytes(bytes).is_ok_and(|expected| expected == marker)
@@ -358,21 +410,23 @@ fn classify_commit(
             Some(id) if id == group.store_identity => {
                 if witnessed && sealed_manifest::read(model_root, group).is_ok() {
                     result.protect();
-                } else {
-                    result.uncertain();
+                    return true;
                 }
+                result.uncertain();
             }
             Some(_) => {}
             None => result.uncertain(),
         }
-        return;
+        return false;
     }
     let record_id = group.as_ref().map(|g| g.store_identity.as_str());
     if root.is_some() && root == record_id {
+        result.uncertain();
         result.protect();
     } else {
         result.uncertain();
     }
+    false
 }
 
 fn root_identity(path: &Path) -> Result<String> {
@@ -405,7 +459,7 @@ fn group_fixture_record(root: &Path) -> Result<(GroupRecord, crate::store::Model
     )?;
     let profile = crate::hardware::profile("qwen3-4b").context("fixed model fixture")?;
     let manifest = crate::store::Model {
-        name: FIXED_ALIAS.into(),
+        name: crate::store::FIXED_ALIAS.into(),
         digest: format!("sha256:{}", profile.sha256),
         size: profile.bytes,
         parameters: serde_json::json!({}),
@@ -556,6 +610,30 @@ mod tests {
         fs::create_dir(&a)?;
         fs::create_dir(&b)?;
         Ok((temp, choices, a, b))
+    }
+
+    #[test]
+    fn typed_root_snapshot_keeps_only_complete_same_root_generation_evidence() -> Result<()> {
+        let (_temp, choices, a, b) = journal_fixture()?;
+        let ja = GroupJournal::fixture(&choices, &a);
+        let jb = GroupJournal::fixture(&choices, &b);
+        assert_eq!(ja.startup_choice()?.ordinary_label()?, None);
+        assert_eq!(save_startup_selection(&choices, "cpu")?, 1);
+        let generation = group_fixture(&choices, &a, true)?;
+        let evidence = ja.startup_choice()?.observation.generations.group;
+        let expected = Sha256::digest(read_record(&choices, generation)?).into();
+        assert_eq!(evidence, Some((generation, expected, root_identity(&a)?)));
+        assert!(ja.startup_choice()?.ordinary_label().is_err());
+        assert_eq!(
+            jb.startup_choice()?.ordinary_label()?.as_deref(),
+            Some("cpu")
+        );
+        assert!(jb.startup_choice()?.observation.generations.group.is_none());
+        damage_marker_fixture(&choices, generation)?;
+        assert!(ja.startup_choice()?.observation.generations.group.is_none());
+        assert!(ja.startup_choice()?.ordinary_label().is_err());
+        assert!(jb.startup_choice()?.ordinary_label().is_err());
+        Ok(())
     }
 
     #[test]

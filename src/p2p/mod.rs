@@ -439,15 +439,29 @@ impl Shared {
         *self.config.write().unwrap() = cfg;
         Ok(())
     }
+    fn require_ordinary_grant(&self, name: &str, grant: &Grant) -> Result<()> {
+        if self.isolated_engine {
+            return Ok(());
+        }
+        #[cfg(feature = "inference")]
+        if self.ephemeral_seed.is_some() {
+            return Ok(());
+        }
+        crate::store::require_unsupported_share(&self.root, name, &grant.content.digest)
+    }
+
     fn grant(&self, cap: &str) -> Result<Grant> {
-        self.config
+        let config = self
+            .config
             .read()
-            .unwrap()
+            .map_err(|_| anyhow::anyhow!("peer share state unavailable"))?;
+        let (name, grant) = config
             .shares
-            .values()
-            .find(|g| g.cap == cap)
-            .cloned()
-            .context("share unavailable")
+            .iter()
+            .find(|(_, grant)| grant.cap == cap)
+            .context("share unavailable")?;
+        self.require_ordinary_grant(name, grant)?;
+        Ok(grant.clone())
     }
 }
 
@@ -843,7 +857,14 @@ impl Network {
     }
     pub async fn restore(&self) -> Result<()> {
         let s = &self.service.0;
-        if s.enabled && !s.config.read().unwrap().shares.is_empty() {
+        let allowed = s.enabled
+            && s.config
+                .read()
+                .map_err(|_| anyhow::anyhow!("peer share state unavailable"))?
+                .shares
+                .iter()
+                .any(|(name, grant)| s.require_ordinary_grant(name, grant).is_ok());
+        if allowed {
             self.node().await?;
         }
         Ok(())
@@ -1070,6 +1091,7 @@ impl Network {
             .try_acquire()
             .context("another model is being indexed")?;
         let m = store.get_ordinary(name).await?;
+        store.require_unsupported_pin(&m.digest)?;
         if let Some(pin) = automatic_pin {
             ensure!(
                 m.digest == pin && s.auto_seed.contains(pin),
@@ -1111,6 +1133,7 @@ impl Network {
         getrandom::fill(&mut key)
             .map_err(|_| anyhow::anyhow!("could not create a private ticket"))?;
         let _guard = store.writes.lock().await;
+        store.require_unsupported_pin(&m.digest)?;
         ensure!(
             store.get_ordinary(&m.name).await?.digest == m.digest,
             "model changed during indexing"
@@ -1356,6 +1379,143 @@ mod atomic_state_tests {
                 usize::from(i % 2 == 0)
             );
         }
+        Ok(())
+    }
+}
+
+#[cfg(all(test, not(feature = "inference"), unix))]
+mod unsupported_group_tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn restored_group_residue_blocks_saved_grants_before_serving_pieces() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        tokio::fs::create_dir(root.join("p2p")).await?;
+        tokio::fs::create_dir(root.join("blobs")).await?;
+        let bytes = b"synthetic independently owned fixture";
+        let table = Sha256::digest(bytes).to_vec();
+        let ordinary = hash(bytes);
+        let pinned = format!(
+            "sha256:{}",
+            crate::hardware::profile("qwen3-4b")
+                .context("fixed profile")?
+                .sha256
+        );
+        let grant = |digest: String, cap: &str| Grant {
+            cap: cap.repeat(64),
+            content: Content {
+                digest,
+                size: bytes.len() as u64,
+                index: hash(&table),
+                layout: PieceLayout::Legacy4MiB,
+            },
+            sent: Arc::default(),
+            automatic: false,
+        };
+        let mut saved = Config::default();
+        saved.shares.insert(
+            crate::store::FIXED_ALIAS.into(),
+            grant(ordinary.clone(), "a"),
+        );
+        saved
+            .shares
+            .insert("prior-pin:latest".into(), grant(pinned.clone(), "b"));
+        let state = serde_json::to_vec(&saved)?;
+        let state_path = root.join("p2p/state.json");
+        tokio::fs::write(&state_path, &state).await?;
+        let network = Network::with_mode(root.to_path_buf(), "direct".into(), false)?;
+        let service = &network.service;
+        let shared = &service.0;
+        for name in [&ordinary, &pinned] {
+            tokio::fs::write(
+                root.join("blobs").join(format!("sha256-{}", raw(name)?)),
+                bytes,
+            )
+            .await?;
+        }
+        tokio::fs::write(shared.index(&grant(ordinary.clone(), "c").content)?, &table).await?;
+        assert!(shared.grant(&"a".repeat(64)).is_ok() && shared.grant(&"b".repeat(64)).is_ok());
+        tokio::fs::create_dir(root.join(".deployment-group-refusal")).await?;
+        network.restore().await?;
+        assert!(network.node.get().is_none());
+        for cap in ["a".repeat(64), "b".repeat(64)] {
+            for piece in [None, Some(0)] {
+                assert!(
+                    service
+                        .serve(&cap, piece)
+                        .await
+                        .unwrap_err()
+                        .to_string()
+                        .contains("authorized deployment model alias")
+                );
+            }
+        }
+        assert_eq!(network.status()["uploaded"], 0);
+        shared
+            .config
+            .write()
+            .unwrap()
+            .shares
+            .insert("ordinary:latest".into(), grant(ordinary, "c"));
+        network.restore().await?;
+        assert!(network.node.get().is_some());
+        assert_eq!(service.serve(&"c".repeat(64), Some(0)).await?, bytes);
+        assert_eq!(network.status()["uploaded"], bytes.len() as u64);
+        assert_eq!(tokio::fs::read(&state_path).await?, state);
+        assert_eq!(
+            tokio::fs::read(root.join("blobs").join(format!("sha256-{}", raw(&pinned)?))).await?,
+            bytes
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn group_residue_refuses_pinned_peer_fetch_before_peer_dial() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let store = Store::new(temp.path().to_owned())?;
+        tokio::fs::create_dir(temp.path().join(".deployment-group-refusal")).await?;
+        let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+        let profile = crate::hardware::profile("qwen3-4b").context("fixed profile")?;
+        let digest = format!("sha256:{}", profile.sha256);
+        let link = Ticket {
+            addr: iroh::EndpointAddr::new(iroh::SecretKey::generate().public())
+                .with_ip_addr(socket.local_addr()?),
+            cap: "d".repeat(64),
+            content: Content {
+                digest: digest.clone(),
+                size: profile.bytes,
+                index: format!("sha256:{}", "c".repeat(64)),
+                layout: PieceLayout::Legacy4MiB,
+            },
+        }
+        .encode()?;
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let error = store
+            .network
+            .fetch(
+                &store,
+                "ordinary",
+                &json!([link]),
+                false,
+                Some((&digest, profile.bytes)),
+                tx,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("authorized deployment model alias is unavailable")
+        );
+        assert!(rx.try_recv().is_err());
+        assert!(!store.path(&digest)?.exists());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), socket.recv_from(&mut [0; 64]))
+                .await
+                .is_err()
+        );
         Ok(())
     }
 }
