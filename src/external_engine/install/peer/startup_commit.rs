@@ -1,8 +1,7 @@
 //! Startup preference commit primitives. Both legacy and future grouped
 //! records use the same private generation sequence and one final marker.
 use super::{
-    PrivateDir, committed_generations, open_private_file, private_dir, selection_bytes,
-    selection_path, write_private_new,
+    committed_generations, open_private_file, selection_bytes, selection_path, write_private_new,
 };
 use anyhow::{Context, Result, ensure};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -14,6 +13,43 @@ use std::{
     path::{Path, PathBuf},
 };
 use tempfile::TempPath;
+
+#[cfg(unix)]
+pub(super) type StartupDirectory = super::PrivateDir;
+
+#[cfg(windows)]
+pub(super) struct StartupDirectory {
+    pub(super) path: PathBuf,
+    checked: crate::store::worker_hold::PublicationDirectory,
+}
+
+pub(super) fn open_startup_directory(path: &Path, create: bool) -> Result<StartupDirectory> {
+    #[cfg(unix)]
+    {
+        super::open_private_dir(path, create)
+    }
+    #[cfg(windows)]
+    {
+        super::absolute(path)?;
+        let parent = path.parent().context("startup directory parent missing")?;
+        if create && !parent.try_exists()? {
+            super::prepare_parent(parent)?;
+        }
+        let directory = crate::store::worker_hold::PublicationDirectory::open(
+            path,
+            create && !path.try_exists()?,
+        )?;
+        directory.verify()?;
+        Ok(StartupDirectory {
+            path: directory.path().to_path_buf(),
+            checked: directory,
+        })
+    }
+}
+
+fn private_dir(path: &Path) -> Result<StartupDirectory> {
+    open_startup_directory(path, true)
+}
 
 const MAX_RECORD_BYTES: u64 = 8192;
 const GROUP_MARKER: &[u8] = b"burncloud-deployment-commit-v2\n";
@@ -161,7 +197,7 @@ fn marker_bytes(record: &[u8]) -> Vec<u8> {
     marker
 }
 
-pub(super) fn committed(guard: &PrivateDir) -> Result<Option<(u64, Record)>> {
+pub(super) fn committed(guard: &StartupDirectory) -> Result<Option<(u64, Record)>> {
     let (_, Some(generation)) = committed_generations(&guard.path, "choice-", "record")? else {
         return Ok(None);
     };
@@ -199,7 +235,7 @@ fn state_path(root: &Path) -> Result<PathBuf> {
 }
 
 pub(super) struct GenerationLock {
-    state: PrivateDir,
+    state: StartupDirectory,
     root: PathBuf,
     lock: File,
     #[cfg(windows)]
@@ -213,10 +249,15 @@ pub(super) struct GenerationLock {
 }
 
 impl GenerationLock {
-    pub(super) fn open(guard: &PrivateDir) -> Result<Self> {
+    pub(super) fn open(guard: &StartupDirectory) -> Result<Self> {
         let state = private_dir(&state_path(&guard.path)?)?;
         #[cfg(windows)]
-        let (file, lock_identity, _) = state._checked.open_or_create_file("generation.lock")?;
+        let (file, lock_identity, _) = {
+            let strict = cigar_windows_ipc::PrivateStorageDirectory::open(&state.path, false)?;
+            let opened = strict.open_or_create_file("generation.lock")?;
+            strict.verify()?;
+            opened
+        };
         #[cfg(unix)]
         let file = {
             use rustix::fs::{Mode, OFlags};
@@ -262,17 +303,18 @@ impl GenerationLock {
         Ok(lock)
     }
 
-    fn verify(&self, guard: &PrivateDir) -> Result<()> {
+    fn verify(&self, guard: &StartupDirectory) -> Result<()> {
         ensure!(
             self.root == guard.path,
             "startup generation lock differs from directory"
         );
         #[cfg(windows)]
         {
-            guard._checked.verify()?;
-            self.state._checked.verify()?;
+            guard.checked.verify()?;
+            self.state.checked.verify()?;
+            let strict = cigar_windows_ipc::PrivateStorageDirectory::open(&self.state.path, false)?;
             ensure!(
-                self.state._checked.inspect_file("generation.lock")?.0 == self.lock_identity
+                strict.inspect_file("generation.lock")?.0 == self.lock_identity
                     && self.lock.metadata()?.is_file(),
                 "startup generation lock identity changed"
             );
@@ -296,7 +338,7 @@ impl GenerationLock {
         Ok(())
     }
 
-    pub(super) fn reserve(&self, guard: &PrivateDir, expected: &[u8]) -> Result<u64> {
+    pub(super) fn reserve(&self, guard: &StartupDirectory, expected: &[u8]) -> Result<u64> {
         self.verify(guard)?;
         Record::decode(expected)?;
         let (highest, _) = committed_generations(&guard.path, "choice-", "record")?;
@@ -317,7 +359,7 @@ impl GenerationLock {
 
     fn prepare_marker(
         &self,
-        guard: &PrivateDir,
+        guard: &StartupDirectory,
         generation: u64,
         expected: &[u8],
     ) -> Result<PendingMarker> {
@@ -347,7 +389,7 @@ impl GenerationLock {
 
     pub(super) fn publish(
         &self,
-        guard: &PrivateDir,
+        guard: &StartupDirectory,
         generation: u64,
         expected: &[u8],
     ) -> Result<()> {
@@ -356,7 +398,7 @@ impl GenerationLock {
     }
 }
 
-pub(super) fn preflight(guard: &PrivateDir, generation: u64, expected: &[u8]) -> Result<()> {
+pub(super) fn preflight(guard: &StartupDirectory, generation: u64, expected: &[u8]) -> Result<()> {
     ensure!(
         read_record(&guard.path, generation)? == expected,
         "staged startup selection changed"
@@ -376,7 +418,7 @@ struct PendingMarker {
 }
 
 impl PendingMarker {
-    fn commit(self, lock: &GenerationLock, guard: &PrivateDir) -> Result<()> {
+    fn commit(self, lock: &GenerationLock, guard: &StartupDirectory) -> Result<()> {
         lock.verify(guard)?;
         preflight(guard, self.generation, &self.expected)?;
         let mut actual = Vec::new();
@@ -388,7 +430,8 @@ impl PendingMarker {
             "staged startup marker changed"
         );
         let destination = selection_path(&guard.path, self.generation, "commit");
-        persist_marker(self.path, &destination)?;
+        persist_marker(self.path, &destination)
+            .context("publish complete startup marker without replacement")?;
         #[cfg(unix)]
         {
             File::open(&guard.path)?

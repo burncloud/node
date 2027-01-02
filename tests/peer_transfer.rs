@@ -2759,14 +2759,19 @@ async fn receive_native_engine_archive(relay: Option<iroh::RelayUrl>) -> Result<
                 }
                 assert!(!request.send().await?.status().is_success());
             }
-            let selection: Value = client
+            let selection = client
                 .post(&select_endpoint)
                 .header("Origin", url.as_str())
                 .json(&json!({"backend":"vulkan","owner_confirmed":true}))
                 .send()
-                .await?
-                .json()
                 .await?;
+            let status = selection.status();
+            let selection: Value = selection.json().await?;
+            assert!(
+                status.is_success(),
+                "native startup selection refused: HTTP {status}; expected redacted refusal={}",
+                selection["error"] == "official engine startup selection refused"
+            );
             assert_eq!(selection["saved"], true);
             assert_eq!(selection["backend"], "vulkan");
             let plan: Value = client

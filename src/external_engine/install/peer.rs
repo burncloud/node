@@ -837,7 +837,7 @@ fn selection_bytes(label: &str) -> Vec<u8> {
 
 mod startup_commit;
 
-fn selection_from_guard(guard: &PrivateDir) -> Result<Option<(u64, String)>> {
+fn selection_from_guard(guard: &startup_commit::StartupDirectory) -> Result<Option<(u64, String)>> {
     startup_commit::committed(guard)?
         .map(|(generation, record)| Ok((generation, record.legacy()?)))
         .transpose()
@@ -849,12 +849,12 @@ pub(super) fn startup_selection(root: &Path) -> Result<Option<(u64, String)>> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e.into()),
     }
-    let guard = open_private_dir(root, false)?;
+    let guard = startup_commit::open_startup_directory(root, false)?;
     selection_from_guard(&guard)
 }
 
 pub(super) struct PreparedStartupSelection {
-    guard: PrivateDir,
+    guard: startup_commit::StartupDirectory,
     generation: u64,
     label: String,
     pending: bool,
@@ -895,7 +895,7 @@ pub(super) fn prepare_startup_selection(
         matches!(label, "default" | "cpu" | "cuda13" | "vulkan"),
         "unknown startup backend"
     );
-    let guard = private_dir(root)?;
+    let guard = startup_commit::open_startup_directory(root, true)?;
     let lock = startup_commit::GenerationLock::open(&guard)?;
     match selection_from_guard(&guard) {
         Ok(Some((generation, current))) if current == label => {
