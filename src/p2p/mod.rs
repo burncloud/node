@@ -1069,7 +1069,7 @@ impl Network {
             .indexing
             .try_acquire()
             .context("another model is being indexed")?;
-        let m = store.get(name).await?;
+        let m = store.get_ordinary(name).await?;
         if let Some(pin) = automatic_pin {
             ensure!(
                 m.digest == pin && s.auto_seed.contains(pin),
@@ -1112,7 +1112,7 @@ impl Network {
             .map_err(|_| anyhow::anyhow!("could not create a private ticket"))?;
         let _guard = store.writes.lock().await;
         ensure!(
-            store.get(&m.name).await?.digest == m.digest,
+            store.get_ordinary(&m.name).await?.digest == m.digest,
             "model changed during indexing"
         );
         let mut grant = Grant {
