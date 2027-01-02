@@ -566,6 +566,30 @@ fn template_request(messages: Value, enable_thinking: Option<bool>) -> Value {
 }
 
 impl ExternalProcess {
+    #[cfg(all(test, unix))]
+    pub(crate) fn synthetic_loopback_fixture(base: Url) -> Result<Self> {
+        ensure!(
+            base.host_str() == Some("127.0.0.1"),
+            "test fixture must be loopback"
+        );
+        let child = Command::new("sleep").arg("60").kill_on_drop(true).spawn()?;
+        Ok(Self {
+            child,
+            handle_root: tempfile::tempdir()?,
+            base,
+            key: "synthetic-test-only".to_owned(),
+            alias: "fixture".to_owned(),
+            bos: String::new(),
+            vocab_size: 1000,
+            train_context: 1024,
+            offloaded: None,
+            client: Client::builder()
+                .no_proxy()
+                .timeout(Duration::from_secs(10))
+                .build()?,
+        })
+    }
+
     #[cfg(test)]
     pub(crate) async fn start_cpu(
         bundle: &VerifiedBundle,

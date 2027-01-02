@@ -1076,6 +1076,44 @@ fn require_shared_context(tokens: usize, max: usize, shared: bool) -> Result<()>
     Ok(())
 }
 
+async fn local_completion(
+    engine: &mut ExternalProcess,
+    tx: &Sender<Event>,
+    request: Value,
+    limit: usize,
+) -> Result<(Value, Vec<u64>)> {
+    let terminal = tokio::select! {
+        biased;
+        () = tx.closed() => bail!("client disconnected"),
+        result = engine.call("completion", Some(request)) => result?,
+    };
+    ensure!(!tx.is_closed(), "client disconnected");
+    ensure!(
+        terminal["stop"] == true,
+        "invalid official nonstream completion terminal"
+    );
+    ensure!(
+        terminal["content"].is_string(),
+        "official nonstream completion content missing"
+    );
+    let ids = terminal["tokens"]
+        .as_array()
+        .context("official nonstream completion sampled IDs missing")?;
+    ensure!(
+        ids.len() <= limit,
+        "official engine exceeded requested token limit"
+    );
+    let generated = ids
+        .iter()
+        .map(|id| {
+            id.as_u64()
+                .filter(|n| engine.valid_token(*n))
+                .context("invalid official sampled ID")
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok((terminal, generated))
+}
+
 async fn generate(engine: &mut ExternalProcess, j: &Job) -> Result<Value> {
     let b = &j.body;
     let o = &j.options;
@@ -1133,53 +1171,77 @@ async fn generate(engine: &mut ExternalProcess, j: &Job) -> Result<Value> {
     let mut request = o.completion_options(&b["format"])?;
     request["prompt"] = json!(tokens);
     request["n_predict"] = json!(limit);
-    request["stream"] = json!(true);
+    let local_nonstream = j.shared.is_none() && b["stream"] == false;
+    request["stream"] = json!(!local_nonstream);
     request["cache_prompt"] = json!(false);
     request["return_tokens"] = json!(true);
     let mut generated = Vec::new();
     let fixed_shared = j.shared.is_some() && crate::qwen_profile::fixed(&j.model.digest);
     let mut visible_guard = fixed_shared.then(crate::qwen_profile::VisibleGuard::default);
     let mut visible_text = String::new();
-    let terminal = engine
-        .completion_stream(request, |v| {
-            ensure!(!j.tx.is_closed(), "client disconnected");
-            if let Some(ids) = v["tokens"].as_array() {
-                for id in ids {
-                    let n = id
-                        .as_u64()
-                        .filter(|x| *x <= i32::MAX as u64)
-                        .context("invalid generated token ID")?;
-                    ensure!(
-                        generated.len() < limit,
-                        "official engine exceeded requested token limit"
-                    );
-                    generated.push(n);
-                }
-            }
-            if let Some(delta) = v["content"].as_str().filter(|s| !s.is_empty()) {
-                let text = match &mut visible_guard {
-                    Some(guard) => guard.push(delta)?,
-                    None => delta.to_owned(),
-                };
-                if !text.is_empty() {
-                    if fixed_shared {
-                        crate::qwen_profile::append_visible_text(&mut visible_text, &text)?;
+    let terminal = if local_nonstream {
+        let (terminal, ids) = local_completion(engine, &j.tx, request, limit).await?;
+        generated = ids;
+        terminal
+    } else {
+        engine
+            .completion_stream(request, |v| {
+                ensure!(!j.tx.is_closed(), "client disconnected");
+                if let Some(ids) = v["tokens"].as_array() {
+                    for id in ids {
+                        let n = id
+                            .as_u64()
+                            .filter(|x| *x <= i32::MAX as u64)
+                            .context("invalid generated token ID")?;
+                        ensure!(
+                            generated.len() < limit,
+                            "official engine exceeded requested token limit"
+                        );
+                        generated.push(n);
                     }
-                    post(&j.tx, Event::Text(text))?;
                 }
-            }
-            Ok(())
-        })
-        .await?;
+                if let Some(delta) = v["content"].as_str().filter(|s| !s.is_empty()) {
+                    let text = match &mut visible_guard {
+                        Some(guard) => guard.push(delta)?,
+                        None => delta.to_owned(),
+                    };
+                    if !text.is_empty() {
+                        if fixed_shared {
+                            crate::qwen_profile::append_visible_text(&mut visible_text, &text)?;
+                        }
+                        post(&j.tx, Event::Text(text))?;
+                    }
+                }
+                Ok(())
+            })
+            .await?
+    };
     ensure!(
         terminal["truncated"] == false,
         "official engine truncated the context unexpectedly"
     );
-    ensure!(
-        terminal["tokens_evaluated"].as_u64() == Some(n_prompt as u64)
-            && terminal["tokens_predicted"].as_u64() == Some(generated.len() as u64),
-        "official completion token accounting mismatch"
-    );
+    let evaluated = terminal["tokens_evaluated"].as_u64();
+    let predicted = terminal["tokens_predicted"].as_u64();
+    if local_nonstream {
+        let observation =
+            |count: Option<u64>| count.map_or_else(|| "null".to_owned(), |n| n.to_string());
+        ensure!(
+            evaluated == Some(n_prompt as u64),
+            "official completion prompt count mismatch: expected {n_prompt}, observed {}",
+            observation(evaluated)
+        );
+        ensure!(
+            predicted == Some(generated.len() as u64),
+            "official completion sampled count mismatch: expected {}, observed {}",
+            generated.len(),
+            observation(predicted)
+        );
+    } else {
+        ensure!(
+            evaluated == Some(n_prompt as u64) && predicted == Some(generated.len() as u64),
+            "official completion token accounting mismatch"
+        );
+    }
     let stop = terminal["stop_type"]
         .as_str()
         .context("invalid official completion stop reason")?;
@@ -1198,6 +1260,15 @@ async fn generate(engine: &mut ExternalProcess, j: &Job) -> Result<Value> {
     let mut metrics = json!({"done_reason":reason,"prompt_eval_count":n_prompt,
         "prompt_eval_duration":duration_from_ms(&terminal["timings"]["prompt_ms"])?,
         "eval_count":generated.len(),"eval_duration":duration_from_ms(&terminal["timings"]["predicted_ms"])?});
+    if local_nonstream {
+        ensure!(!j.tx.is_closed(), "client disconnected");
+        let text = terminal["content"]
+            .as_str()
+            .context("official nonstream completion content missing")?;
+        if !text.is_empty() {
+            post(&j.tx, Event::Text(text.to_owned()))?;
+        }
+    }
     if fixed_shared {
         // The engine has already returned and its sampled-ID counter was
         // verified above. Re-encode only the exact complete visible text with
@@ -1218,6 +1289,287 @@ async fn generate(engine: &mut ExternalProcess, j: &Job) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    fn completion_job(stream: bool, shared: Option<SharedJob>) -> (Job, Receiver<Event>) {
+        let (tx, rx) = channel(32);
+        let body = json!({"prompt":"Summarize practical ways to keep computers cool. Test sequence 1588.",
+            "stream":stream,"think":false,"keep_alive":"5m",
+            "options":{"num_gpu":-1,"num_predict":64,"temperature":0,"seed":0,"num_ctx":1024}});
+        let model = Model {
+            name: "fixture:latest".to_owned(),
+            digest: "synthetic-model-pin".to_owned(),
+            ..Default::default()
+        };
+        let options = Options::parse(&model.parameters, &body["options"]).unwrap();
+        (
+            Job {
+                model,
+                path: PathBuf::new(),
+                body,
+                options,
+                gpu_offload_supported: true,
+                embed: false,
+                idle: Some(Duration::from_secs(300)),
+                tx,
+                start: Instant::now(),
+                ticket: None,
+                _local_deployment: None,
+                shared,
+                verified_hold: None,
+            },
+            rx,
+        )
+    }
+
+    #[cfg(unix)]
+    fn complete_fixture() -> Value {
+        json!({"content":"🌡","tokens":[201,202,203],"stop":true,
+            "tokens_predicted":3,"tokens_evaluated":3,"truncated":false,"stop_type":"eos",
+            "timings":{"prompt_ms":1.0,"predicted_ms":2.0}})
+    }
+
+    #[cfg(unix)]
+    async fn completion_fixture(
+        full: Value,
+        pause: bool,
+    ) -> (
+        ExternalProcess,
+        tokio::task::JoinHandle<()>,
+        Arc<Mutex<Vec<bool>>>,
+        Arc<tokio::sync::Notify>,
+    ) {
+        use axum::{Json, Router, response::IntoResponse, routing::post};
+        use std::fmt::Write as _;
+        let modes = Arc::new(Mutex::new(Vec::new()));
+        let started = Arc::new(tokio::sync::Notify::new());
+        let observed = modes.clone();
+        let signal = started.clone();
+        let app = Router::new()
+            .route(
+                "/apply-template",
+                post(|Json(b): Json<Value>| async move {
+                    assert_eq!(b["chat_template_kwargs"]["enable_thinking"], false);
+                    assert_eq!(
+                        b["messages"][0]["content"],
+                        "Summarize practical ways to keep computers cool. Test sequence 1588."
+                    );
+                    Json(json!({"prompt":"fixture prompt"}))
+                }),
+            )
+            .route(
+                "/tokenize",
+                post(|Json(b): Json<Value>| async move {
+                    assert_eq!(b["content"], "fixture prompt");
+                    Json(json!({"tokens":[10,11,12]}))
+                }),
+            )
+            .route(
+                "/completion",
+                post(move |Json(b): Json<Value>| {
+                    let full = full.clone();
+                    let observed = observed.clone();
+                    let signal = signal.clone();
+                    async move {
+                        let stream = b["stream"].as_bool().unwrap();
+                        observed.lock().unwrap().push(stream);
+                        signal.notify_one();
+                        assert_eq!(b["prompt"], json!([10, 11, 12]));
+                        assert_eq!(b["return_tokens"], true);
+                        assert_eq!(b["cache_prompt"], false);
+                        assert_eq!(b["temperature"], 0.0);
+                        assert_eq!(b["seed"], 0);
+                        assert_eq!(b["n_predict"], 64);
+                        if pause {
+                            tokio::time::sleep(Duration::from_secs(5)).await;
+                        }
+                        if stream {
+                            let terminal = json!({"content":"","tokens":[],"stop":true,
+                            "tokens_predicted":3,"tokens_evaluated":3,"truncated":false,
+                            "stop_type":"eos","timings":{"prompt_ms":1.0,"predicted_ms":2.0}});
+                            let events = [
+                                json!({"content":"🌡","tokens":[202],"stop":false,
+                                "tokens_predicted":2,"tokens_evaluated":3}),
+                                json!({"content":"","tokens":[203],"stop":false,
+                                "tokens_predicted":3,"tokens_evaluated":3}),
+                                terminal,
+                            ];
+                            let mut s = String::new();
+                            for v in events {
+                                write!(&mut s, "data: {v}\n\n").unwrap();
+                            }
+                            ([("content-type", "text/event-stream")], s).into_response()
+                        } else {
+                            Json(full).into_response()
+                        }
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/", listener.local_addr().unwrap())
+            .parse()
+            .unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let engine = ExternalProcess::synthetic_loopback_fixture(base).unwrap();
+        (engine, server, modes, started)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn nonstream_completion_preserves_full_sampled_ids() {
+        let (mut engine, server, modes, _) = completion_fixture(complete_fixture(), false).await;
+        let (job, mut rx) = completion_job(false, None);
+        let result = generate(&mut engine, &job).await;
+        engine.stop().await.unwrap();
+        server.abort();
+        let observed = modes.lock().unwrap().clone();
+        let metrics = result.unwrap();
+        assert_eq!(observed, vec![false]);
+        assert_eq!(metrics["eval_count"], 3);
+        assert_eq!(metrics["prompt_eval_count"], 3);
+        assert_eq!(metrics["context"], json!([10, 11, 12, 201, 202, 203]));
+        assert!(matches!(rx.try_recv(), Ok(Event::Text(t)) if t=="🌡"));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn nonstream_rejects_unproven_completion_before_emitting_content() {
+        let cases = [
+            ("tokens", json!(null), "sampled IDs missing"),
+            (
+                "tokens",
+                json!([201, 202]),
+                "sampled count mismatch: expected 2, observed 3",
+            ),
+            (
+                "tokens",
+                json!([201, 202, 1000]),
+                "invalid official sampled ID",
+            ),
+            (
+                "tokens",
+                json!([201, 202, 203.5]),
+                "invalid official sampled ID",
+            ),
+            (
+                "tokens",
+                json!(vec![201; 65]),
+                "exceeded requested token limit",
+            ),
+            (
+                "tokens_predicted",
+                json!("secret-like-invalid-value"),
+                "sampled count mismatch: expected 3, observed null",
+            ),
+            (
+                "tokens_predicted",
+                json!(4),
+                "sampled count mismatch: expected 3, observed 4",
+            ),
+            (
+                "tokens_evaluated",
+                json!(null),
+                "prompt count mismatch: expected 3, observed null",
+            ),
+            (
+                "tokens_evaluated",
+                json!(4),
+                "prompt count mismatch: expected 3, observed 4",
+            ),
+            (
+                "stop",
+                json!(false),
+                "invalid official nonstream completion terminal",
+            ),
+            (
+                "stop_type",
+                json!("other"),
+                "invalid official completion stop reason",
+            ),
+            (
+                "truncated",
+                json!(true),
+                "truncated the context unexpectedly",
+            ),
+            (
+                "truncated",
+                json!(null),
+                "truncated the context unexpectedly",
+            ),
+            (
+                "content",
+                json!(null),
+                "nonstream completion content missing",
+            ),
+            (
+                "timings",
+                json!({"prompt_ms":-1,"predicted_ms":2}),
+                "timing",
+            ),
+        ];
+        for (field, value, expected) in cases {
+            let mut full = complete_fixture();
+            full[field] = value;
+            let (mut engine, server, modes, _) = completion_fixture(full, false).await;
+            let (job, mut rx) = completion_job(false, None);
+            let result = generate(&mut engine, &job).await;
+            engine.stop().await.unwrap();
+            server.abort();
+            let err = result.unwrap_err().to_string();
+            assert!(err.contains(expected), "{field}: {err}");
+            assert!(!err.contains("secret-like-invalid-value"));
+            assert_eq!(*modes.lock().unwrap(), vec![false]);
+            assert!(rx.try_recv().is_err(), "{field}: emitted unproven content");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn streaming_and_shared_completion_keep_strict_sampled_id_contract() {
+        let shared = SharedJob {
+            epoch: 1,
+            ready: true,
+            embedding_input_cap: None,
+        };
+        for (stream, worker) in [(true, None), (false, Some(shared)), (true, Some(shared))] {
+            let (mut engine, server, modes, _) =
+                completion_fixture(complete_fixture(), false).await;
+            let (job, _rx) = completion_job(stream, worker);
+            let result = generate(&mut engine, &job).await;
+            engine.stop().await.unwrap();
+            server.abort();
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                "official completion token accounting mismatch"
+            );
+            assert_eq!(*modes.lock().unwrap(), vec![true]);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn disconnected_nonstream_completion_stops_waiting_without_replay() {
+        let (mut engine, server, modes, started) =
+            completion_fixture(complete_fixture(), true).await;
+        let (job, rx) = completion_job(false, None);
+        let dropper = tokio::spawn(async move {
+            started.notified().await;
+            drop(rx);
+        });
+        let result =
+            tokio::time::timeout(Duration::from_secs(3), generate(&mut engine, &job)).await;
+        engine.stop().await.unwrap();
+        server.abort();
+        dropper.abort();
+        assert_eq!(
+            result.unwrap().unwrap_err().to_string(),
+            "client disconnected"
+        );
+        assert_eq!(*modes.lock().unwrap(), vec![false]);
+    }
 
     #[test]
     fn shared_usage_counts_only_successful_ready_engine_terminals() {

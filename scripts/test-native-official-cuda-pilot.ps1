@@ -12,6 +12,7 @@ param(
     [string]$ArchiveDirectory,
     [Parameter(Mandatory=$true)][string]$WorkParent,
     [string]$ExpectedGpuName = 'NVIDIA GeForce RTX 3060',
+    [ValidateSet('rtx3080-10gb-62147')][string]$D20GpuProfile,
     [ValidateSet('cuda13','vulkan')][string]$Backend = 'cuda13',
     [switch]$StartupDiagnosticOnly,
     [switch]$ProductAnswerOnly,
@@ -43,6 +44,11 @@ if ($SharedWorkerOnly -and ($ProductAnswerOnly -or $StartupDiagnosticOnly -or $E
 if ($SharedWorkerOnly -and -not $PSBoundParameters.ContainsKey('SharedThermalLimitC')) { throw 'SharedWorkerOnly requires explicit owner-selected SharedThermalLimitC (50-80)' }
 if (-not $SharedWorkerOnly -and $PSBoundParameters.ContainsKey('SharedThermalLimitC')) { throw 'SharedThermalLimitC requires SharedWorkerOnly' }
 if (-not $ProductAnswerOnly -and -not $SharedWorkerOnly -and [string]::IsNullOrWhiteSpace($Embed)) { throw 'Embed is required for the full pilot' }
+# Explicit owner-authorized device configuration for this D20 run, not a change to the default RTX 3060 pilot.
+if ($D20GpuProfile) {
+    if ($ExpectedGpuName -cne 'NVIDIA GeForce RTX 3080' -or $Backend -cne 'cuda13' -or $ChatProfile -cne 'qwen3-4b-q4km' -or $EnduranceSeconds -notin @(900,86400) -or $StartupDiagnosticOnly -or $ProductAnswerOnly -or $SharedWorkerOnly -or $PSBoundParameters.ContainsKey('ArchiveDirectory')) { throw 'D20 GPU profile requires exact RTX 3080, pinned CUDA13/Qwen3-4B, installed engine, and 900-second or separately approved 24-hour pilot' }
+    if ($DurabilityEvidence -and $ThermalLimitC -ne 75) { throw 'D20 RTX 3080 profile requires the owner-selected 75C thermal guard' }
+}
 function Require([bool]$Condition, [string]$Message) {
     if (-not $Condition) { throw $Message }
 }
@@ -86,6 +92,9 @@ function Device {
     Require ($g.total.Trim() -match '^\d+$' -and $g.used.Trim() -match '^\d+$' -and $g.compute.Trim() -match '^\d+\.\d+$') 'GPU memory/capability not measurable'
     $total=[long]$g.total.Trim(); $used=[long]$g.used.Trim()
     Require ($total -gt 0 -and $used -ge 0 -and $used -le $total) 'Invalid device memory accounting'
+    if ($D20GpuProfile -ceq 'rtx3080-10gb-62147') {
+        Require ($g.name.Trim() -ceq 'NVIDIA GeForce RTX 3080' -and $g.driver.Trim() -ceq '621.47' -and $g.compute.Trim() -ceq '8.6' -and $total -eq 10240) 'Exact independently selected D20 RTX 3080 GPU profile differs'
+    }
     [ordered]@{index=0;name=$g.name.Trim();driver=$g.driver.Trim();compute_capability=$g.compute.Trim();total_mib=$total;used_mib=$used}
 }
 function Vulkan-Identity([string]$Text,[string]$Expected) {
@@ -837,6 +846,19 @@ function Write-DurabilityCheckpoint([string]$Root,[int]$Number,[string]$PriorSha
     try {$stream.Write($bytes,0,$bytes.Length);$stream.Flush($true)} finally {$stream.Dispose()}
     (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()
 }
+# This is an ordinary baseline timing/sensor summary, NOT a full-day watchdog.
+function New-D20BaselineThermalRecord([object[]]$Rows,[double]$Elapsed,[int]$GpuSamples) {
+    Require ($GpuSamples -gt 0 -and $Rows.Count -eq $GpuSamples+1) 'D20 baseline thermal samples must cover initial and every GPU sample'
+    $previous=0.0;$peak=0;$gap=0.0
+    for ($i=0;$i -lt $Rows.Count;$i++) {
+        $row=$Rows[$i];$at=[double]$row.observed_seconds
+        Require (-not [double]::IsNaN($at) -and -not [double]::IsInfinity($at) -and $at -ge $previous -and ($i -eq 0 -or $at -gt $previous) -and $at -le $Elapsed -and $row.temperature_c -is [int] -and $row.temperature_c -ge 0 -and $row.temperature_c -lt 75) 'D20 baseline invalid thermal observation'
+        $peak=[Math]::Max($peak,[int]$row.temperature_c);$gap=[Math]::Max($gap,$at-$previous);$previous=$at
+    }
+    $gap=[Math]::Max($gap,$Elapsed-$previous)
+    Require ($gap -gt 0 -and $gap -le 30.0) 'D20 baseline thermal sampling gap'
+    [ordered]@{limit_c=75;independent_watchdog=$false;observations=$Rows;peak_c=$peak;maximum_gap_seconds=[Math]::Round($gap,3)}
+}
 function Run-GpuEndurance([string]$ChatAlias,[string]$EmbedAlias,[int]$Seconds) {
     $chatPid=[int]$script:report.chat.process_id
     $embedPid=[int]$script:report.embedding.process_id
@@ -851,6 +873,9 @@ function Run-GpuEndurance([string]$ChatAlias,[string]$EmbedAlias,[int]$Seconds) 
     $script:report.endurance=[ordered]@{result='incomplete';requested_seconds=$Seconds;completed_cycles=0;start_utc=$wall.ToString('o');scope='continuous isolated physical GPU test; sequential text/embedding, not concurrent production SLA'}
     $checkpointCount=0;$checkpointAt=0.0;$nextCheckpoint=0.0;$checkpointHash=('0'*64)
     $thermal=$null;$peakTemperature=0;$peakPower=$null;$thermalAt=0.0;$maxThermalGap=0.0
+    $d20Baseline=($D20GpuProfile -ceq 'rtx3080-10gb-62147' -and $Seconds -eq 900 -and -not $DurabilityEvidence)
+    $thermalGuarded=($DurabilityEvidence -or $d20Baseline)
+    $baselineThermalRows=New-Object 'System.Collections.Generic.List[object]'
     $checkpointRoot=$null;$identity=$null
     $observations=New-Object 'System.Collections.Generic.List[object]'
     if ($DurabilityEvidence) {
@@ -869,6 +894,11 @@ function Run-GpuEndurance([string]$ChatAlias,[string]$EmbedAlias,[int]$Seconds) 
         $peakPower=$thermal.power_w
         $maxThermalGap=$thermalAt
         $script:report.endurance.initial_thermal=[ordered]@{observed_ms=[Math]::Round($thermalAt*1000,3);temperature_c=[int]$thermal.temperature_c;power_w=$thermal.power_w}
+    } elseif ($d20Baseline) {
+        $thermal=Read-DurabilityThermal 75
+        $thermalAt=$clock.Elapsed.TotalSeconds
+        Require ($thermalAt -le 30.0) 'D20 baseline initial thermal sampling gap'
+        $baselineThermalRows.Add([ordered]@{observed_seconds=[Math]::Round($thermalAt,3);temperature_c=[int]$thermal.temperature_c})
     }
     do {
         $cycle++
@@ -877,8 +907,8 @@ function Run-GpuEndurance([string]$ChatAlias,[string]$EmbedAlias,[int]$Seconds) 
         $budget=0
         if ($DurabilityEvidence) {
             $request.think=$false
-            $budget=Get-DurabilityRequestBudget $clock.Elapsed.TotalSeconds $thermalAt
         }
+        if ($thermalGuarded) { $budget=Get-DurabilityRequestBudget $clock.Elapsed.TotalSeconds $thermalAt }
         $chatResult=Json-Api '/api/generate' $request -DeadlineMilliseconds $budget
         $t.Stop()
         Require ($chatResult.done -eq $true -and -not [string]::IsNullOrWhiteSpace($chatResult.response) -and $chatResult.eval_count -gt 0 -and $chatResult.eval_duration -gt 0 -and $chatResult.prompt_eval_count -gt 0) 'GPU endurance text/token timing missing'
@@ -897,7 +927,7 @@ function Run-GpuEndurance([string]$ChatAlias,[string]$EmbedAlias,[int]$Seconds) 
             Require (([double]$chatResult.eval_duration/1000000.0) -le ($chatWall+2.0)) 'Durability engine decode duration exceeds measured request wall time'
         }
         $t.Restart()
-        $budget=if ($DurabilityEvidence) { Get-DurabilityRequestBudget $clock.Elapsed.TotalSeconds $thermalAt } else {0}
+        $budget=if ($thermalGuarded) { Get-DurabilityRequestBudget $clock.Elapsed.TotalSeconds $thermalAt } else {0}
         $vectorResult=Json-Api '/api/embed' @{model=$EmbedAlias;input=@("Local GPU endurance sequence $cycle","Fixed vector test $cycle");truncate=$false;keep_alive='5m';options=@{num_gpu=-1;num_ctx=1024}} -DeadlineMilliseconds $budget
         $t.Stop()
         Check-EmbeddingResult $vectorResult
@@ -911,9 +941,9 @@ function Run-GpuEndurance([string]$ChatAlias,[string]$EmbedAlias,[int]$Seconds) 
 
         # Every cycle verifies actual model identity/full GPU layers and both
         # original owned process IDs. Periodically re-measure independent VRAM.
-        $budget=if ($DurabilityEvidence) { Get-DurabilityRequestBudget $clock.Elapsed.TotalSeconds $thermalAt } else {0}
+        $budget=if ($thermalGuarded) { Get-DurabilityRequestBudget $clock.Elapsed.TotalSeconds $thermalAt } else {0}
         $chatLayers=Check-Resident $ChatAlias $script:chatPin ([int]$script:report.chat.gpu_layers) -ObserveLayers:$DurabilityEvidence -DeadlineMilliseconds $budget
-        $budget=if ($DurabilityEvidence) { Get-DurabilityRequestBudget $clock.Elapsed.TotalSeconds $thermalAt } else {0}
+        $budget=if ($thermalGuarded) { Get-DurabilityRequestBudget $clock.Elapsed.TotalSeconds $thermalAt } else {0}
         $embedLayers=Check-Resident $EmbedAlias $script:embedPin ([int]$script:report.embedding.gpu_layers) -ObserveLayers:$DurabilityEvidence -DeadlineMilliseconds $budget
         $children=@(Children)
         Require ($children.Count -eq 2 -and $chatPid -in $children -and $embedPid -in $children) 'GPU endurance owned process continuity lost'
@@ -935,6 +965,14 @@ function Run-GpuEndurance([string]$ChatAlias,[string]$EmbedAlias,[int]$Seconds) 
                 }
                 $gpuRow=[ordered]@{observed_ms=[Math]::Round($thermalAt*1000,3);temperature_c=[int]$thermal.temperature_c;power_w=$thermal.power_w;
                     chat_dedicated_bytes=[long]$chatMemory.dedicated_bytes;embed_dedicated_bytes=[long]$embedMemory.dedicated_bytes;device_used_mib=[long]$device.used_mib}
+            } elseif ($d20Baseline) {
+                Check-DurabilityDevice $script:report.device_before $device
+                Require ($clock.Elapsed.TotalSeconds-$thermalAt -le 30.0) 'D20 baseline thermal sampling gap'
+                $thermal=Read-DurabilityThermal 75
+                $nowThermal=$clock.Elapsed.TotalSeconds
+                Require ($nowThermal-$thermalAt -le 30.0) 'D20 baseline thermal sampling gap'
+                $thermalAt=$nowThermal
+                $baselineThermalRows.Add([ordered]@{observed_seconds=[Math]::Round($thermalAt,3);temperature_c=[int]$thermal.temperature_c})
             }
             $nextSample=$clock.Elapsed.TotalSeconds+15
         }
@@ -975,6 +1013,10 @@ function Run-GpuEndurance([string]$ChatAlias,[string]$EmbedAlias,[int]$Seconds) 
     Require ($cycle -gt 0 -and $samples -gt 0 -and $last -ge $Seconds) 'Incomplete GPU endurance'
     if ($DurabilityEvidence) {
         Require ($checkpointCount -ge [Math]::Ceiling($Seconds/75.0) -and $checkpointAt -ge $Seconds -and $checkpointHash -cmatch '^[0-9a-f]{64}$' -and $observations.Count -eq 0) 'Incomplete durability evidence chain'
+    }
+    if ($d20Baseline) {
+        Require ($last-$thermalAt -le 30.0) 'D20 baseline final thermal sampling gap'
+        $script:report.endurance.d20_baseline_thermal=New-D20BaselineThermalRecord ($baselineThermalRows.ToArray()) ([Math]::Round($last,3)) $samples
     }
     $clock.Stop()
     $script:report.endurance.result='pass'
@@ -1311,6 +1353,7 @@ $work=Join-Path $parent ($workPrefix+[DateTime]::UtcNow.ToString('yyyyMMdd-HHmms
 [IO.Directory]::CreateDirectory($work) | Out-Null
 $report=[ordered]@{result='fail';scope='native Windows physical GPU pilot only, no WAN, production, durability or release claim';source_sha=$SourceSha;binary_sha256=$BinarySha256;weights=@{chat=$chatPin;embed=$embedPin};engine=@{kind='official-llama.cpp';tag='b13799';backend=$Backend};start_utc=[DateTime]::UtcNow.ToString('o')}
 if ($DurabilityEvidence) { $report.scope='native Windows isolated 24-hour physical GPU durability; no WAN, concurrent production SLA or release claim' }
+if ($D20GpuProfile) { $report.d20_gpu_profile=$D20GpuProfile }
 if ($ProductAnswerOnly) {
     $report.scope='native Windows physical GPU product-answer-only; no new endurance, embedding, WAN, or release claim'
     $report.weights=@{chat=$chatPin}
@@ -1365,6 +1408,12 @@ try {
     Require (-not [string]::IsNullOrEmpty($smi)) 'Trusted local NVIDIA tooling not found'
     $report.device_before=Device
     if ($DurabilityEvidence) { $report.durability_thermal_preflight=Read-DurabilityThermal $ThermalLimitC }
+    elseif ($D20GpuProfile) {
+        # The baseline has a real thermal preflight and periodic thermal
+        # sampling in the endurance loop, but no independent watchdog.
+        # Owner must actively monitor 75C throughout.
+        $null=Read-DurabilityThermal 75
+    }
     if ($Backend -eq 'vulkan') {
         $report.engine.physical_device=Probe-Vulkan
     }

@@ -33,6 +33,14 @@ impl Kind {
     }
 }
 
+fn resolve_completion_stream(kind: Kind, body: &mut Value, shared: bool) -> bool {
+    let stream = body["stream"].as_bool().unwrap_or(kind.native());
+    if !shared {
+        body["stream"] = json!(stream);
+    }
+    stream
+}
+
 fn openai_input(kind: Kind, b: &mut Value) -> Result<()> {
     ensure!(b["n"].is_null() || b["n"] == 1, "only n=1 is supported");
     ensure!(
@@ -172,7 +180,6 @@ async fn infer_with_consent(
         }
         _ => bail!("unsupported endpoint"),
     };
-    let stream = b["stream"].as_bool().unwrap_or(kind.native());
     let include_usage = b["stream_options"]["include_usage"] == true;
     match kind {
         Kind::Other(extra) => compat::prepare(extra, &mut b)?,
@@ -226,6 +233,7 @@ async fn infer_with_consent(
             "use the chat endpoint for messages"
         );
     }
+    let stream = resolve_completion_stream(kind, &mut b, shared.is_some());
     let shared_visible_required = shared.is_some() && crate::qwen_profile::fixed(&m.digest);
     let mut rx = if let Some(epoch) = shared {
         app.engine.submit_shared(m, weights, b, epoch)?
@@ -693,6 +701,32 @@ mod tests {
         let failed = wire.part(Event::Done(missing));
         assert!(failed.contains("missing verified shared visible token observation"));
         assert!(!failed.contains("completion_tokens"));
+    }
+
+    #[test]
+    fn ordinary_completion_stream_defaults_and_explicit_modes() {
+        for (kind, expected) in [
+            (Kind::Generate, true),
+            (Kind::Chat, true),
+            (Kind::OpenChat, false),
+            (Kind::OpenText, false),
+        ] {
+            let mut body = json!({});
+            assert_eq!(resolve_completion_stream(kind, &mut body, false), expected);
+            assert_eq!(body["stream"], expected);
+            for explicit in [false, true] {
+                let mut body = json!({"stream":explicit});
+                assert_eq!(resolve_completion_stream(kind, &mut body, false), explicit);
+                assert_eq!(body["stream"], explicit);
+            }
+        }
+        let mut shared = json!({});
+        assert!(!resolve_completion_stream(
+            Kind::OpenChat,
+            &mut shared,
+            true
+        ));
+        assert!(!shared.as_object().unwrap().contains_key("stream"));
     }
 
     #[test]
