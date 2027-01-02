@@ -835,27 +835,12 @@ fn selection_bytes(label: &str) -> Vec<u8> {
     .into_bytes()
 }
 
-fn selection_from_guard(guard: &PrivateDir) -> Result<Option<(u64, String)>> {
-    let (_, Some(generation)) = committed_generations(&guard.path, "choice-", "record")? else {
-        return Ok(None);
-    };
-    let mut bytes = Vec::new();
-    open_private_file(&selection_path(&guard.path, generation, "record"))?
-        .take(257)
-        .read_to_end(&mut bytes)?;
-    let label = ["default", "cpu", "cuda13", "vulkan"]
-        .into_iter()
-        .find(|label| selection_bytes(label) == bytes)
-        .context("invalid engine startup selection")?;
-    let mut marker = String::new();
-    open_private_file(&selection_path(&guard.path, generation, "commit"))?
-        .take(66)
-        .read_to_string(&mut marker)?;
-    ensure!(
-        marker == format!("{:x}\n", Sha256::digest(&bytes)),
-        "engine startup selection integrity mismatch"
-    );
-    Ok(Some((generation, label.to_owned())))
+mod startup_commit;
+
+fn selection_from_guard(guard: &startup_commit::StartupDirectory) -> Result<Option<(u64, String)>> {
+    startup_commit::committed(guard)?
+        .map(|(generation, record)| Ok((generation, record.legacy()?)))
+        .transpose()
 }
 
 pub(super) fn startup_selection(root: &Path) -> Result<Option<(u64, String)>> {
@@ -864,34 +849,21 @@ pub(super) fn startup_selection(root: &Path) -> Result<Option<(u64, String)>> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e.into()),
     }
-    let guard = open_private_dir(root, false)?;
+    let guard = startup_commit::open_startup_directory(root, false)?;
     selection_from_guard(&guard)
 }
 
 pub(super) struct PreparedStartupSelection {
-    guard: PrivateDir,
+    guard: startup_commit::StartupDirectory,
     generation: u64,
     label: String,
-    marker: Option<Vec<u8>>,
+    pending: bool,
 }
 
 impl PreparedStartupSelection {
     pub(super) fn preflight(&self) -> Result<()> {
-        if self.marker.is_some() {
-            let record = selection_path(&self.guard.path, self.generation, "record");
-            let mut bytes = Vec::new();
-            open_private_file(&record)?
-                .take(257)
-                .read_to_end(&mut bytes)?;
-            ensure!(
-                bytes == selection_bytes(&self.label),
-                "staged startup selection changed"
-            );
-            let (highest, _) = committed_generations(&self.guard.path, "choice-", "record")?;
-            ensure!(
-                highest == self.generation,
-                "concurrent startup selection changed before publication"
-            );
+        if self.pending {
+            startup_commit::preflight(&self.guard, self.generation, &selection_bytes(&self.label))?;
         } else {
             ensure!(
                 selection_from_guard(&self.guard)? == Some((self.generation, self.label.clone())),
@@ -902,25 +874,10 @@ impl PreparedStartupSelection {
     }
 
     pub(super) fn publish(self) -> Result<u64> {
-        if let Some(marker) = self.marker {
-            let record = selection_path(&self.guard.path, self.generation, "record");
-            let mut staged = open_private_file(&record)?;
-            let mut bytes = Vec::new();
-            (&mut staged).take(257).read_to_end(&mut bytes)?;
-            ensure!(
-                bytes == selection_bytes(&self.label),
-                "staged startup selection changed"
-            );
-            let (highest, _) = committed_generations(&self.guard.path, "choice-", "record")?;
-            ensure!(
-                highest == self.generation,
-                "concurrent startup selection changed before publication"
-            );
-            write_private_new(
-                &selection_path(&self.guard.path, self.generation, "commit"),
-                &marker,
-            )?;
-            drop(staged);
+        let lock = startup_commit::GenerationLock::open(&self.guard)?;
+        self.preflight()?;
+        if self.pending {
+            lock.publish(&self.guard, self.generation, &selection_bytes(&self.label))?;
         }
         ensure!(
             selection_from_guard(&self.guard)? == Some((self.generation, self.label)),
@@ -938,43 +895,34 @@ pub(super) fn prepare_startup_selection(
         matches!(label, "default" | "cpu" | "cuda13" | "vulkan"),
         "unknown startup backend"
     );
-    let guard = private_dir(root)?;
-    let (highest, _) = committed_generations(&guard.path, "choice-", "record")?;
+    let guard = startup_commit::open_startup_directory(root, true)?;
+    let lock = startup_commit::GenerationLock::open(&guard)?;
     match selection_from_guard(&guard) {
         Ok(Some((generation, current))) if current == label => {
             return Ok(PreparedStartupSelection {
                 guard,
                 generation,
                 label: label.to_owned(),
-                marker: None,
+                pending: false,
             });
         }
         Ok(_) => {}
-        // Explicit reset can recover a damaged committed record without
-        // deleting it. Unknown entries/reparse points/ACL errors are still
-        // rejected by the separate inventory and private-directory checks.
+        Err(error)
+            if error
+                .downcast_ref::<startup_commit::GroupReadersUnavailable>()
+                .is_some() =>
+        {
+            return Err(error);
+        }
         Err(_) if label == "default" => {}
         Err(error) => return Err(error),
     }
-    ensure!(
-        highest < 1024,
-        "engine startup selection generation limit reached"
-    );
-    let generation = highest + 1;
-    let bytes = selection_bytes(label);
-    let record = selection_path(&guard.path, generation, "record");
-    write_private_new(&record, &bytes)?;
-    let mut reloaded = Vec::new();
-    open_private_file(&record)?
-        .take(257)
-        .read_to_end(&mut reloaded)?;
-    ensure!(reloaded == bytes, "startup selection readback mismatch");
-    let marker = format!("{:x}\n", Sha256::digest(&bytes)).into_bytes();
+    let generation = lock.reserve(&guard, &selection_bytes(label))?;
     Ok(PreparedStartupSelection {
         guard,
         generation,
         label: label.to_owned(),
-        marker: Some(marker),
+        pending: true,
     })
 }
 
