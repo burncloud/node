@@ -242,7 +242,7 @@ pub(crate) struct AuthorizedCudaStage {
     selection: peer::PreparedStartupSelection,
 }
 pub(crate) struct AuthorizedEngineHold {
-    root: PathBuf,
+    verified: VerifiedBundle,
     #[cfg(windows)]
     members: Vec<crate::store::worker_hold::PrivateReadHold>,
 }
@@ -257,14 +257,14 @@ impl AuthorizedEngineHold {
             .collect::<Result<Vec<_>>>()?;
         let verified = VerifiedBundle::verify(root, record, backend)?;
         Ok(Self {
-            root: verified.root,
+            verified,
             #[cfg(windows)]
             members,
         })
     }
 
     pub(crate) fn verify(&self) -> Result<()> {
-        let metadata = fs::symlink_metadata(&self.root)?;
+        let metadata = fs::symlink_metadata(&self.verified.root)?;
         ensure!(
             metadata.is_dir() && !metadata.file_type().is_symlink(),
             "verified bundle root changed"
@@ -274,6 +274,15 @@ impl AuthorizedEngineHold {
             member.verify()?;
         }
         Ok(())
+    }
+    #[cfg(any(windows, test))]
+    fn verify_cuda13(&self) -> Result<()> {
+        ensure!(
+            self.verified.backend_label() == "cuda13",
+            "group engine backend changed"
+        );
+        self.verify()?;
+        self.verified.recheck_inventory()
     }
     #[cfg(windows)]
     fn rename_bundle(
@@ -383,7 +392,8 @@ impl AuthorizedCudaStage {
         {
             storage.version.verify()?;
             ensure!(
-                hold.root
+                hold.verified
+                    .root
                     .parent()
                     .context("missing installed engine parent")?
                     .canonicalize()?
@@ -2947,6 +2957,74 @@ fn prepare_install(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn group_bundle_preflight_rejects_unexpected_inventory_without_launching() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?.join("bundle");
+        #[cfg(windows)]
+        {
+            drop(cigar_windows_ipc::PrivateStorageDirectory::open(
+                &root, true,
+            )?);
+        }
+        #[cfg(not(windows))]
+        fs::create_dir(&root)?;
+        let members = [
+            (
+                "fixture-server.exe",
+                b"synthetic executable, never run".as_slice(),
+            ),
+            (
+                "fixture-library.dll",
+                b"synthetic library, never load".as_slice(),
+            ),
+        ];
+        let record = BundleRecord {
+            executable: members[0].0.into(),
+            entries: members
+                .iter()
+                .map(|(name, bytes)| Entry {
+                    path: (*name).into(),
+                    bytes: Some(bytes.len() as u64),
+                    sha256: Some(hex::encode(Sha256::digest(bytes))),
+                    symlink: None,
+                })
+                .collect(),
+        };
+        for (name, bytes) in members {
+            fs::write(root.join(name), bytes)?;
+        }
+        let hold = AuthorizedEngineHold::open(&root, record.clone(), Backend::Cuda13)?;
+        hold.verify_cuda13()?;
+        let additional = root.join("unexpected.dll");
+        // The underlying native directory hold may itself prevent creation.
+        // If an added member can appear, the final exact inventory must reject it.
+        let added = fs::write(&additional, b"never load");
+        #[cfg(unix)]
+        ensure!(added.is_ok(), "could not create synthetic inventory change");
+        if added.is_ok() {
+            assert!(
+                hold.verify_cuda13()
+                    .unwrap_err()
+                    .to_string()
+                    .contains("bundle layout changed")
+            );
+            assert_eq!(fs::read(&additional)?, b"never load");
+        } else {
+            hold.verify_cuda13()?;
+            assert!(!additional.exists());
+        }
+        for (name, bytes) in members {
+            assert_eq!(fs::read(root.join(name))?, bytes);
+        }
+        drop(hold);
+        if additional.exists() {
+            // Leave the untrusted extra member in place; a new hold must also refuse.
+            assert!(AuthorizedEngineHold::open(&root, record, Backend::Cuda13).is_err());
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn daemon_root_startup_does_not_reuse_another_roots_group() -> Result<()> {
         let temp = tempfile::tempdir()?;

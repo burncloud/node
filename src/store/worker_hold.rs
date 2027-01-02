@@ -195,6 +195,10 @@ impl PublicationDirectory {
         &self.path
     }
 
+    pub(crate) fn held_identity(&self) -> (u64, u64) {
+        self.identity
+    }
+
     pub(crate) fn verify(&self) -> Result<()> {
         let private = cigar_windows_ipc::PrivateStorageDirectory::open(&self.path, false)?;
         let current = Self::pin(private.path())?;

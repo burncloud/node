@@ -380,3 +380,26 @@ also recheck saved ordinary grants before binding a sender and before
 returning index or piece data, preserving grant files and unrelated shares.
 Standalone owner-source authority and group-aware execution are not enabled
 by this observation.
+
+An immutable group preflight may read the exact already committed metadata
+under the same existing owner generation lock, without creating or repairing
+its storage. It releases that lock before hashing the fixed weight and
+verifying the pinned installed official engine bundle with held private
+resource handles, then reacquires and rechecks the exact root/generation/
+record/marker/witness plus both resource identities. This does not re-download
+or rehash the original archive copies at startup; their identities and
+receipt are separate fields in the group record. This stage exposes no model
+or executable startup and refuses group execution even after successful
+local verification. Synthetic byte and metadata regression fixtures are not
+a positive proof of the physical fixed 4B model or CUDA bundle.
+
+Both local verification phases bind the exact existing lock-file and
+lock-directory identities, not just their byte content. Persistent binding
+of those identities across restarts belongs to the future writer; old
+metadata without that proof cannot authorize group execution.
+Before group execution is enabled, the same typed matched snapshot must reach
+Store and Engine without the ordinary resolver. Off, explicit CPU/Vulkan,
+an alternate CUDA root, or even one explicit Worker override must refuse any
+conflicting group launch before process or network activity while preserving
+ordinary owner settings. The final launch must recheck exact bundle inventory
+and separately validate existing grants and every forwarding boundary.

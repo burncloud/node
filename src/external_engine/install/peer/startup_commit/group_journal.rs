@@ -14,6 +14,7 @@ use std::{
     sync::Arc,
 };
 
+mod group_snapshot;
 mod refusal_witness;
 mod sealed_manifest;
 
@@ -86,10 +87,18 @@ struct JournalObservation {
 /// A typed, root-bound read observation, never permission to run a group.
 pub(crate) struct RootStartupChoice {
     observation: JournalObservation,
+    #[cfg(windows)]
+    journal: GroupJournal,
 }
 
 impl RootStartupChoice {
     pub(crate) fn ordinary_label(self) -> Result<Option<String>> {
+        #[cfg(windows)]
+        if self.observation.generations.group.is_some() {
+            let _snapshot =
+                group_snapshot::VerifiedGroupSnapshot::open(&self.journal, self.observation)?;
+            return Err(super::GroupReadersUnavailable.into());
+        }
         ensure!(
             self.observation.generations.disposition.alias == AliasState::Ordinary
                 && self.observation.generations.group.is_none(),
@@ -197,7 +206,11 @@ impl GroupJournal {
 
     pub(crate) fn startup_choice(&self) -> Result<RootStartupChoice> {
         let observation = self.scan_observing(|| Ok(()))?;
-        Ok(RootStartupChoice { observation })
+        Ok(RootStartupChoice {
+            observation,
+            #[cfg(windows)]
+            journal: self.clone(),
+        })
     }
 
     fn scan_once(&self) -> Result<JournalObservation> {
