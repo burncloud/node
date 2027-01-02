@@ -6,7 +6,6 @@ use super::{
     selection_path,
 };
 use anyhow::{Context, Result, ensure};
-#[cfg(all(unix, test))]
 use sha2::{Digest, Sha256};
 use std::{
     fs,
@@ -15,6 +14,7 @@ use std::{
     sync::Arc,
 };
 
+mod refusal_witness;
 mod sealed_manifest;
 
 pub(crate) const FIXED_ALIAS: &str = "burncloud-qwen3:4b-q4km";
@@ -26,7 +26,7 @@ pub(crate) enum AliasState {
     Uncertain,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Eq, PartialEq)]
 pub(crate) struct Disposition {
     pub(crate) alias: AliasState,
     pub(crate) retain_fixed_weight: bool,
@@ -50,6 +50,26 @@ impl Disposition {
     }
 }
 
+type FileObservation = Option<std::result::Result<[u8; 32], ()>>;
+type ChoiceObservation = (FileObservation, FileObservation);
+
+#[derive(Eq, PartialEq)]
+struct JournalObservation {
+    disposition: Disposition,
+    root_identity: String,
+    journal: Option<(String, (u64, Option<u64>))>,
+    choices: Vec<ChoiceObservation>,
+    witnesses: refusal_witness::WitnessIndex,
+}
+
+fn file_observation(raw: Option<&Result<Vec<u8>>>) -> FileObservation {
+    raw.map(|file| {
+        file.as_ref()
+            .map(|bytes| Sha256::digest(bytes).into())
+            .map_err(|_| ())
+    })
+}
+
 #[derive(Clone)]
 pub(crate) struct GroupJournal(Arc<GroupBinding>);
 
@@ -57,6 +77,7 @@ struct GroupBinding {
     choices: Option<PathBuf>,
     owner_home: Option<(PathBuf, String)>,
     model_root: PathBuf,
+    model_root_identity: Option<String>,
 }
 
 impl GroupJournal {
@@ -70,6 +91,7 @@ impl GroupJournal {
                 .map(|(home, _)| home.join(".burncloud").join("engine-startup")),
             owner_home: home,
             model_root: root.to_path_buf(),
+            model_root_identity: root_identity(root).ok(),
         }))
     }
 
@@ -84,6 +106,7 @@ impl GroupJournal {
             choices: Some(choices.to_path_buf()),
             owner_home: home,
             model_root: root.to_path_buf(),
+            model_root_identity: root_identity(root).ok(),
         }))
     }
 
@@ -93,6 +116,7 @@ impl GroupJournal {
             choices: None,
             owner_home: None,
             model_root: root.to_path_buf(),
+            model_root_identity: root_identity(root).ok(),
         }))
     }
 
@@ -118,40 +142,125 @@ impl GroupJournal {
     }
 
     fn scan(&self) -> Result<Disposition> {
-        let mut result = Disposition::empty();
+        self.scan_observing(|| Ok(()))
+    }
+
+    fn scan_observing(&self, before_recheck: impl FnOnce() -> Result<()>) -> Result<Disposition> {
+        let observation = self.scan_once()?;
+        before_recheck()?;
+        ensure!(
+            self.scan_once()? == observation,
+            "owner journal or model root changed during group inspection"
+        );
+        Ok(observation.disposition)
+    }
+
+    fn scan_once(&self) -> Result<JournalObservation> {
         self.verify_home()?;
+        let root_id = self
+            .0
+            .model_root_identity
+            .as_ref()
+            .context("model root identity unavailable")?;
+        self.verify_observation_root(root_id)?;
         let choices = self
             .0
             .choices
             .as_ref()
             .context("owner startup journal unavailable")?;
-        match fs::symlink_metadata(choices) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                self.verify_home()?;
-                return Ok(result);
-            }
-            Err(e) => return Err(e.into()),
-            Ok(_) => {}
+        let mut observation = JournalObservation {
+            disposition: Disposition::empty(),
+            root_identity: root_id.clone(),
+            journal: None,
+            choices: Vec::new(),
+            witnesses: refusal_witness::WitnessIndex::default(),
+        };
+        if !present(choices)? {
+            ensure!(
+                !refusal_witness::present(&self.0.model_root)?
+                    && !sealed_manifest::present(&self.0.model_root)?,
+                "group state remains without owner journal"
+            );
+            self.verify_observation_root(&observation.root_identity)?;
+            ensure!(
+                !present(choices)?,
+                "owner journal appeared during group inspection"
+            );
+            return Ok(observation);
         }
         let guard = open_startup_directory(choices, false)?;
-        let (highest, _) = committed_generations(&guard.path, "choice-", "record")?;
-        ensure!(highest <= 1024, "group journal generation bound exceeded");
-        let root_id = root_identity(&self.0.model_root).ok();
+        let journal_id = root_identity(&guard.path)?;
+        let (_, owner_id) = self
+            .0
+            .owner_home
+            .as_ref()
+            .context("owner home identity unavailable")?;
+        observation.witnesses =
+            refusal_witness::WitnessIndex::read(&self.0.model_root, owner_id, &guard.path)?;
+        let bounds = committed_generations(&guard.path, "choice-", "record")?;
+        ensure!(bounds.0 <= 1024, "group journal generation bound exceeded");
+        (observation.disposition, observation.choices) = self.scan_generations(
+            &guard.path,
+            bounds.0,
+            &observation.root_identity,
+            observation.witnesses.clone(),
+        )?;
+        ensure!(
+            root_identity(&guard.path)? == journal_id
+                && committed_generations(&guard.path, "choice-", "record")? == bounds,
+            "owner journal changed during group inspection"
+        );
+        observation.journal = Some((journal_id, bounds));
+        self.verify_observation_root(&observation.root_identity)?;
+        Ok(observation)
+    }
+
+    fn verify_observation_root(&self, expected: &str) -> Result<()> {
+        self.verify_home()?;
+        ensure!(
+            root_identity(&self.0.model_root)? == expected,
+            "model root changed during group inspection"
+        );
+        Ok(())
+    }
+
+    fn scan_generations(
+        &self,
+        choices: &Path,
+        highest: u64,
+        root_id: &str,
+        mut witnesses: refusal_witness::WitnessIndex,
+    ) -> Result<(Disposition, Vec<ChoiceObservation>)> {
+        let mut result = Disposition::empty();
+        let mut observed = Vec::new();
         let mut unresolved_legacy = false;
         for generation in 1..=highest {
-            let record_path = selection_path(&guard.path, generation, "record");
-            let marker_path = selection_path(&guard.path, generation, "commit");
-            let record = present(&record_path)?.then(|| read_record(&guard.path, generation));
+            let record_path = selection_path(choices, generation, "record");
+            let marker_path = selection_path(choices, generation, "commit");
+            let record = present(&record_path)?.then(|| read_record(choices, generation));
             let marker = present(&marker_path)?.then(|| read_marker(&marker_path));
+            observed.push((
+                file_observation(record.as_ref()),
+                file_observation(marker.as_ref()),
+            ));
+            let bound_marker = witnesses.observe(
+                generation,
+                record
+                    .as_ref()
+                    .and_then(|record| record.as_ref().ok())
+                    .map(Vec::as_slice),
+                marker
+                    .as_ref()
+                    .and_then(|marker| marker.as_ref().ok())
+                    .map(Vec::as_slice),
+                Some(root_id),
+            );
             match (record, marker) {
                 (None, None) => {}
                 (Some(Ok(bytes)), None) => match Record::decode(&bytes) {
                     Ok(Record::Legacy(_)) => {}
                     Ok(Record::Group(group)) => {
-                        if root_id
-                            .as_ref()
-                            .is_none_or(|id| id == &group.store_identity)
-                        {
+                        if root_id == group.store_identity {
                             result.retain_fixed_weight = true;
                         }
                     }
@@ -171,8 +280,9 @@ impl GroupJournal {
                         classify_commit(
                             record.as_deref(),
                             marker.as_deref(),
-                            root_id.as_deref(),
+                            Some(root_id),
                             &self.0.model_root,
+                            bound_marker,
                             &mut result,
                         );
                     }
@@ -182,8 +292,11 @@ impl GroupJournal {
         if unresolved_legacy {
             result.uncertain();
         }
-        self.verify_home()?;
-        Ok(result)
+        if !witnesses.all_matched() {
+            result.alias = AliasState::Uncertain;
+            result.retain_fixed_weight = true;
+        }
+        Ok((result, observed))
     }
 }
 
@@ -226,6 +339,7 @@ fn classify_commit(
     marker: Option<&[u8]>,
     root: Option<&str>,
     model_root: &Path,
+    witnessed: bool,
     result: &mut Disposition,
 ) {
     let group_record = record.is_some_and(|b| b.starts_with(GROUP_HEADER));
@@ -242,7 +356,7 @@ fn classify_commit(
     {
         match root {
             Some(id) if id == group.store_identity => {
-                if sealed_manifest::read(model_root, group).is_ok() {
+                if witnessed && sealed_manifest::read(model_root, group).is_ok() {
                     result.protect();
                 } else {
                     result.uncertain();
@@ -282,7 +396,7 @@ fn root_identity(path: &Path) -> Result<String> {
 }
 
 #[cfg(test)]
-pub(crate) fn group_fixture(choices: &Path, root: &Path, publish: bool) -> Result<u64> {
+fn group_fixture_record(root: &Path) -> Result<(GroupRecord, crate::store::Model)> {
     use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
     let selection = super::super::super::Selection::for_platform(
         "windows",
@@ -299,7 +413,7 @@ pub(crate) fn group_fixture(choices: &Path, root: &Path, publish: bool) -> Resul
     };
     let group = GroupRecord {
         store_identity: root_identity(root)?,
-        manifest_sha256: sealed_manifest::stage(root, &manifest)?,
+        manifest_sha256: sealed_manifest::canonical_digest(&manifest)?,
         weight_digest: format!("sha256:{}", profile.sha256),
         weight_bytes: profile.bytes,
         archive_sha256: selection
@@ -314,14 +428,76 @@ pub(crate) fn group_fixture(choices: &Path, root: &Path, publish: bool) -> Resul
         activation_id: "a".repeat(64),
         verified_receipt_digest: URL_SAFE_NO_PAD.encode([0x42; 32]),
     };
+    Ok((group, manifest))
+}
+
+#[cfg(test)]
+fn fixture_next_generation(choices: &Path) -> Result<u64> {
+    let (highest, _) = committed_generations(choices, "choice-", "record")?;
+    ensure!(highest < 1024, "fixture group generation bound exceeded");
+    Ok(highest + 1)
+}
+
+#[cfg(test)]
+fn witness_only_fixture(choices: &Path, root: &Path) -> Result<()> {
+    let (group, _) = group_fixture_record(root)?;
+    let guard = super::private_dir(choices)?;
+    let _lock = super::GenerationLock::open(&guard)?;
+    let generation = fixture_next_generation(&guard.path)?;
+    refusal_witness::stage(
+        root,
+        choices.parent().context("fixture owner home")?,
+        &guard.path,
+        generation,
+        &group.encode()?,
+    )
+}
+
+#[cfg(test)]
+fn witnessed_group_fixture(choices: &Path, root: &Path, publish: bool) -> Result<u64> {
+    let (group, manifest) = group_fixture_record(root)?;
     let guard = super::private_dir(choices)?;
     let lock = super::GenerationLock::open(&guard)?;
     let bytes = group.encode()?;
-    let generation = lock.reserve(&guard, &bytes)?;
+    let generation = fixture_next_generation(&guard.path)?;
+    refusal_witness::stage(
+        root,
+        choices.parent().context("fixture owner home")?,
+        &guard.path,
+        generation,
+        &bytes,
+    )?;
+    ensure!(
+        sealed_manifest::stage(root, &manifest)? == group.manifest_sha256,
+        "fixture seal identity changed"
+    );
+    ensure!(
+        lock.reserve(&guard, &bytes)? == generation,
+        "fixture generation changed"
+    );
     if publish {
         lock.publish(&guard, generation, &bytes)?;
     }
     Ok(generation)
+}
+
+#[cfg(test)]
+fn publish_fixture_generation(choices: &Path, generation: u64) -> Result<()> {
+    let guard = super::private_dir(choices)?;
+    let lock = super::GenerationLock::open(&guard)?;
+    let bytes = read_record(&guard.path, generation)?;
+    lock.publish(&guard, generation, &bytes)
+}
+
+#[cfg(test)]
+pub(crate) fn group_fixture(choices: &Path, root: &Path, publish: bool) -> Result<u64> {
+    if publish {
+        return witnessed_group_fixture(choices, root, true);
+    }
+    let (group, _) = group_fixture_record(root)?;
+    let guard = super::private_dir(choices)?;
+    let lock = super::GenerationLock::open(&guard)?;
+    lock.reserve(&guard, &group.encode()?)
 }
 
 #[cfg(test)]
@@ -380,6 +556,63 @@ mod tests {
         fs::create_dir(&a)?;
         fs::create_dir(&b)?;
         Ok((temp, choices, a, b))
+    }
+
+    #[test]
+    fn observation_rejects_real_journal_generation_and_same_generation_byte_changes() -> Result<()>
+    {
+        let (_temp, choices, a, b) = journal_fixture()?;
+        let ja = GroupJournal::fixture(&choices, &a);
+        let jb = GroupJournal::fixture(&choices, &b);
+        assert_disposition(&ja, AliasState::Ordinary, false);
+        assert!(
+            ja.scan_observing(|| {
+                save_startup_selection(&choices, "cpu")?;
+                Ok(())
+            })
+            .is_err()
+        );
+        assert_disposition(&ja, AliasState::Ordinary, false);
+        let original = fs::read(selection_path(&choices, 1, "record"))?;
+        assert!(
+            ja.scan_observing(|| {
+                let alternate = selection_bytes("vulkan");
+                replace(&selection_path(&choices, 1, "record"), &alternate)?;
+                replace(
+                    &selection_path(&choices, 1, "commit"),
+                    &marker_bytes(&alternate)?,
+                )?;
+                Ok(())
+            })
+            .is_err()
+        );
+        assert_ne!(fs::read(selection_path(&choices, 1, "record"))?, original);
+        assert_disposition(&ja, AliasState::Ordinary, false);
+        assert_disposition(&jb, AliasState::Ordinary, false);
+        Ok(())
+    }
+
+    #[test]
+    fn live_model_root_replacement_is_refused_without_affecting_other_root() -> Result<()> {
+        let (_temp, choices, a, b) = journal_fixture()?;
+        let ja = GroupJournal::fixture(&choices, &a);
+        let jb = GroupJournal::fixture(&choices, &b);
+        let previous = a.with_file_name("previous-a");
+        fs::write(a.join("retained"), b"original data")?;
+        assert_disposition(&ja, AliasState::Ordinary, false);
+        assert!(
+            ja.scan_observing(|| {
+                fs::rename(&a, &previous)?;
+                assert_disposition(&ja, AliasState::Uncertain, true);
+                fs::create_dir(&a)?;
+                Ok(())
+            })
+            .is_err()
+        );
+        assert_disposition(&ja, AliasState::Uncertain, true);
+        assert_disposition(&jb, AliasState::Ordinary, false);
+        assert_eq!(fs::read(previous.join("retained"))?, b"original data");
+        Ok(())
     }
 
     #[test]
@@ -493,7 +726,7 @@ mod tests {
             b'0'
         };
         replace(&marker_path, &wrong_digest)?;
-        assert_disposition(&ja, AliasState::Protected, true);
+        assert_disposition(&ja, AliasState::Uncertain, true);
         assert_disposition(&jb, AliasState::Uncertain, true);
         replace(&marker_path, &correct)?;
         let a_id = root_identity(&a)?;
@@ -501,7 +734,7 @@ mod tests {
         let spoof = std::str::from_utf8(&correct)?.replace(&a_id, &b_id);
         assert_ne!(spoof.as_bytes(), correct);
         replace(&marker_path, spoof.as_bytes())?;
-        assert_disposition(&ja, AliasState::Protected, true);
+        assert_disposition(&ja, AliasState::Uncertain, true);
         assert_disposition(&jb, AliasState::Uncertain, true);
         replace(&marker_path, &correct)?;
         assert_disposition(&jb, AliasState::Ordinary, false);
@@ -570,6 +803,130 @@ mod tests {
         Ok(())
     }
 
+    fn assert_root(choices: &Path, root: &Path, alias: AliasState, retain: bool) {
+        assert_disposition(&GroupJournal::fixture(choices, root), alias, retain);
+    }
+
+    #[test]
+    fn witness_before_record_cannot_authorize_or_release_an_alias() -> Result<()> {
+        let (_temp, choices, a, b) = journal_fixture()?;
+        witness_only_fixture(&choices, &a)?;
+        let ja = GroupJournal::fixture(&choices, &a);
+        let jb = GroupJournal::fixture(&choices, &b);
+        assert_disposition(&ja, AliasState::Uncertain, true);
+        assert_disposition(&jb, AliasState::Ordinary, false);
+        assert!(refusal_witness::present(&a)?);
+        assert!(!sealed_manifest::present(&a)?);
+
+        let generation = witnessed_group_fixture(&choices, &a, false)?;
+        assert_disposition(&ja, AliasState::Uncertain, true);
+        assert_disposition(&jb, AliasState::Ordinary, false);
+        publish_fixture_generation(&choices, generation)?;
+        assert_disposition(&ja, AliasState::Protected, true);
+        assert_disposition(&jb, AliasState::Ordinary, false);
+        Ok(())
+    }
+
+    #[test]
+    fn new_process_with_replaced_owner_home_cannot_inherit_empty_ordinary_state() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let home = root.join("owner");
+        let models = root.join("models");
+        fs::create_dir(&home)?;
+        fs::create_dir(&models)?;
+        let choices = home.join("engine-startup");
+        group_fixture(&choices, &models, true)?;
+        assert_root(&choices, &models, AliasState::Protected, true);
+        fs::rename(&home, root.join("previous-owner"))?;
+        fs::create_dir(&home)?;
+        assert!(!choices.exists());
+        let restarted = GroupJournal::fixture(&choices, &models);
+        assert_disposition(&restarted, AliasState::Uncertain, true);
+        save_startup_selection(&choices, "default")?;
+        assert_disposition(&restarted, AliasState::Uncertain, true);
+        assert!(root.join("previous-owner").join("engine-startup").exists());
+        assert!(refusal_witness::present(&models)?);
+        assert!(sealed_manifest::present(&models)?);
+        Ok(())
+    }
+
+    #[test]
+    fn replaced_journal_in_same_home_is_refused_even_with_new_valid_legacy_marker() -> Result<()> {
+        let (_temp, choices, a, b) = journal_fixture()?;
+        group_fixture(&choices, &a, true)?;
+        let old = choices.with_file_name("previous-journal");
+        fs::rename(&choices, &old)?;
+        assert_root(&choices, &a, AliasState::Uncertain, true);
+        save_startup_selection(&choices, "cpu")?;
+        assert_root(&choices, &a, AliasState::Uncertain, true);
+        assert_root(&choices, &b, AliasState::Ordinary, false);
+        assert!(old.exists());
+        assert!(refusal_witness::present(&a)?);
+        Ok(())
+    }
+
+    #[test]
+    fn missing_witness_and_journal_with_residual_seal_fail_closed_without_deletion() -> Result<()> {
+        let (_temp, choices, a, b) = journal_fixture()?;
+        group_fixture(&choices, &a, true)?;
+        let witness = a.join(".deployment-group-refusal");
+        let saved_witness = a.join("preserved-refusal");
+        fs::rename(&witness, &saved_witness)?;
+        assert_root(&choices, &a, AliasState::Uncertain, true);
+        assert_root(&choices, &b, AliasState::Ordinary, false);
+        fs::rename(&choices, choices.with_file_name("preserved-journal"))?;
+        assert_root(&choices, &a, AliasState::Uncertain, true);
+        assert_root(&choices, &b, AliasState::Ordinary, false);
+        assert!(sealed_manifest::present(&a)?);
+        assert!(saved_witness.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn missing_record_with_remaining_valid_refusal_witness_is_never_ordinary() -> Result<()> {
+        let (_temp, choices, a, b) = journal_fixture()?;
+        let generation = witnessed_group_fixture(&choices, &a, false)?;
+        let record = selection_path(&choices, generation, "record");
+        let saved = choices.with_file_name("preserved-pending-record");
+        fs::rename(&record, &saved)?;
+        assert_root(&choices, &a, AliasState::Uncertain, true);
+        assert_root(&choices, &b, AliasState::Ordinary, false);
+        assert!(saved.exists());
+        assert!(refusal_witness::present(&a)?);
+        Ok(())
+    }
+
+    #[test]
+    fn lost_new_marker_cannot_be_satisfied_by_older_identical_record_and_marker() -> Result<()> {
+        let (_temp, choices, a, b) = journal_fixture()?;
+        let first = group_fixture(&choices, &a, true)?;
+        let second = witnessed_group_fixture(&choices, &a, false)?;
+        assert_eq!(second, first + 1);
+        assert_eq!(
+            read_record(&choices, first)?,
+            read_record(&choices, second)?
+        );
+        let ja = GroupJournal::fixture(&choices, &a);
+        let jb = GroupJournal::fixture(&choices, &b);
+        assert_disposition(&ja, AliasState::Uncertain, true);
+        assert_disposition(&jb, AliasState::Ordinary, false);
+        publish_fixture_generation(&choices, second)?;
+        assert_disposition(&ja, AliasState::Protected, true);
+        let marker = selection_path(&choices, second, "commit");
+        let old_marker = choices.with_file_name("preserved-second-marker");
+        fs::rename(&marker, &old_marker)?;
+        assert!(selection_path(&choices, first, "commit").exists());
+        assert!(selection_path(&choices, second, "record").exists());
+        assert_eq!(
+            fs::read(selection_path(&choices, first, "commit"))?,
+            fs::read(&old_marker)?
+        );
+        assert_root(&choices, &a, AliasState::Uncertain, true);
+        assert_disposition(&jb, AliasState::Ordinary, false);
+        Ok(())
+    }
+
     #[test]
     fn root_replacement_does_not_inherit_prior_group() -> Result<()> {
         let (_temp, choices, a, b) = journal_fixture()?;
@@ -580,7 +937,12 @@ mod tests {
         fs::rename(&a, a.with_file_name("old-a"))?;
         fs::rename(&b, &a)?;
         assert_ne!(old_id, root_identity(&a)?);
-        assert_disposition(&ja, AliasState::Ordinary, false);
+        assert_disposition(&ja, AliasState::Uncertain, true);
+        assert_disposition(
+            &GroupJournal::fixture(&choices, &a),
+            AliasState::Ordinary,
+            false,
+        );
         assert!(a.with_file_name("old-a").exists());
         Ok(())
     }

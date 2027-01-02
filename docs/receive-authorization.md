@@ -353,3 +353,15 @@ generation lock, and persist an owner/root-bound refusal witness before
 publication to fail closed across a replaced or lost HOME after restart.
 Older and peer-only binaries require safe upgrade/rollback or explicit
 refusal before any grouped production deployment.
+
+
+The owner-private root refusal witness binds the exact local generation,
+canonical group record SHA and root, owner HOME and journal identities. It
+is not authority: a missing or mismatched marker, witness, journal or seal
+cannot expose the fixed alias or permit raw fixed-pin reuse. Witnessed but
+uncommitted generations remain unavailable until a valid matching marker
+or explicit authorized retirement/recovery. Unsupported builds and formal
+signed rollback require the following safety layers before a group writer
+can be enabled.
+
+The root guard binds the actual model-directory identity when the live ordinary store opens, after directory creation. It checks two bounded observations of the same owner journal, including generation bounds, canonical record and marker byte digests, witness data, and directory identities. Change or an unverifiable root refuses only the fixed group alias and retains its bytes; no startup choice or group permission is created by scanning. This is a read-consistency check, not a durable transaction or authorization.

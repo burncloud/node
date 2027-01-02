@@ -29,6 +29,19 @@ fn digest(bytes: &[u8]) -> String {
     format!("sha256:{:x}", Sha256::digest(bytes))
 }
 
+pub(super) fn present(root: &Path) -> Result<bool> {
+    match std::fs::symlink_metadata(root.join(DIRECTORY)) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
+#[cfg(test)]
+pub(super) fn canonical_digest(model: &Model) -> Result<String> {
+    Ok(digest(&canonical(model)?))
+}
+
 fn leaf(hash: &str) -> Result<String> {
     ensure!(prefixed_digest(hash), "invalid group manifest digest");
     Ok(format!("{}.json", &hash[7..]))
@@ -296,11 +309,14 @@ mod tests {
         let choices = root.join("owner-journal");
         let models = root.join("models");
         match phase.as_str() {
+            "witness" => {
+                super::super::witness_only_fixture(&choices, &models)?;
+            }
             "sealed" => {
                 stage(&models, &model()?)?;
             }
             "reserved" => {
-                super::super::group_fixture(&choices, &models, false)?;
+                super::super::witnessed_group_fixture(&choices, &models, false)?;
             }
             "committed" => {
                 super::super::group_fixture(&choices, &models, true)?;
@@ -322,8 +338,9 @@ mod tests {
             time::{Duration, Instant},
         };
         for (phase, expected, retain) in [
-            ("sealed", AliasState::Ordinary, false),
-            ("reserved", AliasState::Ordinary, true),
+            ("witness", AliasState::Uncertain, true),
+            ("sealed", AliasState::Uncertain, true),
+            ("reserved", AliasState::Uncertain, true),
             ("committed", AliasState::Protected, true),
         ] {
             let tmp = tempfile::tempdir()?;
@@ -352,8 +369,13 @@ mod tests {
             killed?;
             assert!(!waited?.success());
             let hash = digest(&canonical(&model()?)?);
-            let candidate = read_exact(&models, &root_identity(&models)?, &hash)?;
-            assert_eq!(candidate.name, FIXED_ALIAS);
+            if phase == "witness" {
+                assert!(read_exact(&models, &root_identity(&models)?, &hash).is_err());
+                assert!(super::super::refusal_witness::present(&models)?);
+            } else {
+                let candidate = read_exact(&models, &root_identity(&models)?, &hash)?;
+                assert_eq!(candidate.name, FIXED_ALIAS);
+            }
             let disposition = GroupJournal::fixture(&choices, &models).inspect();
             assert_eq!(disposition.alias, expected);
             assert_eq!(disposition.retain_fixed_weight, retain);
