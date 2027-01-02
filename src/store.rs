@@ -209,10 +209,10 @@ impl Store {
     }
 
     pub fn new(root: PathBuf) -> Result<Self> {
-        #[cfg(all(windows, feature = "inference"))]
-        let group_journal = Some(GroupJournal::for_store(&root));
         std::fs::create_dir_all(root.join("blobs"))?;
         std::fs::create_dir_all(root.join("manifests"))?;
+        #[cfg(all(windows, feature = "inference"))]
+        let group_journal = Some(GroupJournal::for_store(&root));
         let (registry, token) = crate::config::registry()?;
         let registry = Registry::configured(registry.as_deref(), token)?;
         Ok(Self {
@@ -233,10 +233,10 @@ impl Store {
 
     #[cfg(feature = "inference")]
     pub(crate) fn new_authorized_receiver(root: PathBuf) -> Result<Self> {
-        #[cfg(all(windows, feature = "inference"))]
-        let group_journal = Some(GroupJournal::for_store(&root));
         std::fs::create_dir_all(root.join("blobs"))?;
         std::fs::create_dir_all(root.join("manifests"))?;
+        #[cfg(all(windows, feature = "inference"))]
+        let group_journal = Some(GroupJournal::for_store(&root));
         Ok(Self {
             network: crate::p2p::Network::new_authorized_receiver(root.clone())?,
             #[cfg(windows)]
@@ -1525,6 +1525,130 @@ mod tests {
     use super::*;
     use tempfile::tempdir;
     use tokio::sync::mpsc;
+
+    #[cfg(all(unix, feature = "inference"))]
+    #[tokio::test]
+    async fn live_group_root_replacement_refuses_old_manifest_without_restricting_other_aliases()
+    -> Result<()> {
+        let temp = tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let choices = root.join("engine-startup");
+        let a = root.join("a");
+        let old = root.join("previous-a");
+        let b = root.join("b");
+        let mut first = Store::new_authorized_receiver(a.clone())?;
+        let mut other = Store::new_authorized_receiver(b)?;
+        first.set_group_fixture(&choices);
+        other.set_group_fixture(&choices);
+        let payload = test_gguf();
+        let key = digest(&payload);
+        first
+            .import(FIXED_ALIAS, None, Body::from(payload.clone()))
+            .await?;
+        other
+            .import(FIXED_ALIAS, None, Body::from(payload.clone()))
+            .await?;
+        assert_eq!(first.get(FIXED_ALIAS).await?.digest, key);
+        let fixed = first.manifest(FIXED_ALIAS);
+        let manifest = fs::read(&fixed).await?;
+        fs::rename(&a, &old).await?;
+        fs::create_dir_all(a.join("manifests")).await?;
+        fs::create_dir_all(a.join("blobs")).await?;
+        fs::write(&fixed, &manifest).await?;
+        assert!(
+            first
+                .get(FIXED_ALIAS)
+                .await
+                .unwrap_err()
+                .is::<GroupAliasProtected>()
+        );
+        first.import("ordinary", None, Body::from(payload)).await?;
+        assert_eq!(first.get("ordinary").await?.digest, key);
+        assert_eq!(other.get(FIXED_ALIAS).await?.digest, key);
+        other.copy(FIXED_ALIAS, "other-copy").await?;
+        assert_eq!(
+            fs::read(old.join("manifests").join(fixed.file_name().unwrap())).await?,
+            manifest
+        );
+        assert_eq!(fs::read(&fixed).await?, manifest);
+        Ok(())
+    }
+
+    #[cfg(feature = "inference")]
+    #[tokio::test]
+    async fn deployment_group_witness_refuses_new_home_without_old_alias_fallback() -> Result<()> {
+        use crate::external_engine::install::group_fixture;
+        let temp = tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let owner = root.join("owner");
+        let models = root.join("models");
+        fs::create_dir(&owner).await?;
+        let choices = owner.join("engine-startup");
+        let mut before = Store::new_authorized_receiver(models.clone())?;
+        before.set_group_fixture(&choices);
+        let payload = test_gguf();
+        let ordinary = digest(&payload);
+        before
+            .import(FIXED_ALIAS, None, Body::from(payload))
+            .await?;
+        before.copy(FIXED_ALIAS, "independent").await?;
+        let old_manifest = fs::read(before.manifest(FIXED_ALIAS)).await?;
+        group_fixture(&choices, &models, true)?;
+        assert!(
+            before
+                .get(FIXED_ALIAS)
+                .await
+                .unwrap_err()
+                .is::<GroupAliasProtected>()
+        );
+        drop(before);
+        fs::rename(&owner, root.join("previous-owner")).await?;
+        fs::create_dir(&owner).await?;
+        let mut restarted = Store::new_authorized_receiver(models.clone())?;
+        restarted.set_group_fixture(&choices);
+        let pin = format!(
+            "sha256:{}",
+            crate::hardware::profile("qwen3-4b").unwrap().sha256
+        );
+        assert!(
+            restarted
+                .get(FIXED_ALIAS)
+                .await
+                .unwrap_err()
+                .is::<GroupAliasProtected>()
+        );
+        assert!(
+            restarted
+                .require_ordinary_blob_association(&pin)
+                .await
+                .unwrap_err()
+                .is::<GroupAliasProtected>()
+        );
+        assert!(
+            restarted
+                .copy(FIXED_ALIAS, "refused-copy")
+                .await
+                .unwrap_err()
+                .is::<GroupAliasProtected>()
+        );
+        assert!(
+            restarted
+                .remove(FIXED_ALIAS)
+                .await
+                .unwrap_err()
+                .is::<GroupAliasProtected>()
+        );
+        assert_eq!(restarted.list().await?.len(), 1);
+        assert_eq!(restarted.get("independent").await?.digest, ordinary);
+        restarted.copy("independent", "copy").await?;
+        restarted.remove("copy").await?;
+        assert_eq!(
+            fs::read(restarted.manifest(FIXED_ALIAS)).await?,
+            old_manifest
+        );
+        assert!(restarted.path(&ordinary)?.exists());
+        Ok(())
+    }
 
     #[cfg(feature = "inference")]
     #[tokio::test]
