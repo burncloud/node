@@ -130,6 +130,11 @@ fn fixed_resources() -> Result<(Files, [WireResource; 3])> {
     }
     Ok((files, resources))
 }
+#[cfg(feature = "inference")]
+pub(in crate::p2p) fn is_fixed_resource(digest: &str) -> Result<bool> {
+    let (_, resources) = fixed_resources()?;
+    Ok(resources.iter().any(|resource| resource.digest == digest))
+}
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum Action {
     Authorize,

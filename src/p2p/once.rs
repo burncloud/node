@@ -1,9 +1,12 @@
 //! Explicit bounded native source for an independently pinned GGUF.
-//! Never opens the owner's model store, private identity or peer state.
+//! Does not activate the ordinary store or use private identity or peer state.
+//! Explicit source admission checks protected group provenance read-only.
+mod owner_source;
 use super::Network;
 use crate::transport::SeedTransport;
 use anyhow::{Context, Result, ensure};
 use clap::Args;
+pub(super) use owner_source::OwnerSource;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::{
@@ -429,6 +432,54 @@ impl SeedOnce {
     }
 }
 
+async fn copy_owner_pin(
+    root: &Path,
+    pin: &SourcePin,
+    input: &OwnerSource,
+    gguf: bool,
+) -> Result<()> {
+    input.verify()?;
+    let blob = root
+        .join("blobs")
+        .join(format!("sha256-{}", super::raw(&pin.digest)?));
+    let mut source = tokio::fs::File::from_std(input.read_handle()?);
+    let mut output = tokio::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&blob)
+        .await?;
+    let mut hash = Sha256::new();
+    let mut count = 0_u64;
+    let mut buf = vec![0; 1024 * 1024];
+    loop {
+        let n = source.read(&mut buf).await?;
+        if n == 0 {
+            break;
+        }
+        count = count
+            .checked_add(n as u64)
+            .context("source length overflow")?;
+        ensure!(count <= pin.bytes, "source exceeded independent size");
+        hash.update(&buf[..n]);
+        output.write_all(&buf[..n]).await?;
+    }
+    ensure!(
+        count == pin.bytes && format!("sha256:{:x}", hash.finalize()) == pin.digest,
+        "source SHA-256 differs from independent pin"
+    );
+    output.sync_all().await?;
+    drop(output);
+    drop(source);
+    if gguf {
+        tokio::task::spawn_blocking(move || crate::store::inspect(&blob)).await??;
+    }
+    input.verify()
+}
+
+fn verify_owner_sources(sources: &[OwnerSource]) -> Result<()> {
+    sources.iter().try_for_each(OwnerSource::verify)
+}
+
 pub(crate) async fn run_leased_seed(
     pins: Vec<SourcePin>,
     gguf: bool,
@@ -471,7 +522,7 @@ pub(crate) async fn run_leased_seed(
             pin.bytes >= 24 && pin.bytes <= 1099511627776 && seen.insert(pin.digest.clone()),
             "invalid or duplicate independent source pin"
         );
-        opened.push(open_source(&pin.file, pin.bytes)?);
+        opened.push(OwnerSource::admit(&pin.file, pin.bytes, &pin.digest)?);
     }
     // Check the destination filesystem independently, after acquisition if
     // invoked from peer-fetch/mirror-fetch, and before creating any scratch.
@@ -492,42 +543,10 @@ pub(crate) async fn run_leased_seed(
         tokio::fs::create_dir(root.join("blobs")).await?;
         // All selected originals must be independently validated before any
         // grant or network listener is initialized. Never serve a partial bundle.
-        for (pin, input) in pins.iter().zip(opened) {
-            let blob = root
-                .join("blobs")
-                .join(format!("sha256-{}", super::raw(&pin.digest)?));
-            let mut source = tokio::fs::File::from_std(input);
-            let mut output = tokio::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&blob)
-                .await?;
-            let mut hash = Sha256::new();
-            let mut count = 0_u64;
-            let mut buf = vec![0; 1024 * 1024];
-            loop {
-                let n = source.read(&mut buf).await?;
-                if n == 0 {
-                    break;
-                }
-                count = count
-                    .checked_add(n as u64)
-                    .context("source length overflow")?;
-                ensure!(count <= pin.bytes, "source exceeded independent size");
-                hash.update(&buf[..n]);
-                output.write_all(&buf[..n]).await?;
-            }
-            ensure!(
-                count == pin.bytes && format!("sha256:{:x}", hash.finalize()) == pin.digest,
-                "source SHA-256 differs from independent pin"
-            );
-            output.sync_all().await?;
-            drop(output);
-            drop(source);
-            if gguf {
-                tokio::task::spawn_blocking(move || crate::store::inspect(&blob)).await??;
-            }
+        for (pin, input) in pins.iter().zip(&opened) {
+            copy_owner_pin(&root, pin, input, gguf).await?;
         }
+        verify_owner_sources(&opened)?;
         let network = Network::new_ephemeral_seed(root, transport)?;
         let mut tickets = Vec::new();
         for pin in &pins {
@@ -551,6 +570,7 @@ pub(crate) async fn run_leased_seed(
                 "one-shot direct source policy mismatch"
             );
         }
+        verify_owner_sources(&opened)?;
         ensure!(
             deadline.saturating_duration_since(std::time::Instant::now()) >= min_ready,
             "insufficient lease remaining before publication"
