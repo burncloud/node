@@ -28,6 +28,38 @@ mod direct;
 mod download;
 #[cfg(all(windows, feature = "inference"))]
 pub(crate) mod worker_hold;
+#[cfg(all(feature = "inference", any(windows, test)))]
+use crate::external_engine::install::{AliasState, FIXED_ALIAS, GroupJournal};
+
+#[cfg(all(feature = "inference", any(windows, test)))]
+#[derive(Clone)]
+struct GroupAliasGuard {
+    journal: GroupJournal,
+    ordinary: PathBuf,
+}
+
+#[cfg(all(feature = "inference", any(windows, test)))]
+#[derive(Debug)]
+struct GroupAliasProtected;
+
+#[cfg(all(feature = "inference", any(windows, test)))]
+impl std::fmt::Display for GroupAliasProtected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("authorized deployment model alias is unavailable until group-aware activation or retirement")
+    }
+}
+#[cfg(all(feature = "inference", any(windows, test)))]
+impl std::error::Error for GroupAliasProtected {}
+
+#[cfg(all(feature = "inference", any(windows, test)))]
+impl GroupAliasGuard {
+    fn check(&self) -> Result<()> {
+        match self.journal.inspect().alias {
+            AliasState::Ordinary => Ok(()),
+            AliasState::Protected | AliasState::Uncertain => Err(GroupAliasProtected.into()),
+        }
+    }
+}
 
 #[derive(Debug)]
 pub(crate) struct WorkerWeightInUse;
@@ -81,6 +113,8 @@ pub struct Store {
     registry: Option<Registry>,
     parallelism: usize,
     range_jobs: Arc<tokio::sync::Semaphore>,
+    #[cfg(all(feature = "inference", any(windows, test)))]
+    group_journal: Option<GroupJournal>,
     #[cfg(all(windows, feature = "inference"))]
     worker_holds: worker_hold::Holds,
 }
@@ -89,11 +123,16 @@ pub(crate) struct PreparedNewManifest {
     file: NamedTempFile,
     destination: PathBuf,
     _writes: tokio::sync::OwnedMutexGuard<()>,
+    #[cfg(all(feature = "inference", any(windows, test)))]
+    group_guard: Option<GroupAliasGuard>,
 }
 
 impl PreparedNewManifest {
-    #[cfg(feature = "inference")]
     pub(crate) fn preflight(&self) -> Result<()> {
+        #[cfg(all(feature = "inference", any(windows, test)))]
+        if let Some(guard) = &self.group_guard {
+            guard.check()?;
+        }
         match std::fs::symlink_metadata(&self.destination) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Ok(_) => anyhow::bail!("model destination already exists"),
@@ -107,6 +146,7 @@ impl PreparedNewManifest {
     }
 
     pub(crate) fn publish(self) -> Result<()> {
+        self.preflight()?;
         self.file.persist_noclobber(&self.destination)?;
         Ok(())
     }
@@ -163,12 +203,18 @@ impl Store {
     }
 
     pub fn new(root: PathBuf) -> Result<Self> {
+        #[cfg(all(windows, feature = "inference"))]
+        let group_journal = GroupJournal::for_store(&root);
         std::fs::create_dir_all(root.join("blobs"))?;
         std::fs::create_dir_all(root.join("manifests"))?;
         let (registry, token) = crate::config::registry()?;
         let registry = Registry::configured(registry.as_deref(), token)?;
         Ok(Self {
             network: crate::p2p::Network::new(root.clone())?,
+            #[cfg(all(windows, feature = "inference"))]
+            group_journal,
+            #[cfg(all(not(windows), test, feature = "inference"))]
+            group_journal: None,
             root,
             writes: Arc::default(),
             registry,
@@ -181,10 +227,16 @@ impl Store {
 
     #[cfg(feature = "inference")]
     pub(crate) fn new_authorized_receiver(root: PathBuf) -> Result<Self> {
+        #[cfg(all(windows, feature = "inference"))]
+        let group_journal = GroupJournal::for_store(&root);
         std::fs::create_dir_all(root.join("blobs"))?;
         std::fs::create_dir_all(root.join("manifests"))?;
         Ok(Self {
             network: crate::p2p::Network::new_authorized_receiver(root.clone())?,
+            #[cfg(windows)]
+            group_journal,
+            #[cfg(all(not(windows), test))]
+            group_journal: None,
             root,
             writes: Arc::default(),
             registry: None,
@@ -201,6 +253,8 @@ impl Store {
     pub(crate) fn new_engine_cache(root: PathBuf, relay: bool, receiving: bool) -> Result<Self> {
         Ok(Self {
             network: crate::p2p::Network::new_engine(root.clone(), relay, receiving)?,
+            #[cfg(any(windows, test))]
+            group_journal: None,
             root,
             writes: Arc::default(),
             registry: None,
@@ -261,6 +315,25 @@ impl Store {
         self.root.join("manifests").join(format!("{key}.json"))
     }
 
+    #[cfg(all(feature = "inference", any(windows, test)))]
+    fn group_guard(&self, name: &str) -> Option<GroupAliasGuard> {
+        if !normalize(name).is_ok_and(|canonical| canonical == FIXED_ALIAS) {
+            return None;
+        }
+        self.group_journal.as_ref().map(|journal| GroupAliasGuard {
+            journal: journal.clone(),
+            ordinary: self.manifest(FIXED_ALIAS),
+        })
+    }
+
+    #[cfg(all(feature = "inference", any(windows, test)))]
+    async fn require_group_alias_available(&self, name: &str) -> Result<()> {
+        if let Some(guard) = self.group_guard(name) {
+            tokio::task::spawn_blocking(move || guard.check()).await??;
+        }
+        Ok(())
+    }
+
     pub async fn list(&self) -> Result<Vec<Model>> {
         let _guard = self.writes.lock().await;
         self.read_all().await
@@ -271,7 +344,25 @@ impl Store {
         let mut models: Vec<Model> = vec![];
         while let Some(entry) = entries.next_entry().await? {
             if entry.path().extension().is_some_and(|ext| ext == "json") {
-                models.push(serde_json::from_slice(&fs::read(entry.path()).await?)?);
+                #[cfg(all(feature = "inference", any(windows, test)))]
+                if entry.path() == self.manifest(FIXED_ALIAS)
+                    && self
+                        .require_group_alias_available(FIXED_ALIAS)
+                        .await
+                        .is_err()
+                {
+                    continue;
+                }
+                let model: Model = serde_json::from_slice(&fs::read(entry.path()).await?)?;
+                #[cfg(all(feature = "inference", any(windows, test)))]
+                if self
+                    .require_group_alias_available(&model.name)
+                    .await
+                    .is_err()
+                {
+                    continue;
+                }
+                models.push(model);
             }
         }
         models.sort_by(|a, b| b.modified_at.cmp(&a.modified_at).then(a.name.cmp(&b.name)));
@@ -280,6 +371,8 @@ impl Store {
 
     pub async fn get(&self, name: &str) -> Result<Model> {
         let name = normalize(name)?;
+        #[cfg(all(feature = "inference", any(windows, test)))]
+        self.require_group_alias_available(&name).await?;
         let bytes = fs::read(self.manifest(&name)).await.map_err(|error| {
             let message = if error.kind() == std::io::ErrorKind::NotFound {
                 format!("model '{name}' not found")
@@ -299,6 +392,8 @@ impl Store {
     }
 
     pub(crate) async fn check_destination(&self, name: &str, replace: bool) -> Result<()> {
+        #[cfg(all(feature = "inference", any(windows, test)))]
+        self.require_group_alias_available(name).await?;
         ensure!(
             replace || !fs::try_exists(self.manifest(name)).await?,
             "model already exists; choose a new name or pass --replace to overwrite it"
@@ -335,6 +430,8 @@ impl Store {
         model.size = fs::metadata(self.path(&model.digest)?).await?.len();
         model.modified_at = crate::time_compat::rfc3339_nanos(OffsetDateTime::now_utc());
         let destination = self.manifest(&model.name);
+        #[cfg(all(feature = "inference", any(windows, test)))]
+        let group_guard = self.group_guard(&model.name);
         let parent = self.root.join("manifests");
         let file = tokio::task::spawn_blocking(move || -> Result<NamedTempFile> {
             use std::io::Write;
@@ -348,6 +445,8 @@ impl Store {
             file,
             destination,
             _writes: writes,
+            #[cfg(all(feature = "inference", any(windows, test)))]
+            group_guard,
         })
     }
 
@@ -362,6 +461,8 @@ impl Store {
     }
 
     async fn commit(&self, mut model: Model) -> Result<()> {
+        #[cfg(all(feature = "inference", any(windows, test)))]
+        self.require_group_alias_available(&model.name).await?;
         model.size = fs::metadata(self.path(&model.digest)?).await?.len();
         model.modified_at = crate::time_compat::rfc3339_nanos(OffsetDateTime::now_utc());
         let old = match self.get(&model.name).await {
@@ -412,8 +513,58 @@ impl Store {
         self.prune(&model.digest).await
     }
 
+    #[cfg(all(feature = "inference", any(windows, test)))]
+    async fn hidden_ordinary_reference(&self, digest: &str) -> Result<bool> {
+        let Some(guard) = self.group_guard(FIXED_ALIAS) else {
+            return Ok(false);
+        };
+        let digest = digest.to_owned();
+        tokio::task::spawn_blocking(move || {
+            use std::io::Read as _;
+            if guard.check().is_ok() {
+                return false;
+            }
+            let file = match cache_file::open_read(&guard.ordinary) {
+                Ok(None) => return false,
+                Ok(Some(file)) => file,
+                Err(_) => return true,
+            };
+            let mut bytes = Vec::new();
+            if file
+                .take(MAX_METADATA as u64 + 1)
+                .read_to_end(&mut bytes)
+                .is_err()
+                || bytes.len() > MAX_METADATA
+            {
+                return true;
+            }
+            let Ok(model) = serde_json::from_slice::<Model>(&bytes) else {
+                return true;
+            };
+            model.name != FIXED_ALIAS
+                || digest_hex(&model.digest).is_err()
+                || model.digest == digest
+        })
+        .await
+        .map_err(Into::into)
+    }
+
     async fn prune(&self, digest: &str) -> Result<()> {
+        #[cfg(all(feature = "inference", any(windows, test)))]
+        if crate::hardware::profile("qwen3-4b")
+            .is_some_and(|p| digest == format!("sha256:{}", p.sha256))
+            && let Some(journal) = self.group_journal.clone()
+            && tokio::task::spawn_blocking(move || journal.inspect())
+                .await?
+                .retain_fixed_weight
+        {
+            return Ok(());
+        }
         if !self.read_all().await?.iter().any(|m| m.digest == digest) {
+            #[cfg(all(feature = "inference", any(windows, test)))]
+            if self.hidden_ordinary_reference(digest).await? {
+                return Ok(());
+            }
             let result = fs::remove_file(self.path(digest)?).await;
             if let Err(e) = result
                 && e.kind() != std::io::ErrorKind::NotFound
@@ -1286,6 +1437,328 @@ mod tests {
     use super::*;
     use tempfile::tempdir;
     use tokio::sync::mpsc;
+
+    #[cfg(feature = "inference")]
+    #[tokio::test]
+    async fn deployment_group_guards_are_root_scoped() -> Result<()> {
+        use crate::external_engine::install::{damage_marker_fixture, group_fixture};
+        let temp = tempdir()?;
+        let choices = temp.path().join("engine-startup");
+        let a_root = temp.path().join("models-a");
+        let b_root = temp.path().join("models-b");
+        let mut a = Store::new(a_root.clone())?;
+        let mut b = Store::new(b_root.clone())?;
+        a.group_journal = Some(GroupJournal::fixture(&choices, &a_root));
+        b.group_journal = Some(GroupJournal::fixture(&choices, &b_root));
+        let payload = test_gguf();
+        a.import("ordinary-a", None, Body::from(payload.clone()))
+            .await?;
+        a.copy("ordinary-a", FIXED_ALIAS).await?;
+        b.import(FIXED_ALIAS, None, Body::from(payload.clone()))
+            .await?;
+        let pin = format!(
+            "sha256:{}",
+            crate::hardware::profile("qwen3-4b").unwrap().sha256
+        );
+
+        group_fixture(&choices, &a_root, false)?;
+        assert_eq!(a.get(FIXED_ALIAS).await?.digest, digest(&payload));
+        assert_eq!(b.get(FIXED_ALIAS).await?.digest, digest(&payload));
+        fs::write(a.path(&pin)?, b"synthetic cache fixture").await?;
+        fs::write(b.path(&pin)?, b"unreferenced cache fixture").await?;
+        a.prune(&pin).await?;
+        b.prune(&pin).await?;
+        assert!(a.path(&pin)?.exists());
+        assert!(!b.path(&pin)?.exists());
+
+        let generation = group_fixture(&choices, &a_root, true)?;
+        let protected =
+            |error: anyhow::Error| assert!(error.is::<GroupAliasProtected>(), "{error}");
+        protected(a.get(FIXED_ALIAS).await.unwrap_err());
+        protected(a.check_destination(FIXED_ALIAS, true).await.unwrap_err());
+        protected(a.check_destination(FIXED_ALIAS, false).await.unwrap_err());
+        protected(
+            a.import(FIXED_ALIAS, None, Body::from("invalid"))
+                .await
+                .unwrap_err(),
+        );
+        protected(a.copy("ordinary-a", FIXED_ALIAS).await.unwrap_err());
+        protected(a.copy(FIXED_ALIAS, "copy").await.unwrap_err());
+        protected(a.remove(FIXED_ALIAS).await.unwrap_err());
+        let ordinary = a.get("ordinary-a").await?;
+        let mut replacement = ordinary.clone();
+        replacement.name = FIXED_ALIAS.into();
+        protected(a.put(replacement).await.unwrap_err());
+        assert_eq!(
+            a.list()
+                .await?
+                .iter()
+                .map(|m| m.name.as_str())
+                .collect::<Vec<_>>(),
+            ["ordinary-a:latest"]
+        );
+        assert!(a.manifest(FIXED_ALIAS).exists());
+
+        assert_eq!(b.list().await?.len(), 1);
+        assert_eq!(b.get(FIXED_ALIAS).await?.digest, digest(&payload));
+        b.copy(FIXED_ALIAS, "independent").await?;
+
+        damage_marker_fixture(&choices, generation)?;
+        protected(a.get(FIXED_ALIAS).await.unwrap_err());
+        protected(b.get(FIXED_ALIAS).await.unwrap_err());
+        protected(b.copy(FIXED_ALIAS, "new-copy").await.unwrap_err());
+        protected(b.remove(FIXED_ALIAS).await.unwrap_err());
+        assert_eq!(b.get("independent").await?.digest, digest(&payload));
+        b.remove("independent").await?;
+        assert!(b.path(&digest(&payload))?.exists() && b.manifest(FIXED_ALIAS).exists());
+        assert!(a.path(&pin)?.exists());
+        assert_eq!(a.get("ordinary-a").await?.digest, ordinary.digest);
+        a.remove("ordinary-a").await?;
+        assert!(
+            a.path(&ordinary.digest)?.exists(),
+            "hidden pre-existing manifest remains a reference"
+        );
+        assert!(a.manifest(FIXED_ALIAS).exists());
+        Ok(())
+    }
+
+    #[cfg(feature = "inference")]
+    #[tokio::test]
+    async fn deployment_group_missing_alias_refuses_registry_and_unsafe_ordinary_manifest()
+    -> Result<()> {
+        use crate::external_engine::install::{damage_marker_fixture, group_fixture};
+        let temp = tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let choices = root.join("engine-startup");
+        let a_root = root.join("models-a");
+        let b_root = root.join("models-b");
+        let mut a = Store::new(a_root.clone())?;
+        let mut b = Store::new(b_root.clone())?;
+        a.group_journal = Some(GroupJournal::fixture(&choices, &a_root));
+        b.group_journal = Some(GroupJournal::fixture(&choices, &b_root));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let registry = format!("http://{}", listener.local_addr()?);
+        a.registry = Some(Registry::new(Some(&registry), None)?);
+        b.registry = a.registry.clone();
+        let generation = group_fixture(&choices, &a_root, true)?;
+        let (progress, mut reports) = mpsc::channel(4);
+
+        {
+            let store = &a;
+            let pull = tokio::time::timeout(
+                Duration::from_secs(2),
+                store.pull(FIXED_ALIAS, progress.clone()),
+            )
+            .await?;
+            assert!(pull.unwrap_err().is::<GroupAliasProtected>());
+            let push = tokio::time::timeout(
+                Duration::from_secs(2),
+                store.push(FIXED_ALIAS, progress.clone()),
+            )
+            .await?;
+            assert!(push.unwrap_err().is::<GroupAliasProtected>());
+        }
+        assert!(reports.try_recv().is_err());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), listener.accept())
+                .await
+                .is_err()
+        );
+        assert!(a.list().await?.is_empty());
+
+        let payload = test_gguf();
+        b.import("ordinary", None, Body::from(payload)).await?;
+        damage_marker_fixture(&choices, generation)?;
+        assert!(
+            b.get(FIXED_ALIAS)
+                .await
+                .unwrap_err()
+                .is::<GroupAliasProtected>()
+        );
+        assert!(
+            b.check_destination(FIXED_ALIAS, true)
+                .await
+                .unwrap_err()
+                .is::<GroupAliasProtected>()
+        );
+        assert!(
+            b.copy("ordinary", FIXED_ALIAS)
+                .await
+                .unwrap_err()
+                .is::<GroupAliasProtected>()
+        );
+        let pull =
+            tokio::time::timeout(Duration::from_secs(2), b.pull(FIXED_ALIAS, progress)).await?;
+        assert!(pull.unwrap_err().is::<GroupAliasProtected>());
+        assert!(reports.try_recv().is_err());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), listener.accept())
+                .await
+                .is_err()
+        );
+
+        let mut forged = b.get("ordinary").await?;
+        forged.name = FIXED_ALIAS.into();
+        let unrelated = root.join("foreign-manifest.json");
+        fs::write(&unrelated, serde_json::to_vec(&forged)?).await?;
+        let target = b.manifest(FIXED_ALIAS);
+        std::fs::hard_link(&unrelated, &target)?;
+        assert!(
+            b.get(FIXED_ALIAS)
+                .await
+                .unwrap_err()
+                .is::<GroupAliasProtected>()
+        );
+        assert!(
+            b.remove(FIXED_ALIAS)
+                .await
+                .unwrap_err()
+                .is::<GroupAliasProtected>()
+        );
+        assert_eq!(fs::read(&target).await?, fs::read(&unrelated).await?);
+        assert_eq!(b.list().await?.len(), 1);
+        b.copy("ordinary", "safe-copy").await?;
+        b.remove("safe-copy").await?;
+        assert!(b.get("ordinary").await.is_ok());
+        Ok(())
+    }
+
+    #[cfg(feature = "inference")]
+    #[tokio::test]
+    async fn deployment_group_damaged_identity_never_exposes_prior_fixed_alias() -> Result<()> {
+        use crate::external_engine::install::{damage_marker_fixture, group_fixture};
+        let temp = tempdir()?;
+        let choices = temp.path().join("engine-startup");
+        let a_root = temp.path().join("models-a");
+        let b_root = temp.path().join("models-b");
+        let mut a = Store::new(a_root.clone())?;
+        let mut b = Store::new(b_root.clone())?;
+        a.group_journal = Some(GroupJournal::fixture(&choices, &a_root));
+        b.group_journal = Some(GroupJournal::fixture(&choices, &b_root));
+        let payload = test_gguf();
+        a.import(FIXED_ALIAS, None, Body::from(payload.clone()))
+            .await?;
+        a.copy(FIXED_ALIAS, "ordinary-a").await?;
+        b.import("ordinary-b", None, Body::from(payload.clone()))
+            .await?;
+        b.copy("ordinary-b", FIXED_ALIAS).await?;
+        let old = fs::read(a.manifest(FIXED_ALIAS)).await?;
+        let other = fs::read(b.manifest(FIXED_ALIAS)).await?;
+        let generation = group_fixture(&choices, &a_root, true)?;
+        assert!(
+            a.get(FIXED_ALIAS)
+                .await
+                .unwrap_err()
+                .is::<GroupAliasProtected>()
+        );
+        assert!(b.get(FIXED_ALIAS).await.is_ok());
+        damage_marker_fixture(&choices, generation)?;
+        fs::write(
+            choices.join(format!("choice-{generation:020}.record")),
+            b"damaged record",
+        )
+        .await?;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        a.registry = Some(Registry::new(
+            Some(&format!("http://{}", listener.local_addr()?)),
+            None,
+        )?);
+        let (progress, mut reports) = mpsc::channel(4);
+        let get = a.get(FIXED_ALIAS).await;
+        let copy = a.copy(FIXED_ALIAS, "prior-copy").await;
+        let (push, dial) = tokio::join!(
+            tokio::time::timeout(Duration::from_millis(500), a.push(FIXED_ALIAS, progress)),
+            tokio::time::timeout(Duration::from_millis(500), listener.accept())
+        );
+        let old_get = get.is_ok();
+        let old_copy = copy.is_ok();
+        let attempted_network = dial.is_ok_and(|r| r.is_ok());
+        assert!(
+            get.is_err_and(|e| e.is::<GroupAliasProtected>())
+                && copy.is_err_and(|e| e.is::<GroupAliasProtected>())
+                && push.is_ok_and(|r| r.is_err_and(|e| e.is::<GroupAliasProtected>()))
+                && !attempted_network
+                && reports.try_recv().is_err(),
+            "damaged group: get allowed={old_get}, copy allowed={old_copy}, registry dial={attempted_network}"
+        );
+        assert!(
+            a.remove(FIXED_ALIAS)
+                .await
+                .unwrap_err()
+                .is::<GroupAliasProtected>()
+        );
+        assert!(
+            b.get(FIXED_ALIAS)
+                .await
+                .unwrap_err()
+                .is::<GroupAliasProtected>()
+        );
+        assert!(a.get("ordinary-a").await.is_ok());
+        a.copy("ordinary-a", "ordinary-copy").await?;
+        a.remove("ordinary-copy").await?;
+        assert!(b.get("ordinary-b").await.is_ok());
+        b.copy("ordinary-b", "ordinary-copy").await?;
+        b.remove("ordinary-copy").await?;
+        assert_eq!(fs::read(a.manifest(FIXED_ALIAS)).await?, old);
+        assert_eq!(fs::read(b.manifest(FIXED_ALIAS)).await?, other);
+        assert!(a.path(&digest(&payload))?.exists());
+        assert!(b.path(&digest(&payload))?.exists());
+        Ok(())
+    }
+
+    #[cfg(feature = "inference")]
+    #[tokio::test]
+    async fn deployment_group_recovered_legacy_does_not_reserve_fixed_alias() -> Result<()> {
+        use crate::external_engine::install::recovered_legacy_fixture;
+        let temp = tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let choices = root.join("engine-startup");
+        let models = root.join("models");
+        let mut store = Store::new(models.clone())?;
+        store.group_journal = Some(GroupJournal::fixture(&choices, &models));
+        recovered_legacy_fixture(&choices)?;
+        let payload = test_gguf();
+        let key = digest(&payload);
+        store.import(FIXED_ALIAS, None, Body::from(payload)).await?;
+        assert_eq!(store.get(FIXED_ALIAS).await?.digest, key);
+        assert_eq!(store.list().await?.len(), 1);
+        store.remove(FIXED_ALIAS).await?;
+        assert!(!store.path(&key)?.exists());
+        Ok(())
+    }
+
+    #[cfg(feature = "inference")]
+    #[tokio::test]
+    async fn deployment_group_rechecks_a_staged_ordinary_manifest_before_publish() -> Result<()> {
+        use crate::external_engine::install::group_fixture;
+        let temp = tempdir()?;
+        let choices = temp.path().join("engine-startup");
+        let root = temp.path().join("models");
+        let mut store = Store::new(root.clone())?;
+        store.group_journal = Some(GroupJournal::fixture(&choices, &root));
+        let payload = test_gguf();
+        let key = digest(&payload);
+        store.upload(&key, Body::from(payload)).await?;
+        let prepared = store
+            .prepare_new_manifest(Model {
+                name: FIXED_ALIAS.into(),
+                digest: key,
+                ..Model::default()
+            })
+            .await?;
+        group_fixture(&choices, &root, true)?;
+        assert!(prepared.publish().unwrap_err().is::<GroupAliasProtected>());
+        assert!(!store.manifest(FIXED_ALIAS).exists());
+        assert!(
+            store
+                .get(FIXED_ALIAS)
+                .await
+                .unwrap_err()
+                .is::<GroupAliasProtected>()
+        );
+        assert!(store.list().await?.is_empty());
+        Ok(())
+    }
 
     #[test]
     fn names_and_digests_cannot_escape_the_store() {

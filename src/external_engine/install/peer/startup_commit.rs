@@ -50,10 +50,16 @@ pub(super) fn open_startup_directory(path: &Path, create: bool) -> Result<Startu
 fn private_dir(path: &Path) -> Result<StartupDirectory> {
     open_startup_directory(path, true)
 }
+#[cfg(any(windows, test))]
+mod group_journal;
+#[cfg(any(windows, test))]
+pub(crate) use group_journal::{AliasState, FIXED_ALIAS, GroupJournal};
+#[cfg(test)]
+pub(crate) use group_journal::{damage_marker_fixture, group_fixture, recovered_legacy_fixture};
 
 const MAX_RECORD_BYTES: u64 = 8192;
 const GROUP_MARKER: &[u8] = b"burncloud-deployment-commit-v2\n";
-const MAX_MARKER_BYTES: u64 = 128;
+const MAX_MARKER_BYTES: u64 = 256;
 const GROUP_HEADER: &[u8] =
     b"burncloud-deployment-group-v2\nb13799\nwindows\nx86_64\ncuda13\nburncloud-qwen3:4b-q4km\n";
 
@@ -187,14 +193,18 @@ fn read_record(root: &Path, generation: u64) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn marker_bytes(record: &[u8]) -> Vec<u8> {
-    let mut marker = if record.starts_with(GROUP_HEADER) {
-        GROUP_MARKER.to_vec()
-    } else {
-        Vec::new()
-    };
+fn marker_bytes(record: &[u8]) -> Result<Vec<u8>> {
+    let mut marker = Vec::new();
+    if record.starts_with(GROUP_HEADER) {
+        let Record::Group(group) = Record::decode(record)? else {
+            anyhow::bail!("invalid group marker record");
+        };
+        marker.extend_from_slice(GROUP_MARKER);
+        marker.extend_from_slice(group.store_identity.as_bytes());
+        marker.push(b'\n');
+    }
     marker.extend(format!("{:x}\n", Sha256::digest(record)).into_bytes());
-    marker
+    Ok(marker)
 }
 
 pub(super) fn committed(guard: &StartupDirectory) -> Result<Option<(u64, Record)>> {
@@ -212,7 +222,7 @@ pub(super) fn committed(guard: &StartupDirectory) -> Result<Option<(u64, Record)
         Err(error) => return Err(error),
     };
     let is_group = group_marked || bytes.starts_with(GROUP_HEADER);
-    if marker != marker_bytes(&bytes) {
+    if !marker_bytes(&bytes).is_ok_and(|expected| marker == expected) {
         if is_group {
             return Err(GroupReadersUnavailable.into());
         }
@@ -365,7 +375,7 @@ impl GenerationLock {
     ) -> Result<PendingMarker> {
         self.verify(guard)?;
         preflight(guard, generation, expected)?;
-        let marker = marker_bytes(expected);
+        let marker = marker_bytes(expected)?;
         let mut nonce = [0u8; 16];
         getrandom::fill(&mut nonce)
             .map_err(|_| anyhow::anyhow!("startup marker name unavailable"))?;
@@ -426,7 +436,7 @@ impl PendingMarker {
             .take(MAX_MARKER_BYTES + 1)
             .read_to_end(&mut actual)?;
         ensure!(
-            actual == marker_bytes(&self.expected),
+            actual == marker_bytes(&self.expected)?,
             "staged startup marker changed"
         );
         let destination = selection_path(&guard.path, self.generation, "commit");

@@ -835,7 +835,7 @@ fn selection_bytes(label: &str) -> Vec<u8> {
     .into_bytes()
 }
 
-mod startup_commit;
+pub(super) mod startup_commit;
 
 fn selection_from_guard(guard: &startup_commit::StartupDirectory) -> Result<Option<(u64, String)>> {
     startup_commit::committed(guard)?

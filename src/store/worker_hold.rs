@@ -123,6 +123,33 @@ pub(super) fn open(path: &Path) -> Result<(PathBuf, Arc<File>)> {
     Ok((canonical, Arc::new(file)))
 }
 
+pub(crate) fn model_root_identity(path: &Path) -> Result<String> {
+    use sha2::{Digest, Sha256};
+    use std::os::windows::ffi::OsStrExt;
+    local_absolute(path)?;
+    verify_ancestors(&path.join("root-identity"))?;
+    let canonical = path.canonicalize()?;
+    local_absolute(&canonical)?;
+    verify_ancestors(&canonical.join("root-identity"))?;
+    let pin = PublicationDirectory::pin(&canonical)?;
+    let identity = PublicationDirectory::identity(&pin)?;
+    verify_ancestors(&path.join("root-identity"))?;
+    ensure!(path.canonicalize()? == canonical, "model root path changed");
+    let current = PublicationDirectory::pin(&canonical)?;
+    ensure!(
+        PublicationDirectory::identity(&current)? == identity,
+        "model root identity changed"
+    );
+    let mut hash = Sha256::new();
+    hash.update(b"burncloud/model-store/v2\0");
+    hash.update(identity.0.to_le_bytes());
+    hash.update(identity.1.to_le_bytes());
+    for unit in canonical.as_os_str().encode_wide() {
+        hash.update(unit.to_le_bytes());
+    }
+    Ok(hex::encode(hash.finalize()))
+}
+
 pub(crate) struct PublicationDirectory {
     path: PathBuf,
     pin: File,
