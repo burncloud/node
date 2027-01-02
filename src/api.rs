@@ -1025,7 +1025,7 @@ async fn dispatch(app: App, path: &str, b: Value) -> Result<Response> {
         "/api/verify" => crate::verification::verify(s, &name).await,
         "/api/delete" => {
             #[cfg(feature = "inference")]
-            let model = s.get(&name).await?;
+            let model = s.get_ordinary(&name).await?;
             #[cfg(feature = "inference")]
             if app.engine.ps().iter().any(|m| m["name"] == model.name) {
                 let p = s.path(&model.digest)?;
@@ -1099,6 +1099,47 @@ async fn dispatch(app: App, path: &str, b: Value) -> Result<Response> {
     }
 }
 
+async fn model_from_uploaded_blob(
+    s: &Store,
+    files: &serde_json::Map<String, Value>,
+) -> Result<Model> {
+    use sha2::Digest;
+    // A per-file digest does not authenticate a shard index or all
+    // files that a loader may discover next to a shard. The current
+    // first-edition model store activates one independently checked
+    // GGUF; do not interpret an index (even a single-entry index)
+    // as a model or silently select one file from a multi-file set.
+    ensure!(
+        files.len() == 1,
+        "multi-file or indexed model bundles are not supported; select one complete GGUF"
+    );
+    let (filename, digest) = files.iter().next().context("missing file")?;
+    ensure!(
+        !filename.to_ascii_lowercase().ends_with(".json"),
+        "model indexes are not supported; select one complete GGUF"
+    );
+    let digest = digest.as_str().context("missing file digest")?;
+    #[cfg(all(feature = "inference", any(windows, test)))]
+    s.require_ordinary_blob_association(digest).await?;
+    let mut blob = tokio::fs::File::open(s.path(digest)?)
+        .await
+        .context("upload the blob before creating a model")?;
+    ensure!(
+        format!(
+            "sha256:{:x}",
+            crate::store::hash_file(&mut blob).await?.finalize()
+        ) == digest,
+        "cached blob SHA-256 mismatch. Re-upload the file before creating a model"
+    );
+    Ok(Model {
+        digest: digest.into(),
+        license: crate::starter_notice::license(digest, blob.metadata().await?.len())
+            .unwrap_or_default()
+            .into(),
+        ..Model::default()
+    })
+}
+
 async fn create(s: &Store, name: &str, b: &Value) -> Result<Response> {
     for k in [
         "quantize",
@@ -1110,42 +1151,8 @@ async fn create(s: &Store, name: &str, b: &Value) -> Result<Response> {
         ensure!(b[k].is_null(), "unsupported create field: {k}");
     }
     let mut m = match (b["from"].as_str(), b["files"].as_object()) {
-        (Some(src), None) => s.get(src).await?,
-        (None, Some(files)) => {
-            // A per-file digest does not authenticate a shard index or all
-            // files that a loader may discover next to a shard. The current
-            // first-edition model store activates one independently checked
-            // GGUF; do not interpret an index (even a single-entry index)
-            // as a model or silently select one file from a multi-file set.
-            ensure!(
-                files.len() == 1,
-                "multi-file or indexed model bundles are not supported; select one complete GGUF"
-            );
-            let (filename, digest) = files.iter().next().context("missing file")?;
-            ensure!(
-                !filename.to_ascii_lowercase().ends_with(".json"),
-                "model indexes are not supported; select one complete GGUF"
-            );
-            let digest = digest.as_str().context("missing file digest")?;
-            let mut blob = tokio::fs::File::open(s.path(digest)?)
-                .await
-                .context("upload the blob before creating a model")?;
-            use sha2::Digest;
-            ensure!(
-                format!(
-                    "sha256:{:x}",
-                    crate::store::hash_file(&mut blob).await?.finalize()
-                ) == digest,
-                "cached blob SHA-256 mismatch. Re-upload the file before creating a model"
-            );
-            Model {
-                digest: digest.into(),
-                license: crate::starter_notice::license(digest, blob.metadata().await?.len())
-                    .unwrap_or_default()
-                    .into(),
-                ..Model::default()
-            }
-        }
+        (Some(src), None) => s.get_ordinary(src).await?,
+        (None, Some(files)) => model_from_uploaded_blob(s, files).await?,
         _ => bail!("use from with an existing model, or files with one uploaded GGUF digest"),
     };
     if !b["expected_digest"].is_null() && b["expected_digest"].as_str() != Some(&m.digest) {
@@ -1190,7 +1197,9 @@ async fn create(s: &Store, name: &str, b: &Value) -> Result<Response> {
         b["if_missing"].is_null() || b["if_missing"].is_boolean(),
         "if_missing must be a boolean"
     );
-    if b["if_missing"] == true {
+    if b["from"].is_null() {
+        s.put_from_blob(m, b["if_missing"] != true).await?;
+    } else if b["if_missing"] == true {
         s.put_checked(m, false).await?;
     } else {
         s.put(m).await?;
@@ -1301,6 +1310,96 @@ async fn transfer(
 #[cfg(all(test, feature = "inference"))]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn group_only_digest_cannot_be_associated_via_create_files() -> Result<()> {
+        use crate::external_engine::install::{FIXED_ALIAS, group_fixture};
+        use sha2::Digest;
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().canonicalize()?;
+        let models = root.join("models");
+        let choices = root.join("engine-startup");
+        let mut store = Store::new_authorized_receiver(models.clone())?;
+        store.set_group_fixture(&choices);
+        let data = crate::store::test_gguf();
+        let ordinary = format!("sha256:{:x}", sha2::Sha256::digest(&data));
+        store
+            .import(FIXED_ALIAS, None, Body::from(data.clone()))
+            .await?;
+        store.copy(FIXED_ALIAS, "ordinary").await?;
+        let pin = format!(
+            "sha256:{}",
+            crate::hardware::profile("qwen3-4b").unwrap().sha256
+        );
+        tokio::fs::write(
+            store.path(&pin)?,
+            b"synthetic pin placeholder; never authorized",
+        )
+        .await?;
+        let files = json!({"files":{"fixed.gguf":pin},"stream":false});
+        group_fixture(&choices, &models, false)?;
+        let pending = create(&store, "pending-raw", &files).await.unwrap_err();
+        assert!(
+            pending
+                .to_string()
+                .contains("authorized deployment model alias is unavailable"),
+            "{pending:#}"
+        );
+        assert!(store.get("pending-raw").await.is_err());
+        assert_eq!(store.get(FIXED_ALIAS).await?.digest, ordinary);
+        group_fixture(&choices, &models, true)?;
+        let original = store.get("ordinary").await?;
+        let manifests = store.list().await?;
+        let error = create(&store, "attempt", &files).await.unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("authorized deployment model alias is unavailable")
+        );
+        let from = create(
+            &store,
+            "copied-group",
+            &json!({"from":FIXED_ALIAS,"stream":false}),
+        )
+        .await;
+        assert!(from.is_err());
+        let replacement = create(&store, "ordinary", &files).await;
+        assert!(replacement.is_err());
+        assert!(store.get("attempt").await.is_err());
+        assert!(store.get("copied-group").await.is_err());
+        assert!(store.path(&pin)?.exists());
+        assert_eq!(
+            tokio::fs::read(store.path(&pin)?).await?,
+            b"synthetic pin placeholder; never authorized"
+        );
+        assert_eq!(
+            serde_json::to_vec(&store.get("ordinary").await?)?,
+            serde_json::to_vec(&original)?
+        );
+        assert_eq!(
+            serde_json::to_vec(&store.list().await?)?,
+            serde_json::to_vec(&manifests)?
+        );
+        assert!(store.network.share(&store, "attempt").await.is_err());
+        let response = create(
+            &store,
+            "independent",
+            &json!({"files":{"independent.gguf":ordinary},"stream":false}),
+        )
+        .await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(store.get("independent").await?.digest, ordinary);
+        let response = create(
+            &store,
+            "independent-copy",
+            &json!({"from":"ordinary","stream":false}),
+        )
+        .await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        store.remove("independent-copy").await?;
+        assert_eq!(store.get("ordinary").await?.digest, ordinary);
+        Ok(())
+    }
 
     #[tokio::test]
     async fn local_starter_guard_releases_on_actual_transfer_refusal() -> Result<()> {

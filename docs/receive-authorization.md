@@ -328,3 +328,28 @@ readers and actual single-commit writer are connected.
 The root-aware group journal protects the fixed model alias and the pinned weight from ordinary Store operations while group-aware visibility is not yet implemented. A pending record reserves no alias; its pinned weight is retained conservatively. A complete root-matched record and marker deny ordinary list, get, import, replace, copy and remove of that alias, including publication of a previously staged candidate. Independent model roots retain their ordinary manifests. The marker's root index is not authorization; an uncertain journal cannot create an available group or an absent fixed alias. Only a complete verified record and marker can identify a different root safely. A damaged or unknown group withholds the fixed alias even if its prior ordinary manifest exists; its bytes stay retained and unrelated ordinary aliases remain usable. Explicit group retirement and cleanup remain separate from this read-only foundation.
 
 A later complete, canonical legacy preference may clear an earlier known legacy-only marker error, preserving explicit default recovery. It cannot clear an unidentifiable group generation, a recognized group marker or an unreadable record/marker.
+
+
+The group journal now binds the observed local owner home directory identity
+while the process is alive. An absent or changed identity is not an empty
+journal; the fixed alias and fixed-weight association remain unavailable,
+without removing prior ordinary manifests. A separate content-addressed
+owner-private manifest directory in the model root is checked against the
+canonical fixed-model metadata and group record hash. Missing, noncanonical,
+wrong-pinned, linked or mismatched manifests cannot establish group
+availability. There is no production group publisher or group-backed
+inference in this layer. The seal staging helper is exercised only in test
+fixtures, including concurrent no-replace and process termination; no real
+authority or resource is issued.
+
+Ordinary copy, push, share, delete-before-unload and create-from use the
+ordinary-only reader. A raw blob digest cannot establish a new ordinary
+association with the fixed group pin while this root is protected, its
+group identity is uncertain, or a pending record retains that pin. Existing
+ordinary model aliases remain usable until actually protected.
+Final staged ordinary publication rechecks this guard. The eventual group
+writer must still coordinate all local publication under the common owner
+generation lock, and persist an owner/root-bound refusal witness before
+publication to fail closed across a replaced or lost HOME after restart.
+Older and peer-only binaries require safe upgrade/rollback or explicit
+refusal before any grouped production deployment.

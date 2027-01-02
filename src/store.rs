@@ -36,6 +36,7 @@ use crate::external_engine::install::{AliasState, FIXED_ALIAS, GroupJournal};
 struct GroupAliasGuard {
     journal: GroupJournal,
     ordinary: PathBuf,
+    raw_association: bool,
 }
 
 #[cfg(all(feature = "inference", any(windows, test)))]
@@ -54,9 +55,14 @@ impl std::error::Error for GroupAliasProtected {}
 #[cfg(all(feature = "inference", any(windows, test)))]
 impl GroupAliasGuard {
     fn check(&self) -> Result<()> {
-        match self.journal.inspect().alias {
-            AliasState::Ordinary => Ok(()),
-            AliasState::Protected | AliasState::Uncertain => Err(GroupAliasProtected.into()),
+        let disposition = self.journal.inspect();
+        match disposition.alias {
+            AliasState::Ordinary if !self.raw_association || !disposition.retain_fixed_weight => {
+                Ok(())
+            }
+            AliasState::Ordinary | AliasState::Protected | AliasState::Uncertain => {
+                Err(GroupAliasProtected.into())
+            }
         }
     }
 }
@@ -204,7 +210,7 @@ impl Store {
 
     pub fn new(root: PathBuf) -> Result<Self> {
         #[cfg(all(windows, feature = "inference"))]
-        let group_journal = GroupJournal::for_store(&root);
+        let group_journal = Some(GroupJournal::for_store(&root));
         std::fs::create_dir_all(root.join("blobs"))?;
         std::fs::create_dir_all(root.join("manifests"))?;
         let (registry, token) = crate::config::registry()?;
@@ -228,7 +234,7 @@ impl Store {
     #[cfg(feature = "inference")]
     pub(crate) fn new_authorized_receiver(root: PathBuf) -> Result<Self> {
         #[cfg(all(windows, feature = "inference"))]
-        let group_journal = GroupJournal::for_store(&root);
+        let group_journal = Some(GroupJournal::for_store(&root));
         std::fs::create_dir_all(root.join("blobs"))?;
         std::fs::create_dir_all(root.join("manifests"))?;
         Ok(Self {
@@ -323,6 +329,7 @@ impl Store {
         self.group_journal.as_ref().map(|journal| GroupAliasGuard {
             journal: journal.clone(),
             ordinary: self.manifest(FIXED_ALIAS),
+            raw_association: false,
         })
     }
 
@@ -370,6 +377,10 @@ impl Store {
     }
 
     pub async fn get(&self, name: &str) -> Result<Model> {
+        self.get_ordinary(name).await
+    }
+
+    pub(crate) async fn get_ordinary(&self, name: &str) -> Result<Model> {
         let name = normalize(name)?;
         #[cfg(all(feature = "inference", any(windows, test)))]
         self.require_group_alias_available(&name).await?;
@@ -385,6 +396,33 @@ impl Store {
         ensure!(model.name == name, "model name does not match manifest");
         digest_hex(&model.digest)?;
         Ok(model)
+    }
+
+    #[cfg(all(feature = "inference", any(windows, test)))]
+    fn group_guard_for_blob(&self, digest: &str) -> Option<GroupAliasGuard> {
+        if crate::hardware::profile("qwen3-4b")
+            .is_some_and(|p| digest == format!("sha256:{}", p.sha256))
+        {
+            self.group_guard(FIXED_ALIAS).map(|mut guard| {
+                guard.raw_association = true;
+                guard
+            })
+        } else {
+            None
+        }
+    }
+
+    #[cfg(all(feature = "inference", any(windows, test)))]
+    pub(crate) async fn require_ordinary_blob_association(&self, digest: &str) -> Result<()> {
+        if let Some(guard) = self.group_guard_for_blob(digest) {
+            tokio::task::spawn_blocking(move || guard.check()).await??;
+        }
+        Ok(())
+    }
+
+    #[cfg(all(test, feature = "inference"))]
+    pub(crate) fn set_group_fixture(&mut self, choices: &Path) {
+        self.group_journal = Some(GroupJournal::fixture(choices, &self.root));
     }
 
     pub async fn put(&self, model: Model) -> Result<()> {
@@ -424,6 +462,16 @@ impl Store {
     }
 
     pub(crate) async fn prepare_new_manifest(&self, model: Model) -> Result<PreparedNewManifest> {
+        self.prepare_new_manifest_with_source(model, false).await
+    }
+
+    async fn prepare_new_manifest_with_source(
+        &self,
+        model: Model,
+        raw_blob: bool,
+    ) -> Result<PreparedNewManifest> {
+        #[cfg(not(all(feature = "inference", any(windows, test))))]
+        let _ = raw_blob;
         let mut model = self.checked_model(model).await?;
         let writes = self.writes.clone().lock_owned().await;
         self.check_destination(&model.name, false).await?;
@@ -431,7 +479,16 @@ impl Store {
         model.modified_at = crate::time_compat::rfc3339_nanos(OffsetDateTime::now_utc());
         let destination = self.manifest(&model.name);
         #[cfg(all(feature = "inference", any(windows, test)))]
-        let group_guard = self.group_guard(&model.name);
+        let group_guard = if raw_blob {
+            self.group_guard_for_blob(&model.digest)
+                .or_else(|| self.group_guard(&model.name))
+        } else {
+            self.group_guard(&model.name)
+        };
+        #[cfg(all(feature = "inference", any(windows, test)))]
+        if let Some(guard) = group_guard.clone() {
+            tokio::task::spawn_blocking(move || guard.check()).await??;
+        }
         let parent = self.root.join("manifests");
         let file = tokio::task::spawn_blocking(move || -> Result<NamedTempFile> {
             use std::io::Write;
@@ -451,21 +508,47 @@ impl Store {
     }
 
     pub(crate) async fn put_checked(&self, model: Model, replace: bool) -> Result<()> {
+        self.put_with_source(model, replace, false).await
+    }
+
+    pub(crate) async fn put_from_blob(&self, model: Model, replace: bool) -> Result<()> {
+        self.put_with_source(model, replace, true).await
+    }
+
+    async fn put_with_source(&self, model: Model, replace: bool, raw_blob: bool) -> Result<()> {
         if !replace {
-            return self.prepare_new_manifest(model).await?.publish();
+            return if raw_blob {
+                self.prepare_new_manifest_with_source(model, true)
+                    .await?
+                    .publish()
+            } else {
+                self.prepare_new_manifest(model).await?.publish()
+            };
         }
         let model = self.checked_model(model).await?;
         let _guard = self.writes.lock().await;
         self.check_destination(&model.name, replace).await?;
-        self.commit(model).await
+        self.commit_with_source(model, raw_blob).await
     }
 
-    async fn commit(&self, mut model: Model) -> Result<()> {
+    async fn commit(&self, model: Model) -> Result<()> {
+        self.commit_with_source(model, false).await
+    }
+
+    async fn commit_with_source(&self, mut model: Model, raw_blob: bool) -> Result<()> {
+        #[cfg(not(all(feature = "inference", any(windows, test))))]
+        let _ = raw_blob;
         #[cfg(all(feature = "inference", any(windows, test)))]
-        self.require_group_alias_available(&model.name).await?;
+        {
+            self.require_group_alias_available(&model.name).await?;
+            if raw_blob {
+                self.require_ordinary_blob_association(&model.digest)
+                    .await?;
+            }
+        }
         model.size = fs::metadata(self.path(&model.digest)?).await?.len();
         model.modified_at = crate::time_compat::rfc3339_nanos(OffsetDateTime::now_utc());
-        let old = match self.get(&model.name).await {
+        let old = match self.get_ordinary(&model.name).await {
             Ok(existing) => Some(existing.digest),
             Err(e)
                 if e.downcast_ref::<std::io::Error>()
@@ -485,6 +568,11 @@ impl Store {
         file.write_all(&serde_json::to_vec(&model)?).await?;
         file.sync_all().await?;
         drop(file);
+        #[cfg(all(feature = "inference", any(windows, test)))]
+        if raw_blob {
+            self.require_ordinary_blob_association(&model.digest)
+                .await?;
+        }
         if old.as_ref().is_some_and(|d| d != &model.digest) {
             self.network.unshare(&model.name).await?;
         }
@@ -499,14 +587,14 @@ impl Store {
 
     pub async fn copy(&self, src: &str, dst: &str) -> Result<()> {
         let _guard = self.writes.lock().await;
-        let mut model = self.get(src).await?;
+        let mut model = self.get_ordinary(src).await?;
         model.name = normalize(dst)?;
         self.commit(model).await
     }
 
     pub async fn remove(&self, name: &str) -> Result<()> {
         let _guard = self.writes.lock().await;
-        let model = self.get(name).await?;
+        let model = self.get_ordinary(name).await?;
         self.require_worker_weight_mutable(&model.digest)?;
         self.network.unshare(&model.name).await?;
         fs::remove_file(self.manifest(&model.name)).await?;
@@ -1323,7 +1411,7 @@ impl Store {
             "push disabled: configure BURNCLOUD_REGISTRY on the server"
         );
         let (repo, tag) = registry.repository(name)?;
-        let mut model = self.get(name).await?;
+        let mut model = self.get_ordinary(name).await?;
         let layer = Layer {
             media_type: MODEL.into(),
             digest: model.digest.clone(),
@@ -1440,6 +1528,80 @@ mod tests {
 
     #[cfg(feature = "inference")]
     #[tokio::test]
+    async fn deployment_group_rechecks_raw_blob_association_before_publish() -> Result<()> {
+        use crate::external_engine::install::group_fixture;
+        let temp = tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let models = root.join("models");
+        let choices = root.join("engine-startup");
+        let mut store = Store::new_authorized_receiver(models.clone())?;
+        store.set_group_fixture(&choices);
+        let pin = format!(
+            "sha256:{}",
+            crate::hardware::profile("qwen3-4b").unwrap().sha256
+        );
+        fs::write(store.path(&pin)?, test_gguf()).await?;
+        let prepared = store
+            .prepare_new_manifest_with_source(
+                Model {
+                    name: "raw-association:latest".into(),
+                    digest: pin.clone(),
+                    ..Model::default()
+                },
+                true,
+            )
+            .await?;
+        group_fixture(&choices, &models, true)?;
+        assert!(prepared.publish().unwrap_err().is::<GroupAliasProtected>());
+        assert!(!store.manifest("raw-association:latest").exists());
+        assert!(store.path(&pin)?.exists());
+        Ok(())
+    }
+
+    #[cfg(feature = "inference")]
+    #[tokio::test]
+    async fn deployment_group_unknown_owner_blocks_only_fixed_alias_and_pin() -> Result<()> {
+        let temp = tempdir()?;
+        let mut store = Store::new(temp.path().join("models"))?;
+        let payload = test_gguf();
+        let ordinary_digest = digest(&payload);
+        store.group_journal = None;
+        store
+            .import(FIXED_ALIAS, None, Body::from(payload.clone()))
+            .await?;
+        store.copy(FIXED_ALIAS, "ordinary").await?;
+        store.group_journal = Some(GroupJournal::missing_owner_fixture(&store.root));
+        let pinned_digest = format!(
+            "sha256:{}",
+            crate::hardware::profile("qwen3-4b").unwrap().sha256
+        );
+        assert!(
+            store
+                .get_ordinary(FIXED_ALIAS)
+                .await
+                .unwrap_err()
+                .is::<GroupAliasProtected>()
+        );
+        assert!(
+            store
+                .require_ordinary_blob_association(&pinned_digest)
+                .await
+                .unwrap_err()
+                .is::<GroupAliasProtected>()
+        );
+        store
+            .require_ordinary_blob_association(&ordinary_digest)
+            .await?;
+        assert_eq!(store.get("ordinary").await?.digest, ordinary_digest);
+        store.copy("ordinary", "copy").await?;
+        store.remove("copy").await?;
+        assert!(store.manifest(FIXED_ALIAS).exists());
+        assert!(store.path(&ordinary_digest)?.exists());
+        Ok(())
+    }
+
+    #[cfg(feature = "inference")]
+    #[tokio::test]
     async fn deployment_group_guards_are_root_scoped() -> Result<()> {
         use crate::external_engine::install::{damage_marker_fixture, group_fixture};
         let temp = tempdir()?;
@@ -1464,6 +1626,16 @@ mod tests {
         group_fixture(&choices, &a_root, false)?;
         assert_eq!(a.get(FIXED_ALIAS).await?.digest, digest(&payload));
         assert_eq!(b.get(FIXED_ALIAS).await?.digest, digest(&payload));
+        assert!(
+            a.require_ordinary_blob_association(&pin)
+                .await
+                .unwrap_err()
+                .is::<GroupAliasProtected>()
+        );
+        b.require_ordinary_blob_association(&pin).await?;
+        a.copy(FIXED_ALIAS, "pending-ordinary-copy").await?;
+        a.remove("pending-ordinary-copy").await?;
+
         fs::write(a.path(&pin)?, b"synthetic cache fixture").await?;
         fs::write(b.path(&pin)?, b"unreferenced cache fixture").await?;
         a.prune(&pin).await?;

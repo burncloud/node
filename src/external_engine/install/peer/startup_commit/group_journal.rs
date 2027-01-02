@@ -5,16 +5,17 @@ use super::{
     hex_digest, marker_bytes, open_private_file, open_startup_directory, read_record,
     selection_path,
 };
-#[cfg(test)]
-use anyhow::Context;
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 #[cfg(all(unix, test))]
 use sha2::{Digest, Sha256};
 use std::{
     fs,
     io::Read,
     path::{Path, PathBuf},
+    sync::Arc,
 };
+
+mod sealed_manifest;
 
 pub(crate) const FIXED_ALIAS: &str = "burncloud-qwen3:4b-q4km";
 
@@ -50,26 +51,62 @@ impl Disposition {
 }
 
 #[derive(Clone)]
-pub(crate) struct GroupJournal {
-    choices: PathBuf,
+pub(crate) struct GroupJournal(Arc<GroupBinding>);
+
+struct GroupBinding {
+    choices: Option<PathBuf>,
+    owner_home: Option<(PathBuf, String)>,
     model_root: PathBuf,
 }
 
 impl GroupJournal {
     #[cfg(windows)]
-    pub(crate) fn for_store(root: &Path) -> Option<Self> {
-        std::env::home_dir().map(|home| Self {
-            choices: home.join(".burncloud").join("engine-startup"),
+    pub(crate) fn for_store(root: &Path) -> Self {
+        let home = std::env::home_dir()
+            .and_then(|path| root_identity(&path).ok().map(|identity| (path, identity)));
+        Self(Arc::new(GroupBinding {
+            choices: home
+                .as_ref()
+                .map(|(home, _)| home.join(".burncloud").join("engine-startup")),
+            owner_home: home,
             model_root: root.to_path_buf(),
-        })
+        }))
     }
 
     #[cfg(test)]
     pub(crate) fn fixture(choices: &Path, root: &Path) -> Self {
-        Self {
-            choices: choices.to_path_buf(),
+        let home = choices.parent().and_then(|path| {
+            root_identity(path)
+                .ok()
+                .map(|identity| (path.to_path_buf(), identity))
+        });
+        Self(Arc::new(GroupBinding {
+            choices: Some(choices.to_path_buf()),
+            owner_home: home,
             model_root: root.to_path_buf(),
-        }
+        }))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn missing_owner_fixture(root: &Path) -> Self {
+        Self(Arc::new(GroupBinding {
+            choices: None,
+            owner_home: None,
+            model_root: root.to_path_buf(),
+        }))
+    }
+
+    fn verify_home(&self) -> Result<()> {
+        let (path, expected) = self
+            .0
+            .owner_home
+            .as_ref()
+            .context("owner home identity unavailable")?;
+        ensure!(
+            root_identity(path)? == *expected,
+            "owner home identity changed"
+        );
+        Ok(())
     }
 
     pub(crate) fn inspect(&self) -> Disposition {
@@ -82,15 +119,24 @@ impl GroupJournal {
 
     fn scan(&self) -> Result<Disposition> {
         let mut result = Disposition::empty();
-        match fs::symlink_metadata(&self.choices) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(result),
+        self.verify_home()?;
+        let choices = self
+            .0
+            .choices
+            .as_ref()
+            .context("owner startup journal unavailable")?;
+        match fs::symlink_metadata(choices) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                self.verify_home()?;
+                return Ok(result);
+            }
             Err(e) => return Err(e.into()),
             Ok(_) => {}
         }
-        let guard = open_startup_directory(&self.choices, false)?;
+        let guard = open_startup_directory(choices, false)?;
         let (highest, _) = committed_generations(&guard.path, "choice-", "record")?;
         ensure!(highest <= 1024, "group journal generation bound exceeded");
-        let root_id = root_identity(&self.model_root).ok();
+        let root_id = root_identity(&self.0.model_root).ok();
         let mut unresolved_legacy = false;
         for generation in 1..=highest {
             let record_path = selection_path(&guard.path, generation, "record");
@@ -126,6 +172,7 @@ impl GroupJournal {
                             record.as_deref(),
                             marker.as_deref(),
                             root_id.as_deref(),
+                            &self.0.model_root,
                             &mut result,
                         );
                     }
@@ -135,6 +182,7 @@ impl GroupJournal {
         if unresolved_legacy {
             result.uncertain();
         }
+        self.verify_home()?;
         Ok(result)
     }
 }
@@ -177,6 +225,7 @@ fn classify_commit(
     record: Option<&[u8]>,
     marker: Option<&[u8]>,
     root: Option<&str>,
+    model_root: &Path,
     result: &mut Disposition,
 ) {
     let group_record = record.is_some_and(|b| b.starts_with(GROUP_HEADER));
@@ -192,7 +241,13 @@ fn classify_commit(
         && marker_id == Some(group.store_identity.as_str())
     {
         match root {
-            Some(id) if id == group.store_identity => result.protect(),
+            Some(id) if id == group.store_identity => {
+                if sealed_manifest::read(model_root, group).is_ok() {
+                    result.protect();
+                } else {
+                    result.uncertain();
+                }
+            }
             Some(_) => {}
             None => result.uncertain(),
         }
@@ -235,9 +290,16 @@ pub(crate) fn group_fixture(choices: &Path, root: &Path, publish: bool) -> Resul
         super::super::super::Backend::Cuda13,
     )?;
     let profile = crate::hardware::profile("qwen3-4b").context("fixed model fixture")?;
+    let manifest = crate::store::Model {
+        name: FIXED_ALIAS.into(),
+        digest: format!("sha256:{}", profile.sha256),
+        size: profile.bytes,
+        parameters: serde_json::json!({}),
+        ..crate::store::Model::default()
+    };
     let group = GroupRecord {
         store_identity: root_identity(root)?,
-        manifest_sha256: format!("sha256:{}", "2".repeat(64)),
+        manifest_sha256: sealed_manifest::stage(root, &manifest)?,
         weight_digest: format!("sha256:{}", profile.sha256),
         weight_bytes: profile.bytes,
         archive_sha256: selection
@@ -318,6 +380,79 @@ mod tests {
         fs::create_dir(&a)?;
         fs::create_dir(&b)?;
         Ok((temp, choices, a, b))
+    }
+
+    #[test]
+    fn absent_owner_identity_does_not_prove_ordinary_state() -> Result<()> {
+        let (_temp, _choices, a, _b) = journal_fixture()?;
+        let journal = GroupJournal::missing_owner_fixture(&a);
+        assert_disposition(&journal, AliasState::Uncertain, true);
+        Ok(())
+    }
+
+    #[test]
+    fn replaced_owner_home_is_not_an_empty_verified_journal() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let home = root.join("owner");
+        let models = root.join("models");
+        fs::create_dir(&home)?;
+        fs::create_dir(&models)?;
+        let choices = home.join("engine-startup");
+        let journal = GroupJournal::fixture(&choices, &models);
+        assert_disposition(&journal, AliasState::Ordinary, false);
+        save_startup_selection(&choices, "cpu")?;
+        assert_disposition(&journal, AliasState::Ordinary, false);
+        fs::rename(&home, root.join("previous-owner"))?;
+        fs::create_dir(&home)?;
+        assert!(!choices.exists());
+        assert_disposition(&journal, AliasState::Uncertain, true);
+        assert!(root.join("previous-owner").join("engine-startup").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn sealed_manifest_loss_never_releases_group_or_exposes_other_root() -> Result<()> {
+        let (_temp, choices, a, b) = journal_fixture()?;
+        let generation = group_fixture(&choices, &a, true)?;
+        let guard = private_dir(&choices)?;
+        let record = read_record(&guard.path, generation)?;
+        let Record::Group(group) = Record::decode(&record)? else {
+            anyhow::bail!("group fixture missing")
+        };
+        let manifest = a
+            .join(".deployment-group-manifests")
+            .join(format!("{}.json", &group.manifest_sha256[7..]));
+        let original = fs::read(&manifest)?;
+        assert_disposition(
+            &GroupJournal::fixture(&choices, &a),
+            AliasState::Protected,
+            true,
+        );
+        assert_disposition(
+            &GroupJournal::fixture(&choices, &b),
+            AliasState::Ordinary,
+            false,
+        );
+        replace(&manifest, b"truncated manifest")?;
+        assert_disposition(
+            &GroupJournal::fixture(&choices, &a),
+            AliasState::Uncertain,
+            true,
+        );
+        assert_disposition(
+            &GroupJournal::fixture(&choices, &b),
+            AliasState::Ordinary,
+            false,
+        );
+        replace(&manifest, &original)?;
+        assert_disposition(
+            &GroupJournal::fixture(&choices, &a),
+            AliasState::Protected,
+            true,
+        );
+        assert!(manifest.exists());
+        Ok(())
     }
 
     #[test]
