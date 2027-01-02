@@ -51,6 +51,8 @@ fn private_dir(path: &Path) -> Result<StartupDirectory> {
     open_startup_directory(path, true)
 }
 #[cfg(any(windows, test))]
+mod existing_lock;
+#[cfg(any(windows, test))]
 mod group_journal;
 #[cfg(any(windows, test))]
 pub(crate) use group_journal::{AliasState, GroupJournal, RootStartupChoice};

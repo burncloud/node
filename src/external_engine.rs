@@ -150,19 +150,7 @@ impl VerifiedBundle {
         }
         let root = root.canonicalize()?;
 
-        let expected: BTreeSet<_> = record.entries.iter().map(|r| r.path.clone()).collect();
-        ensure!(
-            expected.len() == record.entries.len(),
-            "duplicate engine inventory paths"
-        );
-        let actual = std::fs::read_dir(&root)?
-            .map(|r| {
-                r?.file_name()
-                    .into_string()
-                    .map_err(|_| anyhow::anyhow!("invalid engine filename"))
-            })
-            .collect::<Result<BTreeSet<_>>>()?;
-        ensure!(actual == expected, "official engine bundle layout changed");
+        let expected = Self::checked_inventory(&root, &record)?;
         for entry in &record.entries {
             ensure!(leaf(&entry.path), "invalid engine inventory path");
             let p = root.join(&entry.path);
@@ -228,6 +216,28 @@ impl VerifiedBundle {
             record,
         })
     }
+    fn checked_inventory(root: &Path, record: &BundleRecord) -> Result<BTreeSet<String>> {
+        let expected: BTreeSet<_> = record.entries.iter().map(|r| r.path.clone()).collect();
+        ensure!(
+            expected.len() == record.entries.len(),
+            "duplicate engine inventory paths"
+        );
+        let actual = std::fs::read_dir(root)?
+            .map(|r| {
+                r?.file_name()
+                    .into_string()
+                    .map_err(|_| anyhow::anyhow!("invalid engine filename"))
+            })
+            .collect::<Result<BTreeSet<_>>>()?;
+        ensure!(actual == expected, "official engine bundle layout changed");
+        Ok(expected)
+    }
+
+    #[cfg(any(windows, test))]
+    fn recheck_inventory(&self) -> Result<()> {
+        Self::checked_inventory(&self.root, &self.record).map(|_| ())
+    }
+
     fn reverify(&self) -> Result<()> {
         Self::verify(&self.root, self.record.clone(), self.backend).map(|_| ())
     }
