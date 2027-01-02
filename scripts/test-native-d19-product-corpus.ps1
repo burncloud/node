@@ -14,6 +14,7 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference='Stop'
 $helperSha='21b8cc3821017971e68731494e8682409186165e904cdb5eecb2b9f9e9a7d25a'
+$helperSelfTestCrlfSha='1e45d8c1e9bba9e18cec64374a8cac930f22401d2156c77adb3685dde2f9a4bd'
 $chatPin='7485fe6f11af29433bc51cab58009521f205840f5b4ae3a32fa7f92e8534fdf5'
 $enginePin='3505b00b7efecec68f0141e8e0714ee5ed2343e57d59edd15c69028454c958d6'
 $D20GpuProfile=''
@@ -22,14 +23,18 @@ $SharedWorkerOnly=$false
 function Assert-D19([bool]$Condition,[string]$Category) {
     if (-not $Condition) { throw $Category }
 }
-function Get-VerifiedPilotDefinitions([string]$Path) {
+function Get-PilotHelperHash([byte[]]$Bytes,[bool]$SyntheticOnly=$false) {
+    $sha=[Security.Cryptography.SHA256]::Create()
+    try { $hash=([BitConverter]::ToString($sha.ComputeHash($Bytes))).Replace('-','').ToLowerInvariant() }
+    finally { $sha.Dispose() }
+    Assert-D19 ($hash -ceq $helperSha -or ($SyntheticOnly -and $hash -ceq $helperSelfTestCrlfSha)) 'Pinned pilot helper SHA mismatch'
+    $hash
+}
+function Get-VerifiedPilotDefinitions([string]$Path,[bool]$SyntheticOnly=$false) {
     $item=Get-Item -LiteralPath $Path
     Assert-D19 (-not $item.PSIsContainer -and -not ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) 'Invalid pinned pilot helper file'
     $bytes=[IO.File]::ReadAllBytes($item.FullName)
-    $sha=[Security.Cryptography.SHA256]::Create()
-    try { $hash=([BitConverter]::ToString($sha.ComputeHash($bytes))).Replace('-','').ToLowerInvariant() }
-    finally { $sha.Dispose() }
-    Assert-D19 ($hash -ceq $helperSha) 'Pinned pilot helper SHA mismatch'
+    $script:observedHelperSha=Get-PilotHelperHash $bytes $SyntheticOnly
     $source=(New-Object Text.UTF8Encoding($false,$true)).GetString($bytes)
     $tokens=$null;$errors=$null
     $ast=[Management.Automation.Language.Parser]::ParseInput($source,[ref]$tokens,[ref]$errors)
@@ -40,7 +45,7 @@ function Get-VerifiedPilotDefinitions([string]$Path) {
     ($defs | ForEach-Object {$_.Extent.Text}) -join [Environment]::NewLine
 }
 $pilot=Join-Path $PSScriptRoot 'test-native-official-cuda-pilot.ps1'
-$definitions=Get-VerifiedPilotDefinitions $pilot
+$definitions=Get-VerifiedPilotDefinitions $pilot ([bool]$SelfTest)
 . ([ScriptBlock]::Create($definitions))
 $definitions=$null
 
@@ -205,6 +210,21 @@ function Invoke-D19SelfTest {
     $reply | Add-Member -NotePropertyName thinking -NotePropertyValue @()
     Expect-D19Reject {Read-D19Answer $reply '/api/generate' 'fixture:latest' 56 10};$negative++
     Expect-D19Reject {Get-VerifiedPilotDefinitions $PSCommandPath};$negative++
+    $fixture=[IO.File]::ReadAllBytes($pilot)
+    Assert-D19 ((Get-PilotHelperHash $fixture $true) -ceq $script:observedHelperSha) 'D19 helper fixture changed'
+    $encoding=New-Object Text.UTF8Encoding($false,$true)
+    $lfText=$encoding.GetString($fixture).Replace("`r`n","`n")
+    $lf=$encoding.GetBytes($lfText)
+    $crlf=$encoding.GetBytes($lfText.Replace("`n","`r`n"))
+    Assert-D19 ((Get-PilotHelperHash $lf $false) -ceq $helperSha -and (Get-PilotHelperHash $lf $true) -ceq $helperSha -and (Get-PilotHelperHash $crlf $true) -ceq $helperSelfTestCrlfSha) 'Exact D19 helper byte-variant policy failed'
+    Expect-D19Reject {Get-PilotHelperHash $crlf $false};$negative++
+    $editedLf=[byte[]]$lf.Clone();$editedLf[0]=$editedLf[0] -bxor 1
+    $editedCrlf=[byte[]]$crlf.Clone();$editedCrlf[0]=$editedCrlf[0] -bxor 1
+    $mixed=$encoding.GetBytes(([regex]::new("`r`n")).Replace($encoding.GetString($crlf),"`n",1))
+    foreach ($invalid in @($editedLf,$editedCrlf,$mixed)) {
+        Expect-D19Reject {Get-PilotHelperHash $invalid $true};$negative++
+        Expect-D19Reject {Get-PilotHelperHash $invalid $false};$negative++
+    }
     $failedState=@{starts=@();validated=@()}
     Expect-D19Reject {Invoke-D19Corpus 'fixture' {
         param($route,$body)
@@ -215,7 +235,7 @@ function Invoke-D19SelfTest {
         if ($event -ceq 'start') {$failedState.starts+=@($value)} else {$failedState.validated+=@($value.id)}
     }}
     Assert-D19 (($failedState.starts -join ',') -ceq 'fixed-7x8,en-1' -and ($failedState.validated -join ',') -ceq 'fixed-7x8') 'D19 failure must stop further cases and preserve prior validated progress';$negative++
-    [ordered]@{result='synthetic-controls-pass';scope='mock responses and local parser only; no model, physical GPU, signed delivery or production claim';cases=$rows.Count;positive=$positive;negative=$negative;helper_sha256=$helperSha} | ConvertTo-Json -Compress
+    [ordered]@{result='synthetic-controls-pass';scope='mock responses and local parser only; no model, physical GPU, signed delivery or production claim';cases=$rows.Count;positive=$positive;negative=$negative;helper_sha256=$script:observedHelperSha;canonical_helper_sha256=$helperSha} | ConvertTo-Json -Compress
 }
 if ($SelfTest) { Invoke-D19SelfTest; return }
 

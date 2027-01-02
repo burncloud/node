@@ -41,7 +41,12 @@ powershell.exe -NoProfile -File .\scripts\test-native-d19-product-corpus.ps1 -Se
 This mode uses mock responses and synthetic placement observations only,
 calls no device or inference process, and is not evidence of actual GPU.
 The same mode can be run on a reviewed portable PowerShell 7. A PS7 pass is
-not a Windows PowerShell 5.1 or physical result.
+not a Windows PowerShell 5.1 or physical result. A Windows Git checkout may
+convert the exact pinned helper to CRLF. Only SelfTest also accepts the
+independently pinned, exact CRLF bytes (SHA-256
+`1e45d8c1e9bba9e18cec64374a8cac930f22401d2156c77adb3685dde2f9a4bd`).
+The synthetic receipt records the observed raw hash; mixed/edited bytes
+are refused, and physical mode still requires only the original raw hash.
 
 ## Future separately approved physical run
 
