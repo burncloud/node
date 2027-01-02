@@ -474,7 +474,7 @@ impl Shared {
         self.require_ordinary_grant(name, grant)?;
         Ok((name.clone(), grant.clone()))
     }
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     fn grant(&self, cap: &str) -> Result<Grant> {
         Ok(self.grant_binding(cap)?.1)
     }
@@ -643,7 +643,7 @@ impl Service {
             authorization,
         })
     }
-    #[cfg(test)]
+    #[cfg(all(test, any(unix, all(feature = "inference", not(windows)))))]
     pub async fn serve(&self, cap: &str, piece: Option<u32>) -> Result<Vec<u8>> {
         let PreparedResponse {
             data,
