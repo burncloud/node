@@ -423,6 +423,8 @@ fn network(
     );
     let shared = Shared {
         root,
+        #[cfg(test)]
+        group_journal: None,
         config: RwLock::new(Config::default()),
         edit: AsyncMutex::new(()),
         enabled: true,

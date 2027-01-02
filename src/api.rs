@@ -1319,7 +1319,7 @@ mod tests {
         let models = root.join("models");
         let choices = root.join("engine-startup");
         let mut store = Store::new_authorized_receiver(models.clone())?;
-        store.set_group_fixture(&choices);
+        store.set_group_fixture(&choices)?;
         let data = crate::store::test_gguf();
         let ordinary = format!("sha256:{:x}", sha2::Sha256::digest(&data));
         store

@@ -242,7 +242,7 @@ impl Store {
         let pin = digest.to_ascii_lowercase();
         let digest = format!("sha256:{}", pin.strip_prefix("sha256:").unwrap_or(&pin));
         digest_hex(&digest)?;
-        self.require_unsupported_pin(&digest)?;
+        self.require_ordinary_blob_association(&digest).await?;
         let url = parse(url)?;
         self.check_destination(&name, false).await?;
         let _lock = self.transfer_lock(&digest)?;

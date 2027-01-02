@@ -101,6 +101,25 @@ impl GroupAliasGuard {
     }
 }
 
+#[cfg(all(feature = "inference", any(windows, test)))]
+pub(crate) fn require_group_forwarding(
+    journal: Option<&GroupJournal>,
+    name: &str,
+    digest: &str,
+) -> Result<()> {
+    let pinned = fixed_group_pin(digest);
+    if (name == FIXED_ALIAS || pinned)
+        && let Some(journal) = journal
+    {
+        GroupAliasGuard {
+            journal: journal.clone(),
+            raw_association: pinned,
+        }
+        .check()?;
+    }
+    Ok(())
+}
+
 #[derive(Debug)]
 pub(crate) struct WorkerWeightInUse;
 impl std::fmt::Display for WorkerWeightInUse {
@@ -153,8 +172,6 @@ pub struct Store {
     registry: Option<Registry>,
     parallelism: usize,
     range_jobs: Arc<tokio::sync::Semaphore>,
-    #[cfg(all(feature = "inference", any(windows, test)))]
-    group_journal: Option<GroupJournal>,
     #[cfg(all(windows, feature = "inference"))]
     worker_holds: worker_hold::Holds,
 }
@@ -245,8 +262,8 @@ fn digest_hex(value: &str) -> Result<&str> {
 impl Store {
     #[cfg(all(feature = "inference", any(windows, test)))]
     pub(crate) fn root_startup_choice(&self) -> Result<Option<RootStartupChoice>> {
-        self.group_journal
-            .as_ref()
+        self.network
+            .group_journal()
             .map(GroupJournal::startup_choice)
             .transpose()
     }
@@ -263,16 +280,10 @@ impl Store {
     pub fn new(root: PathBuf) -> Result<Self> {
         std::fs::create_dir_all(root.join("blobs"))?;
         std::fs::create_dir_all(root.join("manifests"))?;
-        #[cfg(all(windows, feature = "inference"))]
-        let group_journal = Some(GroupJournal::for_store(&root));
         let (registry, token) = crate::config::registry()?;
         let registry = Registry::configured(registry.as_deref(), token)?;
         Ok(Self {
             network: crate::p2p::Network::new(root.clone())?,
-            #[cfg(all(windows, feature = "inference"))]
-            group_journal,
-            #[cfg(all(not(windows), test, feature = "inference"))]
-            group_journal: None,
             root,
             writes: Arc::default(),
             registry,
@@ -287,14 +298,8 @@ impl Store {
     pub(crate) fn new_authorized_receiver(root: PathBuf) -> Result<Self> {
         std::fs::create_dir_all(root.join("blobs"))?;
         std::fs::create_dir_all(root.join("manifests"))?;
-        #[cfg(all(windows, feature = "inference"))]
-        let group_journal = Some(GroupJournal::for_store(&root));
         Ok(Self {
             network: crate::p2p::Network::new_authorized_receiver(root.clone())?,
-            #[cfg(windows)]
-            group_journal,
-            #[cfg(all(not(windows), test))]
-            group_journal: None,
             root,
             writes: Arc::default(),
             registry: None,
@@ -311,8 +316,6 @@ impl Store {
     pub(crate) fn new_engine_cache(root: PathBuf, relay: bool, receiving: bool) -> Result<Self> {
         Ok(Self {
             network: crate::p2p::Network::new_engine(root.clone(), relay, receiving)?,
-            #[cfg(any(windows, test))]
-            group_journal: None,
             root,
             writes: Arc::default(),
             registry: None,
@@ -378,7 +381,7 @@ impl Store {
         if !normalize(name).is_ok_and(|canonical| canonical == FIXED_ALIAS) {
             return None;
         }
-        self.group_journal.as_ref().map(|journal| GroupAliasGuard {
+        self.network.group_journal().map(|journal| GroupAliasGuard {
             journal: journal.clone(),
             raw_association: false,
         })
@@ -477,6 +480,7 @@ impl Store {
     }
 
     pub(crate) async fn require_ordinary_blob_association(&self, digest: &str) -> Result<()> {
+        self.require_unsupported_pin(digest)?;
         #[cfg(all(feature = "inference", any(windows, test)))]
         if let Some(guard) = self.group_guard_for_blob(digest) {
             tokio::task::spawn_blocking(move || guard.check()).await??;
@@ -489,8 +493,9 @@ impl Store {
     }
 
     #[cfg(all(test, feature = "inference"))]
-    pub(crate) fn set_group_fixture(&mut self, choices: &Path) {
-        self.group_journal = Some(GroupJournal::fixture(choices, &self.root));
+    pub(crate) fn set_group_fixture(&mut self, choices: &Path) -> Result<()> {
+        self.network
+            .set_group_fixture(Some(GroupJournal::fixture(choices, &self.root)))
     }
 
     pub async fn put(&self, model: Model) -> Result<()> {
@@ -528,6 +533,7 @@ impl Store {
         Ok(model)
     }
 
+    #[cfg(feature = "inference")]
     pub(crate) async fn prepare_new_manifest(&self, model: Model) -> Result<PreparedNewManifest> {
         self.prepare_new_manifest_with_source(model, false).await
     }
@@ -540,6 +546,10 @@ impl Store {
         #[cfg(not(all(feature = "inference", any(windows, test))))]
         let _ = raw_blob;
         self.require_unsupported_pin(&model.digest)?;
+        if raw_blob {
+            self.require_ordinary_blob_association(&model.digest)
+                .await?;
+        }
         let mut model = self.checked_model(model).await?;
         let writes = self.writes.clone().lock_owned().await;
         self.check_destination(&model.name, false).await?;
@@ -582,46 +592,28 @@ impl Store {
     }
 
     pub(crate) async fn put_checked(&self, model: Model, replace: bool) -> Result<()> {
-        self.put_with_source(model, replace, false).await
-    }
-
-    pub(crate) async fn put_from_blob(&self, model: Model, replace: bool) -> Result<()> {
-        self.put_with_source(model, replace, true).await
-    }
-
-    async fn put_with_source(&self, model: Model, replace: bool, raw_blob: bool) -> Result<()> {
+        self.require_ordinary_blob_association(&model.digest)
+            .await?;
         if !replace {
-            return if raw_blob {
-                self.prepare_new_manifest_with_source(model, true)
-                    .await?
-                    .publish()
-            } else {
-                self.prepare_new_manifest(model).await?.publish()
-            };
+            return self
+                .prepare_new_manifest_with_source(model, true)
+                .await?
+                .publish();
         }
-        self.require_unsupported_pin(&model.digest)?;
         let model = self.checked_model(model).await?;
         let _guard = self.writes.lock().await;
         self.check_destination(&model.name, replace).await?;
-        self.commit_with_source(model, raw_blob).await
+        self.commit(model).await
     }
 
-    async fn commit(&self, model: Model) -> Result<()> {
-        self.commit_with_source(model, false).await
+    pub(crate) async fn put_from_blob(&self, model: Model, replace: bool) -> Result<()> {
+        self.put_checked(model, replace).await
     }
 
-    async fn commit_with_source(&self, mut model: Model, raw_blob: bool) -> Result<()> {
-        #[cfg(not(all(feature = "inference", any(windows, test))))]
-        let _ = raw_blob;
+    async fn commit(&self, mut model: Model) -> Result<()> {
         self.require_group_alias_available(&model.name).await?;
-        self.require_unsupported_pin(&model.digest)?;
-        #[cfg(all(feature = "inference", any(windows, test)))]
-        {
-            if raw_blob {
-                self.require_ordinary_blob_association(&model.digest)
-                    .await?;
-            }
-        }
+        self.require_ordinary_blob_association(&model.digest)
+            .await?;
         model.size = fs::metadata(self.path(&model.digest)?).await?.len();
         model.modified_at = crate::time_compat::rfc3339_nanos(OffsetDateTime::now_utc());
         let old = match self.get_ordinary(&model.name).await {
@@ -644,13 +636,9 @@ impl Store {
         file.write_all(&serde_json::to_vec(&model)?).await?;
         file.sync_all().await?;
         drop(file);
-        self.require_unsupported_pin(&model.digest)?;
+        self.require_ordinary_blob_association(&model.digest)
+            .await?;
         self.require_group_alias_available(&model.name).await?;
-        #[cfg(all(feature = "inference", any(windows, test)))]
-        if raw_blob {
-            self.require_ordinary_blob_association(&model.digest)
-                .await?;
-        }
         if old.as_ref().is_some_and(|d| d != &model.digest) {
             self.network.unshare(&model.name).await?;
         }
@@ -724,7 +712,7 @@ impl Store {
     async fn prune(&self, digest: &str) -> Result<()> {
         #[cfg(all(feature = "inference", any(windows, test)))]
         if fixed_group_pin(digest)
-            && let Some(journal) = self.group_journal.clone()
+            && let Some(journal) = self.network.group_journal().cloned()
             && tokio::task::spawn_blocking(move || journal.inspect())
                 .await?
                 .retain_fixed_weight
@@ -771,12 +759,12 @@ impl Store {
 
     /// POST /api/blobs/:digest. Data stays invisible until the digest matches.
     pub async fn upload(&self, expected: &str, body: Body) -> Result<()> {
-        self.require_unsupported_pin(expected)?;
+        self.require_ordinary_blob_association(expected).await?;
         let path = self.path(expected)?;
         let (tmp, digest) = self.stage(body).await?;
         ensure!(digest == expected, "digest mismatch");
         let _guard = self.writes.lock().await;
-        self.require_unsupported_pin(&digest)?;
+        self.require_ordinary_blob_association(&digest).await?;
         self.require_worker_weight_mutable(&digest)?;
         tmp.persist(path)?;
         Ok(())
@@ -798,6 +786,9 @@ impl Store {
                 Ok::<String, anyhow::Error>(digest)
             })
             .transpose()?;
+        if let Some(pin) = &expected {
+            self.require_ordinary_blob_association(pin).await?;
+        }
         let (tmp, digest) = self.stage(body).await?;
         ensure!(
             expected.is_none_or(|pin| pin == digest),
@@ -812,7 +803,7 @@ impl Store {
         .context("invalid GGUF model")?;
         let _guard = self.writes.lock().await;
         self.check_destination(&name, false).await?;
-        self.require_unsupported_pin(&digest)?;
+        self.require_ordinary_blob_association(&digest).await?;
         self.require_worker_weight_mutable(&digest)?;
         tmp.persist(self.path(&digest)?)?;
         self.commit(Model {
@@ -1316,25 +1307,7 @@ impl Store {
         self.pull_with(name, progress, true, &Value::Null, false)
             .await
     }
-    pub async fn pull_with(
-        &self,
-        name: &str,
-        progress: Sender<Value>,
-        p2p: bool,
-        tickets: &Value,
-        if_missing: bool,
-    ) -> Result<()> {
-        let registry = self.registry.as_ref().context(
-            "registry disabled by BURNCLOUD_REGISTRY=off; use a GGUF URL with SHA-256, a local GGUF or a peer ticket"
-        )?;
-        let canonical = normalize(name)?;
-        self.check_destination(&canonical, !if_missing).await?;
-        let (repo, tag) = registry.repository(&canonical)?;
-        progress.send(json!({"status":"pulling manifest"})).await?;
-        let bytes = registry
-            .metadata(&format!("{repo}/manifests/{tag}"), 1024 * 1024)
-            .await?;
-        let image: Image = serde_json::from_slice(&bytes)?;
+    async fn checked_registry_layers(&self, image: Image) -> Result<(Layer, Vec<Layer>)> {
         ensure!(
             image.schema_version == 2 && image.layers.len() <= 64,
             "unsupported registry manifest"
@@ -1343,7 +1316,8 @@ impl Store {
         let mut extra = vec![];
         let mut remaining = MAX_METADATA as u64;
         for layer in image.layers.into_iter().chain([image.config]) {
-            self.require_unsupported_pin(&layer.digest)?;
+            self.require_ordinary_blob_association(&layer.digest)
+                .await?;
             if layer.media_type == MODEL {
                 ensure!(
                     (24..=MAX_BLOB).contains(&layer.size),
@@ -1363,7 +1337,29 @@ impl Store {
                 extra.push(layer);
             }
         }
-        let weights = weights.context("manifest contains no GGUF model")?;
+        Ok((weights.context("manifest contains no GGUF model")?, extra))
+    }
+
+    pub async fn pull_with(
+        &self,
+        name: &str,
+        progress: Sender<Value>,
+        p2p: bool,
+        tickets: &Value,
+        if_missing: bool,
+    ) -> Result<()> {
+        let registry = self.registry.as_ref().context(
+            "registry disabled by BURNCLOUD_REGISTRY=off; use a GGUF URL with SHA-256, a local GGUF or a peer ticket"
+        )?;
+        let canonical = normalize(name)?;
+        self.check_destination(&canonical, !if_missing).await?;
+        let (repo, tag) = registry.repository(&canonical)?;
+        progress.send(json!({"status":"pulling manifest"})).await?;
+        let bytes = registry
+            .metadata(&format!("{repo}/manifests/{tag}"), 1024 * 1024)
+            .await?;
+        let image: Image = serde_json::from_slice(&bytes)?;
+        let (weights, extra) = self.checked_registry_layers(image).await?;
         let mut model = Model {
             name: canonical,
             digest: weights.digest.clone(),
@@ -1500,7 +1496,8 @@ impl Store {
         );
         let (repo, tag) = registry.repository(name)?;
         let mut model = self.get_ordinary(name).await?;
-        self.require_unsupported_pin(&model.digest)?;
+        self.require_ordinary_blob_association(&model.digest)
+            .await?;
         let layer = Layer {
             media_type: MODEL.into(),
             digest: model.digest.clone(),
@@ -1514,6 +1511,8 @@ impl Store {
             model.size,
         )
         .await?;
+        self.require_ordinary_blob_association(&model.digest)
+            .await?;
         progress
             .send(json!({"status":"pushing model","digest":layer.digest,"total":layer.size}))
             .await?;
@@ -1524,6 +1523,7 @@ impl Store {
                 reqwest::Body::wrap_stream(ReaderStream::new(file)),
             )
             .await?;
+        let model_digest = layer.digest.clone();
         let mut layers = vec![layer];
         for (ty, bytes) in [
             ("system", model.system.into_bytes()),
@@ -1564,6 +1564,9 @@ impl Store {
             layers,
         };
         let target = Url::parse(&format!("{repo}/manifests/{tag}"))?;
+        self.require_ordinary_blob_association(&model_digest)
+            .await?;
+        self.require_group_alias_available(name).await?;
         progress.send(json!({"status":"pushing manifest"})).await?;
         let response = registry
             .request(Method::PUT, &target)
@@ -1627,8 +1630,8 @@ mod tests {
         let b = root.join("b");
         let mut first = Store::new_authorized_receiver(a.clone())?;
         let mut other = Store::new_authorized_receiver(b)?;
-        first.set_group_fixture(&choices);
-        other.set_group_fixture(&choices);
+        first.set_group_fixture(&choices)?;
+        other.set_group_fixture(&choices)?;
         let payload = test_gguf();
         let key = digest(&payload);
         first
@@ -1787,7 +1790,7 @@ mod tests {
         fs::create_dir(&owner).await?;
         let choices = owner.join("engine-startup");
         let mut before = Store::new_authorized_receiver(models.clone())?;
-        before.set_group_fixture(&choices);
+        before.set_group_fixture(&choices)?;
         let payload = test_gguf();
         let ordinary = digest(&payload);
         before
@@ -1807,7 +1810,7 @@ mod tests {
         fs::rename(&owner, root.join("previous-owner")).await?;
         fs::create_dir(&owner).await?;
         let mut restarted = Store::new_authorized_receiver(models.clone())?;
-        restarted.set_group_fixture(&choices);
+        restarted.set_group_fixture(&choices)?;
         let pin = format!(
             "sha256:{}",
             crate::hardware::profile("qwen3-4b").unwrap().sha256
@@ -1861,7 +1864,7 @@ mod tests {
         let models = root.join("models");
         let choices = root.join("engine-startup");
         let mut store = Store::new_authorized_receiver(models.clone())?;
-        store.set_group_fixture(&choices);
+        store.set_group_fixture(&choices)?;
         let pin = format!(
             "sha256:{}",
             crate::hardware::profile("qwen3-4b").unwrap().sha256
@@ -1891,12 +1894,14 @@ mod tests {
         let mut store = Store::new(temp.path().join("models"))?;
         let payload = test_gguf();
         let ordinary_digest = digest(&payload);
-        store.group_journal = None;
+        store.network.set_group_fixture(None)?;
         store
             .import(FIXED_ALIAS, None, Body::from(payload.clone()))
             .await?;
         store.copy(FIXED_ALIAS, "ordinary").await?;
-        store.group_journal = Some(GroupJournal::missing_owner_fixture(&store.root));
+        store
+            .network
+            .set_group_fixture(Some(GroupJournal::missing_owner_fixture(&store.root)))?;
         let pinned_digest = format!(
             "sha256:{}",
             crate::hardware::profile("qwen3-4b").unwrap().sha256
@@ -1936,8 +1941,8 @@ mod tests {
         let b_root = temp.path().join("models-b");
         let mut a = Store::new(a_root.clone())?;
         let mut b = Store::new(b_root.clone())?;
-        a.group_journal = Some(GroupJournal::fixture(&choices, &a_root));
-        b.group_journal = Some(GroupJournal::fixture(&choices, &b_root));
+        a.set_group_fixture(&choices)?;
+        b.set_group_fixture(&choices)?;
         let payload = test_gguf();
         a.import("ordinary-a", None, Body::from(payload.clone()))
             .await?;
@@ -2032,8 +2037,8 @@ mod tests {
         let b_root = root.join("models-b");
         let mut a = Store::new(a_root.clone())?;
         let mut b = Store::new(b_root.clone())?;
-        a.group_journal = Some(GroupJournal::fixture(&choices, &a_root));
-        b.group_journal = Some(GroupJournal::fixture(&choices, &b_root));
+        a.set_group_fixture(&choices)?;
+        b.set_group_fixture(&choices)?;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let registry = format!("http://{}", listener.local_addr()?);
         a.registry = Some(Registry::new(Some(&registry), None)?);
@@ -2131,8 +2136,8 @@ mod tests {
         let b_root = temp.path().join("models-b");
         let mut a = Store::new(a_root.clone())?;
         let mut b = Store::new(b_root.clone())?;
-        a.group_journal = Some(GroupJournal::fixture(&choices, &a_root));
-        b.group_journal = Some(GroupJournal::fixture(&choices, &b_root));
+        a.set_group_fixture(&choices)?;
+        b.set_group_fixture(&choices)?;
         let payload = test_gguf();
         a.import(FIXED_ALIAS, None, Body::from(payload.clone()))
             .await?;
@@ -2213,7 +2218,7 @@ mod tests {
         let choices = root.join("engine-startup");
         let models = root.join("models");
         let mut store = Store::new(models.clone())?;
-        store.group_journal = Some(GroupJournal::fixture(&choices, &models));
+        store.set_group_fixture(&choices)?;
         recovered_legacy_fixture(&choices)?;
         let payload = test_gguf();
         let key = digest(&payload);
@@ -2233,7 +2238,7 @@ mod tests {
         let choices = temp.path().join("engine-startup");
         let root = temp.path().join("models");
         let mut store = Store::new(root.clone())?;
-        store.group_journal = Some(GroupJournal::fixture(&choices, &root));
+        store.set_group_fixture(&choices)?;
         let payload = test_gguf();
         let key = digest(&payload);
         store.upload(&key, Body::from(payload)).await?;
@@ -2550,6 +2555,196 @@ mod tests {
             );
             assert_eq!(store.get("demo").await?.digest, key);
         }
+        Ok(())
+    }
+}
+
+#[cfg(all(test, feature = "inference"))]
+mod group_forwarding_regression {
+    use super::*;
+    use crate::external_engine::install::group_fixture;
+    use tokio::sync::mpsc;
+
+    #[tokio::test]
+    async fn protected_fixed_pin_cannot_be_recopied_or_dial_registry() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let home = temp.path().canonicalize()?;
+        let choices = home.join("engine-startup");
+        let root = home.join("models");
+        let mut store = Store::new(root.clone())?;
+        store.set_group_fixture(&choices)?;
+        let profile = crate::hardware::profile("qwen3-4b").context("fixed profile")?;
+        let pin = format!("sha256:{}", profile.sha256);
+        let payload = b"synthetic placeholder for source authority only";
+        let existing = Model {
+            name: "prior-pin:latest".into(),
+            digest: pin.clone(),
+            size: payload.len() as u64,
+            license: "explicit prior fixture notice".into(),
+            ..Model::default()
+        };
+        let initial = serde_json::to_vec(&existing)?;
+        fs::write(store.path(&pin)?, payload).await?;
+        fs::write(store.manifest(&existing.name), &initial).await?;
+        group_fixture(&choices, &root, true)?;
+        assert_eq!(store.get("prior-pin").await?.digest, pin);
+        let copied = store.copy("prior-pin", "new-pinned").await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        store.registry = Some(Registry::new(
+            Some(&format!("http://{}", listener.local_addr()?)),
+            None,
+        )?);
+        let (tx, mut rx) = mpsc::channel(8);
+        let pushed =
+            tokio::time::timeout(Duration::from_millis(400), store.push("prior-pin", tx)).await;
+        let dial = tokio::time::timeout(Duration::from_millis(100), listener.accept())
+            .await
+            .is_ok();
+        let progress = rx.try_recv().is_ok();
+        eprintln!(
+            "ordinary fixed pin copy={} registry_dial={} registry_progress={}",
+            copied.is_ok(),
+            dial,
+            progress
+        );
+        let copy_denied = copied.is_err_and(|error| error.is::<GroupAliasProtected>());
+        let push_denied =
+            pushed.is_ok_and(|result| result.is_err_and(|error| error.is::<GroupAliasProtected>()));
+        assert!(copy_denied && push_denied && !dial && !progress);
+        assert!(!store.manifest("new-pinned:latest").exists());
+        assert_eq!(fs::read(store.manifest(&existing.name)).await?, initial);
+        assert_eq!(fs::read(store.path(&pin)?).await?, payload);
+        Ok(())
+    }
+
+    fn protected(error: &anyhow::Error) {
+        assert!(error.is::<GroupAliasProtected>(), "{error:#}");
+    }
+
+    async fn ordinary_pin_fixture(store: &Store, pin: &str, bytes: &[u8]) -> Result<Model> {
+        let model = Model {
+            name: "prior-pin:latest".into(),
+            digest: pin.into(),
+            size: bytes.len() as u64,
+            ..Model::default()
+        };
+        fs::write(store.path(pin)?, bytes).await?;
+        fs::write(store.manifest(&model.name), serde_json::to_vec(&model)?).await?;
+        Ok(model)
+    }
+
+    #[tokio::test]
+    async fn fixed_pin_ordinary_source_guards_preserve_independent_root_and_old_read_delete()
+    -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let home = temp.path().canonicalize()?;
+        let choices = home.join("engine-startup");
+        let a_root = home.join("models-a");
+        let mut a = Store::new(a_root.clone())?;
+        let mut b = Store::new(home.join("models-b"))?;
+        a.set_group_fixture(&choices)?;
+        b.set_group_fixture(&choices)?;
+        let profile = crate::hardware::profile("qwen3-4b").context("fixed profile")?;
+        let pin = format!("sha256:{}", profile.sha256);
+        let bytes = b"synthetic pin marker; not actual model bytes";
+        let original = ordinary_pin_fixture(&a, &pin, bytes).await?;
+        ordinary_pin_fixture(&b, &pin, bytes).await?;
+        let mut fresh = original.clone();
+        fresh.name = "fresh-pin:latest".into();
+        group_fixture(&choices, &a_root, false)?;
+        protected(&a.put_checked(fresh.clone(), false).await.unwrap_err());
+        protected(&a.copy("prior-pin", "copy-pin").await.unwrap_err());
+        protected(
+            &a.upload(&pin, Body::from("unauthorized"))
+                .await
+                .unwrap_err(),
+        );
+        protected(
+            &a.import("new-pin", Some(&pin), Body::from("unauthorized"))
+                .await
+                .unwrap_err(),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let (tx, mut rx) = mpsc::channel(8);
+        protected(
+            &a.pull_url(
+                "new-pin",
+                &format!("http://{}/model.gguf", listener.local_addr()?),
+                &pin,
+                tx,
+            )
+            .await
+            .unwrap_err(),
+        );
+        assert!(rx.try_recv().is_err());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), listener.accept())
+                .await
+                .is_err()
+        );
+        group_fixture(&choices, &a_root, true)?;
+        protected(&a.put_checked(fresh, true).await.unwrap_err());
+        assert_eq!(a.get("prior-pin").await?.digest, pin);
+        assert!(
+            !a.manifest("fresh-pin:latest").exists() && !a.manifest("copy-pin:latest").exists()
+        );
+        b.copy("prior-pin", "independent-pin").await?;
+        assert_eq!(b.get("independent-pin").await?.digest, pin);
+        b.remove("independent-pin").await?;
+        a.import("ordinary", None, Body::from(test_gguf())).await?;
+        a.copy("ordinary", "copy-ordinary").await?;
+        a.remove("copy-ordinary").await?;
+        a.remove("prior-pin").await?;
+        assert!(a.get("prior-pin").await.is_err());
+        assert_eq!(fs::read(a.path(&pin)?).await?, bytes);
+        assert_eq!(fs::read(b.path(&pin)?).await?, bytes);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn registry_metadata_discovery_refuses_group_pin_before_any_blob_request() -> Result<()> {
+        use axum::{Router, extract::State, response::IntoResponse, routing::get};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let temp = tempfile::tempdir()?;
+        let home = temp.path().canonicalize()?;
+        let root = home.join("models");
+        let choices = home.join("engine-startup");
+        let mut store = Store::new(root.clone())?;
+        store.set_group_fixture(&choices)?;
+        let profile = crate::hardware::profile("qwen3-4b").context("fixed profile")?;
+        let pin = format!("sha256:{}", profile.sha256);
+        group_fixture(&choices, &root, true)?;
+        let metadata = serde_json::to_vec(
+            &json!({"schemaVersion":2,"mediaType":MANIFEST,"config":{"mediaType":CONFIG,"digest":format!("sha256:{}","c".repeat(64)),"size":32},"layers":[{"mediaType":MODEL,"digest":&pin,"size":profile.bytes}]}),
+        )?;
+        let hits = Arc::new(AtomicUsize::new(0));
+        let router = Router::new()
+            .route(
+                "/v2/library/fresh/manifests/latest",
+                get(move || {
+                    let metadata = metadata.clone();
+                    async move { metadata }
+                }),
+            )
+            .fallback(|State(hits): State<Arc<AtomicUsize>>| async move {
+                hits.fetch_add(1, Ordering::Relaxed);
+                StatusCode::NOT_FOUND.into_response()
+            })
+            .with_state(hits.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        store.registry = Some(Registry::new(
+            Some(&format!("http://{}", listener.local_addr()?)),
+            None,
+        )?);
+        let server = tokio::spawn(async move { axum::serve(listener, router).await });
+        let (tx, mut rx) = mpsc::channel(8);
+        let result = tokio::time::timeout(Duration::from_secs(2), store.pull("fresh", tx)).await;
+        server.abort();
+        protected(&result?.unwrap_err());
+        assert_eq!(hits.load(Ordering::Relaxed), 0);
+        assert_eq!(rx.try_recv()?["status"], "pulling manifest");
+        assert!(rx.try_recv().is_err());
+        assert!(!store.path(&pin)?.exists() && !store.manifest("fresh:latest").exists());
         Ok(())
     }
 }

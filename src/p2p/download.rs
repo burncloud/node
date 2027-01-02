@@ -1168,8 +1168,40 @@ pub(super) struct ReceivedModel {
     pub(super) accounting: Option<Value>,
 }
 
+// Keep newly introduced ordinary preflight state outside the main transfer
+// future. The authenticated resource receiver continues to call receive_model.
+async fn require_ordinary_fetch_pin(
+    store: &Store,
+    links: &Value,
+    pin: Option<(&str, u64)>,
+) -> Result<()> {
+    if let Some((digest, _)) = pin {
+        return store.require_ordinary_blob_association(digest).await;
+    }
+    let digest = tickets(links)?
+        .into_iter()
+        .next()
+        .context("fetch needs a trusted ticket")?
+        .content
+        .digest;
+    store.require_ordinary_blob_association(&digest).await
+}
+
 impl Network {
     pub async fn fetch(
+        &self,
+        store: &Store,
+        name: &str,
+        links: &Value,
+        replace: bool,
+        pin: Option<(&str, u64)>,
+        tx: Sender<Value>,
+    ) -> Result<()> {
+        require_ordinary_fetch_pin(store, links, pin).await?;
+        Box::pin(self.fetch_after_ordinary_preflight(store, name, links, replace, pin, tx)).await
+    }
+
+    async fn fetch_after_ordinary_preflight(
         &self,
         store: &Store,
         name: &str,

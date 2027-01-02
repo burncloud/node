@@ -15,6 +15,8 @@ pub(crate) mod once;
 #[cfg(all(target_os = "linux", feature = "inference"))]
 pub(crate) mod resident;
 mod stats;
+#[cfg(all(feature = "inference", any(windows, test)))]
+use crate::external_engine::install::GroupJournal;
 use crate::{
     store::{Model, Store, normalize},
     transport::Node,
@@ -243,6 +245,8 @@ struct Config {
 
 struct Shared {
     root: PathBuf,
+    #[cfg(all(feature = "inference", any(windows, test)))]
+    group_journal: Option<GroupJournal>,
     config: RwLock<Config>,
     edit: Mutex<()>,
     enabled: bool,
@@ -447,7 +451,14 @@ impl Shared {
         if self.ephemeral_seed.is_some() {
             return Ok(());
         }
-        crate::store::require_unsupported_share(&self.root, name, &grant.content.digest)
+        crate::store::require_unsupported_share(&self.root, name, &grant.content.digest)?;
+        #[cfg(all(feature = "inference", any(windows, test)))]
+        crate::store::require_group_forwarding(
+            self.group_journal.as_ref(),
+            name,
+            &grant.content.digest,
+        )?;
+        Ok(())
     }
 
     fn grant(&self, cap: &str) -> Result<Grant> {
@@ -567,7 +578,35 @@ fn receiver_relay_only(
     Ok(enabled)
 }
 
+fn validate_model_network_mode(mode: &str) -> Result<()> {
+    ensure!(
+        matches!(
+            mode,
+            "off" | "direct" | "relay" | "receive-direct" | "receive-relay"
+        ),
+        "BURNCLOUD_P2P must be off, direct, relay, receive-direct or receive-relay"
+    );
+    ensure!(
+        !cfg!(windows) || matches!(mode, "off" | "receive-direct" | "receive-relay"),
+        "Windows private P2P identity ACL and lifecycle are not yet verified; native Windows pilot is local-only"
+    );
+    Ok(())
+}
+
 impl Network {
+    #[cfg(all(feature = "inference", any(windows, test)))]
+    pub(crate) fn group_journal(&self) -> Option<&GroupJournal> {
+        self.service.0.group_journal.as_ref()
+    }
+
+    #[cfg(all(feature = "inference", test))]
+    pub(crate) fn set_group_fixture(&mut self, journal: Option<GroupJournal>) -> Result<()> {
+        Arc::get_mut(&mut self.service.0)
+            .context("cannot replace journal on a shared fixture")?
+            .group_journal = journal;
+        Ok(())
+    }
+
     #[cfg(feature = "inference")]
     pub(crate) fn new_authorized_receiver(root: PathBuf) -> Result<Self> {
         Self::with_mode(root, "receive-direct".into(), false)
@@ -609,17 +648,7 @@ impl Network {
     }
 
     fn with_mode(root: PathBuf, mode: String, isolated_engine: bool) -> Result<Self> {
-        ensure!(
-            matches!(
-                mode.as_str(),
-                "off" | "direct" | "relay" | "receive-direct" | "receive-relay"
-            ),
-            "BURNCLOUD_P2P must be off, direct, relay, receive-direct or receive-relay"
-        );
-        ensure!(
-            !cfg!(windows) || matches!(mode.as_str(), "off" | "receive-direct" | "receive-relay"),
-            "Windows private P2P identity ACL and lifecycle are not yet verified; native Windows pilot is local-only"
-        );
+        validate_model_network_mode(&mode)?;
         let receive_only = matches!(mode.as_str(), "receive-direct" | "receive-relay");
         let relay = matches!(mode.as_str(), "relay" | "receive-relay");
         let configured = match crate::config::var("BURNCLOUD_P2P_RELAY_URLS") {
@@ -726,8 +755,14 @@ impl Network {
             }
             _ => anyhow::bail!("invalid BURNCLOUD_P2P_EXPERIMENTAL_LAYOUT"),
         };
+        #[cfg(all(windows, feature = "inference"))]
+        let group_journal = (!isolated_engine).then(|| GroupJournal::for_store(&root));
         let shared = Shared {
             root,
+            #[cfg(all(windows, feature = "inference"))]
+            group_journal,
+            #[cfg(all(not(windows), test, feature = "inference"))]
+            group_journal: None,
             config: RwLock::new(cfg),
             edit: Mutex::new(()),
             enabled: mode != "off",
@@ -793,6 +828,8 @@ impl Network {
         };
         let shared = Shared {
             root,
+            #[cfg(any(windows, test))]
+            group_journal: None,
             config: RwLock::new(Config::default()),
             edit: Mutex::new(()),
             enabled: true,
@@ -1091,7 +1128,7 @@ impl Network {
             .try_acquire()
             .context("another model is being indexed")?;
         let m = store.get_ordinary(name).await?;
-        store.require_unsupported_pin(&m.digest)?;
+        store.require_ordinary_blob_association(&m.digest).await?;
         if let Some(pin) = automatic_pin {
             ensure!(
                 m.digest == pin && s.auto_seed.contains(pin),
@@ -1133,7 +1170,7 @@ impl Network {
         getrandom::fill(&mut key)
             .map_err(|_| anyhow::anyhow!("could not create a private ticket"))?;
         let _guard = store.writes.lock().await;
-        store.require_unsupported_pin(&m.digest)?;
+        store.require_ordinary_blob_association(&m.digest).await?;
         ensure!(
             store.get_ordinary(&m.name).await?.digest == m.digest,
             "model changed during indexing"
@@ -1516,6 +1553,295 @@ mod unsupported_group_tests {
                 .await
                 .is_err()
         );
+        Ok(())
+    }
+}
+
+#[cfg(all(test, feature = "inference", unix))]
+mod group_forwarding_tests {
+    use super::*;
+    use crate::external_engine::install::group_fixture;
+    use std::time::Duration;
+
+    fn fixture_grant(digest: &str, index: &str, size: u64, cap: &str) -> Grant {
+        Grant {
+            cap: cap.repeat(64),
+            content: Content {
+                digest: digest.into(),
+                size,
+                index: index.into(),
+                layout: PieceLayout::Legacy4MiB,
+            },
+            sent: Arc::default(),
+            automatic: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn supported_group_fixture_refuses_restored_ordinary_grants_and_retains_saved_state()
+    -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let home = temp.path().canonicalize()?;
+        let root = home.join("models");
+        let choices = home.join("engine-startup");
+        tokio::fs::create_dir_all(root.join("p2p")).await?;
+        tokio::fs::create_dir_all(root.join("blobs")).await?;
+        let bytes = b"synthetic independently owned fixture";
+        let table = Sha256::digest(bytes).to_vec();
+        let ordinary = hash(bytes);
+        let pin = format!(
+            "sha256:{}",
+            crate::hardware::profile("qwen3-4b")
+                .context("fixed profile")?
+                .sha256
+        );
+        let index = hash(&table);
+        let size = bytes.len() as u64;
+        let mut saved = Config::default();
+        saved.shares.insert(
+            crate::store::FIXED_ALIAS.into(),
+            fixture_grant(&ordinary, &index, size, "a"),
+        );
+        saved.shares.insert(
+            "prior-pin:latest".into(),
+            fixture_grant(&pin, &index, size, "b"),
+        );
+        let state = serde_json::to_vec(&saved)?;
+        let state_path = root.join("p2p/state.json");
+        tokio::fs::write(&state_path, &state).await?;
+        let mut store = Store::new(root.clone())?;
+        store.set_group_fixture(&choices)?;
+        let network = &store.network;
+        let service = &network.service;
+        let shared = &service.0;
+        for digest in [&ordinary, &pin] {
+            tokio::fs::write(store.path(digest)?, bytes).await?;
+        }
+        tokio::fs::write(
+            shared.index(&fixture_grant(&ordinary, &index, size, "c").content)?,
+            &table,
+        )
+        .await?;
+        assert!(shared.grant(&"a".repeat(64)).is_ok() && shared.grant(&"b".repeat(64)).is_ok());
+        group_fixture(&choices, &root, true)?;
+        assert!(store.get(crate::store::FIXED_ALIAS).await.is_err());
+        network.restore().await?;
+        assert!(network.node.get().is_none());
+        for cap in ["a".repeat(64), "b".repeat(64)] {
+            for piece in [None, Some(0)] {
+                let error = service.serve(&cap, piece).await.unwrap_err();
+                assert!(
+                    error
+                        .to_string()
+                        .contains("authorized deployment model alias"),
+                    "{error:#}"
+                );
+            }
+        }
+        assert_eq!(network.status()["uploaded"], 0);
+        shared
+            .config
+            .write()
+            .map_err(|_| anyhow::anyhow!("fixture share state unavailable"))?
+            .shares
+            .insert(
+                "ordinary:latest".into(),
+                fixture_grant(&ordinary, &index, size, "c"),
+            );
+        network.restore().await?;
+        assert!(network.node.get().is_some());
+        assert_eq!(service.serve(&"c".repeat(64), Some(0)).await?, bytes);
+        assert_eq!(network.status()["uploaded"], size);
+        assert_eq!(tokio::fs::read(&state_path).await?, state);
+        assert_eq!(tokio::fs::read(store.path(&pin)?).await?, bytes);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn supported_group_fixture_refuses_both_ordinary_fetch_modes_before_peer_dial()
+    -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let home = temp.path().canonicalize()?;
+        let root = home.join("models");
+        let choices = home.join("engine-startup");
+        let mut store = Store::new(root.clone())?;
+        store.set_group_fixture(&choices)?;
+        group_fixture(&choices, &root, false)?;
+        let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+        let profile = crate::hardware::profile("qwen3-4b").context("fixed profile")?;
+        let digest = format!("sha256:{}", profile.sha256);
+        let link = Ticket {
+            addr: iroh::EndpointAddr::new(iroh::SecretKey::generate().public())
+                .with_ip_addr(socket.local_addr()?),
+            cap: "d".repeat(64),
+            content: Content {
+                digest: digest.clone(),
+                size: profile.bytes,
+                index: format!("sha256:{}", "c".repeat(64)),
+                layout: PieceLayout::Legacy4MiB,
+            },
+        }
+        .encode()?;
+        for pin in [Some((digest.as_str(), profile.bytes)), None] {
+            let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+            let error = store
+                .network
+                .fetch(&store, "ordinary", &json!([&link]), false, pin, tx)
+                .await
+                .unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("authorized deployment model alias")
+            );
+            assert!(rx.try_recv().is_err());
+        }
+        assert!(store.network.node.get().is_none());
+        assert!(!store.path(&digest)?.exists());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), socket.recv_from(&mut [0; 64]))
+                .await
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn supported_group_fixture_blocks_new_fixed_pin_share_but_allows_independent_model()
+    -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let home = temp.path().canonicalize()?;
+        let root = home.join("models");
+        let choices = home.join("engine-startup");
+        let mut store = Store::new(root.clone())?;
+        store.set_group_fixture(&choices)?;
+        let pin = format!(
+            "sha256:{}",
+            crate::hardware::profile("qwen3-4b")
+                .context("fixed profile")?
+                .sha256
+        );
+        let bytes = b"synthetic pin placeholder";
+        let model = Model {
+            name: "prior-pin:latest".into(),
+            digest: pin.clone(),
+            size: bytes.len() as u64,
+            ..Model::default()
+        };
+        tokio::fs::write(store.path(&pin)?, bytes).await?;
+        let name = hex::encode(Sha256::digest(model.name.as_bytes()));
+        let manifest = root.join("manifests").join(format!("{name}.json"));
+        let manifest_bytes = serde_json::to_vec(&model)?;
+        tokio::fs::write(&manifest, &manifest_bytes).await?;
+        group_fixture(&choices, &root, true)?;
+        assert_eq!(store.get("prior-pin").await?.digest, pin);
+        let error = store.network.share(&store, "prior-pin").await.unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("authorized deployment model alias")
+        );
+        assert!(store.network.node.get().is_none());
+        assert!(!root.join("p2p/state.json").exists());
+        assert_eq!(store.network.status()["uploaded"], 0);
+        let ordinary = crate::store::test_gguf();
+        store
+            .import(
+                "independent",
+                None,
+                axum::body::Body::from(ordinary.clone()),
+            )
+            .await?;
+        let result = store.network.share(&store, "independent").await?;
+        assert_eq!(result["model"], "independent:latest");
+        assert!(store.network.node.get().is_some());
+        assert_eq!(
+            store.network.status()["shares"]
+                .as_array()
+                .context("share list")?
+                .len(),
+            1
+        );
+        assert_eq!(tokio::fs::read(store.path(&pin)?).await?, bytes);
+        assert_eq!(tokio::fs::read(manifest).await?, manifest_bytes);
+        Ok(())
+    }
+}
+
+#[cfg(all(test, feature = "inference"))]
+mod private_receive_guard_tests {
+    use super::*;
+    use crate::external_engine::install::group_fixture;
+    use crate::transport::SeedTransport;
+
+    #[tokio::test]
+    async fn private_receive_core_keeps_verified_synthetic_cache_without_ordinary_publication()
+    -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let home = temp.path().canonicalize()?;
+        let source = home.join("seed");
+        let root = home.join("models");
+        let choices = home.join("engine-startup");
+        tokio::fs::create_dir_all(source.join("blobs")).await?;
+        let mut seed = Network::new_engine(source.clone(), false, true)?;
+        let state = Arc::get_mut(&mut seed.service.0).context("fixture seed shared")?;
+        state.receive_only = false;
+        state.ephemeral_seed = Some(SeedTransport::PrivateIpv4(std::net::Ipv4Addr::LOCALHOST));
+        state.up = Limits::new(16 * 1024 * 1024);
+        let bytes = crate::store::test_gguf();
+        let digest = hash(&bytes);
+        let size = bytes.len() as u64;
+        tokio::fs::write(
+            source
+                .join("blobs")
+                .join(format!("sha256-{}", raw(&digest)?)),
+            &bytes,
+        )
+        .await?;
+        let links = json!([seed.share_ephemeral_blob(&digest, size).await?]);
+        let mut store = Store::new_authorized_receiver(root.clone())?;
+        store.set_group_fixture(&choices)?;
+        group_fixture(&choices, &root, false)?;
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        let receive = store.network.receive_model(
+            &store,
+            crate::store::FIXED_ALIAS,
+            &links,
+            false,
+            Some((&digest, size)),
+            &tx,
+        );
+        tokio::pin!(receive);
+        let received = loop {
+            tokio::select! {
+                result = &mut receive => break result?,
+                progress = rx.recv() => { assert!(progress.is_some()); }
+            }
+        };
+        let accounting = received
+            .accounting
+            .as_ref()
+            .context("private fixture receipt missing")?;
+        assert_eq!(accounting["peer_bytes"], size);
+        assert_eq!(accounting["reused_bytes"], 0);
+        assert_eq!(accounting["origin_bytes"], 0);
+        assert_eq!(tokio::fs::read(store.path(&digest)?).await?, bytes);
+        assert!(store.get(crate::store::FIXED_ALIAS).await.is_err());
+        assert!(store.list().await?.is_empty());
+        let held = received.lock;
+        let staged = store.prepare_new_manifest(received.model).await?;
+        assert!(store.get(crate::store::FIXED_ALIAS).await.is_err());
+        drop(staged);
+        drop(held);
+        assert!(store.list().await?.is_empty());
+        assert!(
+            store.network.status()["shares"]
+                .as_array()
+                .context("share list")?
+                .is_empty()
+        );
+        assert!(!root.join("p2p/state.json").exists());
+        assert_eq!(tokio::fs::read(store.path(&digest)?).await?, bytes);
         Ok(())
     }
 }
