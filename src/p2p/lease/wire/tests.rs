@@ -8,7 +8,7 @@ const ORIGIN: &str = "https://fixture.invalid:9000";
 pub(super) fn fixture_binding() -> Result<Binding> {
     let h = |v: Value| -> Result<[u8; 32]> {
         URL_SAFE_NO_PAD
-            .decode(digest(v))?
+            .decode(digest(&v))?
             .try_into()
             .map_err(|_| anyhow::anyhow!("fixture digest"))
     };
@@ -111,7 +111,7 @@ fn decoded(
     at: Instant,
     old: Option<&Continuity>,
 ) -> Result<CheckedGrant> {
-    check_grant(c, r, &serde_json::to_vec(data)?, at, old)
+    check_grant(c, &r, &serde_json::to_vec(data)?, at, old)
 }
 pub(super) fn proof(c: &Contract) -> [VerifiedPart; 3] {
     let tables = tables();
@@ -224,7 +224,7 @@ fn grant_requires_exact_correlation_resource_order_and_first_table_continuity() 
     let r = request(&c, Action::Authorize, 0, at, WALL, 5, None)?;
     let data = grant(&c, &r, &tables())?;
     let duplicate = format!("{{\"nonce\":\"bad\",{}", &data.to_string()[1..]);
-    assert!(check_grant(&c, r, duplicate.as_bytes(), at, None).is_err());
+    assert!(check_grant(&c, &r, duplicate.as_bytes(), at, None).is_err());
     let renewal = at + Duration::from_secs(55);
     let old = Some(&received.continuity);
     let r = request(&c, Action::Renew, 1, renewal, WALL + 55_000, 6, None)?;
@@ -372,17 +372,31 @@ fn status_does_not_extend_grant_and_terminal_response_cannot_carry_publish() -> 
     let r = request(&c, Action::Status, 1, now, WALL, 32, None)?;
     let active = json!({"nonce":r.nonce,"server_time_ms":WALL,"status":{"binding":c.binding,"generation":1,"status":"active"},
         "expires_at_ms":grant.expires_at_ms,"publish":false});
-    assert!(check_status(&c, r, &serde_json::to_vec(&active)?, now, &grant)? == State::Active);
+    assert!(check_status(&c, &r, &serde_json::to_vec(&active)?, now, &grant)? == State::Active);
     let r = request(&c, Action::Status, 1, now, WALL, 32, None)?;
     let mut extended = active.clone();
     extended["expires_at_ms"] = json!(grant.expires_at_ms + 1);
-    assert!(check_status(&c, r, &serde_json::to_vec(&extended)?, now, &grant).is_err());
+    assert!(check_status(&c, &r, &serde_json::to_vec(&extended)?, now, &grant).is_err());
     let r = request(&c, Action::Revoke, 1, now, WALL, 33, None)?;
     let revoked = json!({"nonce":r.nonce,"server_time_ms":WALL,"status":{"binding":c.binding,"generation":1,"status":"revoked"}});
-    assert!(check_status(&c, r, &serde_json::to_vec(&revoked)?, now, &grant)? == State::Revoked);
+    assert!(check_status(&c, &r, &serde_json::to_vec(&revoked)?, now, &grant)? == State::Revoked);
     let r = request(&c, Action::Revoke, 1, now, WALL, 33, None)?;
     let mut bad = revoked.clone();
     bad["publish"] = json!(true);
-    assert!(check_status(&c, r, &serde_json::to_vec(&bad)?, now, &grant).is_err());
+    assert!(check_status(&c, &r, &serde_json::to_vec(&bad)?, now, &grant).is_err());
+    Ok(())
+}
+
+#[test]
+fn signed_clock_arithmetic_extremes_fail_closed() -> Result<()> {
+    let c = fixture()?;
+    let at = Instant::now();
+    let r = request(&c, Action::Status, 1, at, WALL, 41, None)?;
+    assert!(deadline(&r, i64::MIN, i64::MAX, at).is_err());
+    assert!(deadline(&r, WALL, WALL - 1, at).is_err());
+    assert!(deadline(&r, WALL, WALL + 7_200_001, at).is_err());
+    assert!(deadline(&r, WALL, WALL + 1, at + Duration::from_millis(1)).is_err());
+    assert!(correlation(&r, &r.nonce, i64::MAX, at).is_err());
+    assert!(correlation(&r, &r.nonce, WALL, at + Duration::from_secs(16)).is_err());
     Ok(())
 }

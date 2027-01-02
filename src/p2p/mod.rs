@@ -6,7 +6,7 @@ mod download;
 mod lease;
 #[cfg(feature = "inference")]
 pub(crate) async fn receive_authorized() -> Result<()> {
-    lease::wire::https::runtime::run().await
+    Box::pin(lease::wire::https::runtime::run()).await
 }
 mod piece_layout;
 use piece_layout::PieceLayout;

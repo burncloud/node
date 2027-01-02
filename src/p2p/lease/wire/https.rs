@@ -159,7 +159,7 @@ async fn query_status(
     action: Action,
 ) -> Result<State> {
     let (request, bytes) = https.call(c, action, generation, None, None).await?;
-    check_status(c, request, &bytes, Instant::now(), current)
+    check_status(c, &request, &bytes, Instant::now(), current)
 }
 fn notice(binding: &Binding, generation: u64, state: ProviderStatus) -> VerifiedStatus {
     VerifiedStatus {
@@ -191,7 +191,7 @@ struct Watch {
 impl Watch {
     fn notify(&self, state: ProviderStatus) {
         self.publisher
-            .publish(notice(&self.binding, self.generation, state));
+            .publish(&notice(&self.binding, self.generation, state));
     }
 }
 struct WatchExit(Arc<Watch>);
@@ -248,10 +248,8 @@ struct HttpsProvider {
 }
 impl HttpsProvider {
     fn new(trust: Trust, approval: Option<ReceiveApproval>) -> Result<Self> {
-        ensure!(
-            approval.is_some() && trust.task > 0,
-            "local receive consent and trusted task required"
-        );
+        approval.context("local receive consent required")?;
+        ensure!(trust.task > 0, "trusted task required");
         let https = Arc::new(Https::new(
             trust.origin,
             trust.authority_ca,
@@ -301,13 +299,13 @@ impl HttpsProvider {
                 }
             }
         });
+        let resources = resources(&c);
         self.retiring = self.live.replace(Live {
-            contract: c.clone(),
+            contract: c,
             continuity: continuity.clone(),
             watch,
             poll,
         });
-        let resources = resources(&c);
         Issued {
             grant: VerifiedGrant {
                 binding: binding.clone(),
@@ -329,10 +327,7 @@ impl HttpsProvider {
         approval: Option<PublishApproval>,
         proof: &[VerifiedPart; 3],
     ) -> Result<Activation> {
-        ensure!(
-            approval.is_some(),
-            "independent local publication consent required"
-        );
+        approval.context("independent local publication consent required")?;
         let live = self.current()?;
         live.require_active()?;
         let mut id = [0; 32];
@@ -428,7 +423,7 @@ impl Provider for HttpsProvider {
             .https
             .call(&c, Action::Authorize, 0, Some("receive_only"), None)
             .await?;
-        let checked = check_grant(&c, request, &bytes, Instant::now(), None)?;
+        let checked = check_grant(&c, &request, &bytes, Instant::now(), None)?;
         Ok(self.start_watch(c, binding, checked, None))
     }
 
@@ -461,7 +456,7 @@ impl Provider for HttpsProvider {
             .https
             .call(&c, Action::Renew, previous, Some("receive_only"), None)
             .await?;
-        let checked = check_grant(&c, request, &bytes, Instant::now(), Some(&old.continuity))?;
+        let checked = check_grant(&c, &request, &bytes, Instant::now(), Some(&old.continuity))?;
         let status = observe_status(&self.https, &c, &old.watch, &checked.continuity).await?;
         ensure!(
             status == State::NaturallyExpired,
