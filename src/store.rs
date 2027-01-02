@@ -26,6 +26,12 @@ pub(crate) mod cache_file;
 pub(crate) mod capacity;
 mod direct;
 mod download;
+mod registry_forward;
+use registry_forward::RegistryForwardEpoch;
+#[cfg(all(test, any(feature = "inference", unix)))]
+use registry_forward::{BodyFixture, BodyPhase};
+#[cfg(all(test, any(feature = "inference", unix)))]
+mod registry_forward_tests;
 #[cfg(all(windows, feature = "inference"))]
 pub(crate) mod worker_hold;
 #[cfg(all(feature = "inference", any(windows, test)))]
@@ -169,7 +175,7 @@ pub struct Store {
     root: PathBuf,
     pub(crate) writes: Arc<Mutex<()>>,
     pub network: crate::p2p::Network,
-    registry: Option<Registry>,
+    registry: Option<StoredRegistry>,
     parallelism: usize,
     range_jobs: Arc<tokio::sync::Semaphore>,
     #[cfg(all(windows, feature = "inference"))]
@@ -1114,12 +1120,19 @@ fn inspect_file(
     Ok((details, info))
 }
 
+#[cfg(all(test, any(feature = "inference", unix)))]
+type StoredRegistry = Box<Registry>;
+#[cfg(not(all(test, any(feature = "inference", unix))))]
+type StoredRegistry = Registry;
+
 #[derive(Clone)]
 struct Registry {
     client: Client,
     base: Url,
     token: Option<String>,
     allow_push: bool,
+    #[cfg(all(test, any(feature = "inference", unix)))]
+    forwarding_fixture: Option<Arc<BodyFixture>>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -1141,14 +1154,14 @@ struct Image {
 }
 
 impl Registry {
-    fn configured(base: Option<&str>, token: Option<String>) -> Result<Option<Self>> {
+    fn configured(base: Option<&str>, token: Option<String>) -> Result<Option<StoredRegistry>> {
         if base == Some("off") {
             return Ok(None);
         }
         Self::new(base, token).map(Some)
     }
 
-    fn new(base: Option<&str>, token: Option<String>) -> Result<Self> {
+    fn new(base: Option<&str>, token: Option<String>) -> Result<StoredRegistry> {
         let url = Url::parse(base.unwrap_or(DEFAULT_REGISTRY))?;
         ensure!(
             matches!(url.scheme(), "http" | "https")
@@ -1164,12 +1177,25 @@ impl Registry {
             .redirect(reqwest::redirect::Policy::none())
             .build()?;
         let private = base.is_some() && url.host_str() != Some("registry.ollama.ai");
-        Ok(Self {
+        let registry = Self {
             client,
             base: url,
             token: token.filter(|_| private),
             allow_push: private,
-        })
+            #[cfg(all(test, any(feature = "inference", unix)))]
+            forwarding_fixture: None,
+        };
+        #[cfg(all(test, any(feature = "inference", unix)))]
+        let registry = Box::new(registry);
+        Ok(registry)
+    }
+
+    fn push_repository(&self, name: &str) -> Result<(String, String)> {
+        ensure!(
+            self.allow_push,
+            "push disabled: configure BURNCLOUD_REGISTRY on the server"
+        );
+        self.repository(name)
     }
 
     fn repository(&self, name: &str) -> Result<(String, String)> {
@@ -1274,7 +1300,7 @@ pub(crate) struct Origin {
 
 #[derive(Clone)]
 enum Source {
-    Registry(Registry),
+    Registry(StoredRegistry),
     Direct(Client),
 }
 
@@ -1425,7 +1451,14 @@ impl Store {
 }
 
 impl Registry {
-    async fn send_layer(&self, repo: &str, layer: &Layer, body: reqwest::Body) -> Result<()> {
+    async fn send_layer(
+        &self,
+        repo: &str,
+        layer: &Layer,
+        body: reqwest::Body,
+        guard: Option<&Arc<RegistryForwardEpoch>>,
+    ) -> Result<()> {
+        RegistryForwardEpoch::check(guard)?;
         let url = Url::parse(&format!("{repo}/blobs/{}", layer.digest))?;
         let head = self.request(Method::HEAD, &url).send().await?;
         match head.status() {
@@ -1433,6 +1466,7 @@ impl Registry {
             StatusCode::NOT_FOUND => {}
             code => bail!("registry blob check failed: {code}"),
         }
+        RegistryForwardEpoch::check(guard)?;
         let start = Url::parse(&format!("{repo}/blobs/uploads/"))?;
         let response = self
             .request(Method::POST, &start)
@@ -1456,6 +1490,7 @@ impl Registry {
         target
             .query_pairs_mut()
             .append_pair("digest", &layer.digest);
+        RegistryForwardEpoch::check(guard)?;
         let response = self
             .request(Method::PUT, &target)
             .header(header::CONTENT_TYPE, "application/octet-stream")
@@ -1472,14 +1507,71 @@ impl Registry {
         Ok(())
     }
 
-    async fn send_bytes(&self, repo: &str, media_type: &str, bytes: Vec<u8>) -> Result<Layer> {
+    async fn send_bytes(
+        &self,
+        repo: &str,
+        media_type: &str,
+        bytes: Vec<u8>,
+        guard: Option<&Arc<RegistryForwardEpoch>>,
+    ) -> Result<Layer> {
         let layer = Layer {
             media_type: media_type.into(),
             digest: digest(&bytes),
             size: bytes.len() as u64,
         };
-        self.send_layer(repo, &layer, bytes.into()).await?;
+        self.send_layer(
+            repo,
+            &layer,
+            RegistryForwardEpoch::bytes(
+                guard,
+                bytes,
+                #[cfg(all(test, any(feature = "inference", unix)))]
+                BodyPhase::Auxiliary,
+            ),
+            guard,
+        )
+        .await?;
         Ok(layer)
+    }
+
+    async fn send_manifest(
+        &self,
+        target: &Url,
+        image: &Image,
+        guard: Option<&Arc<RegistryForwardEpoch>>,
+    ) -> Result<()> {
+        let manifest = serde_json::to_vec(image)?;
+        let request = self
+            .request(Method::PUT, target)
+            .header(header::CONTENT_TYPE, MANIFEST);
+        let request = if guard.is_some() {
+            request.header(header::CONTENT_LENGTH, manifest.len())
+        } else {
+            request
+        };
+        RegistryForwardEpoch::check(guard)?;
+        let response = request
+            .body(RegistryForwardEpoch::bytes(
+                guard,
+                manifest,
+                #[cfg(all(test, any(feature = "inference", unix)))]
+                BodyPhase::Manifest,
+            ))
+            .send()
+            .await
+            .map_err(|error| {
+                if guard.is_some() {
+                    error.without_url()
+                } else {
+                    error
+                }
+            })?;
+        ensure!(
+            response.status().is_success(),
+            "registry manifest rejected: {}",
+            response.status()
+        );
+        Ok(())
     }
 }
 
@@ -1490,14 +1582,12 @@ impl Store {
             .registry
             .as_ref()
             .context("push disabled by BURNCLOUD_REGISTRY=off")?;
-        ensure!(
-            registry.allow_push,
-            "push disabled: configure BURNCLOUD_REGISTRY on the server"
-        );
-        let (repo, tag) = registry.repository(name)?;
+        let (repo, tag) = registry.push_repository(name)?;
         let mut model = self.get_ordinary(name).await?;
         self.require_ordinary_blob_association(&model.digest)
             .await?;
+        let forwarding = RegistryForwardEpoch::prepare(self, &model)?;
+        let guard = forwarding.as_ref();
         let layer = Layer {
             media_type: MODEL.into(),
             digest: model.digest.clone(),
@@ -1513,6 +1603,7 @@ impl Store {
         .await?;
         self.require_ordinary_blob_association(&model.digest)
             .await?;
+        RegistryForwardEpoch::check(guard)?;
         progress
             .send(json!({"status":"pushing model","digest":layer.digest,"total":layer.size}))
             .await?;
@@ -1520,7 +1611,13 @@ impl Store {
             .send_layer(
                 &repo,
                 &layer,
-                reqwest::Body::wrap_stream(ReaderStream::new(file)),
+                RegistryForwardEpoch::streamed(
+                    guard,
+                    ReaderStream::new(file),
+                    #[cfg(all(test, any(feature = "inference", unix)))]
+                    BodyPhase::Weight,
+                ),
+                guard,
             )
             .await?;
         let model_digest = layer.digest.clone();
@@ -1542,7 +1639,12 @@ impl Store {
             if !bytes.is_empty() {
                 layers.push(
                     registry
-                        .send_bytes(&repo, &format!("application/vnd.ollama.image.{ty}"), bytes)
+                        .send_bytes(
+                            &repo,
+                            &format!("application/vnd.ollama.image.{ty}"),
+                            bytes,
+                            guard,
+                        )
                         .await?,
                 );
             }
@@ -1555,7 +1657,7 @@ impl Store {
             "rootfs":{"type":"layers","diff_ids":layers.iter().map(|l| &l.digest).collect::<Vec<_>>()}
         });
         let config = registry
-            .send_bytes(&repo, CONFIG, serde_json::to_vec(&config)?)
+            .send_bytes(&repo, CONFIG, serde_json::to_vec(&config)?, guard)
             .await?;
         let image = Image {
             schema_version: 2,
@@ -1567,18 +1669,9 @@ impl Store {
         self.require_ordinary_blob_association(&model_digest)
             .await?;
         self.require_group_alias_available(name).await?;
+        RegistryForwardEpoch::check(guard)?;
         progress.send(json!({"status":"pushing manifest"})).await?;
-        let response = registry
-            .request(Method::PUT, &target)
-            .header(header::CONTENT_TYPE, MANIFEST)
-            .body(serde_json::to_vec(&image)?)
-            .send()
-            .await?;
-        ensure!(
-            response.status().is_success(),
-            "registry manifest rejected: {}",
-            response.status()
-        );
+        registry.send_manifest(&target, &image, guard).await?;
         progress.send(json!({"status":"success"})).await?;
         Ok(())
     }
