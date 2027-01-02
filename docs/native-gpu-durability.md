@@ -155,3 +155,58 @@ unique hardware attestation. A passing paired consistency receipt remains
 distinct from the actual two physical runs, abnormal-case recovery,
 signature verification and release authorization. The original one-report
 verification arguments and 24-hour audit remain unchanged.
+
+
+## Explicit owner-selected RTX 3080 configuration (separate D20 candidate)
+
+The existing RTX 3060 profile and default verifier arguments are unchanged.
+For an independently authorized RTX 3080 test using exactly the 10 GiB device,
+SM 8.6 and driver 621.47, select the explicit profile
+`rtx3080-10gb-62147` on both the launcher and the offline verifier. It is an
+exact acceptance configuration, not a general claim about RTX 3080 models or
+future drivers. The full-day owner-approved thermal guard is fixed at 75°C.
+Use the already installed, verified official CUDA13 b13799 engine and the
+already pinned local models; this profile does not use archive acquisition.
+
+First obtain separate approval for the 900-second baseline of the exact new
+candidate. The explicit RTX 3080 baseline preflights at 75°C, then measures the real
+sensor at endurance start and every existing approximately 15-second GPU
+sample. It bounds local API waits by thermal-observation age and refuses
+missing telemetry, temperatures at or above 75°C, or gaps beyond 30 seconds.
+The report contains each numeric time/temperature, peak and maximum gap for
+independent offline recomputation. It does **not** run the full-day independent
+watchdog. The owner must actively
+monitor the 75°C guard throughout, stop the isolated test on temperature at or
+above 75°C or missing telemetry, and treat any interruption as incomplete.
+The owner must not extract a supposed baseline from any previous failed
+full-day attempt. Under explicitly approved physical execution only:
+
+```powershell
+$common=@{
+    Binary=$ExactCandidateExe;BinarySha256=$ExactCandidateSha;SourceSha=$ExactCandidateCommit
+    Chat=$ExistingPinnedQwen3_4B;Embed=$ExistingPinnedEmbedding
+    EngineDirectory=$ExistingVerifiedOfficialCuda13;Backend='cuda13';ChatProfile='qwen3-4b-q4km'
+    ExpectedGpuName='NVIDIA GeForce RTX 3080';D20GpuProfile='rtx3080-10gb-62147'
+}
+& .\test-native-official-cuda-pilot.ps1 @common -WorkParent $NewBaselineParent -EnduranceSeconds 900
+# Stop here. Verify the original baseline and obtain a new explicit full-day approval.
+# Only after that separate authorization, use the exact same candidate and local files:
+& .\test-native-official-cuda-pilot.ps1 @common -WorkParent $NewFullDayParent -EnduranceSeconds 86400 -DurabilityEvidence -ThermalLimitC 75
+```
+
+Both work parents must already exist and be distinct isolated locations. Do not
+change or overwrite the failed prior attempt, its receipts, checkpoint chain,
+model cache, hardware settings or the existing owner environment. The final
+full-day run must complete uninterrupted, not be resumed or assembled from
+previous observations. After the two completed runs, use the paired verifier
+command in the preceding section with the additional explicit argument
+`--gpu-profile rtx3080-10gb-62147`. The reviewer chooses this profile independently
+of the two reports, using the owner-authorized configuration. Both original reports must contain the actual launcher's explicit
+`d20_gpu_profile` marker; the marker is not an authority for choosing the
+verifier profile. Never add it by editing an old report. The exact
+reported device identity must match throughout both original receipts and
+both full-day model placements. Every GPU sample and baseline memory bound
+uses the configured 10,240 MiB capacity; all existing SHA chain, timing,
+GPU offload, token accounting, unload, watchdog coverage and independent
+approval checks remain in force. Do not reinterpret a synthetic fixture or
+failed report as actual GPU acceptance.

@@ -18,6 +18,12 @@ CHAT = "7485fe6f11af29433bc51cab58009521f205840f5b4ae3a32fa7f92e8534fdf5"
 EMBED = "797b70c4edf85907fe0a49eb85811256f65fa0f7bf52166b147fd16be2be4662"
 SCOPE = "incomplete physical GPU observation, not a release or pass"
 DAY = 86400
+DEFAULT_GPU_PROFILE = "rtx3060-12gb"
+GPU_PROFILES = {
+    DEFAULT_GPU_PROFILE: {"name": "NVIDIA GeForce RTX 3060", "compute_capability": "8.6", "total_mib": 12288, "driver": None, "thermal_limit_c": None},
+    # Exact owner-selected configuration for this 3080 acceptance, not an assumption about all 3080s.
+    "rtx3080-10gb-62147": {"name": "NVIDIA GeForce RTX 3080", "compute_capability": "8.6", "total_mib": 10240, "driver": "621.47", "thermal_limit_c": 75},
+}
 CUDA_MEMBERS = [{"name":"ggml-cuda.dll","bytes":218930688,"sha256":"1be63182a925a81e41cd1d42a511ede77665905c23e105f5b99e86519f0be605"},
                 {"name":"cudart64_13.dll","bytes":551024,"sha256":"16ab35d8150b6105b7e49da264d360db4ece090157ad48d226c1dc7254136008"}]
 
@@ -25,6 +31,22 @@ CUDA_MEMBERS = [{"name":"ggml-cuda.dll","bytes":218930688,"sha256":"1be63182a925
 def need(ok, message):
     if not ok:
         raise ValueError(message)
+
+
+def gpu_profile(expected):
+    key = expected.get("gpu_profile", DEFAULT_GPU_PROFILE)
+    need(isinstance(key, str) and key in GPU_PROFILES, "unknown independently selected GPU profile")
+    return GPU_PROFILES[key]
+
+
+def device_matches(d, profile):
+    fields = {"index", "name", "driver", "compute_capability", "total_mib", "used_mib"}
+    return (isinstance(d, dict) and set(d) == fields and type(d["index"]) is int and d["index"] == 0
+            and d["name"] == profile["name"] and d["compute_capability"] == profile["compute_capability"]
+            and type(d["total_mib"]) is int and d["total_mib"] == profile["total_mib"]
+            and isinstance(d["driver"], str) and bool(d["driver"])
+            and (profile["driver"] is None or d["driver"] == profile["driver"])
+            and type(d["used_mib"]) is int and 0 <= d["used_mib"] <= profile["total_mib"])
 
 
 def regular(path, limit=65536):
@@ -82,13 +104,14 @@ def measured_power(value):
 
 class ObservationAudit:
     """Recompute the final and checkpoint totals from each completed request pair."""
-    def __init__(self, initial, limit):
+    def __init__(self, initial, limit, total_mib=12288):
         need(isinstance(initial, dict) and set(initial) == {"observed_ms", "temperature_c", "power_w"},
              "initial thermal observation schema differs")
         need(finite(initial["observed_ms"]) and 0 <= initial["observed_ms"] <= 30000 and
              type(initial["temperature_c"]) is int and 0 <= initial["temperature_c"] < limit and
              measured_power(initial["power_w"]), "invalid initial thermal observation")
         self.limit = limit
+        self.total_mib = total_mib
         self.thermal_ms = initial["observed_ms"]
         self.temperature = self.peak_temperature = initial["temperature_c"]
         self.power = self.peak_power = initial["power_w"]
@@ -138,8 +161,8 @@ class ObservationAudit:
         need(type(g["temperature_c"]) is int and 0 <= g["temperature_c"] < self.limit and
              measured_power(g["power_w"]) and all(positive_int(g[k]) for k in
              ("chat_dedicated_bytes","embed_dedicated_bytes","device_used_mib")) and
-             g["device_used_mib"] <= 12288 and g["chat_dedicated_bytes"] <= 12288*1024*1024 and
-             g["embed_dedicated_bytes"] <= 12288*1024*1024,
+             g["device_used_mib"] <= self.total_mib and g["chat_dedicated_bytes"] <= self.total_mib*1024*1024 and
+             g["embed_dedicated_bytes"] <= self.total_mib*1024*1024,
              "invalid per-sample GPU observation")
         self.samples += 1
         self.max_thermal_gap_ms = max(self.max_thermal_gap_ms,g["observed_ms"]-self.thermal_ms)
@@ -181,6 +204,10 @@ def verify(report_path, root, expected):
     raw_report = regular(report_path)
     need(digest(raw_report) == expected["report_sha256"], "independent final report hash mismatch")
     r = obj(raw_report)
+    profile = gpu_profile(expected)
+    profile_key = expected.get("gpu_profile", DEFAULT_GPU_PROFILE)
+    if profile_key != DEFAULT_GPU_PROFILE:
+        need(r.get("d20_gpu_profile")==profile_key,"actual launcher did not record the explicitly selected D20 profile")
     e = r["endurance"]
     need(r["result"] == e["result"] == "pass" and e["durability_evidence_requested"] is True,
          "not a completed explicit durability run")
@@ -206,12 +233,14 @@ def verify(report_path, root, expected):
          e["device_baseline_restored"] is True, "owned unload not proven")
     before, after = r["device_before"], r["device_after"]
     device_fields = {"index","name","driver","compute_capability","total_mib","used_mib"}
-    need(set(before) == set(after) == device_fields and type(before["index"]) is int and before["index"] == 0 and
-         before["name"] == "NVIDIA GeForce RTX 3060" and before["compute_capability"] == "8.6" and
-         before["total_mib"] == 12288 and isinstance(before["driver"],str) and bool(before["driver"]) and
+    need(device_matches(before, profile) and device_matches(after, profile) and
          all(before[k] == after[k] for k in device_fields-{"used_mib"}) and
-         all(type(d["used_mib"]) is int and 0 <= d["used_mib"] <= d["total_mib"] for d in (before,after)) and
          after["used_mib"] <= before["used_mib"]+128,"independent device identity or unload baseline differs")
+    if profile_key != DEFAULT_GPU_PROFILE:
+        for placement in (r["chat"],r["embedding"]):
+            d = placement["device"]
+            need(device_matches(d,profile) and all(d[k] == before[k] for k in device_fields-{"used_mib"}),
+                 "full-day model placement device differs")
     answer = r["product_answer"]
     need(answer["result"] == "pass" and all(answer[k] is True for k in (
         "raw_json_correct","final_answer_correct","non_thinking_observed","hard_thinking_control","gpu_residency_proven")) and
@@ -221,7 +250,8 @@ def verify(report_path, root, expected):
          finite(e["wall_seconds"]) and abs(e["wall_seconds"]-e["elapsed_seconds"]) <= 2.5,
          "24-hour uninterrupted timing not proven")
     count=e["checkpoints"];limit=e["thermal_limit_c"]
-    need(type(count) is int and math.ceil(DAY/75)<=count<=2000 and type(limit) is int and 60<=limit<=80,
+    need(type(count) is int and math.ceil(DAY/75)<=count<=2000 and type(limit) is int and 60<=limit<=80 and
+         (profile["thermal_limit_c"] is None or limit == profile["thermal_limit_c"]),
          "invalid coverage or thermal guard")
     # Independent watchdog is additional to the request-loop GPU observations.
     # Require full-day coverage and proven cleanup of this anonymous owned job;
@@ -245,7 +275,7 @@ def verify(report_path, root, expected):
     expected=[root/f"checkpoint-{i:04d}.json" for i in range(1,count+1)]
     need(sorted(p.name for p in root.iterdir()) == sorted(p.name for p in expected), "missing or extra checkpoint")
     start=stamp(e["start_utc"]);prior=None;chain="0"*64;max_gap=0.0
-    audit=ObservationAudit(e["initial_thermal"],limit)
+    audit=ObservationAudit(e["initial_thermal"],limit,profile["total_mib"])
     for i,path in enumerate(expected,1):
         raw=regular(path, 524288);q=obj(raw)
         need(q["schema"]==2 and q["scope"]==SCOPE and q["requested_seconds"]==DAY and q["sequence"]==i and
@@ -298,6 +328,7 @@ def verify(report_path, root, expected):
     audit.final(e)
     return {"result":"pass","scope":"one isolated physical GPU 24-hour receipt only; no concurrent production SLA or WAN",
             "source_sha":binding["source_sha"],"binary_sha256":binding["binary_sha256"],
+            **({"gpu_profile":profile_key} if profile_key!=DEFAULT_GPU_PROFILE else {}),
             "seconds":e["elapsed_seconds"],"checkpoints":count,"maximum_checkpoint_gap_seconds":round(max_gap,3),
             "cycles":e["completed_cycles"],"independently_recomputed_request_pairs":audit.cycles,"independently_recomputed_gpu_samples":audit.samples,"watchdog_samples":watch["samples"],"watchdog_max_gap_ms":watch["max_gap_ms"],"owned_job_empty":True,"temperature_peak_c":e["temperature_peak_c"],"maximum_thermal_gap_seconds":e["maximum_thermal_gap_seconds"],
             "power_peak_w":e["power_peak_w"],"checkpoint_chain_sha256":chain,"final_report_sha256":digest(raw_report)}
@@ -316,6 +347,30 @@ def receipt_interval(report, requested):
     return start,end
 
 
+def verify_d20_baseline_thermal(e):
+    thermal=e.get("d20_baseline_thermal")
+    need(isinstance(thermal,dict) and set(thermal)=={"limit_c","independent_watchdog","observations","peak_c","maximum_gap_seconds"}
+         and type(thermal["limit_c"]) is int and thermal["limit_c"]==75
+         and thermal["independent_watchdog"] is False,
+         "exact D20 75C baseline thermal evidence missing or falsely claims a watchdog")
+    rows=thermal["observations"]
+    need(isinstance(rows,list) and positive_int(e["gpu_samples"]) and len(rows)==e["gpu_samples"]+1,
+         "baseline initial and periodic thermal samples do not match GPU sample count")
+    previous=0;peak=0;gap=0
+    for i,row in enumerate(rows):
+        need(isinstance(row,dict) and set(row)=={"observed_seconds","temperature_c"},
+             "invalid baseline thermal observation schema")
+        at,temp=row["observed_seconds"],row["temperature_c"]
+        need(finite(at) and previous<=at<=e["elapsed_seconds"] and (i==0 or at>previous)
+             and type(temp) is int and 0<=temp<75, "invalid baseline thermal time or temperature")
+        gap=max(gap,at-previous);peak=max(peak,temp);previous=at
+    gap=max(gap,e["elapsed_seconds"]-previous)
+    need(type(thermal["peak_c"]) is int and thermal["peak_c"]==peak
+         and 0<gap<=30 and finite(thermal["maximum_gap_seconds"])
+         and 0<thermal["maximum_gap_seconds"]<=30 and abs(thermal["maximum_gap_seconds"]-gap)<=0.001,
+         "baseline measured thermal peak or sampling gap differs")
+
+
 def paired_binding(baseline_path, report_path, expected, baseline_sha, baseline_approval, duration_approval):
     pins=(baseline_sha,expected["report_sha256"],baseline_approval,duration_approval)
     need(all(isinstance(p,str) and re.fullmatch("[0-9a-f]{64}",p) for p in pins) and len(set(pins))==4 and not set(pins).intersection({expected["binary_sha256"],expected["engine_sha256"]}),
@@ -324,6 +379,13 @@ def paired_binding(baseline_path, report_path, expected, baseline_sha, baseline_
     need(digest(baseline_raw)==baseline_sha and digest(duration_raw)==expected["report_sha256"],
          "independent original report hash mismatch")
     b=obj(baseline_raw);d=obj(duration_raw);e=b["endurance"]
+    profile=gpu_profile(expected)
+    total_mib=profile["total_mib"]
+    need(device_matches(d["device_before"], profile), "full-day device differs from independently selected GPU")
+    profile_key=expected.get("gpu_profile", DEFAULT_GPU_PROFILE)
+    if profile_key != DEFAULT_GPU_PROFILE:
+        need(all(receipt.get("d20_gpu_profile")==profile_key for receipt in (b,d)),
+             "both actual launchers must record the independently selected D20 profile")
     need(b["result"]==e["result"]=="pass" and
          b["scope"]=="native Windows physical GPU pilot only, no WAN, production, durability or release claim" and
          e["scope"]=="continuous isolated physical GPU test; sequential text/embedding, not concurrent production SLA" and
@@ -346,9 +408,8 @@ def paired_binding(baseline_path, report_path, expected, baseline_sha, baseline_
     fields={"index","name","driver","compute_capability","total_mib","used_mib"}
     device=b["device_before"];device_after=b["device_after"]
     for observation in (device,device_after,b["chat"]["device"],b["embedding"]["device"]):
-        need(isinstance(observation,dict) and set(observation)==fields and
-             all(type(observation[k]) is type(d["device_before"][k]) and observation[k]==d["device_before"][k] for k in fields-{"used_mib"}) and
-             type(observation["used_mib"]) is int and 0<=observation["used_mib"]<=12288,
+        need(device_matches(observation, profile) and
+             all(type(observation[k]) is type(d["device_before"][k]) and observation[k]==d["device_before"][k] for k in fields-{"used_mib"}),
              "baseline and full-day device observations differ")
     need(device_after["used_mib"]<=device["used_mib"]+128 and b["unload_proven"] is True and
          e["unload_proven"] is True and e["unload_pending"] is False,
@@ -360,7 +421,7 @@ def paired_binding(baseline_path, report_path, expected, baseline_sha, baseline_
              type(placement["total_layers"]) is int and placement["gpu_layers"]==placement["total_layers"]==layers and
              positive_int(placement["process_id"]) and set(memory)=={"source","dedicated_bytes"} and
              memory["source"] in ("nvidia-smi-process","windows-wddm-process-dedicated") and
-             positive_int(memory["dedicated_bytes"]) and memory["dedicated_bytes"]<=12288*1024*1024,
+             positive_int(memory["dedicated_bytes"]) and memory["dedicated_bytes"]<=total_mib*1024*1024,
              "baseline actual dedicated GPU placement differs")
     need(b["chat"]["process_id"]!=b["embedding"]["process_id"] and b["embedding"]["dimensions"]==384 and
          b["embedding"]["vectors"]==2 and positive_int(b["chat"]["output_tokens"]) and
@@ -371,9 +432,11 @@ def paired_binding(baseline_path, report_path, expected, baseline_sha, baseline_
          positive_int(e["output_tokens"]) and e["output_tokens"]<=cycles*64 and positive_int(e["embedding_tokens"]) and
          positive_int(e["gpu_samples"]) and e["gpu_samples"]<=cycles and
          all(finite(e[k]) and e[k]>0 for k in ("chat_latency_p95_ms","embedding_latency_p95_ms","chat_decode_tokens_per_second")) and
-         positive_int(e["device_peak_mib"]) and e["device_peak_mib"]<=12288 and
-         all(positive_int(e[k]) and e[k]<=12288*1024*1024 for k in ("chat_min_dedicated_bytes","embed_min_dedicated_bytes")),
+         positive_int(e["device_peak_mib"]) and e["device_peak_mib"]<=total_mib and
+         all(positive_int(e[k]) and e[k]<=total_mib*1024*1024 for k in ("chat_min_dedicated_bytes","embed_min_dedicated_bytes")),
          "baseline completed request or GPU evidence differs")
+    if profile_key != DEFAULT_GPU_PROFILE:
+        verify_d20_baseline_thermal(e)
     return {"baseline_report_sha256":baseline_sha,"baseline_approval_record_sha256":baseline_approval,
             "full_day_approval_record_sha256":duration_approval,"baseline_seconds":e["elapsed_seconds"],
             "baseline_completed_request_pairs":cycles,"baseline_reported_gpu_samples":e["gpu_samples"],
@@ -560,12 +623,98 @@ def self_test():
         invalid_baseline(lambda q:q["endurance"].update(unload_proven=False))
         invalid_baseline(lambda q:q.update(end_utc=(start+dt.timedelta(seconds=1)).isoformat()))
         print("20 synthetic paired receipt controls passed (including existing full-day audit); no GPU or owner approval")
+        # Explicit 3080 is a distinct synthetic profile. Never rewrite or
+        # relabel original physical receipts; these are generated fixtures only.
+        import copy
+        r3080=copy.deepcopy(r); b3080=copy.deepcopy(b)
+        r3080["d20_gpu_profile"]=b3080["d20_gpu_profile"]="rtx3080-10gb-62147"
+        baseline_e=b3080["endurance"]
+        thermal_rows=[{"observed_seconds":i*15,"temperature_c":60+i%3} for i in range(61)]
+        baseline_e["d20_baseline_thermal"]={"limit_c":75,"independent_watchdog":False,"observations":thermal_rows,
+            "peak_c":62,"maximum_gap_seconds":15}
+        # Real native reports record the device for each model placement.
+        for role in ("chat","embedding"):
+            r3080[role]["device"]=copy.deepcopy(r3080["device_before"])
+        for d in (r3080["device_before"],r3080["device_after"],b3080["device_before"],
+                  b3080["device_after"],b3080["chat"]["device"],b3080["embedding"]["device"],
+                  r3080["chat"]["device"],r3080["embedding"]["device"]):
+            d.update(name="NVIDIA GeForce RTX 3080",driver="621.47",total_mib=10240)
+        r3080["endurance"]["thermal_limit_c"]=75
+        r3080["durability_independent_watchdog"]["limit_c"]=75
+        full3080=p/"synthetic-full-3080.json";base3080=p/"synthetic-baseline-3080.json"
+        full3080.write_text(json.dumps(r3080));base3080.write_text(json.dumps(b3080))
+        pins3080={**paired_expected,"report_sha256":digest(regular(full3080)),"gpu_profile":"rtx3080-10gb-62147"}
+        bs3080=digest(regular(base3080))
+        need(verify_pair(base3080,full3080,root,pins3080,bs3080,approval_one,approval_two)["result"]=="pass",
+             "valid independently selected 3080 rejected")
+        def rejects(fn):
+            try:fn()
+            except (ValueError,KeyError,TypeError):return
+            raise AssertionError("invalid 3080 profile accepted")
+        rejects(lambda:verify(full3080,root,{k:v for k,v in pins3080.items() if k!="gpu_profile"}))
+        rejects(lambda:verify_pair(baseline,full3080,root,pins3080,baseline_sha,approval_one,approval_two))
+        rejects(lambda:verify(report,root,{**paired_expected,"gpu_profile":"rtx3080-10gb-62147"}))
+        rejects(lambda:verify(full3080,root,{**pins3080,"gpu_profile":"unapproved"}))
+        def wrong3080(edit):
+            bad=copy.deepcopy(r3080);edit(bad);full3080.write_text(json.dumps(bad))
+            rejects(lambda:verify(full3080,root,{**pins3080,"report_sha256":digest(regular(full3080))}))
+            full3080.write_text(json.dumps(r3080))
+        wrong3080(lambda q:q["device_before"].update(name="NVIDIA GeForce RTX 3080 Ti"))
+        wrong3080(lambda q:q["device_before"].update(total_mib=12288))
+        wrong3080(lambda q:q["device_before"].update(driver="621.24"))
+        wrong3080(lambda q:q["device_before"].update(compute_capability="8.9"))
+        wrong3080(lambda q:q["device_after"].update(used_mib=1200))
+        wrong3080(lambda q:(q["endurance"].update(thermal_limit_c=80),q["durability_independent_watchdog"].update(limit_c=80)))
+        wrong3080(lambda q:q["durability_independent_watchdog"].update(peak_c=75))
+        wrong3080(lambda q:q["embedding"]["device"].update(driver="621.24"))
+        wrong3080(lambda q:q.pop("d20_gpu_profile"))
+        def wrong_base3080(edit):
+            bad=copy.deepcopy(b3080);edit(bad);base3080.write_text(json.dumps(bad))
+            rejects(lambda:paired_binding(base3080,full3080,pins3080,digest(regular(base3080)),approval_one,approval_two))
+            base3080.write_text(json.dumps(b3080))
+        wrong_base3080(lambda q:q["endurance"].update(device_peak_mib=10241))
+        wrong_base3080(lambda q:q["chat"]["gpu_memory"].update(dedicated_bytes=10240*1024*1024+1))
+        wrong_base3080(lambda q:q["embedding"]["device"].update(driver="621.24"))
+        wrong_base3080(lambda q:q["endurance"].update(chat_min_dedicated_bytes=10240*1024*1024+1))
+        wrong_base3080(lambda q:q.pop("d20_gpu_profile"))
+        wrong_base3080(lambda q:q["endurance"].pop("d20_baseline_thermal"))
+        wrong_base3080(lambda q:q["endurance"]["d20_baseline_thermal"].update(limit_c=80))
+        wrong_base3080(lambda q:q["endurance"]["d20_baseline_thermal"].update(independent_watchdog=True))
+        wrong_base3080(lambda q:q["endurance"]["d20_baseline_thermal"]["observations"][1].update(temperature_c=75))
+        wrong_base3080(lambda q:q["endurance"]["d20_baseline_thermal"]["observations"][1].update(temperature_c="N/A"))
+        wrong_base3080(lambda q:q["endurance"]["d20_baseline_thermal"]["observations"][1].update(temperature_c=True))
+        wrong_base3080(lambda q:q["endurance"]["d20_baseline_thermal"]["observations"].pop(1))
+        wrong_base3080(lambda q:q["endurance"]["d20_baseline_thermal"]["observations"][1].update(observed_seconds=0))
+        wrong_base3080(lambda q:q["endurance"]["d20_baseline_thermal"]["observations"][30].update(observed_seconds=800))
+        wrong_base3080(lambda q:q["endurance"]["d20_baseline_thermal"].update(peak_c=61))
+        wrong_base3080(lambda q:q["endurance"]["d20_baseline_thermal"].update(maximum_gap_seconds=31))
+        # Keep ordered sample count and exact stated peak/gap; the >30s actual
+        # gap still refuses even when the report's summary is recomputed.
+        def wide_thermal_gap(q):
+            t=q["endurance"]["d20_baseline_thermal"]
+            for i,row in enumerate(t["observations"][:4]): row["observed_seconds"]=[0,31,32,45][i]
+            t["maximum_gap_seconds"]=31
+        wrong_base3080(wide_thermal_gap)
+        def concealed_thermal_gap(q):
+            wide_thermal_gap(q)
+            q["endurance"]["d20_baseline_thermal"]["maximum_gap_seconds"]=30
+        wrong_base3080(concealed_thermal_gap)
+        sample=copy.deepcopy(obj(regular(root/"checkpoint-0001.json",524288))["observations"][1])
+        sample.update(cycle=1)
+        for field,invalid in (("device_used_mib",10241),("chat_dedicated_bytes",10240*1024*1024+1),
+                              ("embed_dedicated_bytes",10240*1024*1024+1),("temperature_c",75)):
+            bad=copy.deepcopy(sample);bad["gpu"][field]=invalid
+            rejects(lambda:ObservationAudit({"observed_ms":0,"temperature_c":60,"power_w":None},75,10240).add(bad))
+        print("36 synthetic 3080 profile controls passed; no GPU or owner approval")
+
 
 
 
 if __name__=="__main__":
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("--self-test", action="store_true")
+    p.add_argument("--gpu-profile", choices=tuple(GPU_PROFILES), default=DEFAULT_GPU_PROFILE,
+                   help="Independently authorized exact device profile, never selected by receipt")
     p.add_argument("--report",type=P.Path)
     p.add_argument("--checkpoints",type=P.Path)
     p.add_argument("--source-sha")
@@ -586,6 +735,7 @@ if __name__=="__main__":
             need(isinstance(v,str) and re.fullmatch("[0-9a-fA-F]{"+("40" if k=="source_sha" else "64")+"}",v),
                  "independent source/binary/engine/report pins required")
             expected[k]=v.lower()
+        expected["gpu_profile"]=a.gpu_profile
         pair=(a.baseline_report,a.baseline_report_sha256,a.baseline_approval_sha256,a.durability_approval_sha256)
         need(all(v is None for v in pair) or all(v is not None for v in pair),
              "paired mode requires baseline report, independent original SHA and both separate approval record SHA values")

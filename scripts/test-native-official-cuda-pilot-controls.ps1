@@ -9,7 +9,7 @@ $ast=[Management.Automation.Language.Parser]::ParseFile($pilot,[ref]$tokens,[ref
 if ($errors.Count -ne 0) { throw ($errors | Out-String) }
 # Load only the known top-level functions from our own test script; never run
 # its Windows/physical entry point. Substitute read-only synthetic observations.
-$wanted=@('Require','Requires-PinnedCudaMembers','Exact-File','Device','Format-NodeApiFailure','Json-Api','Canonical-ChildPath','Classify-Child','Children','GpuMemory','Model-Placement','Vulkan-Identity','Probe-CudaStartup','Check-EmbeddingResult','P95','Check-ContinuousWindow','Get-DurabilityRequestBudget','Initialize-DurabilityGuard','Parse-DurabilityThermal','Write-DurabilityCheckpoint','Check-Resident','Check-DurabilityDevice','Run-GpuEndurance','New-FixedProductRequest','Check-FixedProductAnswer','Shared-Integer','Shared-Counters','Shared-Usage','Shared-ObservedTerminal','Shared-Delta','Shared-Same','Shared-FixedAnswer','Shared-NoReasoning','Shared-JsonTerminal','Shared-SseTerminal','Shared-Request','Shared-Catalog','Shared-Guard','Shared-CheckBinding','Shared-Hash','Shared-CheckHead','Shared-PhysicalChat','Remove-SharedFixture')
+$wanted=@('Require','Requires-PinnedCudaMembers','Exact-File','Device','Format-NodeApiFailure','Json-Api','Canonical-ChildPath','Classify-Child','Children','GpuMemory','Model-Placement','Vulkan-Identity','Probe-CudaStartup','Check-EmbeddingResult','P95','Check-ContinuousWindow','Get-DurabilityRequestBudget','Initialize-DurabilityGuard','Parse-DurabilityThermal','New-D20BaselineThermalRecord','Write-DurabilityCheckpoint','Check-Resident','Check-DurabilityDevice','Run-GpuEndurance','New-FixedProductRequest','Check-FixedProductAnswer','Shared-Integer','Shared-Counters','Shared-Usage','Shared-ObservedTerminal','Shared-Delta','Shared-Same','Shared-FixedAnswer','Shared-NoReasoning','Shared-JsonTerminal','Shared-SseTerminal','Shared-Request','Shared-Catalog','Shared-Guard','Shared-CheckBinding','Shared-Hash','Shared-CheckHead','Shared-PhysicalChat','Remove-SharedFixture')
 $defs=@($ast.EndBlock.Statements | Where-Object {$_ -is [Management.Automation.Language.FunctionDefinitionAst] -and $_.Name -in $wanted})
 if ($defs.Count -ne $wanted.Count) { throw 'Pilot control function missing' }
 . ([ScriptBlock]::Create(($defs | ForEach-Object {$_.Extent.Text}) -join "`n"))
@@ -341,6 +341,12 @@ try {
     Expect-Failure { & $pilot @stub -ArchiveDirectory 'no-archives' } 'SharedWorkerOnly requires'
     Expect-Failure { & $pilot @stub } 'explicit owner-selected SharedThermalLimitC'
     Expect-Failure { & $pilot @stub -SharedThermalLimitC 81 } 'Cannot validate argument'
+    # The exact 3080 profile cannot be selected by a report or loosened to 80C.
+    $d20stub=@{Binary='not-a-real-binary';BinarySha256=('a'*64);SourceSha=('b'*40);Chat='no-model';Embed='no-embedding';EngineDirectory='no-engine';WorkParent='no-parent';ChatProfile='qwen3-4b-q4km';D20GpuProfile='rtx3080-10gb-62147'}
+    Expect-Failure { & $pilot @d20stub -EnduranceSeconds 900 } 'D20 GPU profile requires exact RTX 3080'
+    Expect-Failure { & $pilot @d20stub -ExpectedGpuName 'NVIDIA GeForce RTX 3080' -EnduranceSeconds 60 } 'D20 GPU profile requires exact RTX 3080'
+    Expect-Failure { & $pilot @d20stub -ExpectedGpuName 'NVIDIA GeForce RTX 3080' -EnduranceSeconds 86400 -DurabilityEvidence -ThermalLimitC 80 } 'requires the owner-selected 75C thermal guard'
+    Expect-Failure { & $pilot @d20stub -ExpectedGpuName 'NVIDIA GeForce RTX 3080' -EnduranceSeconds 900 -ArchiveDirectory 'no-archives' } 'D20 GPU profile requires exact RTX 3080'
 
     # Exercise actual .NET response-header extraction, including duplicates,
     # without a live network connection or real credential.
@@ -423,6 +429,7 @@ try {
     Expect-Failure { Vulkan-Identity "Available devices:`n  Vulkan0: Synthetic RTX GPU (12288 MiB, 13000 MiB free)`n" 'Synthetic RTX GPU' } 'Invalid Vulkan device memory'
 
     # Device identity and memory observation must not accept ambiguous devices.
+    $script:D20GpuProfile=''
     $script:ExpectedGpuName='Synthetic RTX GPU'
     $script:smi='Fake-Smi'
     $script:gpuRows=@('0, Synthetic RTX GPU, 621.24, 8.6, 12288, 120')
@@ -442,6 +449,19 @@ try {
     Expect-Failure { Device } 'memory accounting'
     $script:gpuRows=@('0, Synthetic RTX GPU, 621.24, 8.6, 12288, N/A')
     Expect-Failure { Device } 'not measurable'
+    $script:ExpectedGpuName='NVIDIA GeForce RTX 3080';$script:D20GpuProfile='rtx3080-10gb-62147'
+    $script:gpuRows=@('0, NVIDIA GeForce RTX 3080, 621.47, 8.6, 10240, 3388')
+    $device3080=Device
+    Require ($device3080.total_mib -eq 10240 -and $device3080.used_mib -eq 3388 -and $device3080.driver -ceq '621.47') 'Exact synthetic D20 device refused';$passes++
+    foreach ($badRow in @('0, NVIDIA GeForce RTX 3080, 621.24, 8.6, 10240, 3388','0, NVIDIA GeForce RTX 3080, 621.47, 8.9, 10240, 3388','0, NVIDIA GeForce RTX 3080, 621.47, 8.6, 12288, 3388')) {
+        $script:gpuRows=@($badRow)
+        Expect-Failure { Device } 'Exact independently selected D20 RTX 3080 GPU profile differs'
+    }
+    $script:gpuRows=@('0, NVIDIA GeForce RTX 3080 Ti, 621.47, 8.6, 10240, 3388')
+    Expect-Failure { Device } 'identity differs'
+    $script:gpuRows=@('0, NVIDIA GeForce RTX 3080, 621.47, 8.6, 10240, 10241')
+    Expect-Failure { Device } 'memory accounting'
+    $script:D20GpuProfile='';$script:ExpectedGpuName='Synthetic RTX GPU'
     $script:gpuRows=@('0, Synthetic RTX GPU, 621.24, 8.6, 12288, 120')
     $m=GpuMemory 111
     Require ($m.source -eq 'nvidia-smi-process' -and $m.dedicated_bytes -eq 123MB) 'Synthetic process memory check failed'
@@ -565,6 +585,16 @@ try {
     $thermal=Parse-DurabilityThermal '0, 71, 122.18' 83
     Require ($thermal.temperature_c -eq 71 -and $thermal.power_w -eq 122.18) 'Physical sensor parser mismatch';$passes++
     Require ($null -eq (Parse-DurabilityThermal '0, 75, N/A' 83).power_w) 'Unsupported power must not be invented';$passes++
+    $baselineRows=@(@{observed_seconds=0.0;temperature_c=59},@{observed_seconds=15.0;temperature_c=60},@{observed_seconds=30.0;temperature_c=60})
+    $baselineThermal=New-D20BaselineThermalRecord $baselineRows 30.0 2
+    Require ($baselineThermal.limit_c -eq 75 -and $baselineThermal.peak_c -eq 60 -and $baselineThermal.maximum_gap_seconds -eq 15 -and -not $baselineThermal.independent_watchdog) 'D20 baseline thermal receipt differs';$passes++
+    $baselineRows[1].temperature_c=75
+    Expect-Failure {New-D20BaselineThermalRecord $baselineRows 30.0 2} 'invalid thermal observation'
+    $baselineRows[1].temperature_c='N/A'
+    Expect-Failure {New-D20BaselineThermalRecord $baselineRows 30.0 2} 'invalid thermal observation'
+    $baselineRows[1].temperature_c=60
+    Expect-Failure {New-D20BaselineThermalRecord $baselineRows 30.0 3} 'must cover initial and every GPU sample'
+    Expect-Failure {New-D20BaselineThermalRecord $baselineRows 61.0 2} 'thermal sampling gap'
     Expect-Failure {Parse-DurabilityThermal '0, 83, 100' 83} 'thermal guard reached'
     Expect-Failure {Parse-DurabilityThermal '0, N/A, 100' 83} 'thermal telemetry unavailable'
     Expect-Failure {Parse-DurabilityThermal "0, 70, 120`n1, 72, 110" 83} 'exactly one device'
