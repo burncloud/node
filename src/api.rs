@@ -1312,7 +1312,7 @@ mod tests {
 
     #[tokio::test]
     async fn group_only_digest_cannot_be_associated_via_create_files() -> Result<()> {
-        use crate::external_engine::install::{FIXED_ALIAS, group_fixture};
+        use crate::{external_engine::install::group_fixture, store::FIXED_ALIAS};
         use sha2::Digest;
         let tmp = tempfile::tempdir()?;
         let root = tmp.path().canonicalize()?;

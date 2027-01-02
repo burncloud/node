@@ -17,8 +17,6 @@ use std::{
 mod refusal_witness;
 mod sealed_manifest;
 
-pub(crate) use crate::store::FIXED_ALIAS;
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum AliasState {
     Ordinary,
@@ -461,7 +459,7 @@ fn group_fixture_record(root: &Path) -> Result<(GroupRecord, crate::store::Model
     )?;
     let profile = crate::hardware::profile("qwen3-4b").context("fixed model fixture")?;
     let manifest = crate::store::Model {
-        name: FIXED_ALIAS.into(),
+        name: crate::store::FIXED_ALIAS.into(),
         digest: format!("sha256:{}", profile.sha256),
         size: profile.bytes,
         parameters: serde_json::json!({}),

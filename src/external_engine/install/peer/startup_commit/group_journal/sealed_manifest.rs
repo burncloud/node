@@ -1,7 +1,7 @@
 //! Owner-private, content-addressed model manifests are inert until the
 //! corresponding complete group record and marker are verified.
-use super::{FIXED_ALIAS, GroupRecord, root_identity};
-use crate::store::Model;
+use super::{GroupRecord, root_identity};
+use crate::store::{FIXED_ALIAS, Model};
 use anyhow::{Context, Result, ensure};
 use sha2::{Digest, Sha256};
 use std::{io::Read, path::Path};
