@@ -117,10 +117,11 @@ impl LeaseBook {
     }
 }
 
-/// Keep the exact independently validated file descriptor open; never follow
-/// a later path replacement, copy a large payload or reopen an arbitrary path.
+/// Keep the exact independently validated payload descriptor open; read only
+/// from that descriptor. Recheck the held owner origin before new grants.
 pub(super) struct ResidentState {
     file: Arc<fs::File>,
+    origin: super::once::OwnerSource,
     content: Content,
     table: Vec<u8>,
     book: Mutex<LeaseBook>,
@@ -134,7 +135,8 @@ impl ResidentState {
     fn open_kind(file: &Path, digest: &str, bytes: u64, gguf: bool) -> Result<Self> {
         raw(digest)?;
         ensure!((24..=1 << 40).contains(&bytes), "invalid resident pin size");
-        let mut file = super::once::open_source(file, bytes)?;
+        let origin = super::once::OwnerSource::admit(file, bytes, digest)?;
+        let mut file = origin.read_handle()?;
         let mut table = Vec::new();
         let mut sha = Sha256::new();
         let mut buf = vec![0; PIECE as usize];
@@ -151,6 +153,7 @@ impl ResidentState {
             file.metadata()?.len() == bytes && format!("sha256:{:x}", sha.finalize()) == digest,
             "resident source SHA-256 or length differs from independent pin"
         );
+        origin.verify()?;
         let content = Content {
             digest: digest.to_owned(),
             size: bytes,
@@ -160,6 +163,7 @@ impl ResidentState {
         content.check()?;
         Ok(Self {
             file: Arc::new(file),
+            origin,
             content,
             table,
             book: Mutex::new(LeaseBook::default()),
@@ -225,6 +229,7 @@ impl ResidentState {
     }
 
     fn issue(&self, seconds: u64, address: iroh::EndpointAddr) -> Result<(String, String)> {
+        self.origin.verify()?;
         let mut book = self.book.lock().unwrap();
         let (id, cap) = book.issue(seconds, Instant::now())?;
         let ticket = Ticket {
@@ -350,7 +355,14 @@ impl ResidentPool {
         self.state_for(cap)?.serve(cap, piece, limit, stats).await
     }
 
+    fn verify_origins(&self) -> Result<()> {
+        self.resources
+            .iter()
+            .try_for_each(|(_, state)| state.origin.verify())
+    }
+
     fn issue(&self, seconds: u64, address: iroh::EndpointAddr) -> Result<Value> {
+        self.verify_origins()?;
         self.purge(Instant::now());
         let count: usize = self
             .resources
@@ -380,6 +392,7 @@ impl ResidentPool {
                     "resident grant ID collision"
                 );
             }
+            self.verify_origins()?;
             Ok(())
         })();
         if let Err(error) = result {
@@ -1020,6 +1033,7 @@ async fn run_pool(
     rate: u64,
     sender_cc: SenderCc,
 ) -> Result<()> {
+    payload.verify_origins()?;
     let network = network(root.clone(), payload.clone(), ip, port, rate, sender_cc)?;
     let node = network.node().await?;
     ensure!(
@@ -1027,6 +1041,7 @@ async fn run_pool(
         "resident sender congestion control differs"
     );
     let address = node.address();
+    payload.verify_origins()?;
     let (listener, _socket) = control_socket(&root).await?;
     let mut receipt = payload.describe();
     receipt["seed_ready"] = json!(true);
@@ -1750,6 +1765,84 @@ mod tests {
         let c = Ticket::decode(&c)?;
         c.content.check_index(&peer.get(&c.cap, None).await?)?;
         assert_eq!(hash(&peer.get(&c.cap, Some(0)).await?), digest);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn resident_replaced_origin_refuses_new_lease_without_revoking_prior() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("resident");
+        let original = temp.path().join("source");
+        let previous = temp.path().join("previous");
+        fs::create_dir(&root)?;
+        ensure_subdir(&root.join("p2p"))?;
+        fs::create_dir(&original)?;
+        let file = original.join("model.gguf");
+        let mut data = vec![31u8; 4096];
+        data[..4].copy_from_slice(b"GGUF");
+        fs::write(&file, &data)?;
+        let state = Arc::new(ResidentState::open(&file, &hash(&data), data.len() as u64)?);
+        let pool = Arc::new(ResidentPool::single(state));
+        let temporary = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let port = temporary.local_addr()?.port();
+        drop(temporary);
+        let net = network(
+            root,
+            pool.clone(),
+            Ipv4Addr::LOCALHOST,
+            port,
+            2 * 1024 * 1024,
+            SenderCc::Cubic,
+        )?;
+        let address = net.node().await?.address();
+        // The synthetic ticket body is not inspected. Only grant count matters.
+        assert!(pool.issue(60, address.clone()).is_ok());
+        let previous_grants = pool.grants();
+        assert_eq!(previous_grants.len(), 1);
+        fs::rename(&original, &previous)?;
+        fs::create_dir(&original)?;
+        fs::write(&file, vec![99u8; data.len()])?;
+        let added = pool.issue(60, address).is_ok();
+        let current_grants = pool.grants();
+        assert_eq!(fs::read(previous.join("model.gguf"))?, data);
+        assert_eq!(fs::read(&file)?, vec![99u8; data.len()]);
+        eprintln!(
+            "resident new-lease after actual source replacement: accepted={added} live_grants={}",
+            current_grants.len()
+        );
+        assert_eq!((added, current_grants.len()), (false, 1));
+        assert_eq!(
+            current_grants[0]["grant_id"],
+            previous_grants[0]["grant_id"]
+        );
+
+        // Actual startup boundary: an invalid held origin must be refused
+        // before a new endpoint or owner control socket can be established.
+        let blocked_root = temp.path().join("blocked-resident-startup");
+        fs::create_dir(&blocked_root)?;
+        ensure_subdir(&blocked_root.join("p2p"))?;
+        let reserved = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let blocked_port = reserved.local_addr()?.port();
+        drop(reserved);
+        let denied = timeout(
+            Duration::from_secs(3),
+            run_pool(
+                blocked_root.clone(),
+                pool.clone(),
+                Ipv4Addr::LOCALHOST,
+                blocked_port,
+                2 * 1024 * 1024,
+                SenderCc::Cubic,
+            ),
+        )
+        .await?
+        .expect_err("invalid held origin reached resident startup");
+        assert!(denied.to_string().contains("ancestor identity changed"));
+        assert!(!blocked_root.join("control.sock").exists());
+        assert!(fs::read_dir(blocked_root.join("p2p"))?.next().is_none());
+        let rebound = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, blocked_port))?;
+        assert_eq!(rebound.local_addr()?.port(), blocked_port);
+        assert_eq!(pool.grants().len(), 1);
         Ok(())
     }
 

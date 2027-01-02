@@ -4415,3 +4415,189 @@ async fn raw_gguf_import_is_pinned_and_never_replaces_a_model() -> Result<()> {
     assert_eq!(save.status(), StatusCode::CONFLICT);
     server.kill().await
 }
+
+#[cfg(feature = "inference")]
+fn explicit_source_process(
+    home: &Path,
+    model_root: &Path,
+    source: &Path,
+    bytes: &[u8],
+    work: &Path,
+) -> Result<Child> {
+    Ok(Daemon::command()
+        .env("HOME", home)
+        .env("USERPROFILE", home)
+        .env("BURNCLOUD_MODELS", model_root)
+        .env("BURNCLOUD_REGISTRY", "off")
+        .env("BURNCLOUD_P2P_UPLOAD_BPS", "1048576")
+        .arg("seed-once")
+        .arg("--file")
+        .arg(source)
+        .arg("--sha256")
+        .arg(digest(bytes))
+        .arg("--bytes")
+        .arg(bytes.len().to_string())
+        .args(["--bind-ip", "127.0.0.1", "--seconds", "60"])
+        .args(["--min-ready-seconds", "15", "--work-dir"])
+        .arg(work)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?)
+}
+
+#[cfg(feature = "inference")]
+async fn observe_explicit_source(mut process: Child, work: &Path) -> Result<(bool, bool, bool)> {
+    let deadline = Instant::now() + Duration::from_secs(25);
+    loop {
+        // Observe only synthetic ticket file existence, never read its content.
+        if work.join("ticket.private").is_file() {
+            process.start_kill()?;
+            process.wait().await?;
+            return Ok((true, true, false));
+        }
+        if let Some(status) = process.try_wait()? {
+            return Ok((false, work.try_exists()?, !status.success()));
+        }
+        ensure!(
+            Instant::now() < deadline,
+            "explicit source admission timeout"
+        );
+        sleep(Duration::from_millis(50)).await;
+    }
+}
+
+#[cfg(feature = "inference")]
+async fn explicit_source_admission(
+    home: &Path,
+    model_root: &Path,
+    source: &Path,
+    bytes: &[u8],
+    work: &Path,
+) -> Result<(bool, bool, bool)> {
+    observe_explicit_source(
+        explicit_source_process(home, model_root, source, bytes, work)?,
+        work,
+    )
+    .await
+}
+
+#[cfg(feature = "inference")]
+#[tokio::test]
+async fn explicit_source_refuses_reserved_group_paths_but_keeps_ordinary_owner_sources()
+-> Result<()> {
+    let temp = tempdir()?;
+    let home = temp.path().join("owner-home");
+    let models = temp.path().join("models");
+    let reserved = models.join(".deployment-group-manifests");
+    let blobs = models.join("blobs");
+    std::fs::create_dir(&home)?;
+    std::fs::create_dir(&models)?;
+    std::fs::create_dir(&reserved)?;
+    std::fs::create_dir(&blobs)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&reserved, std::fs::Permissions::from_mode(0o700))?;
+    }
+    // The synthetic GGUF deliberately occupies the private reserved group
+    // directory. It is NOT a real canonical sealed manifest or fixed weight.
+    let payload = fixture(1, 4096);
+    let ordinary = blobs.join("independent.gguf");
+    let standalone = temp.path().join("standalone.gguf");
+    let protected = reserved.join("private-fixture.gguf");
+    for path in [&ordinary, &standalone, &protected] {
+        std::fs::write(path, &payload)?;
+    }
+    for (path, label) in [
+        (&ordinary, "ordinary-work"),
+        (&standalone, "standalone-work"),
+    ] {
+        let actual =
+            explicit_source_admission(&home, &models, path, &payload, &temp.path().join(label))
+                .await?;
+        assert!(actual.0, "independent explicit source must remain usable");
+        assert_eq!(std::fs::read(path)?, payload);
+    }
+    let actual = explicit_source_admission(
+        &home,
+        &models,
+        &protected,
+        &payload,
+        &temp.path().join("reserved-work"),
+    )
+    .await?;
+    assert_eq!(std::fs::read(&protected)?, payload);
+    assert_eq!(std::fs::read(&ordinary)?, payload);
+    assert_eq!(std::fs::read(&standalone)?, payload);
+    eprintln!(
+        "actual private source admission: ticket_created={} workspace_created={} rejected={}",
+        actual.0, actual.1, actual.2
+    );
+    assert_eq!(
+        actual,
+        (false, false, true),
+        "private group source must fail before scratch/network"
+    );
+    Ok(())
+}
+
+#[cfg(all(feature = "inference", unix))]
+#[tokio::test]
+async fn explicit_source_replaced_after_admission_never_publishes_ticket() -> Result<()> {
+    let temp = tempdir()?;
+    let home = temp.path().join("owner-home");
+    let models = temp.path().join("models");
+    let parent = models.join("blobs");
+    let previous = temp.path().join("previous-source");
+    let work = temp.path().join("leased-work");
+    std::fs::create_dir(&home)?;
+    std::fs::create_dir(&models)?;
+    std::fs::create_dir(&parent)?;
+    let source = parent.join("owner.gguf");
+    // Large enough to observe actual WorkRoot creation before local copy and
+    // hash completion, still entirely synthetic and local (no model download).
+    let payload = weights(64);
+    std::fs::write(&source, &payload)?;
+    let mut process = explicit_source_process(&home, &models, &source, &payload, &work)?;
+    let deadline = Instant::now() + Duration::from_secs(25);
+    while !work.is_dir() {
+        ensure!(
+            process.try_wait()?.is_none(),
+            "source exited before admission barrier"
+        );
+        ensure!(
+            Instant::now() < deadline,
+            "source admission barrier timeout"
+        );
+        sleep(Duration::from_millis(1)).await;
+    }
+    ensure!(
+        !work.join("ticket.private").exists(),
+        "fixture missed prepublication barrier"
+    );
+    std::fs::rename(&parent, &previous)?;
+    std::fs::create_dir(&parent)?;
+    // The replacement has the exact same length, forcing identity/provenance
+    // rather than a mere size mismatch. Do not mutate the held original.
+    let replacement = std::fs::File::create(&source)?;
+    replacement.set_len(payload.len() as u64)?;
+    drop(replacement);
+    ensure!(
+        !work.join("ticket.private").exists(),
+        "fixture missed prepublication barrier"
+    );
+    let actual = observe_explicit_source(process, &work).await?;
+    assert_eq!(std::fs::read(previous.join("owner.gguf"))?, payload);
+    assert_eq!(std::fs::metadata(&source)?.len(), payload.len() as u64);
+    eprintln!(
+        "actual post-admission source replacement: ticket_created={} workspace_created={} rejected={}",
+        actual.0, actual.1, actual.2
+    );
+    assert_eq!(
+        actual,
+        (false, true, true),
+        "replaced source must not publish a ticket"
+    );
+    Ok(())
+}
