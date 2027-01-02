@@ -297,3 +297,30 @@ source identity or account fields. Source revocation may be unconfirmed.
 The command does not start inference or authorize GPU sharing. The operator
 enrollment channel, real Console/PG and resident-source integration, native
 physical test, and signed D06 delivery remain separate acceptance gates.
+
+### D18 startup commit foundation (not grouped deployment)
+
+The ordinary owner-local startup preference uses the same protected
+append-only choice records as before. Writers now coordinate through a
+short-lived owner generation lock in a private sibling directory, independent
+of the model-store daemon lock. A staged complete marker is synced outside
+the choice inventory before a no-clobber publication. Abandoned records
+and marker staging files do not select a different engine. Corrupt committed
+legacy records still require explicit default reset.
+
+The reserved group record format binds the fixed Windows CUDA and Qwen
+resources, exact model-store identity, prepared manifest digest, piece-table
+digests and activation receipt. This layer does not write any production
+group or expose a group-backed model. A committed group is refused by the
+legacy reader rather than selecting an engine or reverting to an older choice.
+A valid or recognizable corrupt group cannot be reset through the old
+legacy preference writer; group-aware readers and retirement are subsequent
+changes. Manual preferences retain their existing format.
+
+The final marker is one no-clobber publication, not a proof of physical
+power-loss durability. Linux uses rename without replacement and directory
+sync; the existing Windows tempfile primitive uses a no-replace move after
+syncing the marker file. Native process termination tests are distinct from
+physical power-loss acceptance. The authorized runtime still has its
+documented separate engine/model publication boundary until the grouped
+readers and actual single-commit writer are connected.
