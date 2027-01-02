@@ -4,6 +4,7 @@ on:
     paths:
       - 'scripts/test-native-official-cuda-pilot.ps1'
       - 'scripts/test-native-official-cuda-pilot-controls.ps1'
+      - 'scripts/test-native-d19-product-corpus.ps1'
       - 'scripts/verify-native-gpu-durability.py'
       - 'scripts/verify-native-shared-gpu.py'
       - 'scripts/test-verify-native-shared-gpu.py'
@@ -38,6 +39,7 @@ jobs:
         shell: powershell
         run: |
           & scripts/test-native-official-cuda-pilot-controls.ps1 -CrossCheckWithPython
+          & scripts/test-native-d19-product-corpus.ps1 -SelfTest
           & scripts/test-native-pinned-model-p2p-controls.ps1
           & scripts/test-native-pinned-model-seed-controls.ps1
           & scripts/test-native-qwen4b-p2p-gpu-controls.ps1
@@ -45,6 +47,7 @@ jobs:
         shell: pwsh
         run: |
           & scripts/test-native-official-cuda-pilot-controls.ps1 -CrossCheckWithPython
+          & scripts/test-native-d19-product-corpus.ps1 -SelfTest
           & scripts/test-native-pinned-model-p2p-controls.ps1
           & scripts/test-native-pinned-model-seed-controls.ps1
           & scripts/test-native-qwen4b-p2p-gpu-controls.ps1
