@@ -5,7 +5,7 @@ use crate::p2p::lease::AssignmentScope;
 const WALL: i64 = 1_800_000_000_000;
 const ORIGIN: &str = "https://fixture.invalid:9000";
 
-fn fixture() -> Result<Contract> {
+pub(super) fn fixture_binding() -> Result<Binding> {
     let h = |v: Value| -> Result<[u8; 32]> {
         URL_SAFE_NO_PAD
             .decode(digest(v))?
@@ -29,12 +29,19 @@ fn fixture() -> Result<Contract> {
     };
     assert!(Contract::new("http://fixture.invalid", 42, &binding).is_err());
     assert!(Contract::new("https://fixture.invalid/extra", 42, &binding).is_err());
-    Contract::new(ORIGIN, 42, &binding)
+    Ok(binding)
 }
-fn tables() -> [String; 3] {
+pub(super) fn fixture() -> Result<Contract> {
+    Contract::new(ORIGIN, 42, &fixture_binding()?)
+}
+pub(super) fn tables() -> [String; 3] {
     std::array::from_fn(|i| format!("sha256:{:064x}", i + 1))
 }
-fn fixture_links(c: &Contract, generation: u64, tables: &[String; 3]) -> Result<[String; 3]> {
+pub(super) fn fixture_links(
+    c: &Contract,
+    generation: u64,
+    tables: &[String; 3],
+) -> Result<[String; 3]> {
     let links = c
         .resources
         .iter()
@@ -106,7 +113,7 @@ fn decoded(
 ) -> Result<CheckedGrant> {
     check_grant(c, r, &serde_json::to_vec(data)?, at, old)
 }
-fn proof(c: &Contract) -> [VerifiedPart; 3] {
+pub(super) fn proof(c: &Contract) -> [VerifiedPart; 3] {
     let tables = tables();
     std::array::from_fn(|i| VerifiedPart {
         resource: c.resources[i].clone(),
