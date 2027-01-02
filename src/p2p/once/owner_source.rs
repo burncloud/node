@@ -56,7 +56,7 @@ fn identity(file: &File) -> Result<(ObjectIdentity, u64)> {
                 volume: info.volume_serial_number(),
                 file: info.file_index(),
             },
-            u64::from(info.number_of_links()),
+            info.number_of_links(),
         ))
     }
     #[cfg(not(any(unix, windows)))]
