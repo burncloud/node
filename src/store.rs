@@ -91,6 +91,63 @@ pub(crate) struct PreparedNewManifest {
     _writes: tokio::sync::OwnedMutexGuard<()>,
 }
 
+#[cfg(windows)]
+fn windows_verbatim_path(path: &Path) -> bool {
+    use std::path::{Component, Prefix};
+    path.is_absolute()
+        && matches!(path.components().next(), Some(Component::Prefix(prefix))
+            if matches!(prefix.kind(), Prefix::VerbatimDisk(_) | Prefix::VerbatimUNC(_, _)))
+}
+
+#[cfg(windows)]
+fn windows_publication_dir(parent: &Path) -> Result<PathBuf> {
+    let parent = parent.canonicalize()?;
+    ensure!(
+        windows_verbatim_path(&parent) && parent.is_dir(),
+        "invalid model store publication directory"
+    );
+    Ok(parent)
+}
+
+fn store_tempfile(parent: &Path) -> Result<NamedTempFile> {
+    #[cfg(windows)]
+    let parent = windows_publication_dir(parent)?;
+    Ok(NamedTempFile::new_in(parent)?)
+}
+
+#[cfg(windows)]
+fn windows_publication_target(file: &NamedTempFile, destination: &Path) -> Result<PathBuf> {
+    let staged = file.path().parent().context("missing staging directory")?;
+    let parent = destination
+        .parent()
+        .context("missing publication directory")?;
+    let leaf = destination
+        .file_name()
+        .context("missing publication filename")?;
+    ensure!(
+        windows_verbatim_path(staged),
+        "model store staging directory is not an extended path"
+    );
+    if parent.as_os_str() != staged.as_os_str() {
+        ensure!(
+            windows_publication_dir(parent)? == staged,
+            "model store publication directory changed"
+        );
+    }
+    Ok(staged.join(leaf))
+}
+
+fn publish_store_file(file: NamedTempFile, destination: &Path, replace: bool) -> Result<()> {
+    #[cfg(windows)]
+    let destination = windows_publication_target(&file, destination)?;
+    if replace {
+        file.persist(destination)?;
+    } else {
+        file.persist_noclobber(destination)?;
+    }
+    Ok(())
+}
+
 impl PreparedNewManifest {
     #[cfg(feature = "inference")]
     pub(crate) fn preflight(&self) -> Result<()> {
@@ -107,7 +164,7 @@ impl PreparedNewManifest {
     }
 
     pub(crate) fn publish(self) -> Result<()> {
-        self.file.persist_noclobber(&self.destination)?;
+        publish_store_file(self.file, &self.destination, false)?;
         Ok(())
     }
 }
@@ -338,7 +395,7 @@ impl Store {
         let parent = self.root.join("manifests");
         let file = tokio::task::spawn_blocking(move || -> Result<NamedTempFile> {
             use std::io::Write;
-            let mut file = NamedTempFile::new_in(parent)?;
+            let mut file = store_tempfile(&parent)?;
             file.write_all(&serde_json::to_vec(&model)?)?;
             file.as_file().sync_all()?;
             Ok(file)
@@ -379,7 +436,7 @@ impl Store {
         {
             self.require_worker_weight_mutable(previous)?;
         }
-        let tmp = NamedTempFile::new_in(self.root.join("manifests"))?;
+        let tmp = store_tempfile(&self.root.join("manifests"))?;
         let mut file = File::from_std(tmp.reopen()?);
         file.write_all(&serde_json::to_vec(&model)?).await?;
         file.sync_all().await?;
@@ -387,7 +444,7 @@ impl Store {
         if old.as_ref().is_some_and(|d| d != &model.digest) {
             self.network.unshare(&model.name).await?;
         }
-        tmp.persist(self.manifest(&model.name))?;
+        publish_store_file(tmp, &self.manifest(&model.name), true)?;
         if let Some(old) = old
             && old != model.digest
         {
@@ -427,7 +484,7 @@ impl Store {
     // Stream uploads to a private same-filesystem file. No user supplied
     // path is ever opened by the daemon.
     async fn stage(&self, body: Body) -> Result<(NamedTempFile, String)> {
-        let tmp = NamedTempFile::new_in(self.root.join("blobs"))?;
+        let tmp = store_tempfile(&self.root.join("blobs"))?;
         let mut file = BufWriter::with_capacity(256 * 1024, File::from_std(tmp.reopen()?));
         let mut hasher = Sha256::new();
         let mut chunks = body.into_data_stream();
@@ -452,7 +509,7 @@ impl Store {
         ensure!(digest == expected, "digest mismatch");
         let _guard = self.writes.lock().await;
         self.require_worker_weight_mutable(&digest)?;
-        tmp.persist(path)?;
+        publish_store_file(tmp, &path, true)?;
         Ok(())
     }
 
@@ -487,7 +544,7 @@ impl Store {
         let _guard = self.writes.lock().await;
         self.check_destination(&name, false).await?;
         self.require_worker_weight_mutable(&digest)?;
-        tmp.persist(self.path(&digest)?)?;
+        publish_store_file(tmp, &self.path(&digest)?, true)?;
         self.commit(Model {
             name: name.clone(),
             digest: digest.clone(),
@@ -1402,6 +1459,239 @@ mod tests {
         store.remove(&copy.name).await?;
         assert!(!path.exists());
         assert!(store.list().await?.is_empty());
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    fn windows_path_units(path: &Path) -> usize {
+        use std::os::windows::ffi::OsStrExt;
+        path.as_os_str().encode_wide().count()
+    }
+
+    #[cfg(windows)]
+    fn conventional_store_root(base: &Path, manifest_units: usize) -> Result<PathBuf> {
+        use std::path::{Component, Prefix};
+        let canonical = base.canonicalize()?;
+        let raw = canonical
+            .to_str()
+            .context("test base path is not Unicode")?
+            .strip_prefix(r"\\?\")
+            .context("test base is not a verbatim disk")?;
+        let mut root = PathBuf::from(raw);
+        ensure!(
+            root.is_absolute()
+                && matches!(root.components().next(), Some(Component::Prefix(prefix))
+                    if matches!(prefix.kind(), Prefix::Disk(_))),
+            "test base is not a conventional disk path"
+        );
+        let suffix = windows_path_units(
+            &root
+                .join("manifests")
+                .join(format!("{}.json", "0".repeat(64))),
+        ) - windows_path_units(&root);
+        let desired = manifest_units
+            .checked_sub(suffix)
+            .context("manifest path target too short")?;
+        ensure!(
+            desired >= windows_path_units(&root),
+            "test base path is too long"
+        );
+        while windows_path_units(&root) < desired {
+            let remaining = desired - windows_path_units(&root);
+            ensure!(remaining >= 2, "cannot build exact-length test path");
+            let mut component = (remaining - 1).min(100);
+            if remaining == component + 2 {
+                component -= 1;
+            }
+            root.push("r".repeat(component));
+        }
+        assert_eq!(windows_path_units(&root), desired);
+        Ok(root)
+    }
+
+    #[cfg(windows)]
+    fn observe_legacy_store_persist(parent: &Path, destination: &Path) -> Result<()> {
+        let mut raw = NamedTempFile::new_in(parent)?;
+        assert!(!windows_verbatim_path(raw.path()));
+        assert!(!destination.exists());
+        std::io::Write::write_all(&mut raw, b"legacy-path-probe")?;
+        match raw.persist(destination) {
+            Ok(file) => {
+                drop(file);
+                assert_eq!(std::fs::read(destination)?, b"legacy-path-probe");
+                std::fs::remove_file(destination)?;
+                eprintln!("legacy raw tempfile persist permitted on this Windows runner");
+            }
+            Err(error) => {
+                assert!(
+                    matches!(error.error.raw_os_error(), Some(3 | 206)),
+                    "{error}"
+                );
+                assert!(!destination.exists());
+                eprintln!(
+                    "legacy raw tempfile persist rejected: OS {:?}",
+                    error.error.raw_os_error()
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn native_windows_model_store_publishes_exact_260_and_longer_paths() -> Result<()> {
+        for target in [260, 300] {
+            let dir = tempdir()?;
+            let root = conventional_store_root(dir.path(), target)?;
+            let store = Store::new(root.clone())?;
+            let bytes = test_gguf();
+            let pin = digest(&bytes);
+            let alias = "long-path:latest";
+            let manifest = store.manifest(alias);
+            let blob = store.path(&pin)?;
+            assert_eq!(windows_path_units(&manifest), target);
+            assert_eq!(windows_path_units(&blob), target - 2);
+            let probe = root
+                .join("manifests")
+                .join(format!("{}.json", "f".repeat(64)));
+            observe_legacy_store_persist(&root.join("manifests"), &probe)?;
+            store.upload(&pin, Body::from(bytes.clone())).await?;
+            let model = Model {
+                name: alias.into(),
+                digest: pin.clone(),
+                ..Model::default()
+            };
+            store.put(model).await?;
+            assert_eq!(store.get(alias).await?.digest, pin);
+            assert_eq!(std::fs::read(&blob)?, bytes);
+            let before = std::fs::read(&manifest)?;
+            let invalid = digest(b"bad");
+            store.upload(&invalid, Body::from("bad")).await?;
+            assert!(
+                store
+                    .put(Model {
+                        name: alias.into(),
+                        digest: invalid,
+                        ..Model::default()
+                    })
+                    .await
+                    .is_err()
+            );
+            assert_eq!(std::fs::read(&manifest)?, before);
+            assert_eq!(store.get(alias).await?.digest, pin);
+            let mut other = bytes.clone();
+            *other.last_mut().context("synthetic GGUF empty")? = 1;
+            let import_pin = digest(&other);
+            let receipt = store
+                .import("long-import", Some(&import_pin), Body::from(other.clone()))
+                .await?;
+            assert_eq!(receipt["digest"], import_pin);
+            assert_eq!(std::fs::read(store.path(&import_pin)?)?, other);
+            let reserved = || Model {
+                name: "reserved".into(),
+                digest: pin.clone(),
+                ..Model::default()
+            };
+            store.put_checked(reserved(), false).await?;
+            let reserved_path = store.manifest("reserved:latest");
+            let reserved_before = std::fs::read(&reserved_path)?;
+            assert!(store.put_checked(reserved(), false).await.is_err());
+            assert_eq!(std::fs::read(&reserved_path)?, reserved_before);
+            let prepared = store
+                .prepare_new_manifest(Model {
+                    name: "race".into(),
+                    digest: pin,
+                    ..Model::default()
+                })
+                .await?;
+            #[cfg(feature = "inference")]
+            {
+                assert_eq!(prepared.publication_parent()?, root.join("manifests"));
+                prepared.preflight()?;
+            }
+            let race = store.manifest("race:latest");
+            std::fs::write(&race, b"existing-private-manifest")?;
+            assert!(prepared.publish().is_err());
+            assert_eq!(std::fs::read(&race)?, b"existing-private-manifest");
+        }
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn native_windows_store_temp_and_destination_are_both_extended() -> Result<()> {
+        let dir = tempdir()?;
+        let root = conventional_store_root(dir.path(), 360)?;
+        let parent = root.join("manifests");
+        std::fs::create_dir_all(&parent)?;
+        let destination = parent.join(format!("{}.json", "0".repeat(64)));
+        assert_eq!(windows_path_units(&destination), 360);
+        let mut tmp = store_tempfile(&parent)?;
+        assert!(windows_path_units(tmp.path()) > 260);
+        assert!(windows_verbatim_path(tmp.path()));
+        let target = windows_publication_target(&tmp, &destination)?;
+        assert!(windows_verbatim_path(&target));
+        assert_eq!(target.parent(), tmp.path().parent());
+        std::io::Write::write_all(&mut tmp, b"new-private-manifest")?;
+        publish_store_file(tmp, &destination, false)?;
+        assert_eq!(std::fs::read(&destination)?, b"new-private-manifest");
+        let mut collision = store_tempfile(&parent)?;
+        std::io::Write::write_all(&mut collision, b"must-not-clobber")?;
+        assert!(publish_store_file(collision, &destination, false).is_err());
+        assert_eq!(std::fs::read(&destination)?, b"new-private-manifest");
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn native_windows_store_publication_preserves_parent_binding() -> Result<()> {
+        let cwd = std::env::current_dir()?.canonicalize()?;
+        let owned = tempfile::tempdir_in(&cwd)?;
+        let full = owned.path().canonicalize()?;
+        let relative = full.strip_prefix(&cwd)?.to_owned();
+        assert!(!relative.is_absolute());
+        let a = relative.join("a");
+        let b = relative.join("b");
+        std::fs::create_dir_all(&a)?;
+        std::fs::create_dir_all(&b)?;
+        let mut same = store_tempfile(&a)?;
+        std::io::Write::write_all(&mut same, b"same-directory")?;
+        publish_store_file(same, &a.canonicalize()?.join("same.json"), true)?;
+        assert_eq!(std::fs::read(a.join("same.json"))?, b"same-directory");
+        let mut wrong = store_tempfile(&a)?;
+        std::io::Write::write_all(&mut wrong, b"must-not-publish")?;
+        let existing = b.join("existing.json");
+        std::fs::write(&existing, b"owner-fixture")?;
+        assert!(publish_store_file(wrong, &existing, true).is_err());
+        assert_eq!(std::fs::read(&existing)?, b"owner-fixture");
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn native_windows_store_resolves_legitimate_parent_alias_but_rejects_retargeting() -> Result<()>
+    {
+        use std::os::windows::fs::symlink_dir;
+        let owned = tempdir()?;
+        let a = owned.path().join("a");
+        let b = owned.path().join("b");
+        let alias = owned.path().join("alias");
+        std::fs::create_dir_all(&a)?;
+        std::fs::create_dir_all(&b)?;
+        symlink_dir(&a, &alias)?;
+        let mut same = store_tempfile(&alias)?;
+        std::io::Write::write_all(&mut same, b"legitimate-alias")?;
+        publish_store_file(same, &a.join("same.json"), true)?;
+        assert_eq!(std::fs::read(alias.join("same.json"))?, b"legitimate-alias");
+        let mut staged = store_tempfile(&alias)?;
+        std::io::Write::write_all(&mut staged, b"must-not-redirect")?;
+        std::fs::remove_dir(&alias)?;
+        assert!(a.is_dir());
+        symlink_dir(&b, &alias)?;
+        let existing = b.join("existing.json");
+        std::fs::write(&existing, b"owner-fixture")?;
+        assert!(publish_store_file(staged, &alias.join("existing.json"), true).is_err());
+        assert_eq!(std::fs::read(&existing)?, b"owner-fixture");
         Ok(())
     }
 

@@ -45,11 +45,22 @@ impl Server {
         combined: bool,
         peer_mode: Option<&str>,
     ) -> Result<Self> {
+        let root = tempfile::tempdir()?;
+        let models = root.path().join("models");
+        Self::start_with_store(root, &models, state, bundle, combined, peer_mode).await
+    }
+    async fn start_with_store(
+        root: tempfile::TempDir,
+        models: &std::path::Path,
+        state: Option<&[u8]>,
+        bundle: Option<std::ffi::OsString>,
+        combined: bool,
+        peer_mode: Option<&str>,
+    ) -> Result<Self> {
         #[cfg(not(feature = "inference"))]
         let _ = &bundle;
-        let root = tempfile::tempdir()?;
         if let Some(bytes) = state {
-            let peer_dir = root.path().join("models/p2p");
+            let peer_dir = models.join("p2p");
             std::fs::create_dir_all(&peer_dir)?;
             std::fs::write(peer_dir.join("state.json"), bytes)?;
         }
@@ -92,7 +103,7 @@ impl Server {
         }
         let mut child = cmd
             .env("BURNCLOUD_HOST", "127.0.0.1:0")
-            .env("BURNCLOUD_MODELS", root.path().join("models"))
+            .env("BURNCLOUD_MODELS", models)
             .env_remove("BURNCLOUD_REGISTRY")
             .env_remove("BURNCLOUD_REGISTRY_TOKEN")
             .env(
@@ -649,6 +660,221 @@ async fn local_starter_preview_is_read_only_and_receive_only_fetch_refuses_befor
             .status(),
         404
     );
+    Ok(())
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn native_windows_local_model_publication_accepts_legacy_boundary_and_long_paths()
+-> Result<()> {
+    use sha2::{Digest, Sha256};
+    use std::{
+        os::windows::ffi::OsStrExt,
+        path::{Component, Path, PathBuf, Prefix},
+    };
+
+    fn storage_fixture() -> Vec<u8> {
+        fn text(out: &mut Vec<u8>, value: &str) {
+            out.extend((value.len() as u64).to_le_bytes());
+            out.extend(value.as_bytes());
+        }
+        let mut out = b"GGUF".to_vec();
+        out.extend(3u32.to_le_bytes());
+        out.extend(1u64.to_le_bytes());
+        out.extend(1u64.to_le_bytes());
+        text(&mut out, "general.architecture");
+        out.extend(8u32.to_le_bytes());
+        text(&mut out, "llama");
+        text(&mut out, "test.weight");
+        out.extend(1u32.to_le_bytes());
+        out.extend(8u64.to_le_bytes());
+        out.extend(0u32.to_le_bytes());
+        out.extend(0u64.to_le_bytes());
+        out.resize(out.len().next_multiple_of(32) + 32, 0);
+        out
+    }
+    fn storage_digest(data: &[u8]) -> String {
+        format!("sha256:{:x}", Sha256::digest(data))
+    }
+
+    fn units(path: &Path) -> usize {
+        path.as_os_str().encode_wide().count()
+    }
+    fn manifest_path(models: &Path, alias: &str) -> PathBuf {
+        models
+            .join("manifests")
+            .join(format!("{:x}.json", Sha256::digest(alias.as_bytes())))
+    }
+    fn models_at(base: &Path, target: usize) -> Result<PathBuf> {
+        let canonical = base.canonicalize()?;
+        let raw = canonical
+            .to_str()
+            .context("test base path is not Unicode")?
+            .strip_prefix(r"\\?\")
+            .context("test base is not a verbatim disk")?;
+        let mut models = PathBuf::from(raw);
+        ensure!(
+            models.is_absolute()
+                && matches!(models.components().next(),
+            Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::Disk(_))),
+            "test root is not a conventional disk path"
+        );
+        let suffix = units(&manifest_path(&models, "long-path:latest")) - units(&models);
+        let desired = target
+            .checked_sub(suffix)
+            .context("manifest target too short")?;
+        ensure!(desired >= units(&models), "test root too long");
+        while units(&models) < desired {
+            let remaining = desired - units(&models);
+            ensure!(remaining >= 2, "cannot build exact-length model root");
+            let mut component = (remaining - 1).min(100);
+            if remaining == component + 2 {
+                component -= 1;
+            }
+            models.push("r".repeat(component));
+        }
+        assert_eq!(units(&manifest_path(&models, "long-path:latest")), target);
+        Ok(models)
+    }
+    async fn verify(s: &Server, alias: &str, pin: &str) -> Result<()> {
+        let value: Value = s
+            .client
+            .post(format!("{}/api/verify", s.url))
+            .json(&json!({"model":alias}))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        assert_eq!(value["verified"], true);
+        assert_eq!(value["digest"], pin);
+        Ok(())
+    }
+
+    for target in [260, 300, 360] {
+        let root = tempfile::tempdir()?;
+        let models = models_at(root.path(), target)?;
+        let original = storage_fixture();
+        let pin = storage_digest(&original);
+        let model_file = root.path().join("local-fixture.gguf");
+        let file = root.path().join("Modelfile");
+        std::fs::write(&model_file, &original)?;
+        std::fs::write(
+            &file,
+            format!(
+                "FROM {}\nPARAMETER num_thread 1\n",
+                serde_json::to_string(&model_file)?
+            ),
+        )?;
+        let s = Server::start_with_store(root, &models, None, None, false, Some("off")).await?;
+        let parent = models.join("manifests");
+        let manifest = manifest_path(&models, "long-path:latest");
+        let blob = models.join("blobs").join(pin.replace(':', "-"));
+        assert_eq!(units(&manifest), target);
+        assert_eq!(units(&blob), target - 2);
+
+        let probe = parent.join(format!("{}.json", "f".repeat(64)));
+        let mut raw = tempfile::NamedTempFile::new_in(&parent)?;
+        assert!(
+            matches!(raw.path().components().next(), Some(Component::Prefix(prefix))
+            if matches!(prefix.kind(), Prefix::Disk(_)))
+        );
+        if target == 360 {
+            assert!(units(raw.path()) > 260);
+        }
+        std::io::Write::write_all(&mut raw, b"legacy-path-probe")?;
+        match raw.persist(&probe) {
+            Ok(file) => {
+                drop(file);
+                assert_eq!(std::fs::read(&probe)?, b"legacy-path-probe");
+                std::fs::remove_file(&probe)?;
+                eprintln!(
+                    "legacy raw persist permitted at {target} UTF-16 path units on this Windows runner"
+                );
+            }
+            Err(error) => {
+                assert!(
+                    matches!(error.error.raw_os_error(), Some(3 | 206)),
+                    "{error}"
+                );
+                assert!(!probe.exists());
+                eprintln!(
+                    "legacy raw persist rejected at {target} UTF-16 path units: OS {:?}",
+                    error.error.raw_os_error()
+                );
+            }
+        }
+
+        s.cli(&["create", "long-path", "-f", "Modelfile"]).await?;
+        verify(&s, "long-path", &pin).await?;
+        assert_eq!(std::fs::read(&blob)?, original);
+        let prior = std::fs::read(&manifest)?;
+
+        let reserved = s.client.post(format!("{}/api/create", s.url))
+            .json(&json!({"model":"reserved","files":{"model.gguf":pin},"if_missing":true,"stream":false}))
+            .send().await?.error_for_status()?;
+        let completion: Value = reserved.json().await?;
+        assert_eq!(completion["status"], "success");
+        verify(&s, "reserved", &pin).await?;
+        let reserved_path = manifest_path(&models, "reserved:latest");
+        let reserved_before = std::fs::read(&reserved_path)?;
+
+        let mut other = original.clone();
+        *other.last_mut().context("synthetic GGUF empty")? = 1;
+        let other_pin = storage_digest(&other);
+        let receipt: Value = s
+            .client
+            .post(format!("{}/api/import", s.url))
+            .query(&[("model", "long-import"), ("sha256", other_pin.as_str())])
+            .body(other.clone())
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        assert_eq!(receipt["digest"], other_pin);
+        assert_eq!(
+            std::fs::read(models.join("blobs").join(other_pin.replace(':', "-")))?,
+            other
+        );
+        verify(&s, "long-import", &other_pin).await?;
+
+        let conflict = s.client.post(format!("{}/api/create", s.url))
+            .json(&json!({"model":"reserved","files":{"model.gguf":other_pin},"if_missing":true,"stream":false}))
+            .send().await?;
+        assert_eq!(conflict.status(), 400);
+        assert_eq!(std::fs::read(&reserved_path)?, reserved_before);
+        verify(&s, "reserved", &pin).await?;
+
+        let invalid = storage_digest(b"invalid GGUF");
+        s.client
+            .post(format!("{}/api/blobs/{invalid}", s.url))
+            .body("invalid GGUF")
+            .send()
+            .await?
+            .error_for_status()?;
+        let failed = s
+            .client
+            .post(format!("{}/api/create", s.url))
+            .json(&json!({"model":"long-path","files":{"model.gguf":invalid},"stream":false}))
+            .send()
+            .await?;
+        assert_eq!(failed.status(), 400);
+        assert_eq!(std::fs::read(&manifest)?, prior);
+        assert_eq!(std::fs::read(&blob)?, original);
+        verify(&s, "long-path", &pin).await?;
+        let state: Value = s
+            .client
+            .get(format!("{}/api/p2p", s.url))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        assert_eq!(state["enabled"], false);
+        assert_eq!(state["uploaded"], 0);
+        assert_eq!(state["downloaded"], 0);
+    }
     Ok(())
 }
 
