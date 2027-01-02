@@ -1021,3 +1021,21 @@ async fn fixed_4b_cli_requires_exact_raw_answer_and_full_reported_layers() -> Re
     }
     Ok(())
 }
+
+#[cfg(feature = "inference")]
+#[test]
+fn authorized_receive_default_disabled_does_not_touch_store() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let models = root.path().join("unused-models");
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_burncloud"))
+        .arg("receive-authorized")
+        .env("HOME", root.path())
+        .env("USERPROFILE", root.path())
+        .env("BURNCLOUD_MODELS", &models)
+        .output()?;
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("authorized receive disabled"));
+    assert!(!models.exists());
+    assert!(!root.path().join(".burncloud").exists());
+    Ok(())
+}

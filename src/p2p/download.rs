@@ -1165,7 +1165,7 @@ pub(super) struct ReceivedModel {
     pub(super) lock: std::fs::File,
     content: Content,
     resource_task_id: Option<String>,
-    accounting: Option<Value>,
+    pub(super) accounting: Option<Value>,
 }
 
 impl Network {
