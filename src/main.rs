@@ -142,7 +142,7 @@ async fn serve_local(
     #[cfg(feature = "inference")]
     let engine = match selected {
         Some(bundle) => engine::Engine::with_bundle(Some(bundle))?,
-        None => engine::Engine::new()?,
+        None => engine::Engine::new_for_store(&store)?,
     };
     #[cfg(feature = "inference")]
     let engine_shutdown = engine.clone();

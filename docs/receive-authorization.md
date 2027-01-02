@@ -360,8 +360,23 @@ canonical group record SHA and root, owner HOME and journal identities. It
 is not authority: a missing or mismatched marker, witness, journal or seal
 cannot expose the fixed alias or permit raw fixed-pin reuse. Witnessed but
 uncommitted generations remain unavailable until a valid matching marker
-or explicit authorized retirement/recovery. Unsupported builds and formal
-signed rollback require the following safety layers before a group writer
-can be enabled.
+or explicit authorized retirement/recovery. Unsupported builds refuse
+fixed-pin publication, transfer and forwarding on either group residue,
+retain its weights and hidden ordinary references, and preserve other
+ordinary data. Historical binaries and signed upgrade/rollback entry
+points still need explicit launch guards before a group writer can be
+enabled.
 
 The root guard binds the actual model-directory identity when the live ordinary store opens, after directory creation. It checks two bounded observations of the same owner journal, including generation bounds, canonical record and marker byte digests, witness data, and directory identities. Change or an unverifiable root refuses only the fixed group alias and retains its bytes; no startup choice or group permission is created by scanning. This is a read-consistency check, not a durable transaction or authorization.
+
+A daemon's automatic ordinary engine selection uses the same root-bound
+read observation as its Store guard. The newest verified ordinary choice may
+remain usable for an independent root when a complete marker identifies a
+different root; same-root or unknown group state refuses automatic startup.
+The typed group generation and canonical record digest are denial-only in
+this layer. Explicit owner engine configuration retains its ordinary
+precedence but never releases a protected model alias. Unsupported builds
+also recheck saved ordinary grants before binding a sender and before
+returning index or piece data, preserving grant files and unrelated shares.
+Standalone owner-source authority and group-aware execution are not enabled
+by this observation.

@@ -1119,7 +1119,6 @@ async fn model_from_uploaded_blob(
         "model indexes are not supported; select one complete GGUF"
     );
     let digest = digest.as_str().context("missing file digest")?;
-    #[cfg(all(feature = "inference", any(windows, test)))]
     s.require_ordinary_blob_association(digest).await?;
     let mut blob = tokio::fs::File::open(s.path(digest)?)
         .await

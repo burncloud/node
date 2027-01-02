@@ -7,7 +7,7 @@ use anyhow::{Context, Result, ensure};
 use clap::{Args, Subcommand, ValueEnum};
 use futures_util::StreamExt;
 #[cfg(any(windows, test))]
-pub(crate) use peer::startup_commit::{AliasState, FIXED_ALIAS, GroupJournal};
+pub(crate) use peer::startup_commit::{AliasState, FIXED_ALIAS, GroupJournal, RootStartupChoice};
 #[cfg(test)]
 pub(crate) use peer::startup_commit::{
     damage_marker_fixture, group_fixture, recovered_legacy_fixture,
@@ -203,10 +203,32 @@ fn startup_choice(label: &str) -> Result<Option<Backend>> {
     }
 }
 
-pub(super) fn preferred_backend(home: &Path) -> Result<Option<Backend>> {
-    if !startup_preference_allowed() {
+pub(super) fn preferred_backend(
+    home: &Path,
+    store: Option<&crate::store::Store>,
+) -> Result<Option<Backend>> {
+    preferred_backend_when(home, store, startup_preference_allowed())
+}
+
+fn preferred_backend_when(
+    home: &Path,
+    store: Option<&crate::store::Store>,
+    automatic: bool,
+) -> Result<Option<Backend>> {
+    if !automatic {
         return Ok(None);
     }
+    #[cfg(any(windows, test))]
+    if let Some(store) = store
+        && let Some(choice) = store.root_startup_choice()?
+    {
+        return match choice.ordinary_label()? {
+            Some(label) => startup_choice(&label),
+            None => Ok(None),
+        };
+    }
+    #[cfg(not(any(windows, test)))]
+    let _ = store;
     match peer::startup_selection(&startup_selection_root(home))? {
         Some((_, label)) => startup_choice(&label),
         None => Ok(None),
@@ -2925,6 +2947,41 @@ fn prepare_install(
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn daemon_root_startup_does_not_reuse_another_roots_group() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let home = temp.path().canonicalize()?;
+        let choices = startup_selection_root(&home);
+        std::fs::create_dir_all(choices.parent().context("owner directory")?)?;
+        let a_root = home.join("a");
+        let mut a = crate::store::Store::new_authorized_receiver(a_root.clone())?;
+        let mut b = crate::store::Store::new_authorized_receiver(home.join("b"))?;
+        a.set_group_fixture(&choices);
+        b.set_group_fixture(&choices);
+        let select = |store| preferred_backend_when(&home, store, true);
+        assert_eq!(select(Some(&a))?, None);
+        peer::save_startup_selection(&choices, "cpu")?;
+        assert_eq!(select(Some(&a))?, Some(Backend::Cpu));
+        assert_eq!(select(Some(&b))?, Some(Backend::Cpu));
+        let generation = group_fixture(&choices, &a_root, true)?;
+        assert!(select(None).is_err());
+        assert!(select(Some(&a)).is_err());
+        assert_eq!(select(Some(&b))?, Some(Backend::Cpu));
+        // Explicit owner engine settings bypass automatic preference only.
+        assert_eq!(preferred_backend_when(&home, Some(&a), false)?, None);
+        assert!(
+            a.get(FIXED_ALIAS)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("authorized deployment model alias")
+        );
+        damage_marker_fixture(&choices, generation)?;
+        assert!(select(Some(&a)).is_err());
+        assert!(select(Some(&b)).is_err());
+        Ok(())
+    }
+
     use super::*;
     #[test]
     fn observed_archive_corruption_is_typed_and_never_overwritten() -> Result<()> {

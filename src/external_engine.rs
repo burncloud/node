@@ -71,7 +71,9 @@ pub(crate) struct VerifiedBundle {
     record: BundleRecord,
 }
 impl VerifiedBundle {
-    fn configured_selection() -> Result<Option<(PathBuf, install::Backend)>> {
+    fn configured_selection(
+        store: Option<&crate::store::Store>,
+    ) -> Result<Option<(PathBuf, install::Backend)>> {
         if let Some(root) = crate::config::var_os("BURNCLOUD_LLAMA_ENGINE_DIR") {
             ensure!(!root.is_empty(), "empty BURNCLOUD_LLAMA_ENGINE_DIR");
             if root == "off" {
@@ -84,7 +86,7 @@ impl VerifiedBundle {
         };
         // Read the backend preference once: path and backend must refer to
         // the same committed selection even if another request updates it.
-        let preferred = install::preferred_backend(&home)?;
+        let preferred = install::preferred_backend(&home, store)?;
         let backend = match preferred {
             Some(b) => b,
             None => install::configured_backend()?,
@@ -102,11 +104,17 @@ impl VerifiedBundle {
     }
 
     pub(crate) fn configured_root() -> Result<Option<PathBuf>> {
-        Ok(Self::configured_selection()?.map(|(root, _)| root))
+        Ok(Self::configured_selection(None)?.map(|(root, _)| root))
     }
 
     pub(crate) fn configured() -> Result<Option<Self>> {
-        let Some((root, backend)) = Self::configured_selection()? else {
+        Self::configured_for_store(None)
+    }
+
+    pub(crate) fn configured_for_store(
+        store: Option<&crate::store::Store>,
+    ) -> Result<Option<Self>> {
+        let Some((root, backend)) = Self::configured_selection(store)? else {
             return Ok(None);
         };
         let selection = install::Selection::current(backend)?;

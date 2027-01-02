@@ -53,7 +53,7 @@ fn private_dir(path: &Path) -> Result<StartupDirectory> {
 #[cfg(any(windows, test))]
 mod group_journal;
 #[cfg(any(windows, test))]
-pub(crate) use group_journal::{AliasState, FIXED_ALIAS, GroupJournal};
+pub(crate) use group_journal::{AliasState, FIXED_ALIAS, GroupJournal, RootStartupChoice};
 #[cfg(test)]
 pub(crate) use group_journal::{damage_marker_fixture, group_fixture, recovered_legacy_fixture};
 
