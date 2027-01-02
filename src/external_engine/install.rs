@@ -3034,8 +3034,8 @@ mod tests {
         let a_root = home.join("a");
         let mut a = crate::store::Store::new_authorized_receiver(a_root.clone())?;
         let mut b = crate::store::Store::new_authorized_receiver(home.join("b"))?;
-        a.set_group_fixture(&choices);
-        b.set_group_fixture(&choices);
+        a.set_group_fixture(&choices)?;
+        b.set_group_fixture(&choices)?;
         let select = |store| preferred_backend_when(&home, store, true);
         assert_eq!(select(Some(&a))?, None);
         peer::save_startup_selection(&choices, "cpu")?;

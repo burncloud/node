@@ -403,3 +403,36 @@ an alternate CUDA root, or even one explicit Worker override must refuse any
 conflicting group launch before process or network activity while preserving
 ordinary owner settings. The final launch must recheck exact bundle inventory
 and separately validate existing grants and every forwarding boundary.
+
+### Ordinary model-source checks while grouped startup remains disabled
+
+The store and its ordinary P2P service inspect the same live, root-bound group
+journal. Windows model daemons retain their existing off or receive-only policy;
+this change does not restore or enable Windows ordinary sharing. An isolated
+engine archive or explicitly leased independent source retains its own authority
+boundary. Neither a local ordinary model alias nor an old saved model share
+establishes permission to transfer a group-retained fixed model digest.
+
+Ordinary copy, create, import, upload, direct model URL acquisition, registry
+model layers, and peer acquisition check the fixed model digest before the
+applicable network or publication step. A registry manifest may have to be
+retrieved first to discover its digest, but a blocked layer is not requested.
+Known existing independent ordinary aliases can still be read or explicitly
+removed; this does not permit new associations with or transfer of the fixed
+protected weight. A valid unrelated model root remains independent; an
+unverifiable owner/root/disposition refuses the protected digest and keeps the
+existing bytes. An old authorized resource receiver uses its separate verified
+receipt path to receive and stage the fixed resources; a public receive-only
+setting alone does not confer that authority.
+
+These are source and local publication checks, not a claim of atomic group
+activation. A future group writer must serialize final ordinary alias guard and
+publication with the single owner commit marker, without holding the owner lock
+through network I/O. A future group runtime must independently check the shared
+model and engine snapshot before launch. Ordinary saved grant restore, service
+preflight and queued service return are guarded, but the actual QUIC READY and
+subsequent accepted bytes require a short epoch-bound authorization at each
+nonblocking submission. Bytes already submitted cannot be recalled; an aborted
+local queue must not be treated as sent or acknowledged. Production group
+publication remains disabled until those paths, independent owner-source file
+authority, native Windows coverage and lifecycle tests are complete.
