@@ -237,11 +237,23 @@ impl UploadSession {
             session: self.clone(),
             bytes,
             submitted: false,
+            accepted_bytes: 0,
             acked: false,
         }
     }
+    #[cfg(all(test, any(feature = "inference", unix)))]
+    pub(crate) fn poison_fixture(&self) {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _held = self.counts.lock().unwrap();
+            panic!("synthetic upload observation poison");
+        }));
+        assert!(result.is_err());
+        assert!(self.counts.is_poisoned());
+    }
     fn snapshot(&self, state: &str) -> Value {
-        let counts = self.counts.lock().unwrap();
+        let Ok(counts) = self.counts.lock() else {
+            return json!({"attempt":self.ordinal,"state":"unavailable"});
+        };
         json!({"attempt":self.ordinal,"state":state,
             "elapsed_ms":self.start.elapsed().as_millis() as u64,
             "authorized_tables":counts.tables,"prepared_pieces":counts.prepared_pieces,
@@ -258,7 +270,7 @@ impl UploadSession {
 }
 impl Drop for UploadSession {
     fn drop(&mut self) {
-        if !self.counts.lock().unwrap().registered {
+        if !self.counts.lock().map_or(true, |counts| counts.registered) {
             return;
         }
         let last = self.snapshot("closed");
@@ -274,15 +286,34 @@ pub(crate) struct UploadPiece {
     session: Arc<UploadSession>,
     bytes: u64,
     submitted: bool,
+    accepted_bytes: u64,
     acked: bool,
 }
 impl UploadPiece {
-    pub(crate) fn submitted(&mut self) {
+    pub(crate) fn accepted(&mut self, bytes: u64) -> anyhow::Result<()> {
+        let mut counts = self
+            .session
+            .counts
+            .lock()
+            .map_err(|_| anyhow::anyhow!("upload observations unavailable"))?;
+        self.accepted_bytes = self.accepted_bytes.saturating_add(bytes);
+        counts.submitted_bytes = counts.submitted_bytes.saturating_add(bytes);
+        Ok(())
+    }
+    pub(crate) fn submitted(&mut self) -> anyhow::Result<()> {
         if !self.submitted {
+            self.accepted(self.bytes.saturating_sub(self.accepted_bytes))?;
             self.submitted = true;
-            let mut counts = self.session.counts.lock().unwrap();
-            counts.submitted_bytes = counts.submitted_bytes.saturating_add(self.bytes);
         }
+        Ok(())
+    }
+    pub(crate) fn complete_guarded(&mut self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.accepted_bytes == self.bytes,
+            "incomplete guarded piece submission"
+        );
+        self.submitted = true;
+        Ok(())
     }
     pub(crate) fn ack_wait_timeout(&mut self) {
         let mut counts = self.session.counts.lock().unwrap();
@@ -307,7 +338,9 @@ impl UploadPiece {
 }
 impl Drop for UploadPiece {
     fn drop(&mut self) {
-        let mut counts = self.session.counts.lock().unwrap();
+        let Ok(mut counts) = self.session.counts.lock() else {
+            return;
+        };
         counts.active_pieces -= 1;
         if !self.acked {
             counts.interrupted_pieces = counts.interrupted_pieces.saturating_add(1);

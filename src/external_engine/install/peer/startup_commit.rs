@@ -55,7 +55,7 @@ mod existing_lock;
 #[cfg(any(windows, test))]
 mod group_journal;
 #[cfg(any(windows, test))]
-pub(crate) use group_journal::{AliasState, GroupJournal, RootStartupChoice};
+pub(crate) use group_journal::{AliasState, GroupJournal, OrdinaryForwardEpoch, RootStartupChoice};
 #[cfg(test)]
 pub(crate) use group_journal::{damage_marker_fixture, group_fixture, recovered_legacy_fixture};
 

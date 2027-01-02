@@ -33,7 +33,7 @@ use crate::external_engine::install::{AliasState, GroupJournal, RootStartupChoic
 
 pub(crate) const FIXED_ALIAS: &str = "burncloud-qwen3:4b-q4km";
 
-fn fixed_group_pin(digest: &str) -> bool {
+pub(crate) fn fixed_group_pin(digest: &str) -> bool {
     crate::hardware::profile("qwen3-4b").is_some_and(|p| digest == format!("sha256:{}", p.sha256))
 }
 
