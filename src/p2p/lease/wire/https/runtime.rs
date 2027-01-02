@@ -1,0 +1,608 @@
+//! Owner-local, default-off receive command. Registration and task delivery
+//! remain external: this process never creates or upgrades its own authority.
+use super::*;
+use crate::{
+    external_engine::install::{self, AuthorizedCudaStage},
+    p2p::lease::Session,
+    store::{PreparedNewManifest, Store},
+};
+use std::{
+    fs::File,
+    io::{BufRead, IsTerminal, Read, Write},
+    path::{Path, PathBuf},
+};
+use tokio::io::AsyncReadExt;
+
+const ALIAS: &str = "burncloud-qwen3:4b-q4km";
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Issuer {
+    schema: u64,
+    origin: String,
+    ca_sha256: String,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Enrollment {
+    schema: u64,
+    device_public_key: String,
+    task: u64,
+    scope: Scope,
+}
+
+fn canonical<const N: usize>(value: &str) -> Result<[u8; N]> {
+    let bytes: [u8; N] = URL_SAFE_NO_PAD
+        .decode(value)
+        .map_err(|_| anyhow::anyhow!("invalid enrollment encoding"))?
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("invalid enrollment length"))?;
+    ensure!(
+        URL_SAFE_NO_PAD.encode(bytes) == value,
+        "noncanonical enrollment"
+    );
+    Ok(bytes)
+}
+fn decode_enrollment(
+    record: Enrollment,
+    issuer: Issuer,
+    ca: Certificate,
+    key: iroh::SecretKey,
+) -> Result<Trust> {
+    ensure!(
+        record.schema == 1
+            && issuer.schema == 1
+            && key.public().as_bytes() == &canonical::<32>(&record.device_public_key)?,
+        "enrollment key or schema mismatch"
+    );
+    let scope = AssignmentScope {
+        account: canonical(&record.scope.account)?,
+        workload: canonical(&record.scope.workload)?,
+        device: canonical(&record.scope.device)?,
+        assignment_epoch: record.scope.assignment_epoch,
+        deployment_generation: record.scope.deployment_generation,
+        intent: canonical(&record.scope.intent)?,
+        artifact_manifest: canonical(&record.scope.artifact_manifest)?,
+    };
+    let binding = Binding {
+        scope: scope.clone(),
+        challenge: [1; 32],
+    };
+    Contract::new(&issuer.origin, record.task, &binding)?;
+    Ok(Trust {
+        origin: issuer.origin,
+        authority_ca: ca,
+        device_key: key,
+        task: record.task,
+        scope,
+    })
+}
+
+#[cfg(windows)]
+fn private_file(root: &Path, leaf: &str) -> Result<File> {
+    let directory = cigar_windows_ipc::PrivateStorageDirectory::open(root, false)?;
+    directory.verify()?;
+    Ok(cigar_windows_ipc::open_owner_only_credential_file(
+        &directory.path().join(leaf),
+    )?)
+}
+#[cfg(unix)]
+fn private_file(root: &Path, leaf: &str) -> Result<File> {
+    use rustix::fs::{Mode, OFlags, open, openat};
+    use std::{os::unix::fs::MetadataExt, path::Component};
+    ensure!(root.is_absolute(), "enrollment path not absolute");
+    let owner = rustix::process::getuid().as_raw();
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let mut dir = File::from(open("/", flags, Mode::empty())?);
+    for component in root.components() {
+        let name = match component {
+            Component::RootDir => continue,
+            Component::Normal(name) => name,
+            _ => anyhow::bail!("invalid enrollment path"),
+        };
+        dir = File::from(openat(&dir, name, flags, Mode::empty())?);
+        let m = dir.metadata()?;
+        ensure!(
+            (m.uid() == owner || m.uid() == 0) && m.mode() & 0o022 == 0,
+            "untrusted enrollment ancestor"
+        );
+    }
+    let m = dir.metadata()?;
+    ensure!(
+        m.uid() == owner && m.mode() & 0o077 == 0,
+        "enrollment directory not owner-private"
+    );
+    let f = File::from(openat(
+        &dir,
+        leaf,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?);
+    let m = f.metadata()?;
+    ensure!(
+        m.is_file() && m.nlink() == 1 && m.uid() == owner && m.mode() & 0o077 == 0,
+        "enrollment file not owner-private"
+    );
+    Ok(f)
+}
+#[cfg(not(any(unix, windows)))]
+fn private_file(_: &Path, _: &str) -> Result<File> {
+    anyhow::bail!("protected enrollment unavailable on this platform")
+}
+fn read_record(root: &Path, leaf: &str, cap: usize) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    private_file(root, leaf)?
+        .take(cap as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    ensure!(
+        !bytes.is_empty() && bytes.len() <= cap,
+        "invalid enrollment record size"
+    );
+    Ok(bytes)
+}
+fn enrollment(root: &Path) -> Result<Trust> {
+    let record: Enrollment = serde_json::from_slice(&read_record(root, "assignment.json", 8192)?)
+        .map_err(|_| anyhow::anyhow!("invalid enrollment record"))?;
+    let issuer: Issuer = serde_json::from_slice(&read_record(root, "issuer.json", 4096)?)
+        .map_err(|_| anyhow::anyhow!("invalid issuer trust record"))?;
+    let ca_bytes = read_record(root, "authority-ca.der", 16384)?;
+    ensure!(
+        issuer.ca_sha256 == hex::encode(Sha256::digest(&ca_bytes)),
+        "approved CA pin differs"
+    );
+    let ca =
+        Certificate::from_der(&ca_bytes).map_err(|_| anyhow::anyhow!("invalid approved CA"))?;
+    let mut key = read_record(root, "device.key", 32)?;
+    let parsed = <[u8; 32]>::try_from(key.as_slice());
+    key.fill(0);
+    let mut key = parsed.map_err(|_| anyhow::anyhow!("invalid device key"))?;
+    ensure!(key != [0; 32], "invalid device key");
+    let secret = iroh::SecretKey::from_bytes(&key);
+    key.fill(0);
+    decode_enrollment(record, issuer, ca, secret)
+}
+
+fn confirm(word: &str, message: &str) -> Result<()> {
+    ensure!(
+        std::io::stdin().is_terminal() && std::io::stderr().is_terminal(),
+        "local interactive consent required"
+    );
+    eprint!("{message}\nType {word} to confirm: ");
+    std::io::stderr().flush()?;
+    let mut answer = String::new();
+    std::io::stdin().lock().take(64).read_line(&mut answer)?;
+    ensure!(
+        answer.trim_end_matches(['\r', '\n']) == word,
+        "local consent refused"
+    );
+    Ok(())
+}
+fn require_clean_policy() -> Result<()> {
+    let names = [
+        "BURNCLOUD_P2P",
+        "BURNCLOUD_P2P_PORT",
+        "BURNCLOUD_P2P_SOURCES",
+        "BURNCLOUD_P2P_RELAY_URLS",
+        "BURNCLOUD_P2P_RELAY_AUTH_FILE",
+        "BURNCLOUD_P2P_RELAY_ONLY",
+        "BURNCLOUD_P2P_AUTO_SEED_DIGESTS",
+        "BURNCLOUD_P2P_EXPERIMENTAL_LAYOUT",
+        "BURNCLOUD_ENGINE_PEER_SOURCE_FILE",
+        "BURNCLOUD_ENGINE_PEER_CACHE_DIR",
+        "BURNCLOUD_ENGINE_PEER_POLICY",
+    ];
+    ensure!(
+        names.iter().all(|n| crate::config::var_os(n).is_none())
+            && install::startup_preference_allowed(),
+        "explicit owner network or engine settings conflict with fixed deployment"
+    );
+    Ok(())
+}
+fn own_store(root: &Path) -> Result<File> {
+    std::fs::create_dir_all(root)?;
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(root.join(".daemon.lock"))?;
+    lock.try_lock()
+        .context("model store in use; stop the local Node first")?;
+    Ok(lock)
+}
+
+#[derive(Serialize)]
+struct Receipt {
+    digest: String,
+    bytes: u64,
+    piece_table: String,
+    origin_bytes: u64,
+    peer_bytes: u64,
+    reused_bytes: u64,
+    verified: bool,
+}
+async fn verify_part(
+    path: &Path,
+    resource: &WireResource,
+    content: &Content,
+    receipt: &Value,
+) -> Result<(VerifiedPart, Receipt)> {
+    ensure!(
+        receipt["origin_bytes"] == 0
+            && receipt["total"] == resource.bytes
+            && receipt["completed"] == resource.bytes
+            && receipt["digest"] == resource.digest
+            && receipt["peer_bytes"]
+                .as_u64()
+                .zip(receipt["reused_bytes"].as_u64())
+                .is_some_and(|(a, b)| a.checked_add(b) == Some(resource.bytes)),
+        "incomplete owned receive accounting"
+    );
+    verify_bytes(path, resource, content).await?;
+    Ok((
+        VerifiedPart {
+            resource: resource.clone(),
+            table: content.index.clone(),
+            complete: true,
+            origin_bytes: 0,
+        },
+        Receipt {
+            digest: resource.digest.clone(),
+            bytes: resource.bytes,
+            piece_table: content.index.clone(),
+            origin_bytes: 0,
+            peer_bytes: receipt["peer_bytes"]
+                .as_u64()
+                .context("missing peer accounting")?,
+            reused_bytes: receipt["reused_bytes"]
+                .as_u64()
+                .context("missing cache accounting")?,
+            verified: true,
+        },
+    ))
+}
+
+async fn verify_bytes(path: &Path, resource: &WireResource, content: &Content) -> Result<()> {
+    ensure!(
+        content.digest == resource.digest && content.size == resource.bytes,
+        "resource identity mismatch"
+    );
+    content.check()?;
+    let mut file = tokio::fs::File::from_std(
+        crate::store::cache_file::open_read(path)?.context("verified resource missing")?,
+    );
+    ensure!(
+        file.metadata().await?.len() == resource.bytes,
+        "resource length mismatch"
+    );
+    let mut whole = Sha256::new();
+    let mut table = Vec::new();
+    for i in 0..content.pieces() {
+        let (_, size) = content.span(i as u32)?;
+        let mut bytes = vec![0; size];
+        file.read_exact(&mut bytes).await?;
+        whole.update(&bytes);
+        table.extend_from_slice(&Sha256::digest(&bytes));
+        tokio::task::yield_now().await;
+    }
+    let mut extra = [0];
+    ensure!(
+        file.read(&mut extra).await? == 0
+            && format!("sha256:{:x}", whole.finalize()) == resource.digest,
+        "resource final hash mismatch"
+    );
+    content.check_index(&table)?;
+    Ok(())
+}
+
+struct Staged {
+    engine: AuthorizedCudaStage,
+    manifest: PreparedNewManifest,
+    _lock: File,
+    proof: [VerifiedPart; 3],
+    receipts: [Receipt; 3],
+    contents: [Content; 3],
+    paths: [PathBuf; 3],
+}
+impl Staged {
+    async fn reverify(&self) -> Result<()> {
+        self.engine.reverify()?;
+        for i in 0..3 {
+            verify_bytes(&self.paths[i], &self.proof[i].resource, &self.contents[i]).await?;
+        }
+        Ok(())
+    }
+
+    fn preflight(&self) -> Result<()> {
+        self.manifest.preflight()?;
+        self.engine.preflight()
+    }
+    fn publish(self, deadline: Instant) -> Result<[Receipt; 3]> {
+        self.preflight()?;
+        ensure!(Instant::now() < deadline, "activation expired");
+        self.engine.publish()?;
+        ensure!(
+            Instant::now() < deadline,
+            "activation expired before manifest publication"
+        );
+        self.manifest.publish()?;
+        Ok(self.receipts)
+    }
+}
+
+async fn stage(store: &Store, groups: Vec<Vec<String>>) -> Result<Staged> {
+    let (files, resources) = fixed_resources()?;
+    ensure!(
+        groups.len() == 3 && groups.iter().all(|g| !g.is_empty()),
+        "incomplete resource groups"
+    );
+    let contents = groups
+        .iter()
+        .map(|g| Ticket::decode(&g[0]).map(|t| t.content))
+        .collect::<Result<Vec<_>>>()?;
+    let engine =
+        install::stage_authorized_cuda(groups[..2].iter().flatten().cloned().collect()).await?;
+    ensure!(engine.receipts.len() == 2, "missing archive receipt");
+    let (a, ar) = verify_part(
+        &engine.archive_dir.join(&files[0].0),
+        &resources[0],
+        &contents[0],
+        &engine.receipts[0],
+    )
+    .await?;
+    let (b, br) = verify_part(
+        &engine.archive_dir.join(&files[1].0),
+        &resources[1],
+        &contents[1],
+        &engine.receipts[1],
+    )
+    .await?;
+    let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+    let links = json!(groups[2]);
+    let receive = store.network.receive_model(
+        store,
+        ALIAS,
+        &links,
+        false,
+        Some((&resources[2].digest, resources[2].bytes)),
+        &tx,
+    );
+    let drain = async {
+        let mut last = None::<Instant>;
+        while let Some(progress) = rx.recv().await {
+            if let Some(count) = progress["completed"].as_u64()
+                && last.is_none_or(|at| at.elapsed() >= Duration::from_secs(1))
+            {
+                eprintln!("Pinned model: {count}/{} bytes", resources[2].bytes);
+                last = Some(Instant::now());
+            }
+        }
+    };
+    let model = tokio::select! { r=receive=>r?, _=drain=>anyhow::bail!("model progress closed") };
+    let (c, cr) = verify_part(
+        &store.path(&resources[2].digest)?,
+        &resources[2],
+        &contents[2],
+        model.accounting.as_ref().context("missing model receipt")?,
+    )
+    .await?;
+    let manifest = store.prepare_new_manifest(model.model).await?;
+    let paths = [
+        engine.archive_dir.join(&files[0].0),
+        engine.archive_dir.join(&files[1].0),
+        store.path(&resources[2].digest)?,
+    ];
+    let contents = contents
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("incomplete content table set"))?;
+    Ok(Staged {
+        engine,
+        manifest,
+        _lock: model.lock,
+        proof: [a, b, c],
+        receipts: [ar, br, cr],
+        contents,
+        paths,
+    })
+}
+
+pub(in crate::p2p) async fn run() -> Result<()> {
+    let home = std::env::home_dir().context("owner home unavailable")?;
+    let authority = home.join(".burncloud").join("receive-authority");
+    ensure!(
+        std::fs::symlink_metadata(&authority)
+            .is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink()),
+        "authorized receive disabled: independently provisioned enrollment unavailable"
+    );
+    ensure!(
+        cfg!(all(windows, target_arch = "x86_64")),
+        "fixed deployment is native Windows CUDA only"
+    );
+    require_clean_policy()?;
+    confirm(
+        "receive",
+        "Receive only the three approved, independently pinned official CUDA and Qwen files? No upload, sharing or billing.",
+    )?;
+    let trust = enrollment(&authority).map_err(|_| {
+        anyhow::anyhow!(
+            "authorized receive disabled: independently provisioned enrollment unavailable"
+        )
+    })?;
+    let root = crate::config::models()?;
+    let _owner = own_store(&root)?;
+    install::authorized_cuda_preflight(&root).await?;
+    let store = Store::new_authorized_receiver(root)?;
+    store.check_destination(ALIAS, false).await?;
+    let (_, fixed) = fixed_resources()?;
+    let resources = fixed
+        .into_iter()
+        .map(|r| Resource {
+            digest: r.digest,
+            bytes: r.bytes,
+            legacy_only: r.legacy_only,
+            source_version: r.source_version,
+        })
+        .collect();
+    let session = Session::new(trust.scope.clone(), resources)?;
+    let mut provider = HttpsProvider::new(trust, Some(ReceiveApproval))?;
+    let received = session
+        .acquire_prepared(&mut provider, |groups| stage(&store, groups))
+        .await;
+    let result = async {
+        let prepared = received?;
+        confirm(
+            "publish",
+            "Publish these three completely verified resources for the next local Node start?",
+        )?;
+        prepared.prepared().reverify().await?;
+        prepared.prepared().preflight()?;
+        let plan = provider.activation_plan(Some(PublishApproval), &prepared.prepared().proof)?;
+        let decision = match provider.activate(&plan, None).await {
+            Err(e) if e.downcast_ref::<TransportLost>().is_some() => {
+                provider.activate(&plan, None).await?
+            }
+            other => other?,
+        };
+        let receipts = prepared.publish(|staged| staged.publish(decision.end))?;
+        Ok::<_, anyhow::Error>((decision, receipts))
+    }
+    .await;
+    let revoked = provider.revoke().await.is_ok();
+    let (decision, receipts) = result.map_err(|_| anyhow::anyhow!("authorized deployment stopped; verified cache retained; source revocation confirmed: {revoked}"))?;
+    println!(
+        "{}",
+        json!({"result":"verified-and-published","resource_count":3,"origin_bytes":0,"shared":false,
+        "model":ALIAS,"engine":"b13799","backend":"cuda13","generation":decision.activation.generation,
+        "verified_receipt_digest":decision.activation.receipt,"activated_at_ms":decision.activated_at_ms,
+        "resources":receipts,"source_revocation_confirmed":revoked,
+        "scope":"local publication only; no GPU execution or release proof"})
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::p2p::piece_layout::PieceLayout;
+
+    #[tokio::test]
+    async fn complete_receipt_rehashes_actual_bytes_and_exact_table() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("public-fixture");
+        let bytes = vec![b'a'; 32];
+        std::fs::write(&path, &bytes)?;
+        let digest = crate::p2p::hash(&bytes);
+        let table = crate::p2p::hash(&Sha256::digest(&bytes));
+        let resource = WireResource {
+            digest: digest.clone(),
+            bytes: 32,
+            legacy_only: true,
+            source_version: "fixture".into(),
+        };
+        let mut content = Content {
+            digest: digest.clone(),
+            size: 32,
+            index: table.clone(),
+            layout: PieceLayout::Legacy4MiB,
+        };
+        let receipt = json!({"origin_bytes":0,"total":32,"completed":32,"digest":digest,"peer_bytes":10,"reused_bytes":22});
+        assert_eq!(
+            verify_part(&path, &resource, &content, &receipt)
+                .await?
+                .0
+                .table,
+            table
+        );
+        let mut invalid = receipt.clone();
+        invalid["origin_bytes"] = json!(1);
+        assert!(
+            verify_part(&path, &resource, &content, &invalid)
+                .await
+                .is_err()
+        );
+        invalid = receipt.clone();
+        invalid["reused_bytes"] = json!(23);
+        assert!(
+            verify_part(&path, &resource, &content, &invalid)
+                .await
+                .is_err()
+        );
+        content.index = crate::p2p::hash(b"wrong piece table");
+        assert!(
+            verify_part(&path, &resource, &content, &receipt)
+                .await
+                .is_err()
+        );
+        content.index = table;
+        std::fs::write(&path, vec![b'b'; 32])?;
+        assert!(
+            verify_part(&path, &resource, &content, &receipt)
+                .await
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn enrollment_scope_requires_canonical_32_byte_fields() {
+        let encoded = URL_SAFE_NO_PAD.encode([0x12; 32]);
+        assert_eq!(canonical::<32>(&encoded).unwrap(), [0x12; 32]);
+        assert!(canonical::<32>(&format!("{encoded}=")).is_err());
+        assert!(canonical::<32>("wrong").is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn protected_enrollment_binds_independent_issuer_key_and_assignment() -> Result<()> {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let temp = tempfile::tempdir_in(std::env::current_dir()?)?;
+        let root = temp.path().canonicalize()?;
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700))?;
+        let key = iroh::SecretKey::from_bytes(&[0x24; 32]);
+        let binding = crate::p2p::lease::tests::wire::tests::fixture_binding()?;
+        let ca = super::super::tests::fixture_ca_der()?;
+        let mut assignment = json!({"schema":1,"device_public_key":URL_SAFE_NO_PAD.encode(key.public().as_bytes()),
+            "task":42,"scope":WireBinding::from(&binding).scope});
+        let mut issuer = json!({"schema":1,"origin":"https://fixture.invalid:9000","ca_sha256":hex::encode(Sha256::digest(&ca))});
+        let write = |name: &str, bytes: &[u8]| -> Result<()> {
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(root.join(name))?;
+            f.write_all(bytes)?;
+            Ok(())
+        };
+        write("device.key", &[0x24; 32])?;
+        write("authority-ca.der", &ca)?;
+        write("issuer.json", issuer.to_string().as_bytes())?;
+        write("assignment.json", assignment.to_string().as_bytes())?;
+        let t = enrollment(&root)?;
+        assert!(
+            t.task == 42 && t.scope == binding.scope && t.origin == "https://fixture.invalid:9000"
+        );
+        assignment["device_public_key"] = json!(URL_SAFE_NO_PAD.encode([0x33; 32]));
+        write("assignment.json", assignment.to_string().as_bytes())?;
+        assert!(enrollment(&root).is_err());
+        assignment["device_public_key"] = json!(URL_SAFE_NO_PAD.encode(key.public().as_bytes()));
+        write("assignment.json", assignment.to_string().as_bytes())?;
+        issuer["ca_sha256"] = json!("0".repeat(64));
+        write("issuer.json", issuer.to_string().as_bytes())?;
+        assert!(enrollment(&root).is_err());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unproved_private_paths_and_symlinks_refuse_without_opening_payload() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir_in(std::env::current_dir()?)?;
+        std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o700))?;
+        let path = temp.path().join("device.key");
+        std::os::unix::fs::symlink("/dev/null", &path)?;
+        assert!(private_file(temp.path(), "device.key").is_err());
+        assert!(private_file(temp.path(), "missing").is_err());
+        Ok(())
+    }
+}

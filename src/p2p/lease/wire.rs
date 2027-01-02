@@ -1,6 +1,5 @@
-//! Strict offline codec for Console #86. No provider, TLS trust bootstrap,
-//! device enrolment, owner-consent UI or default origin is implemented here.
-//! A checked reply is not a VerifiedGrant: the real adapter must authenticate TLS.
+//! Strict codec for Console D12. A checked reply is not a VerifiedGrant:
+//! the adapter must authenticate TLS against independently approved enrollment.
 use crate::p2p::lease::{Binding, MAX_GENERATIONS, MAX_LEASE};
 use crate::p2p::{Content, Ticket, raw};
 use anyhow::{Result, ensure};
@@ -13,9 +12,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-#[cfg(target_os = "linux")]
+#[cfg(any(feature = "inference", all(test, target_os = "linux")))]
 #[path = "wire/https.rs"]
-mod https;
+pub(in crate::p2p) mod https;
+#[cfg(test)]
 #[path = "wire/tests.rs"]
 mod tests;
 

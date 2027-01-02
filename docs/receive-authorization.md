@@ -1,5 +1,10 @@
 # Node receive authorization boundary (D06/D12)
 
+The sections preceding “Default-off native receiver candidate” record the
+historical component fixtures. The new runtime command in that final section
+is implemented but remains disabled without independent provisioning; it has
+not been deployed or passed the real D06/D12 field gate.
+
 This is a Node-side integration contract, not a deployed endpoint or a
 replacement for the resource authority owned by the first-edition service.
 The resource service remains the authority for identity, approved distribution
@@ -225,3 +230,49 @@ cross-filesystem two-resource commit, and not permission to replace an
 existing model. The real provider still must authenticate status and
 coordinate revocation and activation policy before automatic deployment is
 exposed.
+
+## Default-off native receiver candidate
+
+The candidate command `burncloud receive-authorized` is a native Windows x64
+CUDA-only runtime entry, not an automatic registration service, public release
+or production deployment. It has no endpoint, task, certificate or key
+argument, no environment override for issuer trust and no browser endpoint.
+An absent enrollment fails before networking or opening a model store.
+The local owner must separately confirm receive at an interactive terminal and
+publication after complete verification. Piped confirmation is refused.
+
+The independent enrollment/commissioning procedure still requires product and
+operations approval. Only a trusted operator may provision the fixed protected
+`~/.burncloud/receive-authority/` directory, with four owner-private files:
+
+- `issuer.json`: schema 1, exact approved canonical HTTPS origin as `origin`,
+  lowercase SHA-256 `ca_sha256` of the independently distributed CA.
+- `authority-ca.der`: that exact trusted DER CA certificate; no system-CA or
+  redirect fallback.
+- `assignment.json`: schema 1, positive task, `device_public_key` as canonical
+  unpadded base64url Ed25519 public key, and the seven exact Console scope
+  fields from the trusted registration/inventory channel.
+- `device.key`: the corresponding owner-private 32-byte raw device signing
+  credential, independently provisioned; the Node never prints or generates it
+  as enrollment, never self-registers and never treats this file placement as
+  proof of Console registration.
+
+The runtime uses real receive-only P2P entry points with the fixed two
+official archives and pinned Qwen GGUF; no registry fallback or auto seeding.
+It holds the local model-store owner lock, prepares the engine bundle and
+manifest without publication, independently verifies exact peer+cache byte
+accounting, then recomputes full SHA and piece-table identity before activation.
+Only a verified current authorized decision with a live monotonic deadline
+allows model-last local publication. Known conflicts are checked before any
+commit. This is not a multi-filesystem transaction: I/O failure or an
+independent privileged writer can still interrupt partial engine publication;
+no existing manifest or installed bundle is overwritten. A subsequent ordinary
+engine start independently verifies the installed bundle again.
+
+The output contains only the three verified resource digests, table hashes,
+lengths, peer/reused/origin counters, generation, activation receipt digest
+and reported source-revocation outcome, with no ticket, key, endpoint,
+source identity or account fields. Source revocation may be unconfirmed.
+The command does not start inference or authorize GPU sharing. The operator
+enrollment channel, real Console/PG and resident-source integration, native
+physical test, and signed D06 delivery remain separate acceptance gates.

@@ -92,6 +92,15 @@ pub(crate) struct PreparedNewManifest {
 }
 
 impl PreparedNewManifest {
+    #[cfg(feature = "inference")]
+    pub(crate) fn preflight(&self) -> Result<()> {
+        match std::fs::symlink_metadata(&self.destination) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Ok(_) => anyhow::bail!("model destination already exists"),
+            Err(e) => Err(e.into()),
+        }
+    }
+
     pub(crate) fn publish(self) -> Result<()> {
         self.file.persist_noclobber(&self.destination)?;
         Ok(())
@@ -161,6 +170,22 @@ impl Store {
             parallelism: download::parallelism()?,
             range_jobs: Arc::new(tokio::sync::Semaphore::new(4)),
             #[cfg(all(windows, feature = "inference"))]
+            worker_holds: worker_hold::Holds::default(),
+        })
+    }
+
+    #[cfg(feature = "inference")]
+    pub(crate) fn new_authorized_receiver(root: PathBuf) -> Result<Self> {
+        std::fs::create_dir_all(root.join("blobs"))?;
+        std::fs::create_dir_all(root.join("manifests"))?;
+        Ok(Self {
+            network: crate::p2p::Network::new_authorized_receiver(root.clone())?,
+            root,
+            writes: Arc::default(),
+            registry: None,
+            parallelism: 1,
+            range_jobs: Arc::new(tokio::sync::Semaphore::new(1)),
+            #[cfg(windows)]
             worker_holds: worker_hold::Holds::default(),
         })
     }
