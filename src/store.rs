@@ -27,7 +27,7 @@ pub(crate) mod capacity;
 mod direct;
 mod download;
 #[cfg(all(windows, feature = "inference"))]
-mod worker_hold;
+pub(crate) mod worker_hold;
 
 #[derive(Debug)]
 pub(crate) struct WorkerWeightInUse;
@@ -99,6 +99,11 @@ impl PreparedNewManifest {
             Ok(_) => anyhow::bail!("model destination already exists"),
             Err(e) => Err(e.into()),
         }
+    }
+
+    #[cfg(all(windows, feature = "inference"))]
+    pub(crate) fn publication_parent(&self) -> Result<&Path> {
+        self.destination.parent().context("missing manifest parent")
     }
 
     pub(crate) fn publish(self) -> Result<()> {
