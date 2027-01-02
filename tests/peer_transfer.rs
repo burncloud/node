@@ -2223,6 +2223,18 @@ async fn engine_archive_native_single_stream_switches_verified_alternate() -> Re
     Ok(())
 }
 
+#[cfg(all(windows, feature = "inference"))]
+async fn native_startup_selection_response(response: reqwest::Response) -> Result<Value> {
+    let status = response.status();
+    let selection: Value = response.json().await?;
+    ensure!(
+        status.is_success(),
+        "native startup selection refused: HTTP {status}; expected redacted refusal={}",
+        selection["error"] == "official engine startup selection refused"
+    );
+    Ok(selection)
+}
+
 #[cfg(feature = "inference")]
 async fn receive_native_engine_archive(relay: Option<iroh::RelayUrl>) -> Result<()> {
     const NAME: &str = "llama-b13799-bin-win-vulkan-x64.zip";
@@ -2759,19 +2771,13 @@ async fn receive_native_engine_archive(relay: Option<iroh::RelayUrl>) -> Result<
                 }
                 assert!(!request.send().await?.status().is_success());
             }
-            let selection = client
+            let response = client
                 .post(&select_endpoint)
                 .header("Origin", url.as_str())
                 .json(&json!({"backend":"vulkan","owner_confirmed":true}))
                 .send()
                 .await?;
-            let status = selection.status();
-            let selection: Value = selection.json().await?;
-            assert!(
-                status.is_success(),
-                "native startup selection refused: HTTP {status}; expected redacted refusal={}",
-                selection["error"] == "official engine startup selection refused"
-            );
+            let selection = native_startup_selection_response(response).await?;
             assert_eq!(selection["saved"], true);
             assert_eq!(selection["backend"], "vulkan");
             let plan: Value = client
