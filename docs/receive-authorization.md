@@ -324,3 +324,7 @@ syncing the marker file. Native process termination tests are distinct from
 physical power-loss acceptance. The authorized runtime still has its
 documented separate engine/model publication boundary until the grouped
 readers and actual single-commit writer are connected.
+
+The root-aware group journal protects the fixed model alias and the pinned weight from ordinary Store operations while group-aware visibility is not yet implemented. A pending record reserves no alias; its pinned weight is retained conservatively. A complete root-matched record and marker deny ordinary list, get, import, replace, copy and remove of that alias, including publication of a previously staged candidate. Independent model roots retain their ordinary manifests. The marker's root index is not authorization; an uncertain journal cannot create an available group or an absent fixed alias. Only a complete verified record and marker can identify a different root safely. A damaged or unknown group withholds the fixed alias even if its prior ordinary manifest exists; its bytes stay retained and unrelated ordinary aliases remain usable. Explicit group retirement and cleanup remain separate from this read-only foundation.
+
+A later complete, canonical legacy preference may clear an earlier known legacy-only marker error, preserving explicit default recovery. It cannot clear an unidentifiable group generation, a recognized group marker or an unreadable record/marker.

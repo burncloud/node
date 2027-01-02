@@ -6,6 +6,12 @@ use super::{Asset, BundleRecord, CATALOG, Catalog, Entry, VerifiedBundle, leaf};
 use anyhow::{Context, Result, ensure};
 use clap::{Args, Subcommand, ValueEnum};
 use futures_util::StreamExt;
+#[cfg(any(windows, test))]
+pub(crate) use peer::startup_commit::{AliasState, FIXED_ALIAS, GroupJournal};
+#[cfg(test)]
+pub(crate) use peer::startup_commit::{
+    damage_marker_fixture, group_fixture, recovered_legacy_fixture,
+};
 use reqwest::{Client, Url};
 use serde_json::json;
 use sha2::{Digest, Sha256};
